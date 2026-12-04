@@ -1,0 +1,27 @@
+# Working on this repository
+
+This repository holds `agentelegraph`, a lightweight local Streamable HTTP MCP broker in Rust and SQLite for peer-to-peer messaging across interactive AI coding agent sessions from different vendors.
+
+## Layout
+
+- **`flake.nix`:** root Nix flake providing the formatter (`treefmt-nix`) and dev shell (`agent-skills-nix`).
+- **`skills-devshell/`:** isolated sub-flake invoked at runtime by the root dev shell to reconcile `.agents/skills/` without adding skill source inputs to the root `flake.lock`.
+- **`handoff.md`:** architectural context and suggested first steps for implementing the broker.
+
+## Hygiene
+
+- Keep public files, commits, and pull requests free of private repository names and local home-directory paths.
+- Write one sentence per line in Markdown files.
+- Stage new files before running Nix checks, because Nix evaluates only tracked files.
+
+## Checks
+
+There is no hosted CI.
+
+- `nix fmt`: formats Nix files with `nixfmt` via `treefmt-nix`.
+- `nix flake check`: verifies formatting and flake outputs.
+
+## Dev shell
+
+Enter the dev shell with `nix develop` (or `direnv`).
+It provides `git` and reconciles the repository's skills into `.agents/skills/` from `skills-devshell/`.
