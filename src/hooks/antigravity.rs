@@ -7,7 +7,17 @@ use serde_json::{Value, json};
 use crate::hooks::{HookDecision, HookError, is_register_tool_name, validate_session_name_parity};
 
 #[derive(Debug, Deserialize)]
+struct AntigravityToolCall {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+#[derive(Debug, Deserialize)]
 struct AntigravityPreToolUsePayload {
+    #[serde(default, rename = "toolCall")]
+    tool_call: Option<AntigravityToolCall>,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
@@ -52,17 +62,9 @@ pub async fn evaluate_payload(
     env: &ConversationServiceEnv,
 ) -> Result<HookDecision, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
-    if !is_register_tool_name(&payload.tool_name) {
+    let Some(requested) = extract_register_session_id(&payload) else {
         return Ok(HookDecision::Allow);
-    }
-
-    let requested = payload
-        .tool_input
-        .get("session_id")
-        .or_else(|| payload.arguments.get("session_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    };
 
     let client = Client::new();
     let current_title = get_conversation_title(&client, env).await?;
@@ -81,10 +83,60 @@ pub async fn evaluate_payload(
     ))
 }
 
+/// Extracts `session_id` if the hook payload targets `agentelegraph`'s `register` tool.
+///
+/// Returns `None` for unrelated tools (including `call_mcp_tool` calls to other servers/tools).
+fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Option<Option<&str>> {
+    let (name, args) = match &payload.tool_call {
+        Some(tc) => (tc.name.as_str(), &tc.args),
+        None => {
+            let input = if !payload.tool_input.is_null() {
+                &payload.tool_input
+            } else {
+                &payload.arguments
+            };
+            (payload.tool_name.as_str(), input)
+        }
+    };
+
+    if name == "call_mcp_tool" {
+        let server = args.get("ServerName").and_then(Value::as_str)?;
+        let tool = args.get("ToolName").and_then(Value::as_str)?;
+        if !server.contains("agentelegraph") || tool != "register" {
+            return None;
+        }
+        let session_id = args
+            .get("Arguments")
+            .and_then(|a| a.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(session_id);
+    }
+
+    if !is_register_tool_name(name) {
+        return None;
+    }
+
+    let session_id = args
+        .get("session_id")
+        .or_else(|| payload.arguments.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(session_id)
+}
+
 /// Pure extraction of a conversation's title from a `GetConversation` JSON response.
 pub fn extract_conversation_title(body: &Value) -> Option<String> {
-    body.get("conversation")
-        .and_then(|c| c.get("title"))
+    body.get("annotations")
+        .and_then(|a| a.get("title"))
+        .or_else(|| {
+            body.get("conversation")
+                .and_then(|c| c.get("annotations"))
+                .and_then(|a| a.get("title"))
+        })
+        .or_else(|| body.get("conversation").and_then(|c| c.get("title")))
         .or_else(|| body.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -129,7 +181,9 @@ async fn update_conversation_title(
         .header("x-antigravity-csrf-token", &env.csrf_token)
         .json(&json!({
             "conversationId": env.conversation_id,
-            "title": title,
+            "annotations": {
+                "title": title,
+            },
         }))
         .send()
         .await?
@@ -160,7 +214,12 @@ mod tests {
                     post(
                         |State(state): State<Arc<Mutex<Option<String>>>>| async move {
                             let title = state.lock().unwrap().clone();
-                            Json(json!({ "conversation": { "title": title } }))
+                            Json(json!({
+                                "id": "conv-1",
+                                "annotations": { "title": title },
+                                "metadata": {},
+                                "state": {},
+                            }))
                         },
                     ),
                 )
@@ -169,7 +228,16 @@ mod tests {
                     post(
                         |State(state): State<Arc<Mutex<Option<String>>>>,
                          Json(body): Json<Value>| async move {
-                            if let Some(t) = body.get("title").and_then(Value::as_str) {
+                            assert_eq!(body["conversationId"], "conv-1");
+                            assert!(
+                                body.get("title").is_none(),
+                                "UpdateConversation must send annotations.title, not top-level title"
+                            );
+                            if let Some(t) = body
+                                .get("annotations")
+                                .and_then(|a| a.get("title"))
+                                .and_then(Value::as_str)
+                            {
                                 *state.lock().unwrap() = Some(t.to_owned());
                             }
                             Json(json!({}))
@@ -212,6 +280,74 @@ mod tests {
             evaluate_payload(&mismatch_payload, &env).await.unwrap(),
             HookDecision::Deny { .. }
         ));
+
+        // 3. Antigravity protojson `toolCall` with `call_mcp_tool` works for plugin-prefixed server.
+        let call_mcp_match = json!({
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_agentelegraph",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agy-alpha" }
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_payload(&call_mcp_match, &env).await.unwrap(),
+            HookDecision::Allow
+        );
+
+        let call_mcp_other = json!({
+            "toolCall": {
+                "id": "toolu_02",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph",
+                    "ToolName": "list_sessions",
+                    "Arguments": {}
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_payload(&call_mcp_other, &env).await.unwrap(),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn extract_conversation_title_supports_annotations_and_fallbacks() {
+        assert_eq!(
+            extract_conversation_title(&json!({
+                "id": "c1",
+                "annotations": { "title": "primary-title" },
+                "conversation": { "title": "fallback" },
+            }))
+            .as_deref(),
+            Some("primary-title")
+        );
+        assert_eq!(
+            extract_conversation_title(&json!({
+                "conversation": { "annotations": { "title": "nested-annotations" } }
+            }))
+            .as_deref(),
+            Some("nested-annotations")
+        );
+        assert_eq!(
+            extract_conversation_title(&json!({ "conversation": { "title": "conv-title" } }))
+                .as_deref(),
+            Some("conv-title")
+        );
+        assert_eq!(
+            extract_conversation_title(&json!({ "title": "top-level" })).as_deref(),
+            Some("top-level")
+        );
+        assert_eq!(
+            extract_conversation_title(&json!({ "annotations": { "title": "   " } })),
+            None
+        );
     }
 
     #[tokio::test]
@@ -219,7 +355,9 @@ mod tests {
         let app = Router::new()
             .route(
                 "/product.v1.ConversationService/GetConversation",
-                post(|| async { Json(json!({ "conversation": { "title": null } })) }),
+                post(|| async {
+                    Json(json!({ "id": "conv-1", "annotations": { "title": null } }))
+                }),
             )
             .route(
                 "/product.v1.ConversationService/UpdateConversation",

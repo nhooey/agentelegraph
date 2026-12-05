@@ -423,6 +423,29 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     assert_eq!(health_loaded["pending_messages"], 2);
     assert_eq!(health_loaded["channel_subscribers"], 1);
 
+    let sessions_resp: Value = Client::new()
+        .get(format!("{}/sessions", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions_arr = sessions_resp["sessions"].as_array().unwrap();
+    assert_eq!(sessions_arr.len(), 2);
+    for entry in sessions_arr {
+        assert!(entry.get("session_id").and_then(Value::as_str).is_some());
+        assert!(entry.get("vendor").and_then(Value::as_str).is_some());
+        assert!(entry.get("workspace").and_then(Value::as_str).is_some());
+        assert!(entry.get("unread_count").and_then(Value::as_u64).is_some());
+        assert!(entry.get("last_seen_at").and_then(Value::as_i64).is_some());
+        assert!(entry.get("expires_at").and_then(Value::as_i64).is_some());
+        assert!(
+            entry.get("session_secret").is_none(),
+            "/sessions must never expose session_secret"
+        );
+    }
+
     server.stop().await;
 
     let restarted = TestServer::start(&db_path).await;

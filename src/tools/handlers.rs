@@ -293,6 +293,10 @@ impl BrokerService {
     pub fn channel_subscriber_count(&self) -> usize {
         self.channels.subscriber_count()
     }
+
+    pub const fn session_ttl_seconds(&self) -> u64 {
+        self.sessions_config.ttl_seconds
+    }
 }
 
 fn resolve_timeout(
