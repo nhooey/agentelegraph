@@ -1,0 +1,9 @@
+{
+  "name": "agentelegraph",
+  "version": "0.1.0",
+  "description": "Local Streamable HTTP MCP broker plugin for Antigravity peer-to-peer messaging.",
+  "author": {
+    "name": "nhooey"
+  },
+  "repository": "https://github.com/nhooey/agentelegraph"
+}

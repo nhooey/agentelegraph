@@ -13,6 +13,16 @@
 
     crane.url = "github:ipetkov/crane";
 
+    # Pure Nix plugin builder library for Claude Code, Antigravity, Codex, and OpenCode.
+    agent-plugins-nix = {
+      url = "github:nhooey/agent-plugins-nix";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-parts.follows = "flake-parts";
+        treefmt-nix.follows = "treefmt-nix";
+      };
+    };
+
     # The builder library, not a skill: it provides the
     # `flakeModules.devshellSkills` module that wires the dev-shell skill set
     # in below. Skill sources live only in `skills-devshell/`'s lock, invoked
@@ -49,6 +59,10 @@
       systems = import systems;
 
       imports = [
+        inputs.agent-plugins-nix.flakeModules.claudePlugin
+        inputs.agent-plugins-nix.flakeModules.antigravityPlugin
+        inputs.agent-plugins-nix.flakeModules.codexPlugin
+        inputs.agent-plugins-nix.flakeModules.openCodePlugin
         inputs.agent-skills-nix.flakeModules.devshellSkills
         inputs.treefmt-nix.flakeModule
       ];
@@ -73,6 +87,7 @@
 
       perSystem =
         {
+          config,
           pkgs,
           system,
           ...
@@ -88,6 +103,8 @@
             (pkgs.lib.hasSuffix ".sql" path)
             || (pkgs.lib.hasSuffix "defaults.toml" path)
             || (pkgs.lib.hasSuffix "launchd-agent.plist.in" path)
+            || (pkgs.lib.hasSuffix "SKILL.md" path)
+            || (pkgs.lib.hasInfix "/plugins/" path)
             || (craneLib.filterCargoSources path type);
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
@@ -112,6 +129,8 @@
               '';
             }
           );
+
+          agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
           integrationTestApp = pkgs.writeShellApplication {
             name = "agentelegraph-integration-test";
@@ -164,6 +183,47 @@
             };
           };
 
+          agent-plugins = {
+            claudePlugin = {
+              enable = true;
+              src = ./plugins/claude;
+              include = [
+                ".claude-plugin/plugin.json"
+                ".mcp.json"
+                "hooks"
+                "skills"
+              ];
+              postPatch = ''
+                substituteInPlace hooks/hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
+                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+              '';
+            };
+
+            antigravityPlugin = {
+              enable = true;
+              src = ./plugins/antigravity;
+              postPatch = ''
+                substituteInPlace hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
+                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+              '';
+            };
+
+            codexPlugin = {
+              enable = true;
+              src = ./plugins/codex;
+              postPatch = ''
+                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+              '';
+            };
+
+            openCodePlugin = {
+              enable = true;
+              src = ./plugins/opencode/agentelegraph.ts;
+              name = "agentelegraph";
+              version = "0.1.0";
+            };
+          };
+
           packages = {
             inherit agentelegraph;
             default = agentelegraph;
@@ -177,6 +237,10 @@
 
           checks = {
             inherit agentelegraph;
+            claude-plugin = config.packages.plugin;
+            antigravity-plugin = config.packages.antigravity-plugin;
+            codex-plugin = config.packages.codex-plugin;
+            opencode-plugin = config.packages.opencode-plugin;
 
             agentelegraph-clippy = craneLib.cargoClippy (
               commonArgs
