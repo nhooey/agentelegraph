@@ -49,10 +49,6 @@ pub enum HookError {
     Json(#[from] serde_json::Error),
     #[error("failed to query local Antigravity ConversationService: {0}")]
     Http(#[from] reqwest::Error),
-    #[error(
-        "missing required environment variable {var:?} (hint: `agentelegraph hook antigravity-pre-register` is meant to be invoked by Antigravity CLI as a PreToolUse hook, which injects ANTIGRAVITY_* variables automatically)"
-    )]
-    MissingEnv { var: String },
 }
 
 /// Pure parity check ensuring a native session title exists and matches `session_id`.

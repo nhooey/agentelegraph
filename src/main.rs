@@ -11,9 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
-use agentelegraph::launch::{
-    LaunchHarness, RegisterMode, build_launch_spec, default_session_name, exec_launch,
-};
+use agentelegraph::launch::{LaunchHarness, RegisterMode, build_launch_spec, exec_launch};
 use agentelegraph::server::serve;
 use agentelegraph::setup::{
     SetupClient, apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path,
@@ -183,7 +181,7 @@ enum Command {
     Launch {
         /// AI CLI harness to exec from PATH.
         harness: LaunchHarness,
-        /// Session name to register under (defaults to `<cwd-basename>-<harness>`).
+        /// Session name to register under (defaults to `<cwd-basename>`).
         #[arg(long)]
         name: Option<String>,
         /// Registration mode controlling how inbound messages are handled.
@@ -324,14 +322,8 @@ async fn run_hook(action: HookCommand) -> ExitCode {
                 eprintln!("hook error: {err}");
                 return ExitCode::FAILURE;
             }
-            let env = match antigravity::ConversationServiceEnv::from_env() {
-                Ok(env) => env,
-                Err(err) => {
-                    eprintln!("hook error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match antigravity::evaluate_payload(&input, &env).await {
+            let env = antigravity::ConversationServiceEnv::from_env();
+            match antigravity::evaluate_payload(&input, env.as_ref()).await {
                 Ok(decision) => {
                     println!("{}", decision.to_antigravity_pre_tool_use_json());
                     ExitCode::SUCCESS
@@ -455,11 +447,7 @@ fn run_launch(
             return ExitCode::FAILURE;
         }
     };
-    let session_name = name
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_session_name(&workspace, harness));
-    let spec = build_launch_spec(harness, &session_name, &workspace, mode, extra_args);
+    let spec = build_launch_spec(harness, name.as_deref(), &workspace, mode, extra_args);
 
     if dry_run {
         println!("{}", format_shell_command(&spec.program, &spec.args));

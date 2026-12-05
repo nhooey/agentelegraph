@@ -64,76 +64,59 @@ pub struct LaunchSpec {
 }
 
 /// Derives a fallback session name from the workspace directory basename.
-pub fn default_session_name(workspace: &Path, harness: LaunchHarness) -> String {
-    let base = workspace
+pub fn default_session_name(workspace: &Path) -> String {
+    workspace
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("session");
-    format!("{base}-{}", harness.binary_name())
+        .unwrap_or("session")
+        .to_owned()
 }
 
-fn build_prompt(
-    harness: LaunchHarness,
-    session_name: &str,
-    workspace: &Path,
-    mode: RegisterMode,
-) -> String {
-    let ws = workspace.display().to_string();
-    let vendor = harness.vendor_label();
-    let mode_name = mode.as_str();
+/// Returns true when `extra_args` includes a resume/continue flag (`--continue`, `--resume`, `-c`, `-r`).
+pub fn is_resuming_session(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(arg.as_str(), "--continue" | "--resume" | "-c" | "-r")
+            || arg.starts_with("--resume=")
+            || arg.starts_with("--continue=")
+    })
+}
 
-    match (harness, mode) {
-        (LaunchHarness::Agy, RegisterMode::Listen) => format!(
-            "Join agentelegraph in {mode_name} mode:\n\
-             1. Ensure this conversation is named {session_name:?} and call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}.\n\
-             2. Park a single `wait_for_message` call with timeout_seconds=-1 in the background so you wake reactively on inbound messages.\n\
-             3. Whenever an inbound message arrives, act on it and immediately re-park `wait_for_message(timeout_seconds: -1)` at the end of the turn."
-        ),
-        (LaunchHarness::Agy, RegisterMode::OnDemand) => format!(
-            "Join agentelegraph in {mode_name} mode:\n\
-             1. Ensure this conversation is named {session_name:?} and call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}.\n\
-             2. Do not park a continuous background listener; check messages explicitly with `wait_for_message(timeout_seconds: 0)` (or a short timeout) when ready."
-        ),
-        (LaunchHarness::Agy, RegisterMode::SendOnly) => format!(
-            "Join agentelegraph in {mode_name} mode:\n\
-             1. Ensure this conversation is named {session_name:?} and call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}.\n\
-             2. Send peer messages with `send_message` as needed and do not call `wait_for_message`."
-        ),
-        (LaunchHarness::Claude, RegisterMode::Listen) => format!(
-            "Join agentelegraph in {mode_name} mode: call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}, and confirm this session is ready to receive MCP Channel messages (draining missed messages with `wait_for_message` after reconnects)."
-        ),
-        (LaunchHarness::Opencode, RegisterMode::Listen) => format!(
-            "Join agentelegraph in {mode_name} mode: call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}, and stay ready for inbound peer messages via the plugin listener or a bounded `wait_for_message`."
-        ),
-        (LaunchHarness::Codex, RegisterMode::Listen) => format!(
-            "Join agentelegraph in {mode_name} mode: call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}, then call `wait_for_message` with a bounded timeout when waiting for peer messages."
-        ),
-        (
-            LaunchHarness::Claude | LaunchHarness::Opencode | LaunchHarness::Codex,
-            RegisterMode::OnDemand,
-        ) => format!(
-            "Join agentelegraph in {mode_name} mode: call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}, without parking a continuous listener; check messages explicitly with `wait_for_message(timeout_seconds: 0)` (or a short timeout) when ready."
-        ),
-        (
-            LaunchHarness::Claude | LaunchHarness::Opencode | LaunchHarness::Codex,
-            RegisterMode::SendOnly,
-        ) => format!(
-            "Join agentelegraph in {mode_name} mode: call `register` with session_id={session_name:?}, vendor={vendor:?}, workspace={ws:?}; send peer messages with `send_message` as needed and do not call `wait_for_message`."
-        ),
+fn build_prompt(session_name: Option<&str>, mode: RegisterMode) -> String {
+    match (session_name, mode) {
+        (None, RegisterMode::Listen) => "/agentelegraph register".to_owned(),
+        (None, RegisterMode::OnDemand) => "/agentelegraph register on-demand".to_owned(),
+        (None, RegisterMode::SendOnly) => "/agentelegraph register send-only".to_owned(),
+        (Some(name), RegisterMode::Listen) => format!("/agentelegraph register as {name:?}"),
+        (Some(name), RegisterMode::OnDemand) => {
+            format!("/agentelegraph register as {name:?} (on-demand)")
+        }
+        (Some(name), RegisterMode::SendOnly) => {
+            format!("/agentelegraph register as {name:?} (send-only)")
+        }
     }
 }
 
 /// Builds the exact program and argument vector to launch `harness` in the requested mode.
+///
+/// When `explicit_name` is `None` and `extra_args` resumes an existing conversation
+/// (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
+/// session keeps its existing native title.
 pub fn build_launch_spec(
     harness: LaunchHarness,
-    session_name: &str,
+    explicit_name: Option<&str>,
     workspace: &Path,
     mode: RegisterMode,
     extra_args: &[String],
 ) -> LaunchSpec {
-    let prompt = build_prompt(harness, session_name, workspace, mode);
+    let trimmed_explicit = explicit_name.map(str::trim).filter(|s| !s.is_empty());
+    let session_name = match trimmed_explicit {
+        Some(name) => Some(name.to_owned()),
+        None if is_resuming_session(extra_args) => None,
+        None => Some(default_session_name(workspace)),
+    };
+    let prompt = build_prompt(session_name.as_deref(), mode);
 
     let args = match harness {
         LaunchHarness::Agy => extra_args
@@ -141,8 +124,9 @@ pub fn build_launch_spec(
             .cloned()
             .chain(["--prompt-interactive".to_owned(), prompt])
             .collect(),
-        LaunchHarness::Claude => ["--name".to_owned(), session_name.to_owned()]
+        LaunchHarness::Claude => session_name
             .into_iter()
+            .flat_map(|name| ["--name".to_owned(), name])
             .chain(extra_args.iter().cloned())
             .chain(std::iter::once(prompt))
             .collect(),
@@ -214,67 +198,69 @@ mod tests {
 
         let agy = build_launch_spec(
             LaunchHarness::Agy,
-            "my-agy",
+            Some("my-agy"),
             ws,
             RegisterMode::Listen,
             &extra,
         );
         assert_eq!(agy.program, "agy");
-        assert_eq!(&agy.args[..2], ["--model", "fast"]);
-        assert_eq!(agy.args[2], "--prompt-interactive");
-        assert!(agy.args[3].contains("listen mode"));
-        assert!(agy.args[3].contains("timeout_seconds=-1"));
-        assert!(agy.args[3].contains("re-park"));
+        assert_eq!(
+            agy.args,
+            [
+                "--model",
+                "fast",
+                "--prompt-interactive",
+                "/agentelegraph register as \"my-agy\""
+            ]
+        );
 
         let claude = build_launch_spec(
             LaunchHarness::Claude,
-            "my-claude",
+            Some("my-claude"),
             ws,
             RegisterMode::Listen,
             &extra,
         );
         assert_eq!(claude.program, "claude");
-        assert_eq!(&claude.args[..2], ["--name", "my-claude"]);
-        assert_eq!(&claude.args[2..4], ["--model", "fast"]);
-        assert!(claude.args[4].contains("listen mode"));
-        assert!(claude.args[4].contains("MCP Channel"));
-
-        let opencode = build_launch_spec(
-            LaunchHarness::Opencode,
-            "my-oc",
-            ws,
-            RegisterMode::Listen,
-            &[],
+        assert_eq!(
+            claude.args,
+            [
+                "--name",
+                "my-claude",
+                "--model",
+                "fast",
+                "/agentelegraph register as \"my-claude\""
+            ]
         );
+
+        let opencode =
+            build_launch_spec(LaunchHarness::Opencode, None, ws, RegisterMode::Listen, &[]);
         assert_eq!(opencode.program, "opencode");
-        assert_eq!(opencode.args[0], "--prompt");
-        assert!(opencode.args[1].contains("listen mode"));
-        assert!(opencode.args[1].contains("plugin listener"));
+        assert_eq!(
+            opencode.args,
+            ["--prompt", "/agentelegraph register as \"my-repo\""]
+        );
 
         let codex = build_launch_spec(
             LaunchHarness::Codex,
-            "my-codex",
+            Some("my-codex"),
             ws,
             RegisterMode::Listen,
             &[],
         );
         assert_eq!(codex.program, "codex");
-        assert!(codex.args[0].contains("my-codex"));
-        assert!(codex.args[0].contains("listen mode"));
-        assert!(codex.args[0].contains("bounded timeout"));
+        assert_eq!(codex.args, ["/agentelegraph register as \"my-codex\""]);
     }
 
     #[test]
     fn builds_on_demand_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
         for harness in ALL_HARNESSES {
-            let spec = build_launch_spec(harness, "peer-a", ws, RegisterMode::OnDemand, &[]);
-            let prompt = spec.args.last().unwrap();
-            assert!(prompt.contains("on-demand mode"));
-            assert!(prompt.contains("peer-a"));
-            assert!(prompt.contains("wait_for_message(timeout_seconds: 0)"));
-            assert!(!prompt.contains("timeout_seconds=-1"));
-            assert!(!prompt.contains("re-park"));
+            let spec = build_launch_spec(harness, Some("peer-a"), ws, RegisterMode::OnDemand, &[]);
+            assert_eq!(
+                spec.args.last().map(String::as_str),
+                Some("/agentelegraph register as \"peer-a\" (on-demand)")
+            );
         }
     }
 
@@ -282,21 +268,80 @@ mod tests {
     fn builds_send_only_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
         for harness in ALL_HARNESSES {
-            let spec = build_launch_spec(harness, "sender-a", ws, RegisterMode::SendOnly, &[]);
-            let prompt = spec.args.last().unwrap();
-            assert!(prompt.contains("send-only mode"));
-            assert!(prompt.contains("sender-a"));
-            assert!(prompt.contains("send_message"));
-            assert!(prompt.contains("do not call `wait_for_message`"));
-            assert!(!prompt.contains("timeout_seconds=-1"));
+            let spec =
+                build_launch_spec(harness, Some("sender-a"), ws, RegisterMode::SendOnly, &[]);
+            assert_eq!(
+                spec.args.last().map(String::as_str),
+                Some("/agentelegraph register as \"sender-a\" (send-only)")
+            );
         }
     }
 
     #[test]
-    fn default_session_name_uses_workspace_basename() {
-        assert_eq!(
-            default_session_name(Path::new("/repos/agentelegraph"), LaunchHarness::Agy),
-            "agentelegraph-agy"
+    fn resuming_without_explicit_name_preserves_native_title() {
+        let ws = Path::new("/tmp/my-repo");
+        for flag in ["--continue", "--resume", "-c", "-r", "--resume=abc123"] {
+            let extra = vec![flag.to_owned()];
+
+            let claude_listen = build_launch_spec(
+                LaunchHarness::Claude,
+                None,
+                ws,
+                RegisterMode::Listen,
+                &extra,
+            );
+            assert_eq!(claude_listen.args, [flag, "/agentelegraph register"]);
+
+            let agy_on_demand =
+                build_launch_spec(LaunchHarness::Agy, None, ws, RegisterMode::OnDemand, &extra);
+            assert_eq!(
+                agy_on_demand.args,
+                [
+                    flag,
+                    "--prompt-interactive",
+                    "/agentelegraph register on-demand"
+                ]
+            );
+
+            let codex_send_only = build_launch_spec(
+                LaunchHarness::Codex,
+                None,
+                ws,
+                RegisterMode::SendOnly,
+                &extra,
+            );
+            assert_eq!(
+                codex_send_only.args,
+                [flag, "/agentelegraph register send-only"]
+            );
+        }
+
+        // Explicit --name still overrides when resuming.
+        let extra = vec!["--continue".to_owned()];
+        let claude_explicit = build_launch_spec(
+            LaunchHarness::Claude,
+            Some("renamed-session"),
+            ws,
+            RegisterMode::Listen,
+            &extra,
         );
+        assert_eq!(
+            claude_explicit.args,
+            [
+                "--name",
+                "renamed-session",
+                "--continue",
+                "/agentelegraph register as \"renamed-session\""
+            ]
+        );
+    }
+
+    #[test]
+    fn default_session_name_uses_workspace_basename_without_harness_suffix() {
+        assert_eq!(
+            default_session_name(Path::new("/repos/agentelegraph")),
+            "agentelegraph"
+        );
+        assert_eq!(default_session_name(Path::new("/")), "session");
     }
 }

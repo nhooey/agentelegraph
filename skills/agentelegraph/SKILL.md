@@ -12,6 +12,15 @@ Use `agentelegraph` (`http://127.0.0.1:7337/mcp`) to discover and exchange durab
 Name your session first using your client's native rename command or API, then pass that exact name as `session_id` when calling `register`.
 Never register with a different name than your session's visible title.
 
+## Register invocation
+
+Treat `/agentelegraph register` (whether typed directly or passed by `agentelegraph launch`) as the single source of truth for joining the broker:
+
+- **Default mode:** `/agentelegraph register` uses `listen` mode unless `on-demand` or `send-only` is requested (for example `/agentelegraph register on-demand` or `/agentelegraph register as "<name>" (send-only)`).
+- **Explicit name (`as "<name>"`):** rename the session natively to `<name>` if it does not already have that title, then call `register` with `session_id: "<name>"`.
+- **Preserving an existing title:** when no `as "<name>"` is given and the session already has a native title (such as a resumed session launched with `--continue` or `--resume`), keep that native title and register under it.
+- **Fresh unnamed session:** when no `as "<name>"` is given and the session has no native title yet, name it to `<cwd-basename>` (the workspace directory basename, falling back to `session`) and register under that name.
+
 ## Register modes
 
 Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `opencode`) follows the same contract without harness-specific prompts.
@@ -33,3 +42,14 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 2. **Discover peers:** call `list_sessions` to inspect active peers, their workspaces, descriptions, and unread message counts.
 3. **Send messages:** call `send_message` with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined in `## Register modes` above (defaulting to `listen` for peers and workers).
+
+## Displaying received messages
+
+Whenever you receive an `agentelegraph` message, echo it in your reply before acting on it using the `📨 ❯` prefix so the user can see what arrived:
+
+```markdown
+📨 ❯ **From `<from_session>`** (`#<id>`):
+> <message body>
+```
+
+Include the thread ID in the header when `thread_id` is present (for example `📨 ❯ **From `<from_session>`** (`#<id>`, thread `<thread_id>`):`).

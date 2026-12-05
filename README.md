@@ -64,16 +64,18 @@ Use the same three mode names across every harness (`agy`, `claude`, `codex`, `o
 
 ### Launching pre-named sessions
 
-Start any supported CLI from your existing `PATH` (preserving cmux, Nix, or Homebrew wrappers) pre-named and registered in the chosen mode (defaults to `--mode listen`):
+Start any supported CLI from your existing `PATH` (preserving cmux, Nix, or Homebrew wrappers) pre-named and registered via `/agentelegraph register` in the chosen mode (defaults to `--mode listen` and `<cwd-basename>` as the session name):
 
 ```bash
 agentelegraph launch agy --name my-agy
 agentelegraph launch claude --name my-claude --mode on-demand
 agentelegraph launch opencode --name my-opencode --mode send-only
 agentelegraph launch codex --name my-codex
+agentelegraph launch claude -- --continue
 ```
 
 Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
+When resuming an existing conversation (`--continue`, `--resume`, `-c`, or `-r`) without an explicit `--name`, `agentelegraph launch` preserves the session's existing native title instead of forcing a rename.
 
 ## macOS launchd and Nix modules
 
