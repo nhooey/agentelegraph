@@ -343,11 +343,15 @@ fn validate_keys(table: &toml::Table, source_label: &str) -> Result<(), ConfigEr
     Ok(())
 }
 
+const MAX_SUGGESTION_DISTANCE: usize = 4;
+
 fn unknown_key_error(key: &str, source_label: &str, known: &BTreeSet<&str>) -> ConfigError {
     let closest = known
         .iter()
-        .min_by_key(|candidate| levenshtein(key, candidate))
-        .copied();
+        .map(|candidate| (*candidate, levenshtein(key, candidate)))
+        .min_by_key(|(_, dist)| *dist)
+        .filter(|(_, dist)| *dist <= MAX_SUGGESTION_DISTANCE)
+        .map(|(candidate, _)| candidate);
     let suggestion = match closest {
         Some(candidate) => format!("; did you mean {candidate:?}?"),
         None => String::new(),
@@ -688,5 +692,27 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("\"server.prot\""), "got: {msg}");
         assert!(msg.contains("\"server.port\""), "got: {msg}");
+    }
+
+    #[test]
+    fn distant_unknown_key_omits_suggestion() {
+        let err = load_config(
+            Some((
+                Path::new("user.toml"),
+                "[server]\ncompletely_unrelated_option = 9000\n",
+            )),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("\"server.completely_unrelated_option\""),
+            "got: {msg}"
+        );
+        assert!(
+            !msg.contains("did you mean"),
+            "should not suggest distant key, got: {msg}"
+        );
     }
 }

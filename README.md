@@ -11,6 +11,13 @@ Start the broker with its shipped defaults (`127.0.0.1:7337`, `/mcp`, WAL-mode S
 agentelegraph serve
 ```
 
+Check whether the broker is running and print live session, pending message, and channel subscriber counts:
+
+```bash
+agentelegraph status
+agentelegraph status --json
+```
+
 Inspect the complete shipped defaults or the effective merged configuration with per-key layer provenance:
 
 ```bash

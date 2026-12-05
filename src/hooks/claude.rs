@@ -27,7 +27,14 @@ pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
     let requested = payload.tool_input.get("session_id").and_then(Value::as_str);
 
     let native_title = match payload.transcript_path.as_deref() {
-        Some(path) if !path.trim().is_empty() => read_transcript_title(Path::new(path)),
+        Some(path) if !path.trim().is_empty() => match read_transcript_title(Path::new(path)) {
+            Ok(title) => title,
+            Err(err) => {
+                return Ok(HookDecision::Deny {
+                    reason: format!("failed to read Claude transcript file \"{path}\": {err}"),
+                });
+            }
+        },
         _ => None,
     };
 
@@ -38,9 +45,9 @@ pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
     ))
 }
 
-fn read_transcript_title(path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    extract_latest_custom_title(&contents)
+fn read_transcript_title(path: &Path) -> Result<Option<String>, std::io::Error> {
+    let contents = std::fs::read_to_string(path)?;
+    Ok(extract_latest_custom_title(&contents))
 }
 
 /// Extracts the most recent `custom-title` entry from a Claude Code JSONL transcript.
@@ -109,5 +116,27 @@ mod tests {
             evaluate_payload(&bad_payload).unwrap(),
             HookDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn evaluate_payload_surfaces_unreadable_transcript_path() {
+        let missing_path = "/nonexistent/agentelegraph-missing-transcript.jsonl";
+        let payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__register",
+            "tool_input": { "session_id": "claude-reviewer" },
+            "transcript_path": missing_path,
+        })
+        .to_string();
+
+        match evaluate_payload(&payload).unwrap() {
+            HookDecision::Deny { reason } => {
+                assert!(reason.contains(missing_path), "got: {reason}");
+                assert!(
+                    !reason.contains("no native session name is set"),
+                    "should not mislead with missing title message, got: {reason}"
+                );
+            }
+            HookDecision::Allow => panic!("expected deny for unreadable transcript path"),
+        }
     }
 }

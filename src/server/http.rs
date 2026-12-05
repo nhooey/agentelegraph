@@ -49,13 +49,15 @@ where
 }
 
 async fn healthz_handler(State(broker): State<BrokerService>) -> (StatusCode, Json<Value>) {
-    match broker.health_check().await {
-        Ok(()) => (
+    match broker.health_metrics().await {
+        Ok(metrics) => (
             StatusCode::OK,
             Json(json!({
                 "status": "ok",
                 "version": crate::VERSION,
-                "channel_subscribers": broker.channel_subscriber_count(),
+                "active_sessions": metrics.active_sessions,
+                "pending_messages": metrics.pending_messages,
+                "channel_subscribers": metrics.channel_subscribers,
             })),
         ),
         Err(err) => (

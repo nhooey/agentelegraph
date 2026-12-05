@@ -31,9 +31,18 @@ pub fn extract_codex_session_title(jsonl: &str) -> Option<String> {
 
 /// Checks whether `requested_session_id` matches the title recorded in `rollout_path`.
 pub fn check_rollout_file(rollout_path: &Path, requested_session_id: &str) -> HookDecision {
-    let native_title = std::fs::read_to_string(rollout_path)
-        .ok()
-        .and_then(|text| extract_codex_session_title(&text));
+    let text = match std::fs::read_to_string(rollout_path) {
+        Ok(text) => text,
+        Err(err) => {
+            return HookDecision::Deny {
+                reason: format!(
+                    "failed to read Codex rollout file \"{}\": {err}",
+                    rollout_path.display()
+                ),
+            };
+        }
+    };
+    let native_title = extract_codex_session_title(&text);
     validate_session_name_parity(
         Some(requested_session_id),
         native_title.as_deref(),
@@ -65,5 +74,23 @@ mod tests {
             check_rollout_file(rollout.path(), "wrong"),
             HookDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn check_rollout_file_surfaces_unreadable_path() {
+        let missing = Path::new("/nonexistent/agentelegraph-missing-rollout.jsonl");
+        match check_rollout_file(missing, "codex-worker") {
+            HookDecision::Deny { reason } => {
+                assert!(
+                    reason.contains("/nonexistent/agentelegraph-missing-rollout.jsonl"),
+                    "got: {reason}"
+                );
+                assert!(
+                    !reason.contains("no native session name is set"),
+                    "should not mislead with missing title message, got: {reason}"
+                );
+            }
+            HookDecision::Allow => panic!("expected deny for unreadable rollout path"),
+        }
     }
 }

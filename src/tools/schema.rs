@@ -72,7 +72,7 @@ pub struct WaitForMessageParams {
     /// Calling session identifier whose inbox is awaited (optional when this MCP connection is already registered; must match the bound session when provided).
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Optional wait timeout in seconds. Omit or pass -1 to wait indefinitely.
+    /// Optional wait timeout in seconds. Pass 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to wait indefinitely.
     pub timeout_seconds: Option<i64>,
     /// Optional capability secret when waiting from an unbound secondary or reconnected connection.
     #[serde(default)]
@@ -105,7 +105,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             "wait_for_message",
-            "Block until one or more unread messages arrive for the calling session (or timeout expires), then return and mark them delivered.",
+            "Return unread messages for the calling session and mark them delivered; pass timeout_seconds: 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to block until messages arrive.",
             schema_object::<WaitForMessageParams>(),
         ),
     ]
