@@ -107,7 +107,8 @@ async fn get_conversation_title(
         .header("x-antigravity-csrf-token", &env.csrf_token)
         .json(&json!({ "conversationId": env.conversation_id }))
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     let body: Value = resp.json().await?;
     Ok(extract_conversation_title(&body))
 }
@@ -131,7 +132,8 @@ async fn update_conversation_title(
             "title": title,
         }))
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
     Ok(())
 }
 
@@ -210,5 +212,41 @@ mod tests {
             evaluate_payload(&mismatch_payload, &env).await.unwrap(),
             HookDecision::Deny { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn antigravity_hook_errors_on_non_2xx_update_conversation() {
+        let app = Router::new()
+            .route(
+                "/product.v1.ConversationService/GetConversation",
+                post(|| async { Json(json!({ "conversation": { "title": null } })) }),
+            )
+            .route(
+                "/product.v1.ConversationService/UpdateConversation",
+                post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env = ConversationServiceEnv {
+            ls_address: addr.to_string(),
+            csrf_token: "test-token".to_owned(),
+            conversation_id: "conv-1".to_owned(),
+        };
+
+        let payload = json!({
+            "tool_name": "agentelegraph:register",
+            "tool_input": { "session_id": "agy-alpha" },
+        })
+        .to_string();
+        let err = evaluate_payload(&payload, &env).await.unwrap_err();
+        assert!(
+            matches!(err, HookError::Http(_)),
+            "expected HookError::Http, got: {err:?}"
+        );
     }
 }

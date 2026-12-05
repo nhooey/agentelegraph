@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -76,6 +77,12 @@ impl From<&CommonOverrides> for FlagOverrides {
 enum Command {
     /// Run the local Streamable HTTP MCP broker (default when no subcommand is given).
     Serve,
+    /// Check whether the local broker is running and print health metrics.
+    Status {
+        /// Output raw JSON from the broker's /healthz endpoint.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect shipped defaults or effective merged configuration.
     Config {
         #[command(subcommand)]
@@ -181,6 +188,7 @@ async fn main() -> ExitCode {
             dry_run,
             extra_args,
         }) => run_launch(harness, name, mode, dry_run, &extra_args),
+        Some(Command::Status { json }) => run_status(cli.config.as_deref(), &flags, json).await,
         None | Some(Command::Serve) => match run_server(cli.config.as_deref(), &flags).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -306,16 +314,134 @@ fn run_launch(
     let spec = build_launch_spec(harness, &session_name, &workspace, mode, extra_args);
 
     if dry_run {
-        println!("{} {}", spec.program, spec.args.join(" "));
+        println!("{}", format_shell_command(&spec.program, &spec.args));
         return ExitCode::SUCCESS;
     }
 
     match exec_launch(&spec) {
         Ok(code) => code,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+            ExitCode::FAILURE
+        }
         Err(err) => {
             eprintln!("launch error: failed to exec {:?}: {err}", spec.program);
             ExitCode::FAILURE
         }
+    }
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b',' | b'+' | b'@'
+                )
+        })
+    {
+        return arg.to_owned();
+    }
+    let escaped = arg.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+fn format_shell_command(program: &str, args: &[String]) -> String {
+    std::iter::once(shell_quote(program))
+        .chain(args.iter().map(|arg| shell_quote(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn run_status(
+    config_path: Option<&std::path::Path>,
+    flags: &FlagOverrides,
+    json_output: bool,
+) -> ExitCode {
+    let effective = match load_from_environment(config_path, flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let url = format!("http://{bind_addr}/healthz");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let resp = match client.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("broker unreachable at {url}: {err}");
+            eprintln!("hint: start the broker with `agentelegraph serve` (or pass --host/--port)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let http_status = resp.status();
+    let body: serde_json::Value = match resp.json().await {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("broker at {url} returned invalid JSON (HTTP {http_status}): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&body) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("status error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let status = body
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        println!("status: {status}");
+        println!("endpoint: {url}");
+        if let Some(version) = body.get("version").and_then(serde_json::Value::as_str) {
+            println!("version: {version}");
+        }
+        if let Some(sessions) = body
+            .get("active_sessions")
+            .and_then(serde_json::Value::as_u64)
+        {
+            println!("active_sessions: {sessions}");
+        }
+        if let Some(pending) = body
+            .get("pending_messages")
+            .and_then(serde_json::Value::as_u64)
+        {
+            println!("pending_messages: {pending}");
+        }
+        if let Some(subscribers) = body
+            .get("channel_subscribers")
+            .and_then(serde_json::Value::as_u64)
+        {
+            println!("channel_subscribers: {subscribers}");
+        }
+        if let Some(error) = body.get("error").and_then(serde_json::Value::as_str) {
+            println!("error: {error}");
+        }
+    }
+
+    if http_status.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -339,7 +465,18 @@ async fn run_server(
     let broker = BrokerService::new(Box::new(store), config.sessions.clone());
 
     let bind_addr = config.bind_addr()?;
-    let listener = TcpListener::bind(bind_addr).await?;
+    let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!(
+                    "address {bind_addr} is already in use; a broker may already be running (pass --port to override)"
+                ),
+            )
+        } else {
+            err
+        }
+    })?;
     let local_addr = listener.local_addr()?;
     tracing::info!(
         addr = %local_addr,
@@ -373,5 +510,29 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_preserves_safe_tokens_and_quotes_multiline_or_apostrophes() {
+        assert_eq!(shell_quote("claude"), "claude");
+        assert_eq!(shell_quote("--name"), "--name");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(
+            shell_quote("line 1\nline 2 with 'quotes'"),
+            "'line 1\nline 2 with '\"'\"'quotes'\"'\"''"
+        );
+        assert_eq!(
+            format_shell_command(
+                "agy",
+                &["--prompt".to_owned(), "hello world\nsecond line".to_owned()]
+            ),
+            "agy --prompt 'hello world\nsecond line'"
+        );
     }
 }

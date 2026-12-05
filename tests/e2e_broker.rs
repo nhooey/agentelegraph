@@ -226,6 +226,9 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await
         .unwrap();
     assert_eq!(health["status"], "ok");
+    assert_eq!(health["active_sessions"], 0);
+    assert_eq!(health["pending_messages"], 0);
+    assert_eq!(health["channel_subscribers"], 0);
 
     // 2. Connect Antigravity and Claude Code clients and register both.
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity-cli").await;
@@ -396,7 +399,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     assert_eq!(channel_event["params"]["meta"]["from_session"], "agy-main");
     assert_eq!(channel_event["params"]["meta"]["status"], "passed");
 
-    // 6. Queue one more message, restart the broker on the same SQLite DB, and verify durability.
+    // 6. Queue one more message, verify /healthz metrics, restart the broker on the same SQLite DB, and verify durability.
     agy.call_tool(
         "send_message",
         json!({
@@ -406,6 +409,19 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         }),
     )
     .await;
+
+    let health_loaded: Value = Client::new()
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_loaded["status"], "ok");
+    assert_eq!(health_loaded["active_sessions"], 2);
+    assert_eq!(health_loaded["pending_messages"], 2);
+    assert_eq!(health_loaded["channel_subscribers"], 1);
 
     server.stop().await;
 

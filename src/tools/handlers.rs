@@ -29,6 +29,14 @@ pub enum ToolError {
     InvalidTimeout { value: i64 },
 }
 
+/// Snapshot of live broker health counters reported by `/healthz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthMetrics {
+    pub active_sessions: usize,
+    pub pending_messages: usize,
+    pub channel_subscribers: usize,
+}
+
 /// Shared broker service coordinating storage, in-process wakeups, and Claude channel push.
 #[derive(Clone)]
 pub struct BrokerService {
@@ -51,6 +59,24 @@ impl BrokerService {
     pub async fn health_check(&self) -> Result<(), StorageError> {
         let store = self.store.lock().await;
         store.health_check()
+    }
+
+    /// Checks storage readiness and returns live session, pending message, and channel counts.
+    pub async fn health_metrics(&self) -> Result<HealthMetrics, ToolError> {
+        let now = now_ms()?;
+        let ttl = self.sessions_config.ttl_seconds;
+        let sessions = {
+            let store = self.store.lock().await;
+            store.health_check()?;
+            store.list_sessions(now, ttl)?
+        };
+        let active_sessions = sessions.len();
+        let pending_messages = sessions.iter().map(|s| s.unread_count).sum();
+        Ok(HealthMetrics {
+            active_sessions,
+            pending_messages,
+            channel_subscribers: self.channels.subscriber_count(),
+        })
     }
 
     pub async fn register(

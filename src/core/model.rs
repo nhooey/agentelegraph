@@ -310,7 +310,10 @@ impl fmt::Display for DomainError {
             Self::EmptyWorkspace => f.write_str("workspace must not be empty"),
             Self::EmptyMessageBody => f.write_str("message body must not be empty"),
             Self::UnknownTargetSession { target } => {
-                write!(f, "target session \"{target}\" is not registered")
+                write!(
+                    f,
+                    "target session \"{target}\" is not registered; call `list_sessions` to see active peers"
+                )
             }
             Self::UnauthorizedSession { session_id } => {
                 write!(
