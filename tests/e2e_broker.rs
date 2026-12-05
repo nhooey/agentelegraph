@@ -134,7 +134,7 @@ impl McpHttpClient {
         }
     }
 
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+    async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -163,7 +163,17 @@ impl McpHttpClient {
             envelope.get("error").is_none(),
             "unexpected MCP protocol error: {envelope}"
         );
-        let text = envelope["result"]["content"][0]["text"]
+        envelope["result"].clone()
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let result = self.call_tool_raw(name, arguments).await;
+        assert_ne!(
+            result.get("isError").and_then(Value::as_bool),
+            Some(true),
+            "unexpected MCP tool error: {result}"
+        );
+        let text = result["content"][0]["text"]
             .as_str()
             .expect("tool result should contain text content");
         serde_json::from_str(text).expect("tool result text should be JSON")
@@ -233,6 +243,10 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         )
         .await;
     assert_eq!(agy_reg["created"], true);
+    let agy_secret = agy_reg["session_secret"]
+        .as_str()
+        .expect("register must return session_secret")
+        .to_owned();
 
     // Open Claude Code's GET SSE stream before registering so push notifications stream live.
     let claude_sse = claude.open_sse_stream().await;
@@ -248,19 +262,67 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         )
         .await;
     assert_eq!(claude_reg["session"]["supports_claude_channel"], true);
+    let claude_secret = claude_reg["session_secret"]
+        .as_str()
+        .expect("register must return session_secret")
+        .to_owned();
+
+    // 2b. Verify anti-spoofing and unbound-session rejection.
+    let spoof_send = claude
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "from_session": "agy-main",
+                "to_session": "agy-main",
+                "body": "spoofed sender"
+            }),
+        )
+        .await;
+    assert_eq!(spoof_send["isError"], true);
+    assert!(
+        spoof_send["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unauthorized")
+    );
+
+    let spoof_wait = agy
+        .call_tool_raw(
+            "wait_for_message",
+            json!({
+                "session_id": "claude-reviewer",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(spoof_wait["isError"], true);
+
+    let mut unbound = McpHttpClient::connect(&server.base_url, "unbound-client").await;
+    let unbound_send = unbound
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "agy-main",
+                "body": "without register"
+            }),
+        )
+        .await;
+    assert_eq!(unbound_send["isError"], true);
 
     // 3. Discover peers via list_sessions.
     let listed = agy.call_tool("list_sessions", json!({})).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
 
-    // 4. Park Antigravity on indefinite wait_for_message (-1) and wake it from Claude Code.
+    // 4. Park Antigravity on indefinite wait_for_message (-1) from a secondary connection using session_secret.
     let mut agy_waiter = McpHttpClient::connect(&server.base_url, "antigravity-bg").await;
+    let agy_secret_for_wait = agy_secret.clone();
     let wait_task = tokio::spawn(async move {
         agy_waiter
             .call_tool(
                 "wait_for_message",
                 json!({
                     "session_id": "agy-main",
+                    "session_secret": agy_secret_for_wait,
                     "timeout_seconds": -1
                 }),
             )
@@ -272,7 +334,6 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .call_tool(
             "send_message",
             json!({
-                "from_session": "claude-reviewer",
                 "to_session": "agy-main",
                 "thread_id": "pr-1",
                 "body": "Please run nix flake check"
@@ -280,6 +341,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         )
         .await;
     assert_eq!(send_to_agy["pushed_via_claude_channel"], false);
+    assert_eq!(send_to_agy["message"]["from_session"], "claude-reviewer");
 
     let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
         .await
@@ -354,6 +416,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
             "wait_for_message",
             json!({
                 "session_id": "claude-reviewer",
+                "session_secret": claude_secret,
                 "timeout_seconds": 1
             }),
         )
@@ -366,6 +429,16 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .map(|m| m["body"].as_str().unwrap())
         .collect();
     assert!(bodies.contains(&"Survives broker restart"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "SQLite DB file must stay u=rw,go= after restart"
+        );
+    }
 
     restarted.stop().await;
 }

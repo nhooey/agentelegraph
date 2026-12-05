@@ -6,11 +6,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
     ClientVendor, DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, TimestampMs,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
-const INITIAL_MIGRATION: &str = include_str!("../../migrations/0001_initial.sql");
+const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../../migrations/0002_session_secrets.sql");
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -21,14 +22,19 @@ impl SqliteStore {
     /// Opens or creates a SQLite database at `path` (or `:memory:`), enables WAL mode,
     /// and applies idempotent migrations.
     pub fn open(path: &Path, busy_timeout_ms: u64) -> Result<Self, StorageError> {
-        let conn = if path == Path::new(":memory:") {
+        let is_memory = path == Path::new(":memory:");
+        let conn = if is_memory {
             Connection::open_in_memory()?
         } else {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let existed = parent.exists();
                 std::fs::create_dir_all(parent).map_err(|err| StorageError::Io {
                     path: parent.display().to_string(),
                     message: err.to_string(),
                 })?;
+                if !existed {
+                    restrict_dir_permissions(parent)?;
+                }
             }
             Connection::open(path)?
         };
@@ -40,6 +46,9 @@ impl SqliteStore {
 
         let mut store = Self { conn };
         store.migrate()?;
+        if !is_memory {
+            restrict_db_file_permissions(path)?;
+        }
         Ok(store)
     }
 
@@ -47,11 +56,25 @@ impl SqliteStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(INITIAL_MIGRATION)?;
+        tx.execute_batch(MIGRATION_0001)?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
             params![1_i64, current_unix_ms()],
         )?;
+
+        let current_version: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if current_version < 2 {
+            tx.execute_batch(MIGRATION_0002)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![2_i64, current_unix_ms()],
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -143,6 +166,28 @@ impl BrokerStore for SqliteStore {
         Ok(found.is_some())
     }
 
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        let stored: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT session_secret FROM sessions WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match stored.flatten() {
+            Some(raw) => {
+                let parsed = SessionSecret::parse(&raw)?;
+                Ok(parsed.constant_time_eq(secret))
+            }
+            None => Ok(false),
+        }
+    }
+
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
         let workspace = input.workspace.trim();
         if workspace.is_empty() {
@@ -159,18 +204,31 @@ impl BrokerStore for SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing_registered: Option<i64> = tx
+        let existing: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT registered_at_ms FROM sessions WHERE session_id = ?1",
+                "SELECT registered_at_ms, session_secret FROM sessions WHERE session_id = ?1",
                 params![input.session_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        let created = existing_registered.is_none();
-        let registered_at = match existing_registered {
-            Some(ms) => TimestampMs::new(ms)?,
-            None => input.now,
+        let (created, registered_at, session_secret) = match existing {
+            Some((ms, Some(raw_secret))) => {
+                let stored_secret = SessionSecret::parse(&raw_secret)?;
+                let authorized = input.caller_already_bound
+                    || input
+                        .provided_secret
+                        .as_ref()
+                        .is_some_and(|provided| stored_secret.constant_time_eq(provided));
+                if !authorized {
+                    return Err(StorageError::Domain(DomainError::UnauthorizedSession {
+                        session_id: input.session_id,
+                    }));
+                }
+                (false, TimestampMs::new(ms)?, stored_secret)
+            }
+            Some((ms, None)) => (false, TimestampMs::new(ms)?, input.generated_secret),
+            None => (true, input.now, input.generated_secret),
         };
 
         tx.execute(
@@ -181,14 +239,16 @@ impl BrokerStore for SqliteStore {
                 description,
                 supports_claude_channel,
                 registered_at_ms,
-                last_seen_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                last_seen_at_ms,
+                session_secret
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(session_id) DO UPDATE SET
                 vendor = excluded.vendor,
                 workspace = excluded.workspace,
                 description = excluded.description,
                 supports_claude_channel = excluded.supports_claude_channel,
-                last_seen_at_ms = excluded.last_seen_at_ms",
+                last_seen_at_ms = excluded.last_seen_at_ms,
+                session_secret = COALESCE(sessions.session_secret, excluded.session_secret)",
             params![
                 input.session_id.as_str(),
                 input.vendor.as_label(),
@@ -197,6 +257,7 @@ impl BrokerStore for SqliteStore {
                 i64::from(input.supports_claude_channel),
                 registered_at.as_i64(),
                 input.now.as_i64(),
+                session_secret.as_str(),
             ],
         )?;
 
@@ -212,6 +273,7 @@ impl BrokerStore for SqliteStore {
                 registered_at,
                 last_seen_at: input.now,
             },
+            session_secret,
             created,
         })
     }
@@ -380,6 +442,52 @@ fn current_unix_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    // u=rwx,go= (owner-only directory access)
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+        StorageError::Io {
+            path: dir.display().to_string(),
+            message: err.to_string(),
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_db_file_permissions(db_path: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    // u=rw,go= (owner-only read/write on SQLite database and WAL/SHM sidecars)
+    let mode = std::fs::Permissions::from_mode(0o600);
+    let mut paths = vec![db_path.to_path_buf()];
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    paths.push(wal.into());
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    paths.push(shm.into());
+
+    for candidate in paths {
+        if candidate.exists() {
+            std::fs::set_permissions(&candidate, mode.clone()).map_err(|err| StorageError::Io {
+                path: candidate.display().to_string(),
+                message: err.to_string(),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_db_file_permissions(_db_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -398,7 +506,7 @@ mod tests {
     #[test]
     fn sqlite_persists_sessions_and_messages_across_reopen() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("broker.sqlite3");
+        let db_path = dir.path().join("nested").join("broker.sqlite3");
 
         {
             let mut store = SqliteStore::open(&db_path, 5000).unwrap();
@@ -410,6 +518,9 @@ mod tests {
                     workspace: "/repo/app".to_owned(),
                     description: Some("main session".to_owned()),
                     supports_claude_channel: false,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: SessionSecret::parse("sec-agy-1").unwrap(),
                     now: ts(1_000),
                 })
                 .unwrap();
@@ -420,6 +531,9 @@ mod tests {
                     workspace: "/repo/app".to_owned(),
                     description: None,
                     supports_claude_channel: true,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: SessionSecret::parse("sec-claude-1").unwrap(),
                     now: ts(1_000),
                 })
                 .unwrap();
@@ -435,7 +549,30 @@ mod tests {
                 .unwrap();
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(db_mode, 0o600, "SQLite DB file must be u=rw,go=");
+            let dir_mode = std::fs::metadata(db_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "created DB directory must be u=rwx,go=");
+        }
+
         let mut reopened = SqliteStore::open(&db_path, 5000).unwrap();
+        assert!(
+            reopened
+                .verify_session_secret(&sid("agy-1"), &SessionSecret::parse("sec-agy-1").unwrap())
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .verify_session_secret(&sid("agy-1"), &SessionSecret::parse("wrong").unwrap())
+                .unwrap()
+        );
         let peers = reopened.list_sessions(ts(2_000), 3600).unwrap();
         assert_eq!(peers.len(), 2);
         let agy = peers.iter().find(|p| p.session_id == sid("agy-1")).unwrap();

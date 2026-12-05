@@ -7,6 +7,6 @@ pub mod state;
 
 pub use model::{
     ClientVendor, DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, TimestampMs,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 pub use state::{BrokerState, DeliverOutcome, EnqueueOutcome, RegisterOutcome};

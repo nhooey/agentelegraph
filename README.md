@@ -22,10 +22,12 @@ Configuration layers merge in order: shipped defaults (`config/defaults.toml`), 
 
 ## MCP tools
 
-- **`register`:** registers or refreshes a session with `vendor`, `workspace`, optional `session_id` (auto-generated if omitted), optional `description`, and optional `supports_claude_channel`.
+- **`register`:** registers or refreshes a session with `vendor`, `workspace`, optional `session_id` (auto-generated if omitted), optional `description`, optional `supports_claude_channel`, and optional `session_secret` (to re-bind across reconnects); binds the calling Streamable HTTP MCP connection to that `session_id` and returns `session_secret`.
 - **`list_sessions`:** lists active peer sessions within the TTL window with liveness timestamps and unread message counts.
-- **`send_message`:** persists a message from `from_session` to `to_session` (with optional `thread_id` and string `metadata`) and immediately notifies any parked `wait_for_message` listener or connected Claude Code channel stream.
-- **`wait_for_message`:** returns pending messages immediately or blocks until messages arrive or `timeout_seconds` expires (`-1` or omitted waits indefinitely), atomically marking returned messages delivered.
+- **`send_message`:** persists a message to `to_session` (with optional `from_session` defaulting to the connection's bound session, optional `thread_id`, and string `metadata`), rejects sender spoofing, and immediately notifies any parked `wait_for_message` listener or connected Claude Code channel stream.
+- **`wait_for_message`:** returns pending messages immediately or blocks until messages arrive or `timeout_seconds` expires (`-1` or omitted waits indefinitely) for the connection's bound session (or an explicit `session_id` + `session_secret` on a secondary connection), atomically marking returned messages delivered.
+
+The SQLite database directory and file are restricted to the owning user (`u=rwx,go=` and `u=rw,go=`) on Unix.
 
 ## Client setup
 

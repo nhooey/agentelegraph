@@ -1,1 +1,2 @@
-- Mode: 1 (direct to main)
+- Mode: 2 (PRs always, never push to the default branch)
+- On a feature branch: Push branch + open PR

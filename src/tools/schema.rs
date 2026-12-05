@@ -19,11 +19,15 @@ pub struct RegisterParams {
     /// Whether this client accepts `notifications/claude/channel` push notifications.
     #[serde(default)]
     pub supports_claude_channel: Option<bool>,
+    /// Optional capability secret from a prior `register` call to re-bind an existing session across reconnects.
+    #[serde(default)]
+    pub session_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RegisterResponse {
     pub session: SessionRecord,
+    pub session_secret: String,
     pub created: bool,
 }
 
@@ -40,8 +44,9 @@ pub struct ListSessionsResponse {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
-    /// Registered session identifier of the sender.
-    pub from_session: String,
+    /// Registered session identifier of the sender (optional when this MCP connection is already registered; must match the bound session when provided).
+    #[serde(default)]
+    pub from_session: Option<String>,
     /// Registered session identifier of the target peer.
     pub to_session: String,
     /// Message text payload.
@@ -51,6 +56,9 @@ pub struct SendMessageParams {
     /// Optional string key-value metadata attached to the message.
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Optional capability secret when sending from an unbound secondary connection.
+    #[serde(default)]
+    pub session_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,10 +69,14 @@ pub struct SendMessageResponse {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
-    /// Calling session identifier whose inbox is awaited.
-    pub session_id: String,
+    /// Calling session identifier whose inbox is awaited (optional when this MCP connection is already registered; must match the bound session when provided).
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// Optional wait timeout in seconds. Omit or pass -1 to wait indefinitely.
     pub timeout_seconds: Option<i64>,
+    /// Optional capability secret when waiting from an unbound secondary or reconnected connection.
+    #[serde(default)]
+    pub session_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

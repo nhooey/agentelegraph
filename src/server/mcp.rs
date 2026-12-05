@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, Implementation,
@@ -8,6 +9,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde::Serialize;
 
+use crate::core::SessionId;
 use crate::tools::schema::{
     ListSessionsParams, RegisterParams, SendMessageParams, WaitForMessageParams, tool_definitions,
 };
@@ -15,10 +17,14 @@ use crate::tools::{BrokerService, ToolError};
 
 /// `rmcp::ServerHandler` exposing `agentelegraph`'s four peer-messaging tools
 /// and advertising experimental `claude/channel` support.
+///
+/// One instance is created per Streamable HTTP `Mcp-Session-Id` connection, so
+/// `bound_session` binds this HTTP connection to its registered `SessionId`.
 #[derive(Clone)]
 pub struct BrokerMcpHandler {
     broker: BrokerService,
     tools: Vec<Tool>,
+    bound_session: Arc<Mutex<Option<SessionId>>>,
 }
 
 impl BrokerMcpHandler {
@@ -26,7 +32,23 @@ impl BrokerMcpHandler {
         Self {
             broker,
             tools: tool_definitions(),
+            bound_session: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn current_bound_session(&self) -> Option<SessionId> {
+        self.bound_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_bound_session(&self, session_id: SessionId) {
+        let mut guard = self
+            .bound_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(session_id);
     }
 }
 
@@ -71,8 +93,10 @@ impl ServerHandler for BrokerMcpHandler {
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
         let broker = self.broker.clone();
+        let handler = self.clone();
         async move {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+            let bound = handler.current_bound_session();
             match request.name.as_ref() {
                 "register" => {
                     let params: RegisterParams = match serde_json::from_value(args) {
@@ -81,8 +105,14 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    match broker.register(params, Some(context.peer)).await {
-                        Ok(resp) => ok_json_result(&resp),
+                    match broker
+                        .register(params, bound.as_ref(), Some(context.peer))
+                        .await
+                    {
+                        Ok(resp) => {
+                            handler.set_bound_session(resp.session.session_id.clone());
+                            ok_json_result(&resp)
+                        }
                         Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
                     }
                 }
@@ -105,8 +135,13 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    match broker.send_message(params).await {
-                        Ok(resp) => ok_json_result(&resp),
+                    match broker.send_message(params, bound.as_ref()).await {
+                        Ok(resp) => {
+                            if bound.is_none() {
+                                handler.set_bound_session(resp.message.from_session.clone());
+                            }
+                            ok_json_result(&resp)
+                        }
                         Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
                     }
                 }
@@ -117,8 +152,17 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    match broker.wait_for_message(params).await {
-                        Ok(resp) => ok_json_result(&resp),
+                    let requested_id = params.session_id.clone();
+                    match broker.wait_for_message(params, bound.as_ref()).await {
+                        Ok(resp) => {
+                            if bound.is_none()
+                                && let Some(raw_id) = requested_id
+                                && let Ok(parsed) = SessionId::parse(&raw_id)
+                            {
+                                handler.set_bound_session(parsed);
+                            }
+                            ok_json_result(&resp)
+                        }
                         Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
                     }
                 }
