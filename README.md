@@ -1,0 +1,65 @@
+# agentelegraph
+
+`agentelegraph` is a lightweight local Streamable HTTP MCP broker written in Rust with WAL-mode SQLite persistence.
+It enables interactive AI coding agent sessions across vendors (Antigravity CLI, Claude Code, Codex, and OpenCode) to discover each other and exchange peer-to-peer messages over MCP without terminal keystroke injection.
+
+## Running the broker
+
+Start the broker with its shipped defaults (`127.0.0.1:7337`, `/mcp`, WAL-mode SQLite):
+
+```bash
+agentelegraph serve
+```
+
+Inspect the complete shipped defaults or the effective merged configuration with per-key layer provenance:
+
+```bash
+agentelegraph config show --defaults
+agentelegraph config show
+```
+
+Configuration layers merge in order: shipped defaults (`config/defaults.toml`), sparse user file (`$XDG_CONFIG_HOME/agentelegraph/config.toml`), environment variables (`AGENTELEGRAPH_<SECTION>_<KEY>`), and CLI flags (`--host`, `--port`, `--mcp-path`, `--db-path`, `--ttl-seconds`, `--log-level`).
+
+## MCP tools
+
+- **`register`:** registers or refreshes a session with `vendor`, `workspace`, optional `session_id` (auto-generated if omitted), optional `description`, and optional `supports_claude_channel`.
+- **`list_sessions`:** lists active peer sessions within the TTL window with liveness timestamps and unread message counts.
+- **`send_message`:** persists a message from `from_session` to `to_session` (with optional `thread_id` and string `metadata`) and immediately notifies any parked `wait_for_message` listener or connected Claude Code channel stream.
+- **`wait_for_message`:** returns pending messages immediately or blocks until messages arrive or `timeout_seconds` expires (`-1` or omitted waits indefinitely), atomically marking returned messages delivered.
+
+## Client setup
+
+### Antigravity CLI
+
+Point Antigravity CLI at `http://127.0.0.1:7337/mcp` and configure `wait_for_message` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call and wakes immediately on message arrival.
+
+### Claude Code
+
+Connect Claude Code to `http://127.0.0.1:7337/mcp` and register with `vendor: "claude-code"` (or `supports_claude_channel: true`).
+The broker advertises the experimental `claude/channel` capability and pushes `notifications/claude/channel` notifications over the active Streamable HTTP SSE stream while keeping messages durable in SQLite for reconnect recovery.
+
+### Codex and OpenCode
+
+Connect Codex or OpenCode to `http://127.0.0.1:7337/mcp` and call `register`, `list_sessions`, `send_message`, and `wait_for_message` with a bounded `timeout_seconds` value.
+
+## macOS launchd and Nix modules
+
+This flake exports both `homeManagerModules.default` (`homeManagerModules.agentelegraph`) and `darwinModules.default` (`darwinModules.agentelegraph`):
+
+```nix
+{
+  services.agentelegraph = {
+    enable = true;
+    port = 7337;
+  };
+}
+```
+
+A standalone `launchd` plist template is also installed at `$out/share/agentelegraph/launchd-agent.plist.in`.
+
+## Development checks
+
+```bash
+nix fmt
+nix flake check
+```
