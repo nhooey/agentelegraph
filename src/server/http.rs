@@ -55,7 +55,7 @@ async fn healthz_handler(State(broker): State<BrokerService>) -> (StatusCode, Js
             Json(json!({
                 "status": "ok",
                 "version": crate::VERSION,
-                "claude_channel_subscribers": broker.channel_subscriber_count(),
+                "channel_subscribers": broker.channel_subscriber_count(),
             })),
         ),
         Err(err) => (
