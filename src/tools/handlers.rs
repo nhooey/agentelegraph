@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::service::{Peer, RoleServer};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::channels::ChannelRegistry;
@@ -235,6 +236,7 @@ impl BrokerService {
         &self,
         params: WaitForMessageParams,
         bound_session: Option<&SessionId>,
+        cancel: CancellationToken,
     ) -> Result<WaitForMessageResponse, ToolError> {
         let session_id = self
             .resolve_authorized_session(
@@ -248,9 +250,20 @@ impl BrokerService {
             self.sessions_config.max_wait_seconds,
         )?;
         let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
-        let notifier = self.hub.notifier(&session_id);
+
+        if cancel.is_cancelled() {
+            return Ok(WaitForMessageResponse::cancelled());
+        }
+
+        let waiter = self.hub.register_waiter(&session_id);
+        let notifier = waiter.notifier();
+        let superseded = waiter.token();
 
         let response = loop {
+            if cancel.is_cancelled() || superseded.is_cancelled() {
+                break WaitForMessageResponse::cancelled();
+            }
+
             // Register interest before checking storage so a concurrent `send_message`
             // cannot slip between the empty drain and awaiting `notified`.
             let notified = notifier.notified();
@@ -260,6 +273,9 @@ impl BrokerService {
             let now = now_ms()?;
             let drained = {
                 let mut store = self.store.lock().await;
+                if cancel.is_cancelled() || superseded.is_cancelled() {
+                    break WaitForMessageResponse::cancelled();
+                }
                 store.drain_unread(&session_id, now)?
             };
 
@@ -267,26 +283,46 @@ impl BrokerService {
                 break WaitForMessageResponse {
                     messages: drained,
                     timed_out: false,
+                    cancelled: false,
                 };
             }
 
             match deadline {
                 Some(until) => {
-                    if tokio::time::timeout_at(until, notified).await.is_err() {
-                        break WaitForMessageResponse {
-                            messages: Vec::new(),
-                            timed_out: true,
-                        };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            break WaitForMessageResponse::cancelled();
+                        }
+                        () = superseded.cancelled() => {
+                            break WaitForMessageResponse::cancelled();
+                        }
+                        () = tokio::time::sleep_until(until) => {
+                            break WaitForMessageResponse {
+                                messages: Vec::new(),
+                                timed_out: true,
+                                cancelled: false,
+                            };
+                        }
+                        () = &mut notified => {}
                     }
                 }
                 None => {
-                    notified.await;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            break WaitForMessageResponse::cancelled();
+                        }
+                        () = superseded.cancelled() => {
+                            break WaitForMessageResponse::cancelled();
+                        }
+                        () = &mut notified => {}
+                    }
                 }
             }
         };
 
-        drop(notifier);
-        self.hub.gc_if_unused(&session_id);
+        drop(waiter);
         Ok(response)
     }
 
@@ -391,6 +427,7 @@ mod tests {
                         session_secret: None,
                     },
                     Some(&agy_id),
+                    CancellationToken::new(),
                 )
                 .await
                 .unwrap()
@@ -448,10 +485,12 @@ mod tests {
                     session_secret: None,
                 },
                 Some(&reg.session.session_id),
+                CancellationToken::new(),
             )
             .await
             .unwrap();
         assert!(resp.timed_out);
+        assert!(!resp.cancelled);
         assert!(resp.messages.is_empty());
     }
 
@@ -516,6 +555,7 @@ mod tests {
                     session_secret: None,
                 },
                 Some(&codex.session.session_id),
+                CancellationToken::new(),
             )
             .await
             .unwrap_err();
@@ -523,5 +563,304 @@ mod tests {
             drain_err,
             ToolError::Domain(DomainError::UnauthorizedSession { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() {
+        let broker = test_broker();
+        let agy = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let codex = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("codex".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let waiter_cancel = cancel.clone();
+        let waiter_broker = broker.clone();
+        let agy_id = agy.session.session_id.clone();
+        let cancelled_waiter = tokio::spawn(async move {
+            waiter_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&agy_id),
+                    waiter_cancel,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+
+        let cancelled_resp = tokio::time::timeout(Duration::from_secs(1), cancelled_waiter)
+            .await
+            .expect("cancelled waiter must exit immediately")
+            .unwrap();
+        assert!(cancelled_resp.cancelled);
+        assert!(!cancelled_resp.timed_out);
+        assert!(cancelled_resp.messages.is_empty());
+
+        // Sending a message after cancellation must still be deliverable to the next waiter.
+        broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "agy".to_owned(),
+                    body: "delivered to live waiter".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&codex.session.session_id),
+            )
+            .await
+            .unwrap();
+
+        let next_resp = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: None,
+                    timeout_seconds: Some(0),
+                    session_secret: None,
+                },
+                Some(&agy.session.session_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!next_resp.cancelled);
+        assert!(!next_resp.timed_out);
+        assert_eq!(next_resp.messages.len(), 1);
+        assert_eq!(next_resp.messages[0].body, "delivered to live waiter");
+    }
+
+    #[tokio::test]
+    async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_message() {
+        let broker = test_broker();
+        let agy = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let codex = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("codex".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Park an older waiter (simulating a stale connection that never sent cancel).
+        let first_broker = broker.clone();
+        let first_id = agy.session.session_id.clone();
+        let first_waiter = tokio::spawn(async move {
+            first_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&first_id),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Start a newer waiter for the same session_id; it must supersede the first.
+        let second_broker = broker.clone();
+        let second_id = agy.session.session_id.clone();
+        let second_waiter = tokio::spawn(async move {
+            second_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&second_id),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let first_resp = tokio::time::timeout(Duration::from_secs(1), first_waiter)
+            .await
+            .expect("superseded waiter must exit immediately")
+            .unwrap();
+        assert!(first_resp.cancelled);
+        assert!(!first_resp.timed_out);
+        assert!(first_resp.messages.is_empty());
+
+        // Now send a message; the live second waiter must receive it.
+        broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "agy".to_owned(),
+                    body: "only for live waiter".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&codex.session.session_id),
+            )
+            .await
+            .unwrap();
+
+        let second_resp = tokio::time::timeout(Duration::from_secs(1), second_waiter)
+            .await
+            .expect("live waiter should receive the message")
+            .unwrap();
+        assert!(!second_resp.cancelled);
+        assert!(!second_resp.timed_out);
+        assert_eq!(second_resp.messages.len(), 1);
+        assert_eq!(second_resp.messages[0].body, "only for live waiter");
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waiter() {
+        let broker = test_broker();
+        let agy = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let codex = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("codex".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let active_broker = broker.clone();
+        let active_id = agy.session.session_id.clone();
+        let active_waiter = tokio::spawn(async move {
+            active_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&active_id),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let cancelled_resp = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: None,
+                    timeout_seconds: Some(-1),
+                    session_secret: None,
+                },
+                Some(&agy.session.session_id),
+                pre_cancelled,
+            )
+            .await
+            .unwrap();
+        assert!(cancelled_resp.cancelled);
+        assert!(cancelled_resp.messages.is_empty());
+
+        // The active waiter must still be alive and receive the message.
+        broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "agy".to_owned(),
+                    body: "active waiter unaffected".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&codex.session.session_id),
+            )
+            .await
+            .unwrap();
+
+        let active_resp = tokio::time::timeout(Duration::from_secs(1), active_waiter)
+            .await
+            .expect("active waiter should remain active and receive message")
+            .unwrap();
+        assert!(!active_resp.cancelled);
+        assert_eq!(active_resp.messages.len(), 1);
+        assert_eq!(active_resp.messages[0].body, "active waiter unaffected");
     }
 }
