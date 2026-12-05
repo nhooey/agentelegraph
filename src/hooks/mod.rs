@@ -96,6 +96,15 @@ pub fn is_register_tool_name(tool_name: &str) -> bool {
         || tool_name.ends_with("/register")
 }
 
+/// Returns true when a hook's `tool_name` targets `agentelegraph`'s `wait_for_message` tool.
+pub fn is_wait_for_message_tool_name(tool_name: &str) -> bool {
+    tool_name == "wait_for_message"
+        || tool_name.ends_with("__wait_for_message")
+        || tool_name.ends_with("_wait_for_message")
+        || tool_name.ends_with(":wait_for_message")
+        || tool_name.ends_with("/wait_for_message")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

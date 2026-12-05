@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__.*agentelegraph.*wait_for_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook claude-post-wait-for-message",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

@@ -7,7 +7,7 @@ use rmcp::model::{CustomNotification, ServerNotification};
 use rmcp::service::{Peer, RoleServer};
 use serde_json::json;
 
-use crate::core::{MessageRecord, SessionId};
+use crate::core::{MessageRecord, SessionId, format_inbound_plain};
 
 /// MCP notification method emitted to connected Claude Code channel peers.
 pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
@@ -104,7 +104,7 @@ pub fn build_channel_notification(message: &MessageRecord) -> CustomNotification
     }
 
     let params = json!({
-        "content": message.body,
+        "content": format_inbound_plain(message),
         "meta": meta,
     });
     CustomNotification::new(CLAUDE_CHANNEL_METHOD, Some(params))
@@ -136,7 +136,10 @@ mod tests {
         let notif = build_channel_notification(&message);
         assert_eq!(notif.method, CLAUDE_CHANNEL_METHOD);
         let params = notif.params.unwrap();
-        assert_eq!(params["content"], "Ready for review");
+        assert_eq!(
+            params["content"],
+            "📨 ❯ From agy-1 (#7, thread review-1): Ready for review"
+        );
         assert_eq!(params["meta"]["from_session"], "agy-1");
         assert_eq!(params["meta"]["thread_id"], "review-1");
         assert_eq!(params["meta"]["repo"], "agentelegraph");
