@@ -44,18 +44,26 @@ The broker advertises the experimental `claude/channel` capability and pushes `n
 
 Connect Codex or OpenCode to `http://127.0.0.1:7337/mcp` and call `register`, `list_sessions`, `send_message`, and `wait_for_message` with a bounded `timeout_seconds` value.
 
-### Launching pre-named listening sessions
+### Register modes
 
-Start any supported CLI from your existing `PATH` (preserving cmux, Nix, or Homebrew wrappers) pre-named and ready for inbound messages:
+Use the same three mode names across every harness (`agy`, `claude`, `codex`, `opencode`) without pasting harness-specific instructions:
+
+- **`listen` (default):** register under the session's native name and stay continuously ready for inbound messages via the harness's best non-blocking mechanism (background `wait_for_message(timeout_seconds: -1)` with immediate re-park on Antigravity CLI, native MCP Channels push on Claude Code, plugin listener or bounded `wait_for_message` on OpenCode, and bounded `wait_for_message` on Codex).
+- **`on-demand`:** register under the session's native name so peers can discover and message you without parking a continuous listener, and check messages explicitly with `wait_for_message(timeout_seconds: 0)` (or a short timeout) when ready.
+- **`send-only`:** register under the session's native name, send messages with `send_message`, and do not call `wait_for_message`.
+
+### Launching pre-named sessions
+
+Start any supported CLI from your existing `PATH` (preserving cmux, Nix, or Homebrew wrappers) pre-named and registered in the chosen mode (defaults to `--mode listen`):
 
 ```bash
 agentelegraph launch agy --name my-agy
-agentelegraph launch claude --name my-claude
-agentelegraph launch opencode --name my-opencode
+agentelegraph launch claude --name my-claude --mode on-demand
+agentelegraph launch opencode --name my-opencode --mode send-only
 agentelegraph launch codex --name my-codex
 ```
 
-Pass `--dry-run` to preview the exact command, or pass extra CLI flags after `--`.
+Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
 
 ## macOS launchd and Nix modules
 
