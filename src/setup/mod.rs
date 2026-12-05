@@ -1,8 +1,9 @@
 //! Non-Nix installer (`agentelegraph setup`) embedding plugin, skill, and launchd assets.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::ValueEnum;
+use serde_json::Value;
 
 const SKILL_MD: &str = include_str!("../../skills/agentelegraph/SKILL.md");
 const CLAUDE_PLUGIN_JSON: &str = include_str!("../../plugins/claude/.claude-plugin/plugin.json");
@@ -58,6 +59,7 @@ pub fn plan_setup(
     install_service: bool,
     home_dir: &Path,
     bin_path: &Path,
+    broker_url: &str,
 ) -> Vec<PlannedFile> {
     let bin_str = bin_path.display().to_string();
     let mut files = Vec::new();
@@ -75,12 +77,11 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join(".mcp.json"),
-                    contents: CLAUDE_MCP_JSON.to_owned(),
+                    contents: render_mcp_config(CLAUDE_MCP_JSON, broker_url),
                 });
                 files.push(PlannedFile {
                     path: root.join("hooks").join("hooks.json"),
-                    contents: CLAUDE_HOOKS_JSON
-                        .replace("agentelegraph hook", &format!("{bin_str} hook")),
+                    contents: render_hooks_config(CLAUDE_HOOKS_JSON, &bin_str),
                 });
                 files.push(PlannedFile {
                     path: root.join("skills").join("agentelegraph").join("SKILL.md"),
@@ -99,12 +100,11 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join("mcp_config.json"),
-                    contents: ANTIGRAVITY_MCP_JSON.to_owned(),
+                    contents: render_mcp_config(ANTIGRAVITY_MCP_JSON, broker_url),
                 });
                 files.push(PlannedFile {
                     path: root.join("hooks.json"),
-                    contents: ANTIGRAVITY_HOOKS_JSON
-                        .replace("agentelegraph hook", &format!("{bin_str} hook")),
+                    contents: render_hooks_config(ANTIGRAVITY_HOOKS_JSON, &bin_str),
                 });
                 files.push(PlannedFile {
                     path: root.join("skills").join("agentelegraph").join("SKILL.md"),
@@ -122,7 +122,7 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join(".mcp.json"),
-                    contents: CODEX_MCP_JSON.to_owned(),
+                    contents: render_mcp_config(CODEX_MCP_JSON, broker_url),
                 });
                 files.push(PlannedFile {
                     path: root.join("skills").join("agentelegraph").join("SKILL.md"),
@@ -150,10 +150,7 @@ pub fn plan_setup(
         let log_dir = home_dir.join("Library").join("Logs");
         let plist = render_launchd_plist(&bin_str, &log_dir.display().to_string());
         files.push(PlannedFile {
-            path: home_dir
-                .join("Library")
-                .join("LaunchAgents")
-                .join("io.github.nhooey.agentelegraph.plist"),
+            path: launchd_plist_path(home_dir),
             contents: plist,
         });
     }
@@ -161,11 +158,102 @@ pub fn plan_setup(
     files
 }
 
+/// Returns the user `launchd` plist destination under `home_dir`.
+pub fn launchd_plist_path(home_dir: &Path) -> PathBuf {
+    home_dir
+        .join("Library")
+        .join("LaunchAgents")
+        .join("io.github.nhooey.agentelegraph.plist")
+}
+
+/// Returns true when `path` looks like an ephemeral Cargo `target/debug/` build artifact.
+pub fn is_temporary_build_path(path: &Path) -> bool {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => None,
+        })
+        .collect();
+    parts.windows(2).any(|w| w == ["target", "debug"])
+}
+
+fn render_mcp_config(template: &str, broker_url: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(template) else {
+        return template.to_owned();
+    };
+    if let Some(entry) = value
+        .get_mut("mcpServers")
+        .and_then(|s| s.get_mut("agentelegraph"))
+        .and_then(Value::as_object_mut)
+    {
+        entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+    }
+    serde_json::to_string_pretty(&value)
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| template.to_owned())
+}
+
+fn render_hooks_config(template: &str, bin_path: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(template) else {
+        return template.to_owned();
+    };
+    let quoted_bin = shell_quote_path(bin_path);
+    rewrite_hook_commands(&mut value, &quoted_bin);
+    serde_json::to_string_pretty(&value)
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| template.to_owned())
+}
+
+fn rewrite_hook_commands(value: &mut Value, quoted_bin: &str) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(cmd)) = map.get_mut("command")
+                && let Some(rest) = cmd.strip_prefix("agentelegraph hook")
+            {
+                *cmd = format!("{quoted_bin} hook{rest}");
+            }
+            for child in map.values_mut() {
+                rewrite_hook_commands(child, quoted_bin);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_hook_commands(item, quoted_bin);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b'@')
+        })
+    {
+        return path.to_owned();
+    }
+    let escaped = path.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Renders the standalone `launchd` plist template with the concrete binary and log paths.
 pub fn render_launchd_plist(bin_path: &str, log_dir: &str) -> String {
     LAUNCHD_PLIST_IN
-        .replace("@AGENTELEGRAPH_BIN@", bin_path)
-        .replace("@LOG_DIR@", log_dir)
+        .replace("@AGENTELEGRAPH_BIN@", &xml_escape(bin_path))
+        .replace("@LOG_DIR@", &xml_escape(log_dir))
 }
 
 /// Checks every target for `/nix/store` symlinks and writes planned files unless `dry_run` is true.
@@ -241,6 +329,7 @@ mod tests {
             true,
             home.path(),
             bin,
+            "http://127.0.0.1:8444/custom-mcp",
         );
 
         let plist = files
@@ -250,11 +339,55 @@ mod tests {
         assert!(plist.contents.contains("/opt/local/bin/agentelegraph"));
         assert!(!plist.contents.contains("@AGENTELEGRAPH_BIN@"));
 
+        let claude_mcp = files
+            .iter()
+            .find(|f| f.path.ends_with(".mcp.json"))
+            .unwrap();
+        let parsed_mcp: Value = serde_json::from_str(&claude_mcp.contents).unwrap();
+        assert_eq!(
+            parsed_mcp["mcpServers"]["agentelegraph"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+
         apply_plan(&files, true).unwrap();
         assert!(!plist.path.exists());
 
         apply_plan(&files, false).unwrap();
         assert!(plist.path.exists());
+    }
+
+    #[test]
+    fn hooks_json_quotes_and_escapes_special_bin_paths() {
+        let home = tempdir().unwrap();
+        let bin = Path::new(r#"/opt/my "dir"/bin/agentelegraph"#);
+        let files = plan_setup(
+            &[SetupClient::Claude, SetupClient::Agy],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:7337/mcp",
+        );
+
+        for name in ["hooks.json"] {
+            for file in files.iter().filter(|f| f.path.ends_with(name)) {
+                let parsed: Value = serde_json::from_str(&file.contents)
+                    .expect("rendered hooks.json must remain valid JSON");
+                let cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap();
+                assert!(cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
+            }
+        }
+    }
+
+    #[test]
+    fn detects_temporary_target_debug_build_paths() {
+        assert!(is_temporary_build_path(Path::new(
+            "/work/agentelegraph/target/debug/agentelegraph"
+        )));
+        assert!(!is_temporary_build_path(Path::new(
+            "/usr/local/bin/agentelegraph"
+        )));
     }
 
     #[cfg(unix)]
@@ -279,6 +412,7 @@ mod tests {
             false,
             home.path(),
             Path::new("/usr/local/bin/agentelegraph"),
+            "http://127.0.0.1:7337/mcp",
         );
         let err = apply_plan(&files, false).unwrap_err();
         assert!(matches!(err, SetupError::NixManagedPath { .. }));

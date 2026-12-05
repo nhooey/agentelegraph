@@ -15,53 +15,56 @@ use agentelegraph::launch::{
     LaunchHarness, RegisterMode, build_launch_spec, default_session_name, exec_launch,
 };
 use agentelegraph::server::serve;
-use agentelegraph::setup::{SetupClient, apply_plan, detect_installed_clients, plan_setup};
+use agentelegraph::setup::{
+    SetupClient, apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path,
+    plan_setup,
+};
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::tools::BrokerService;
 
 #[derive(Debug, Parser)]
 #[command(name = "agentelegraph", version, about)]
 struct Cli {
-    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     #[command(flatten)]
-    overrides: CommonOverrides,
+    serve: ServeOverrides,
 
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Debug, Args, Default)]
-struct CommonOverrides {
+struct ServeOverrides {
+    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Loopback host address to bind (overrides server.host).
-    #[arg(long, global = true)]
+    #[arg(long)]
     host: Option<String>,
 
     /// TCP port to bind (overrides server.port).
-    #[arg(long, global = true)]
+    #[arg(long)]
     port: Option<u16>,
 
     /// HTTP mount path for the Streamable HTTP MCP endpoint (overrides server.mcp_path).
-    #[arg(long, global = true)]
+    #[arg(long)]
     mcp_path: Option<String>,
 
     /// SQLite database path or ":memory:" (overrides storage.db_path).
-    #[arg(long, global = true)]
+    #[arg(long)]
     db_path: Option<String>,
 
     /// Session TTL in seconds (overrides sessions.ttl_seconds).
-    #[arg(long, global = true)]
+    #[arg(long)]
     ttl_seconds: Option<u64>,
 
     /// Log level filter (overrides logging.level).
-    #[arg(long, global = true)]
+    #[arg(long)]
     log_level: Option<String>,
 }
 
-impl From<&CommonOverrides> for FlagOverrides {
-    fn from(value: &CommonOverrides) -> Self {
+impl From<&ServeOverrides> for FlagOverrides {
+    fn from(value: &ServeOverrides) -> Self {
         Self {
             host: value.host.clone(),
             port: value.port,
@@ -73,13 +76,82 @@ impl From<&CommonOverrides> for FlagOverrides {
     }
 }
 
+#[derive(Debug, Args, Default)]
+struct BrokerEndpointArgs {
+    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Loopback host address of the running broker (overrides server.host).
+    #[arg(long)]
+    host: Option<String>,
+
+    /// TCP port of the running broker (overrides server.port).
+    #[arg(long)]
+    port: Option<u16>,
+}
+
+impl From<&BrokerEndpointArgs> for FlagOverrides {
+    fn from(value: &BrokerEndpointArgs) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Args, Default)]
+struct BrokerUrlArgs {
+    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Loopback host address to embed in generated client configs (overrides server.host).
+    #[arg(long)]
+    host: Option<String>,
+
+    /// TCP port to embed in generated client configs (overrides server.port).
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Streamable HTTP MCP path to embed in generated client configs (overrides server.mcp_path).
+    #[arg(long)]
+    mcp_path: Option<String>,
+}
+
+impl From<&BrokerUrlArgs> for FlagOverrides {
+    fn from(value: &BrokerUrlArgs) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            mcp_path: value.mcp_path.clone(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the local Streamable HTTP MCP broker (default when no subcommand is given).
-    Serve,
+    Serve {
+        #[command(flatten)]
+        overrides: ServeOverrides,
+    },
     /// Check whether the local broker is running and print health metrics.
     Status {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
         /// Output raw JSON from the broker's /healthz endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active registered sessions from the local broker.
+    #[command(visible_alias = "list")]
+    Sessions {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Output raw JSON from the broker's /sessions endpoint.
         #[arg(long)]
         json: bool,
     },
@@ -95,6 +167,8 @@ enum Command {
     },
     /// Install plugins, shared skill, and optional launchd plist for non-Nix setups.
     Setup {
+        #[command(flatten)]
+        broker: BrokerUrlArgs,
         /// Preview planned writes without modifying disk.
         #[arg(long)]
         dry_run: bool,
@@ -128,6 +202,8 @@ enum Command {
 enum ConfigCommand {
     /// Print effective configuration with per-key layer provenance, or the shipped defaults.
     Show {
+        #[command(flatten)]
+        overrides: ServeOverrides,
         /// Print the complete shipped defaults file verbatim.
         #[arg(long)]
         defaults: bool,
@@ -154,33 +230,40 @@ enum HookCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let flags = FlagOverrides::from(&cli.overrides);
 
     match cli.command {
         Some(Command::Config {
-            action: ConfigCommand::Show { defaults: true },
+            action: ConfigCommand::Show { defaults: true, .. },
         }) => {
             print!("{SHIPPED_DEFAULTS}");
             ExitCode::SUCCESS
         }
         Some(Command::Config {
-            action: ConfigCommand::Show { defaults: false },
-        }) => match load_from_environment(cli.config.as_deref(), &flags) {
-            Ok(effective) => {
-                println!("{}", effective.render_with_provenance());
-                ExitCode::SUCCESS
+            action:
+                ConfigCommand::Show {
+                    overrides,
+                    defaults: false,
+                },
+        }) => {
+            let flags = FlagOverrides::from(&overrides);
+            match load_from_environment(overrides.config.as_deref(), &flags) {
+                Ok(effective) => {
+                    println!("{}", effective.render_with_provenance());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("config error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("config error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Some(Command::Hook { action }) => run_hook(action).await,
         Some(Command::Setup {
+            broker,
             dry_run,
             clients,
             service,
-        }) => run_setup(dry_run, clients, service),
+        }) => run_setup(&broker, dry_run, clients, service),
         Some(Command::Launch {
             harness,
             name,
@@ -188,14 +271,34 @@ async fn main() -> ExitCode {
             dry_run,
             extra_args,
         }) => run_launch(harness, name, mode, dry_run, &extra_args),
-        Some(Command::Status { json }) => run_status(cli.config.as_deref(), &flags, json).await,
-        None | Some(Command::Serve) => match run_server(cli.config.as_deref(), &flags).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("agentelegraph error: {err}");
-                ExitCode::FAILURE
+        Some(Command::Status { broker, json }) => {
+            let flags = FlagOverrides::from(&broker);
+            run_status(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::Sessions { broker, json }) => {
+            let flags = FlagOverrides::from(&broker);
+            run_sessions(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::Serve { overrides }) => {
+            let flags = FlagOverrides::from(&overrides);
+            match run_server(overrides.config.as_deref(), &flags).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("agentelegraph error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
+        None => {
+            let flags = FlagOverrides::from(&cli.serve);
+            match run_server(cli.serve.config.as_deref(), &flags).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("agentelegraph error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -229,7 +332,10 @@ async fn run_hook(action: HookCommand) -> ExitCode {
                 }
             };
             match antigravity::evaluate_payload(&input, &env).await {
-                Ok(decision) => emit_hook_decision(&decision),
+                Ok(decision) => {
+                    println!("{}", decision.to_antigravity_pre_tool_use_json());
+                    ExitCode::SUCCESS
+                }
                 Err(err) => {
                     eprintln!("hook error: {err}");
                     ExitCode::FAILURE
@@ -259,7 +365,29 @@ fn emit_hook_decision(decision: &HookDecision) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_setup(dry_run: bool, clients: Option<Vec<SetupClient>>, service: bool) -> ExitCode {
+fn run_setup(
+    broker: &BrokerUrlArgs,
+    dry_run: bool,
+    clients: Option<Vec<SetupClient>>,
+    service: bool,
+) -> ExitCode {
+    let flags = FlagOverrides::from(broker);
+    let effective = match load_from_environment(broker.config.as_deref(), &flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let broker_url = format!("http://{bind_addr}{}", effective.config.server.mcp_path);
+
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         eprintln!("setup error: HOME is not set");
         return ExitCode::FAILURE;
@@ -271,9 +399,20 @@ fn run_setup(dry_run: bool, clients: Option<Vec<SetupClient>>, service: bool) ->
             return ExitCode::FAILURE;
         }
     };
+    if is_temporary_build_path(&bin_path) {
+        eprintln!(
+            "warning: current executable ({}) looks like a temporary target/debug/ build path; install a stable binary before running setup",
+            bin_path.display()
+        );
+    }
+    if service && !cfg!(target_os = "macos") {
+        eprintln!(
+            "warning: --service generates a macOS launchd plist, which is not used on this OS"
+        );
+    }
     let selected =
         clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
-    let files = plan_setup(&selected, service, &home, &bin_path);
+    let files = plan_setup(&selected, service, &home, &bin_path, &broker_url);
     if files.is_empty() {
         println!(
             "No clients detected or selected; pass --clients claude,agy,codex,opencode or --service."
@@ -285,7 +424,16 @@ fn run_setup(dry_run: bool, clients: Option<Vec<SetupClient>>, service: bool) ->
         println!("{verb}: {}", file.path.display());
     }
     match apply_plan(&files, dry_run) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if service && !dry_run && cfg!(target_os = "macos") {
+                let plist_path = launchd_plist_path(&home);
+                println!(
+                    "Next step: load the launchd agent with:\n  launchctl bootstrap gui/$(id -u) {}",
+                    shell_quote(&plist_path.display().to_string())
+                );
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("setup error: {err}");
             ExitCode::FAILURE
@@ -445,6 +593,159 @@ async fn run_status(
     }
 }
 
+async fn run_sessions(
+    config_path: Option<&std::path::Path>,
+    flags: &FlagOverrides,
+    json_output: bool,
+) -> ExitCode {
+    let effective = match load_from_environment(config_path, flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let url = format!("http://{bind_addr}/sessions");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let resp = match client.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("broker unreachable at {url}: {err}");
+            eprintln!("hint: start the broker with `agentelegraph serve` (or pass --host/--port)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let http_status = resp.status();
+    let body: serde_json::Value = match resp.json().await {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("broker at {url} returned invalid JSON (HTTP {http_status}): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&body) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("sessions error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if !http_status.is_success() {
+        let error = body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown broker error");
+        eprintln!("sessions error (HTTP {http_status}): {error}");
+    } else {
+        let sessions = body
+            .get("sessions")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        println!("{}", format_sessions_table(sessions));
+    }
+
+    if http_status.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn format_sessions_table(sessions: &[serde_json::Value]) -> String {
+    if sessions.is_empty() {
+        return "No active sessions.".to_owned();
+    }
+
+    let rows: Vec<[String; 5]> = sessions
+        .iter()
+        .map(|s| {
+            let id = s
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let vendor = s
+                .get("vendor")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let unread = s
+                .get("unread_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .to_string();
+            let workspace = s
+                .get("workspace")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let description = s
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or("-");
+            [
+                id.to_owned(),
+                vendor.to_owned(),
+                unread,
+                workspace.to_owned(),
+                description.to_owned(),
+            ]
+        })
+        .collect();
+
+    let headers = ["SESSION", "VENDOR", "UNREAD", "WORKSPACE", "DESCRIPTION"];
+    let mut widths = headers.map(str::len);
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let format_row = |cells: &[&str; 5]| -> String {
+        format!(
+            "{:<w0$}  {:<w1$}  {:>w2$}  {:<w3$}  {}",
+            cells[0],
+            cells[1],
+            cells[2],
+            cells[3],
+            cells[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+        )
+        .trim_end()
+        .to_owned()
+    };
+
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(format_row(&headers));
+    for row in &rows {
+        let refs = [
+            row[0].as_str(),
+            row[1].as_str(),
+            row[2].as_str(),
+            row[3].as_str(),
+            row[4].as_str(),
+        ];
+        lines.push(format_row(&refs));
+    }
+    lines.join("\n")
+}
+
 async fn run_server(
     config_path: Option<&std::path::Path>,
     flags: &FlagOverrides,
@@ -534,5 +835,65 @@ mod tests {
             ),
             "agy --prompt 'hello world\nsecond line'"
         );
+    }
+
+    #[test]
+    fn cli_scopes_server_overrides_per_subcommand() {
+        assert!(Cli::try_parse_from(["agentelegraph", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "serve", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "status", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "sessions", "--port", "8080", "--json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "list", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "setup",
+                "--port",
+                "8080",
+                "--mcp-path",
+                "/custom"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--port", "8080"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "hook",
+                "claude-pre-register",
+                "--port",
+                "8080"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn format_sessions_table_renders_empty_and_populated_rows() {
+        assert_eq!(format_sessions_table(&[]), "No active sessions.");
+        let rows = vec![
+            serde_json::json!({
+                "session_id": "agy-main",
+                "vendor": "antigravity",
+                "unread_count": 2,
+                "workspace": "/repo",
+                "description": "broker work"
+            }),
+            serde_json::json!({
+                "session_id": "claude-review",
+                "vendor": "claude-code",
+                "unread_count": 0,
+                "workspace": "/repo",
+                "description": null
+            }),
+        ];
+        let table = format_sessions_table(&rows);
+        assert!(table.contains("SESSION"));
+        assert!(table.contains("agy-main"));
+        assert!(table.contains("antigravity"));
+        assert!(table.contains("claude-review"));
+        assert!(table.contains("broker work"));
     }
 }

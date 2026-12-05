@@ -14,7 +14,7 @@ pub enum HookDecision {
 }
 
 impl HookDecision {
-    /// Serializes a deny decision as the standard Claude Code / Antigravity `PreToolUse` JSON envelope.
+    /// Serializes a deny decision as the standard Claude Code `PreToolUse` JSON envelope.
     pub fn to_pre_tool_use_json(&self) -> Option<Value> {
         match self {
             Self::Allow => None,
@@ -25,6 +25,17 @@ impl HookDecision {
                     "permissionDecisionReason": reason,
                 }
             })),
+        }
+    }
+
+    /// Serializes an allow or deny decision in Antigravity's `PreToolUse` JSON schema.
+    pub fn to_antigravity_pre_tool_use_json(&self) -> Value {
+        match self {
+            Self::Allow => json!({ "decision": "allow" }),
+            Self::Deny { reason } => json!({
+                "decision": "deny",
+                "reason": reason,
+            }),
         }
     }
 }
@@ -38,7 +49,9 @@ pub enum HookError {
     Json(#[from] serde_json::Error),
     #[error("failed to query local Antigravity ConversationService: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("missing required environment variable {var:?}")]
+    #[error(
+        "missing required environment variable {var:?} (hint: `agentelegraph hook antigravity-pre-register` is meant to be invoked by Antigravity CLI as a PreToolUse hook, which injects ANTIGRAVITY_* variables automatically)"
+    )]
     MissingEnv { var: String },
 }
 
@@ -82,6 +95,7 @@ pub fn validate_session_name_parity(
 pub fn is_register_tool_name(tool_name: &str) -> bool {
     tool_name == "register"
         || tool_name.ends_with("__register")
+        || tool_name.ends_with("_register")
         || tool_name.ends_with(":register")
         || tool_name.ends_with("/register")
 }

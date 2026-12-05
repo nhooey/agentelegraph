@@ -8,7 +8,7 @@ use crate::core::{MessageRecord, PeerSummary, SessionRecord};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RegisterParams {
-    /// Optional caller-supplied session identifier. Auto-generated when omitted.
+    /// Optional caller-supplied session identifier. Auto-generated when omitted. When PreToolUse session-name parity hooks are active, must match the host CLI's native session title.
     pub session_id: Option<String>,
     /// Client vendor label (e.g. "antigravity", "claude-code", "codex", "opencode").
     pub vendor: String,
@@ -16,7 +16,7 @@ pub struct RegisterParams {
     pub workspace: String,
     /// Optional human-readable description of what this session is working on.
     pub description: Option<String>,
-    /// Whether this client accepts `notifications/claude/channel` push notifications.
+    /// Whether this client accepts `notifications/claude/channel` push notifications (defaults to true when vendor is "claude-code", false otherwise).
     #[serde(default)]
     pub supports_claude_channel: Option<bool>,
     /// Optional capability secret from a prior `register` call to re-bind an existing session across reconnects.
@@ -90,7 +90,7 @@ pub fn tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
             "register",
-            "Register or refresh the calling agent session with vendor, workspace, and optional description.",
+            "Register or refresh the calling agent session with vendor, workspace, and optional description. When PreToolUse parity hooks are active, session_id must match the native session title; supports_claude_channel defaults to true when vendor is \"claude-code\".",
             schema_object::<RegisterParams>(),
         ),
         Tool::new(

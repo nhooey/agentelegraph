@@ -26,6 +26,11 @@ impl TimestampMs {
         let delta = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
         Self(self.0.saturating_sub(delta).max(0))
     }
+
+    pub fn saturating_add_secs(self, secs: u64) -> Self {
+        let delta = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        Self(self.0.saturating_add(delta))
+    }
 }
 
 /// Validated non-empty identifier for an interactive agent session.
