@@ -16,6 +16,8 @@ in
   options.services.agentelegraph = common.mkOptions;
 
   config = lib.mkIf cfg.enable {
+    home.packages = [ cfg.package ];
+
     launchd.agents.agentelegraph = {
       enable = true;
       config = {
