@@ -16,6 +16,8 @@ in
   options.services.agentelegraph = common.mkOptions;
 
   config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ cfg.package ];
+
     launchd.user.agents.agentelegraph = {
       serviceConfig = {
         Label = "io.github.nhooey.agentelegraph";
