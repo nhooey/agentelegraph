@@ -1,0 +1,13 @@
+{
+  "name": "nhooey-agentelegraph",
+  "owner": {
+    "name": "nhooey"
+  },
+  "plugins": [
+    {
+      "name": "agentelegraph",
+      "source": "./plugins/claude",
+      "description": "Local Streamable HTTP MCP broker plugin for peer-to-peer messaging across interactive AI coding agent sessions."
+    }
+  ]
+}

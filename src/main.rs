@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,7 +9,9 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
+use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
 use agentelegraph::server::serve;
+use agentelegraph::setup::{SetupClient, apply_plan, detect_installed_clients, plan_setup};
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::tools::BrokerService;
 
@@ -75,6 +78,23 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
+    /// Run a client PreToolUse / session-name parity hook.
+    Hook {
+        #[command(subcommand)]
+        action: HookCommand,
+    },
+    /// Install plugins, shared skill, and optional launchd plist for non-Nix setups.
+    Setup {
+        /// Preview planned writes without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Clients to configure (auto-detects installed CLIs on PATH when omitted).
+        #[arg(long, value_delimiter = ',')]
+        clients: Option<Vec<SetupClient>>,
+        /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
+        #[arg(long)]
+        service: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -84,6 +104,23 @@ enum ConfigCommand {
         /// Print the complete shipped defaults file verbatim.
         #[arg(long)]
         defaults: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Enforce Claude Code session custom-title parity on `register` (reads PreToolUse JSON from stdin).
+    ClaudePreRegister,
+    /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
+    AntigravityPreRegister,
+    /// Verify a Codex rollout JSONL file's title matches `session_id`.
+    CodexCheckSession {
+        /// Path to the Codex rollout JSONL file.
+        #[arg(long)]
+        rollout: PathBuf,
+        /// Requested `session_id` to verify.
+        #[arg(long)]
+        session_id: String,
     },
 }
 
@@ -111,6 +148,12 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Hook { action }) => run_hook(action).await,
+        Some(Command::Setup {
+            dry_run,
+            clients,
+            service,
+        }) => run_setup(dry_run, clients, service),
         None | Some(Command::Serve) => match run_server(cli.config.as_deref(), &flags).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -118,6 +161,100 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+async fn run_hook(action: HookCommand) -> ExitCode {
+    match action {
+        HookCommand::ClaudePreRegister => {
+            let mut input = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut input) {
+                eprintln!("hook error: {err}");
+                return ExitCode::FAILURE;
+            }
+            match claude::evaluate_payload(&input) {
+                Ok(decision) => emit_hook_decision(&decision),
+                Err(err) => {
+                    eprintln!("hook error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        HookCommand::AntigravityPreRegister => {
+            let mut input = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut input) {
+                eprintln!("hook error: {err}");
+                return ExitCode::FAILURE;
+            }
+            let env = match antigravity::ConversationServiceEnv::from_env() {
+                Ok(env) => env,
+                Err(err) => {
+                    eprintln!("hook error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match antigravity::evaluate_payload(&input, &env).await {
+                Ok(decision) => emit_hook_decision(&decision),
+                Err(err) => {
+                    eprintln!("hook error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        HookCommand::CodexCheckSession {
+            rollout,
+            session_id,
+        } => {
+            let decision = codex::check_rollout_file(&rollout, &session_id);
+            match decision {
+                HookDecision::Allow => ExitCode::SUCCESS,
+                HookDecision::Deny { reason } => {
+                    eprintln!("{reason}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+fn emit_hook_decision(decision: &HookDecision) -> ExitCode {
+    if let Some(json_out) = decision.to_pre_tool_use_json() {
+        println!("{json_out}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_setup(dry_run: bool, clients: Option<Vec<SetupClient>>, service: bool) -> ExitCode {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("setup error: HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let bin_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("setup error: failed to resolve current executable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let selected =
+        clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
+    let files = plan_setup(&selected, service, &home, &bin_path);
+    if files.is_empty() {
+        println!(
+            "No clients detected or selected; pass --clients claude,agy,codex,opencode or --service."
+        );
+        return ExitCode::SUCCESS;
+    }
+    for file in &files {
+        let verb = if dry_run { "would write" } else { "write" };
+        println!("{verb}: {}", file.path.display());
+    }
+    match apply_plan(&files, dry_run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("setup error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

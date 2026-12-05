@@ -1,0 +1,10 @@
+{
+  "name": "agentelegraph",
+  "version": "0.1.0",
+  "description": "Local Streamable HTTP MCP broker plugin for peer-to-peer messaging across interactive AI coding agent sessions.",
+  "author": {
+    "name": "nhooey"
+  },
+  "repository": "https://github.com/nhooey/agentelegraph",
+  "license": "MIT"
+}

@@ -6,7 +6,9 @@
 pub mod channels;
 pub mod config;
 pub mod core;
+pub mod hooks;
 pub mod server;
+pub mod setup;
 pub mod storage;
 pub mod tools;
 

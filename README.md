@@ -59,6 +59,24 @@ This flake exports both `homeManagerModules.default` (`homeManagerModules.agente
 
 A standalone `launchd` plist template is also installed at `$out/share/agentelegraph/launchd-agent.plist.in`.
 
+## Agent plugins (Nix and non-Nix)
+
+This flake exports first-party plugin packages built with `agent-plugins-nix`:
+
+- `packages.<system>.plugin` (Claude Code plugin with `.mcp.json`, `PreToolUse` session-name hook, and `SKILL.md`)
+- `packages.<system>.antigravity-plugin` (Antigravity plugin with `mcp_config.json`, `PreToolUse` `ConversationService` hook, and `SKILL.md`)
+- `packages.<system>.codex-plugin` (Codex plugin with `.mcp.json` and `SKILL.md`)
+- `packages.<system>.opencode-plugin` (OpenCode TypeScript plugin enforcing `session.title` parity)
+
+Outside Nix, install the plugins, shared skill, and optional `launchd` plist with `agentelegraph setup` (which refuses to overwrite `/nix/store` symlinks):
+
+```bash
+agentelegraph setup --dry-run
+agentelegraph setup --clients claude,agy,codex,opencode --service
+```
+
+Claude Code users can also install from the repository marketplace via `claude plugin marketplace add nhooey/agentelegraph`.
+
 ## Development checks
 
 ```bash

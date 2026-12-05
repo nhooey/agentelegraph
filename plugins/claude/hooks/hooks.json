@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__agentelegraph__register",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook claude-pre-register",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
