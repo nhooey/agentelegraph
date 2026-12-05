@@ -1,0 +1,39 @@
+# agentelegraph shipped defaults.
+# User overrides belong in $XDG_CONFIG_HOME/agentelegraph/config.toml
+# and only need to list keys that differ from these defaults.
+
+[server]
+# Loopback interface address to bind the Streamable HTTP MCP server.
+# Allowed values: valid IPv4 or IPv6 address (loopback recommended, e.g. "127.0.0.1" or "::1").
+host = "127.0.0.1"
+
+# TCP port for the Streamable HTTP MCP server.
+# Allowed values: 1..=65535 (unit: TCP port number).
+port = 7337
+
+# HTTP path where the Streamable HTTP MCP endpoint is mounted.
+# Allowed values: non-empty path starting with "/".
+mcp_path = "/mcp"
+
+[storage]
+# Path to the SQLite database file (WAL mode).
+# Allowed values: absolute path, "~/"-prefixed path, or ":memory:".
+db_path = "~/.local/share/agentelegraph/broker.sqlite3"
+
+# SQLite busy timeout when waiting for a write lock.
+# Allowed values: integer >= 1 (unit: milliseconds).
+busy_timeout_ms = 5000
+
+[sessions]
+# Duration after a session's last heartbeat before it is considered stale and pruned from active listings.
+# Allowed values: integer >= 1 (unit: seconds).
+ttl_seconds = 3600
+
+# Upper bound on wait_for_message blocking duration; 0 disables the cap so background listeners can wait indefinitely.
+# Allowed values: integer >= 0, where 0 means unlimited (unit: seconds).
+max_wait_seconds = 0
+
+[logging]
+# Tracing filter level for broker logs written to stderr.
+# Allowed values: "error", "warn", "info", "debug", "trace".
+level = "info"

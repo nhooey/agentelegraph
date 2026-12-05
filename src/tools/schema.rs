@@ -1,0 +1,108 @@
+use std::collections::BTreeMap;
+
+use rmcp::model::{JsonObject, Tool};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::core::{MessageRecord, PeerSummary, SessionRecord};
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RegisterParams {
+    /// Optional caller-supplied session identifier. Auto-generated when omitted.
+    pub session_id: Option<String>,
+    /// Client vendor label (e.g. "antigravity", "claude-code", "codex", "opencode").
+    pub vendor: String,
+    /// Workspace path or repository label for peer discovery.
+    pub workspace: String,
+    /// Optional human-readable description of what this session is working on.
+    pub description: Option<String>,
+    /// Whether this client accepts `notifications/claude/channel` push notifications.
+    #[serde(default)]
+    pub supports_claude_channel: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RegisterResponse {
+    pub session: SessionRecord,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ListSessionsParams {
+    /// Optional override for the session liveness window in seconds.
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListSessionsResponse {
+    pub sessions: Vec<PeerSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SendMessageParams {
+    /// Registered session identifier of the sender.
+    pub from_session: String,
+    /// Registered session identifier of the target peer.
+    pub to_session: String,
+    /// Message text payload.
+    pub body: String,
+    /// Optional thread or correlation identifier.
+    pub thread_id: Option<String>,
+    /// Optional string key-value metadata attached to the message.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMessageResponse {
+    pub message: MessageRecord,
+    pub pushed_via_claude_channel: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct WaitForMessageParams {
+    /// Calling session identifier whose inbox is awaited.
+    pub session_id: String,
+    /// Optional wait timeout in seconds. Omit or pass -1 to wait indefinitely.
+    pub timeout_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WaitForMessageResponse {
+    pub messages: Vec<MessageRecord>,
+    pub timed_out: bool,
+}
+
+/// Builds the four MCP `Tool` definitions with generated JSON Schemas.
+pub fn tool_definitions() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            "register",
+            "Register or refresh the calling agent session with vendor, workspace, and optional description.",
+            schema_object::<RegisterParams>(),
+        ),
+        Tool::new(
+            "list_sessions",
+            "List active and recently seen peer sessions with liveness timestamps and unread message counts.",
+            schema_object::<ListSessionsParams>(),
+        ),
+        Tool::new(
+            "send_message",
+            "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber.",
+            schema_object::<SendMessageParams>(),
+        ),
+        Tool::new(
+            "wait_for_message",
+            "Block until one or more unread messages arrive for the calling session (or timeout expires), then return and mark them delivered.",
+            schema_object::<WaitForMessageParams>(),
+        ),
+    ]
+}
+
+fn schema_object<T: JsonSchema>() -> JsonObject {
+    let schema = schemars::schema_for!(T);
+    match serde_json::to_value(schema) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => JsonObject::new(),
+    }
+}

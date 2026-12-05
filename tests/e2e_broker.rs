@@ -1,0 +1,371 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+use agentelegraph::config::{FlagOverrides, load_config};
+use agentelegraph::server::serve;
+use agentelegraph::storage::sqlite::SqliteStore;
+use agentelegraph::tools::BrokerService;
+
+struct TestServer {
+    base_url: String,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(db_path: &Path) -> Self {
+        let flags = FlagOverrides {
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(7337),
+            db_path: Some(db_path.display().to_string()),
+            ..FlagOverrides::default()
+        };
+        let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
+        let config = effective.config;
+        let store = SqliteStore::open(db_path, config.storage.busy_timeout_ms).unwrap();
+        let broker = BrokerService::new(Box::new(store), config.sessions.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let handle = tokio::spawn(async move {
+            serve(listener, broker, &config, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            shutdown_tx: Some(shutdown_tx),
+            handle,
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.handle).await;
+    }
+}
+
+/// Minimal Streamable HTTP MCP client for exercising initialize, tools, and SSE notifications.
+struct McpHttpClient {
+    http: Client,
+    mcp_url: String,
+    session_id: String,
+    next_id: i64,
+}
+
+impl McpHttpClient {
+    async fn connect(base_url: &str, client_name: &str) -> Self {
+        let http = Client::new();
+        let mcp_url = format!("{base_url}/mcp");
+
+        let init_resp = http
+            .post(&mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": client_name,
+                        "version": "1.0.0"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(init_resp.status().is_success());
+
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .expect("server must return Mcp-Session-Id header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let init_body = init_resp.text().await.unwrap();
+        let init_json = parse_mcp_response_body(&init_body);
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "agentelegraph");
+        assert!(
+            init_json["result"]["capabilities"]["experimental"]["claude/channel"].is_object(),
+            "server must advertise claude/channel capability"
+        );
+
+        let notif_resp = http
+            .post(&mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(notif_resp.status().is_success());
+
+        Self {
+            http,
+            mcp_url,
+            session_id,
+            next_id: 2,
+        }
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let resp = self
+            .http
+            .post(&self.mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &self.session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments,
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        let envelope = parse_mcp_response_body(&body);
+        assert!(
+            envelope.get("error").is_none(),
+            "unexpected MCP protocol error: {envelope}"
+        );
+        let text = envelope["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool result should contain text content");
+        serde_json::from_str(text).expect("tool result text should be JSON")
+    }
+
+    async fn open_sse_stream(&self) -> reqwest::Response {
+        let resp = self
+            .http
+            .get(&self.mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &self.session_id)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        resp
+    }
+}
+
+fn parse_mcp_response_body(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).unwrap();
+    }
+    for line in trimmed.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let candidate = data.trim();
+            if candidate.starts_with('{') {
+                return serde_json::from_str(candidate).unwrap();
+            }
+        }
+    }
+    panic!("no JSON-RPC payload found in response body: {body:?}");
+}
+
+#[tokio::test]
+async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+
+    // 1. Verify /healthz endpoint.
+    let health: Value = Client::new()
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+
+    // 2. Connect Antigravity and Claude Code clients and register both.
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity-cli").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-code").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-main",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph",
+                "description": "implementing broker"
+            }),
+        )
+        .await;
+    assert_eq!(agy_reg["created"], true);
+
+    // Open Claude Code's GET SSE stream before registering so push notifications stream live.
+    let claude_sse = claude.open_sse_stream().await;
+    let claude_reg = claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-reviewer",
+                "vendor": "claude-code",
+                "workspace": "/workspace/agentelegraph",
+                "description": "reviewing diffs"
+            }),
+        )
+        .await;
+    assert_eq!(claude_reg["session"]["supports_claude_channel"], true);
+
+    // 3. Discover peers via list_sessions.
+    let listed = agy.call_tool("list_sessions", json!({})).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+
+    // 4. Park Antigravity on indefinite wait_for_message (-1) and wake it from Claude Code.
+    let mut agy_waiter = McpHttpClient::connect(&server.base_url, "antigravity-bg").await;
+    let wait_task = tokio::spawn(async move {
+        agy_waiter
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-main",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let send_to_agy = claude
+        .call_tool(
+            "send_message",
+            json!({
+                "from_session": "claude-reviewer",
+                "to_session": "agy-main",
+                "thread_id": "pr-1",
+                "body": "Please run nix flake check"
+            }),
+        )
+        .await;
+    assert_eq!(send_to_agy["pushed_via_claude_channel"], false);
+
+    let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("parked wait_for_message should wake immediately")
+        .unwrap();
+    assert_eq!(wait_result["timed_out"], false);
+    assert_eq!(
+        wait_result["messages"][0]["body"],
+        "Please run nix flake check"
+    );
+
+    // 5. Send from Antigravity to Claude Code and verify live notifications/claude/channel SSE push.
+    let sse_reader = tokio::spawn(async move {
+        let mut stream = claude_sse.bytes_stream();
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.unwrap();
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            for line in buffer.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let trimmed = data.trim();
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && val["method"] == "notifications/claude/channel"
+                    {
+                        return val;
+                    }
+                }
+            }
+        }
+        panic!("SSE stream closed without notifications/claude/channel event");
+    });
+
+    let send_to_claude = agy
+        .call_tool(
+            "send_message",
+            json!({
+                "from_session": "agy-main",
+                "to_session": "claude-reviewer",
+                "thread_id": "pr-1",
+                "body": "All checks are green",
+                "metadata": { "status": "passed" }
+            }),
+        )
+        .await;
+    assert_eq!(send_to_claude["pushed_via_claude_channel"], true);
+
+    let channel_event = tokio::time::timeout(Duration::from_secs(3), sse_reader)
+        .await
+        .expect("Claude SSE stream should receive notifications/claude/channel")
+        .unwrap();
+    assert_eq!(channel_event["params"]["content"], "All checks are green");
+    assert_eq!(channel_event["params"]["meta"]["from_session"], "agy-main");
+    assert_eq!(channel_event["params"]["meta"]["status"], "passed");
+
+    // 6. Queue one more message, restart the broker on the same SQLite DB, and verify durability.
+    agy.call_tool(
+        "send_message",
+        json!({
+            "from_session": "agy-main",
+            "to_session": "claude-reviewer",
+            "body": "Survives broker restart"
+        }),
+    )
+    .await;
+
+    server.stop().await;
+
+    let restarted = TestServer::start(&db_path).await;
+    let mut codex_after_restart = McpHttpClient::connect(&restarted.base_url, "codex").await;
+    let drained = codex_after_restart
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "claude-reviewer",
+                "timeout_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(drained["timed_out"], false);
+    let bodies: Vec<&str> = drained["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert!(bodies.contains(&"Survives broker restart"));
+
+    restarted.stop().await;
+}
