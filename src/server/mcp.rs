@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, ErrorCode, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
@@ -36,9 +36,9 @@ impl ServerHandler for BrokerMcpHandler {
         experimental.insert("claude/channel".to_owned(), serde_json::Map::new());
 
         let mut capabilities = ServerCapabilities::default();
-        capabilities.tools = Some(ToolsCapability {
-            list_changed: Some(false),
-        });
+        let mut tools_cap = ToolsCapability::default();
+        tools_cap.list_changed = Some(false);
+        capabilities.tools = Some(tools_cap);
         capabilities.experimental = Some(experimental);
 
         let mut info = ServerInfo::new(capabilities);
@@ -136,11 +136,13 @@ fn ok_json_result<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     let serialized = serde_json::to_string(value).map_err(|err| {
         McpError::internal_error(format!("failed to serialize tool response: {err}"), None)
     })?;
-    Ok(CallToolResult::success(vec![Content::text(serialized)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serialized,
+    )]))
 }
 
 fn tool_error_result(message: &str) -> CallToolResult {
-    CallToolResult::error(vec![Content::text(message.to_owned())])
+    CallToolResult::error(vec![ContentBlock::text(message.to_owned())])
 }
 
 fn format_tool_error(err: &ToolError) -> String {

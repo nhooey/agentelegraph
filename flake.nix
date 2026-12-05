@@ -72,9 +72,17 @@
       };
 
       perSystem =
-        { pkgs, ... }:
+        {
+          pkgs,
+          system,
+          ...
+        }:
         let
           craneLib = crane.mkLib pkgs;
+          pkgsUnfree = import inputs.nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
           extraAssetFilter =
             path: type:
             (pkgs.lib.hasSuffix ".sql" path)
@@ -104,6 +112,21 @@
               '';
             }
           );
+
+          integrationTestApp = pkgs.writeShellApplication {
+            name = "agentelegraph-integration-test";
+            runtimeInputs = [
+              agentelegraph
+              pkgs.git
+              pkgsUnfree.claude-code
+              pkgsUnfree.antigravity-cli
+              pkgs.codex
+              pkgs.opencode
+            ];
+            text = ''
+              exec agentelegraph-live-test "$@"
+            '';
+          };
 
           evalModuleCheck =
             name: module: stubOption:
@@ -144,6 +167,12 @@
           packages = {
             inherit agentelegraph;
             default = agentelegraph;
+          };
+
+          apps.integration-test = {
+            type = "app";
+            program = pkgs.lib.getExe integrationTestApp;
+            meta.description = "Run a live ring-relay MCP integration test across Nix-packaged claude, agy, codex, and opencode CLIs";
           };
 
           checks = {

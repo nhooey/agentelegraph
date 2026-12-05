@@ -63,3 +63,13 @@ A standalone `launchd` plist template is also installed at `$out/share/agenteleg
 nix fmt
 nix flake check
 ```
+
+## Live four-agent integration test
+
+Run a real end-to-end ring relay across Nix-packaged `claude`, `agy`, `codex`, and `opencode` CLIs against an ephemeral local broker and temporary SQLite database:
+
+```bash
+nix run .#integration-test
+```
+
+Pass `-- --agents claude,codex --keep-temp` to run a subset or preserve per-agent logs and the SQLite database for inspection.
