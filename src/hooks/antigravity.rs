@@ -26,8 +26,8 @@ struct AntigravityPreToolUsePayload {
     arguments: Value,
 }
 
-/// Environment context injected by Antigravity CLI into hook subprocesses.
-#[derive(Debug, Clone)]
+/// Environment context for querying Antigravity's local `ConversationService`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationServiceEnv {
     pub ls_address: String,
     pub csrf_token: String,
@@ -35,34 +35,58 @@ pub struct ConversationServiceEnv {
 }
 
 impl ConversationServiceEnv {
-    pub fn from_env() -> Result<Self, HookError> {
-        let read_var = |var: &str| {
-            std::env::var(var)
-                .ok()
-                .map(|s| s.trim().to_owned())
+    /// Builds `ConversationServiceEnv` from optional raw values, returning `None`
+    /// if any required value is missing or blank.
+    pub fn from_parts(
+        ls_address: Option<&str>,
+        csrf_token: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Option<Self> {
+        let clean = |val: Option<&str>| {
+            val.map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| HookError::MissingEnv {
-                    var: var.to_owned(),
-                })
+                .map(ToOwned::to_owned)
         };
-        Ok(Self {
-            ls_address: read_var("ANTIGRAVITY_LS_ADDRESS")?,
-            csrf_token: read_var("ANTIGRAVITY_CSRF_TOKEN")?,
-            conversation_id: read_var("ANTIGRAVITY_CONVERSATION_ID")?,
+        Some(Self {
+            ls_address: clean(ls_address)?,
+            csrf_token: clean(csrf_token)?,
+            conversation_id: clean(conversation_id)?,
         })
+    }
+
+    /// Reads `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
+    /// `ANTIGRAVITY_CONVERSATION_ID` from the process environment.
+    ///
+    /// Returns `None` when any variable is absent or blank (for example when
+    /// Antigravity CLI does not inject `ANTIGRAVITY_*` into `PreToolUse` hook
+    /// subprocesses).
+    pub fn from_env() -> Option<Self> {
+        let ls_address = std::env::var("ANTIGRAVITY_LS_ADDRESS").ok();
+        let csrf_token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok();
+        let conversation_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+        Self::from_parts(
+            ls_address.as_deref(),
+            csrf_token.as_deref(),
+            conversation_id.as_deref(),
+        )
     }
 }
 
 /// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`.
 ///
-/// If the conversation has no title yet and `session_id` is provided, sets the
+/// When `env` is `None` (because `ANTIGRAVITY_*` variables are not injected into
+/// the hook subprocess), allows the tool call so `register` is not blocked.
+/// When `env` is `Some`, enforces conversation-title parity and sets an unset
 /// conversation title via `UpdateConversation` so both names match identically.
 pub async fn evaluate_payload(
     raw_json: &str,
-    env: &ConversationServiceEnv,
+    env: Option<&ConversationServiceEnv>,
 ) -> Result<HookDecision, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
     let Some(requested) = extract_register_session_id(&payload) else {
+        return Ok(HookDecision::Allow);
+    };
+    let Some(env) = env else {
         return Ok(HookDecision::Allow);
     };
 
@@ -265,7 +289,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            evaluate_payload(&first_payload, &env).await.unwrap(),
+            evaluate_payload(&first_payload, Some(&env)).await.unwrap(),
             HookDecision::Allow
         );
         assert_eq!(stored_title.lock().unwrap().as_deref(), Some("agy-alpha"));
@@ -277,7 +301,9 @@ mod tests {
         })
         .to_string();
         assert!(matches!(
-            evaluate_payload(&mismatch_payload, &env).await.unwrap(),
+            evaluate_payload(&mismatch_payload, Some(&env))
+                .await
+                .unwrap(),
             HookDecision::Deny { .. }
         ));
 
@@ -295,7 +321,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            evaluate_payload(&call_mcp_match, &env).await.unwrap(),
+            evaluate_payload(&call_mcp_match, Some(&env)).await.unwrap(),
             HookDecision::Allow
         );
 
@@ -312,7 +338,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            evaluate_payload(&call_mcp_other, &env).await.unwrap(),
+            evaluate_payload(&call_mcp_other, Some(&env)).await.unwrap(),
             HookDecision::Allow
         );
     }
@@ -381,10 +407,44 @@ mod tests {
             "tool_input": { "session_id": "agy-alpha" },
         })
         .to_string();
-        let err = evaluate_payload(&payload, &env).await.unwrap_err();
+        let err = evaluate_payload(&payload, Some(&env)).await.unwrap_err();
         assert!(
             matches!(err, HookError::Http(_)),
             "expected HookError::Http, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_hook_allows_when_conversation_service_env_is_absent() {
+        assert_eq!(ConversationServiceEnv::from_parts(None, None, None), None);
+        assert_eq!(
+            ConversationServiceEnv::from_parts(Some("127.0.0.1:1234"), None, Some("conv-1")),
+            None
+        );
+        assert_eq!(
+            ConversationServiceEnv::from_parts(Some("  "), Some("tok"), Some("conv-1")),
+            None
+        );
+
+        let payload = json!({
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_agentelegraph",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agentelegraph" }
+                }
+            }
+        })
+        .to_string();
+
+        let decision = evaluate_payload(&payload, None).await.unwrap();
+        assert_eq!(decision, HookDecision::Allow);
+        assert_eq!(
+            decision.to_antigravity_pre_tool_use_json(),
+            json!({ "decision": "allow" })
         );
     }
 }
