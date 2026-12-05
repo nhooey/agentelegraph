@@ -44,6 +44,19 @@ The broker advertises the experimental `claude/channel` capability and pushes `n
 
 Connect Codex or OpenCode to `http://127.0.0.1:7337/mcp` and call `register`, `list_sessions`, `send_message`, and `wait_for_message` with a bounded `timeout_seconds` value.
 
+### Launching pre-named listening sessions
+
+Start any supported CLI from your existing `PATH` (preserving cmux, Nix, or Homebrew wrappers) pre-named and ready for inbound messages:
+
+```bash
+agentelegraph launch agy --name my-agy
+agentelegraph launch claude --name my-claude
+agentelegraph launch opencode --name my-opencode
+agentelegraph launch codex --name my-codex
+```
+
+Pass `--dry-run` to preview the exact command, or pass extra CLI flags after `--`.
+
 ## macOS launchd and Nix modules
 
 This flake exports both `homeManagerModules.default` (`homeManagerModules.agentelegraph`) and `darwinModules.default` (`darwinModules.agentelegraph`):
