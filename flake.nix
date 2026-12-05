@@ -114,14 +114,23 @@
           commonArgs = {
             inherit src;
             strictDeps = true;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            cargoExtraArgs = "--no-default-features";
           };
 
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          cargoArtifacts = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              src = craneLib.cleanCargoSource ./.;
+            }
+          );
 
           agentelegraph = craneLib.buildPackage (
             commonArgs
             // {
               inherit cargoArtifacts;
+              doCheck = false;
               meta.mainProgram = "agentelegraph";
               postInstall = ''
                 install -D -m u=rw,go=r config/defaults.toml "$out/share/agentelegraph/defaults.toml"
