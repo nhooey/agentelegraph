@@ -10,7 +10,9 @@ use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
-use agentelegraph::launch::{LaunchHarness, build_launch_spec, default_session_name, exec_launch};
+use agentelegraph::launch::{
+    LaunchHarness, RegisterMode, build_launch_spec, default_session_name, exec_launch,
+};
 use agentelegraph::server::serve;
 use agentelegraph::setup::{SetupClient, apply_plan, detect_installed_clients, plan_setup};
 use agentelegraph::storage::sqlite::SqliteStore;
@@ -96,13 +98,16 @@ enum Command {
         #[arg(long)]
         service: bool,
     },
-    /// Launch a supported AI CLI from PATH pre-named and ready for inbound agentelegraph messages.
+    /// Launch a supported AI CLI from PATH pre-named and registered with agentelegraph.
     Launch {
         /// AI CLI harness to exec from PATH.
         harness: LaunchHarness,
         /// Session name to register under (defaults to `<cwd-basename>-<harness>`).
         #[arg(long)]
         name: Option<String>,
+        /// Registration mode controlling how inbound messages are handled.
+        #[arg(long, value_enum, default_value_t = RegisterMode::Listen)]
+        mode: RegisterMode,
         /// Print the resolved command without executing it.
         #[arg(long)]
         dry_run: bool,
@@ -172,9 +177,10 @@ async fn main() -> ExitCode {
         Some(Command::Launch {
             harness,
             name,
+            mode,
             dry_run,
             extra_args,
-        }) => run_launch(harness, name, dry_run, &extra_args),
+        }) => run_launch(harness, name, mode, dry_run, &extra_args),
         None | Some(Command::Serve) => match run_server(cli.config.as_deref(), &flags).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -282,6 +288,7 @@ fn run_setup(dry_run: bool, clients: Option<Vec<SetupClient>>, service: bool) ->
 fn run_launch(
     harness: LaunchHarness,
     name: Option<String>,
+    mode: RegisterMode,
     dry_run: bool,
     extra_args: &[String],
 ) -> ExitCode {
@@ -296,7 +303,7 @@ fn run_launch(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default_session_name(&workspace, harness));
-    let spec = build_launch_spec(harness, &session_name, &workspace, extra_args);
+    let spec = build_launch_spec(harness, &session_name, &workspace, mode, extra_args);
 
     if dry_run {
         println!("{} {}", spec.program, spec.args.join(" "));
