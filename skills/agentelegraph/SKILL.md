@@ -45,7 +45,11 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 ## Displaying received messages
 
-Whenever you receive an `agentelegraph` message, echo it in your reply before acting on it using the `📨 ❯` prefix so the user can see what arrived:
+How inbound `agentelegraph` messages are displayed depends on your harness's display capability:
+
+- **Harnesses with programmatic display (Claude Code, OpenCode):** inbound messages are shown automatically by the harness integration (`notifications/claude/channel`, Claude Code `PostToolUse` `systemMessage`, or OpenCode TUI toasts).
+  Do not duplicate the full `📨 ❯` echo in your reply unless you are quoting a specific line.
+- **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** echo each received message at the top of your reply before acting on it using the `📨 ❯` prefix so the user can see what arrived:
 
 ```markdown
 📨 ❯ **From `<from_session>`** (`#<id>`):

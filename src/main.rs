@@ -212,6 +212,8 @@ enum ConfigCommand {
 enum HookCommand {
     /// Enforce Claude Code session custom-title parity on `register` (reads PreToolUse JSON from stdin).
     ClaudePreRegister,
+    /// Display inbound `wait_for_message` results via Claude Code's PostToolUse `systemMessage`.
+    ClaudePostWaitForMessage,
     /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
     AntigravityPreRegister,
     /// Verify a Codex rollout JSONL file's title matches `session_id`.
@@ -315,6 +317,15 @@ async fn run_hook(action: HookCommand) -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        HookCommand::ClaudePostWaitForMessage => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok()
+                && let Some(json_out) = claude::evaluate_post_wait_for_message(&input)
+            {
+                println!("{json_out}");
+            }
+            ExitCode::SUCCESS
         }
         HookCommand::AntigravityPreRegister => {
             let mut input = String::new();

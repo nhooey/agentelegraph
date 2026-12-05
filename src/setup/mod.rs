@@ -376,6 +376,11 @@ mod tests {
                     .as_str()
                     .unwrap();
                 assert!(cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
+                if let Some(post_cmd) =
+                    parsed["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str()
+                {
+                    assert!(post_cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
+                }
             }
         }
     }
