@@ -166,6 +166,27 @@ impl McpHttpClient {
         envelope["result"].clone()
     }
 
+    async fn send_cancelled(&self, request_id: i64, reason: &str) {
+        let resp = self
+            .http
+            .post(&self.mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &self.session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {
+                    "requestId": request_id,
+                    "reason": reason,
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+    }
+
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
         let result = self.call_tool_raw(name, arguments).await;
         assert_ne!(
@@ -480,4 +501,176 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     }
 
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_wait_for_message_cancellation_and_superseding() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-cancel.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-cancel",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let agy_secret = agy_reg["session_secret"].as_str().unwrap().to_owned();
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-sender",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+
+    // 1. Cancel a parked wait_for_message via MCP notifications/cancelled.
+    let cancel_waiter_client = McpHttpClient::connect(&server.base_url, "agy-bg-1").await;
+    let cancel_notifier = McpHttpClient {
+        http: Client::new(),
+        mcp_url: cancel_waiter_client.mcp_url.clone(),
+        session_id: cancel_waiter_client.session_id.clone(),
+        next_id: 100,
+    };
+    let wait_request_id = 42;
+    let secret_for_cancel = agy_secret.clone();
+    let cancelled_wait_task = tokio::spawn(async move {
+        let resp = cancel_waiter_client
+            .http
+            .post(&cancel_waiter_client.mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &cancel_waiter_client.session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": wait_request_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_message",
+                    "arguments": {
+                        "session_id": "agy-cancel",
+                        "session_secret": secret_for_cancel,
+                        "timeout_seconds": -1
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        resp.text().await.unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel_notifier
+        .send_cancelled(wait_request_id, "client cancelled")
+        .await;
+
+    let cancelled_body = tokio::time::timeout(Duration::from_secs(3), cancelled_wait_task)
+        .await
+        .expect("notifications/cancelled must unblock parked wait_for_message")
+        .unwrap();
+    assert!(
+        !cancelled_body.contains("after mcp cancel"),
+        "cancelled waiter must not receive messages sent after cancellation"
+    );
+
+    // Send a message after cancellation; it must remain unread and be delivered to the next waiter.
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-cancel",
+                "body": "after mcp cancel"
+            }),
+        )
+        .await;
+
+    let drained_after_cancel = agy
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(drained_after_cancel["timed_out"], false);
+    assert_eq!(
+        drained_after_cancel["messages"][0]["body"],
+        "after mcp cancel"
+    );
+
+    // 2. Supersede a stale parked waiter when a reconnected client starts a new wait_for_message.
+    let mut stale_client = McpHttpClient::connect(&server.base_url, "agy-stale").await;
+    let secret_for_stale = agy_secret.clone();
+    let stale_task = tokio::spawn(async move {
+        stale_client
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-cancel",
+                    "session_secret": secret_for_stale,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut live_client = McpHttpClient::connect(&server.base_url, "agy-live").await;
+    let secret_for_live = agy_secret.clone();
+    let live_task = tokio::spawn(async move {
+        live_client
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-cancel",
+                    "session_secret": secret_for_live,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    let stale_payload = tokio::time::timeout(Duration::from_secs(3), stale_task)
+        .await
+        .expect("stale waiter must be superseded immediately")
+        .unwrap();
+    assert_eq!(stale_payload["cancelled"], true);
+    assert_eq!(stale_payload["messages"].as_array().unwrap().len(), 0);
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-cancel",
+                "body": "delivered to reconnected waiter"
+            }),
+        )
+        .await;
+
+    let live_payload = tokio::time::timeout(Duration::from_secs(3), live_task)
+        .await
+        .expect("live waiter must receive the message")
+        .unwrap();
+    assert_eq!(live_payload["timed_out"], false);
+    assert_eq!(
+        live_payload["messages"][0]["body"],
+        "delivered to reconnected waiter"
+    );
+
+    server.stop().await;
 }

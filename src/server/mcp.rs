@@ -153,7 +153,10 @@ impl ServerHandler for BrokerMcpHandler {
                         }
                     };
                     let requested_id = params.session_id.clone();
-                    match broker.wait_for_message(params, bound.as_ref()).await {
+                    match broker
+                        .wait_for_message(params, bound.as_ref(), context.ct)
+                        .await
+                    {
                         Ok(resp) => {
                             if bound.is_none()
                                 && let Some(raw_id) = requested_id

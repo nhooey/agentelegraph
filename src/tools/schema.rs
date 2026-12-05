@@ -83,6 +83,18 @@ pub struct WaitForMessageParams {
 pub struct WaitForMessageResponse {
     pub messages: Vec<MessageRecord>,
     pub timed_out: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
+}
+
+impl WaitForMessageResponse {
+    pub fn cancelled() -> Self {
+        Self {
+            messages: Vec::new(),
+            timed_out: false,
+            cancelled: true,
+        }
+    }
 }
 
 /// Builds the four MCP `Tool` definitions with generated JSON Schemas.
