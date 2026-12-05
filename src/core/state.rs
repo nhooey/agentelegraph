@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use crate::core::model::{
     DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, TimestampMs,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BrokerState {
     pub sessions: BTreeMap<SessionId, SessionRecord>,
+    pub session_secrets: BTreeMap<SessionId, SessionSecret>,
     pub messages: BTreeMap<MessageId, MessageRecord>,
     pub next_message_id: i64,
 }
@@ -18,6 +19,7 @@ pub struct BrokerState {
 pub struct RegisterOutcome {
     pub state: BrokerState,
     pub session: SessionRecord,
+    pub session_secret: SessionSecret,
     pub created: bool,
 }
 
@@ -39,9 +41,16 @@ impl BrokerState {
     pub fn new() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            session_secrets: BTreeMap::new(),
             messages: BTreeMap::new(),
             next_message_id: 1,
         }
+    }
+
+    pub fn verify_session_secret(&self, session_id: &SessionId, secret: &SessionSecret) -> bool {
+        self.session_secrets
+            .get(session_id)
+            .is_some_and(|stored| stored.constant_time_eq(secret))
     }
 
     /// Registers a session or refreshes an already-registered session's metadata and heartbeat.
@@ -59,8 +68,23 @@ impl BrokerState {
             .map(ToOwned::to_owned);
 
         let existing = self.sessions.get(&input.session_id);
+        let existing_secret = self.session_secrets.get(&input.session_id);
+        if let Some(stored_secret) = existing_secret {
+            let authorized = input.caller_already_bound
+                || input
+                    .provided_secret
+                    .as_ref()
+                    .is_some_and(|provided| stored_secret.constant_time_eq(provided));
+            if !authorized {
+                return Err(DomainError::UnauthorizedSession {
+                    session_id: input.session_id,
+                });
+            }
+        }
+
         let created = existing.is_none();
         let registered_at = existing.map_or(input.now, |record| record.registered_at);
+        let session_secret = existing_secret.cloned().unwrap_or(input.generated_secret);
 
         let record = SessionRecord {
             session_id: input.session_id.clone(),
@@ -79,13 +103,25 @@ impl BrokerState {
             .chain(std::iter::once((record.session_id.clone(), record.clone())))
             .collect();
 
+        let session_secrets = self
+            .session_secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(std::iter::once((
+                record.session_id.clone(),
+                session_secret.clone(),
+            )))
+            .collect();
+
         Ok(RegisterOutcome {
             state: Self {
                 sessions,
+                session_secrets,
                 messages: self.messages.clone(),
                 next_message_id: self.next_message_id,
             },
             session: record,
+            session_secret,
             created,
         })
     }
@@ -159,6 +195,7 @@ impl BrokerState {
         Ok(EnqueueOutcome {
             state: Self {
                 sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
                 messages,
                 next_message_id: id.as_i64().saturating_add(1),
             },
@@ -216,6 +253,7 @@ impl BrokerState {
         DeliverOutcome {
             state: Self {
                 sessions,
+                session_secrets: self.session_secrets.clone(),
                 messages,
                 next_message_id: self.next_message_id,
             },
@@ -240,8 +278,16 @@ impl BrokerState {
             .map(|(id, msg)| (*id, msg.clone()))
             .collect();
 
+        let session_secrets = self
+            .session_secrets
+            .iter()
+            .filter(|(id, _)| sessions.contains_key(*id))
+            .map(|(id, sec)| (id.clone(), sec.clone()))
+            .collect();
+
         Self {
             sessions,
+            session_secrets,
             messages,
             next_message_id: self.next_message_id,
         }
@@ -264,8 +310,12 @@ mod tests {
         TimestampMs::new(ms).unwrap()
     }
 
+    fn sec(s: &str) -> SessionSecret {
+        SessionSecret::parse(s).unwrap()
+    }
+
     #[test]
-    fn register_refresh_preserves_registered_at() {
+    fn register_refresh_preserves_registered_at_and_enforces_secret() {
         let state = BrokerState::new();
         let first = state
             .register(RegisterInput {
@@ -274,11 +324,33 @@ mod tests {
                 workspace: "/repo/a".to_owned(),
                 description: Some("first".to_owned()),
                 supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-alpha"),
                 now: ts(1_000),
             })
             .unwrap();
         assert!(first.created);
+        assert_eq!(first.session_secret, sec("secret-alpha"));
 
+        // Unbound caller without matching secret cannot hijack the session.
+        let hijack = first.state.register(RegisterInput {
+            session_id: sid("alpha"),
+            vendor: ClientVendor::Codex,
+            workspace: "/repo/b".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            caller_already_bound: false,
+            provided_secret: Some(sec("wrong-secret")),
+            generated_secret: sec("new-secret"),
+            now: ts(2_000),
+        });
+        assert!(matches!(
+            hijack,
+            Err(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Caller with matching secret succeeds and keeps original secret + registered_at.
         let second = first
             .state
             .register(RegisterInput {
@@ -287,10 +359,14 @@ mod tests {
                 workspace: "/repo/a".to_owned(),
                 description: Some("updated".to_owned()),
                 supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: Some(sec("secret-alpha")),
+                generated_secret: sec("ignored-secret"),
                 now: ts(5_000),
             })
             .unwrap();
         assert!(!second.created);
+        assert_eq!(second.session_secret, sec("secret-alpha"));
         assert_eq!(second.session.registered_at, ts(1_000));
         assert_eq!(second.session.last_seen_at, ts(5_000));
         assert_eq!(second.session.description.as_deref(), Some("updated"));
@@ -305,6 +381,9 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: true,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s1"),
                 now: ts(100),
             })
             .unwrap()
@@ -315,6 +394,9 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s2"),
                 now: ts(100),
             })
             .unwrap()
@@ -372,6 +454,9 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s3"),
                 now: ts(1_000),
             })
             .unwrap()
@@ -382,6 +467,9 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s4"),
                 now: ts(50_000),
             })
             .unwrap()
@@ -413,6 +501,9 @@ mod tests {
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: false,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: sec("pa"),
                     now: ts(1),
                 })
                 .unwrap()
@@ -423,6 +514,9 @@ mod tests {
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: true,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: sec("pb"),
                     now: ts(1),
                 })
                 .unwrap()

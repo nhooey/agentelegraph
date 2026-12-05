@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    ClientVendor, DomainError, RegisterInput, SendMessageInput, SessionId, TimestampMs,
+    ClientVendor, DomainError, RegisterInput, SendMessageInput, SessionId, SessionSecret,
+    TimestampMs,
 };
 use crate::server::hub::WakeupHub;
 use crate::storage::{BrokerStore, StorageError};
@@ -55,6 +56,7 @@ impl BrokerService {
     pub async fn register(
         &self,
         params: RegisterParams,
+        bound_session: Option<&SessionId>,
         peer: Option<Peer<RoleServer>>,
     ) -> Result<RegisterResponse, ToolError> {
         let raw_id = params
@@ -66,6 +68,13 @@ impl BrokerService {
         let supports_claude_channel = params
             .supports_claude_channel
             .unwrap_or_else(|| vendor == ClientVendor::ClaudeCode);
+        let provided_secret = params
+            .session_secret
+            .as_deref()
+            .map(SessionSecret::parse)
+            .transpose()?;
+        let generated_secret = SessionSecret::parse(&Uuid::new_v4().to_string())?;
+        let caller_already_bound = bound_session.is_some_and(|bound| *bound == session_id);
 
         let now = now_ms()?;
         let stored = {
@@ -76,6 +85,9 @@ impl BrokerService {
                 workspace: params.workspace,
                 description: params.description,
                 supports_claude_channel,
+                caller_already_bound,
+                provided_secret,
+                generated_secret,
                 now,
             })?
         };
@@ -90,8 +102,54 @@ impl BrokerService {
 
         Ok(RegisterResponse {
             session: stored.session,
+            session_secret: stored.session_secret.as_str().to_owned(),
             created: stored.created,
         })
+    }
+
+    /// Resolves and authorizes the acting session for `send_message` or `wait_for_message`.
+    pub async fn resolve_authorized_session(
+        &self,
+        bound_session: Option<&SessionId>,
+        requested: Option<&str>,
+        provided_secret: Option<&str>,
+    ) -> Result<SessionId, ToolError> {
+        match bound_session {
+            Some(bound) => match requested.filter(|s| !s.trim().is_empty()) {
+                None => Ok(bound.clone()),
+                Some(raw) => {
+                    let parsed = SessionId::parse(raw)?;
+                    if parsed == *bound {
+                        Ok(parsed)
+                    } else {
+                        Err(ToolError::Domain(DomainError::UnauthorizedSession {
+                            session_id: parsed,
+                        }))
+                    }
+                }
+            },
+            None => {
+                let Some(raw_id) = requested.filter(|s| !s.trim().is_empty()) else {
+                    return Err(ToolError::Domain(DomainError::SessionNotBound));
+                };
+                let parsed = SessionId::parse(raw_id)?;
+                let Some(raw_secret) = provided_secret.filter(|s| !s.trim().is_empty()) else {
+                    return Err(ToolError::Domain(DomainError::SessionNotBound));
+                };
+                let secret = SessionSecret::parse(raw_secret)?;
+                let valid = {
+                    let store = self.store.lock().await;
+                    store.verify_session_secret(&parsed, &secret)?
+                };
+                if valid {
+                    Ok(parsed)
+                } else {
+                    Err(ToolError::Domain(DomainError::UnauthorizedSession {
+                        session_id: parsed,
+                    }))
+                }
+            }
+        }
     }
 
     pub async fn list_sessions(
@@ -112,8 +170,15 @@ impl BrokerService {
     pub async fn send_message(
         &self,
         params: SendMessageParams,
+        bound_session: Option<&SessionId>,
     ) -> Result<SendMessageResponse, ToolError> {
-        let from_session = SessionId::parse(&params.from_session)?;
+        let from_session = self
+            .resolve_authorized_session(
+                bound_session,
+                params.from_session.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await?;
         let to_session = SessionId::parse(&params.to_session)?;
         let now = now_ms()?;
 
@@ -143,8 +208,15 @@ impl BrokerService {
     pub async fn wait_for_message(
         &self,
         params: WaitForMessageParams,
+        bound_session: Option<&SessionId>,
     ) -> Result<WaitForMessageResponse, ToolError> {
-        let session_id = SessionId::parse(&params.session_id)?;
+        let session_id = self
+            .resolve_authorized_session(
+                bound_session,
+                params.session_id.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await?;
         let effective_timeout = resolve_timeout(
             params.timeout_seconds,
             self.sessions_config.max_wait_seconds,
@@ -251,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_message_wakes_immediately_on_send() {
         let broker = test_broker();
-        broker
+        let agy_reg = broker
             .register(
                 RegisterParams {
                     session_id: Some("agy".to_owned()),
@@ -259,12 +331,14 @@ mod tests {
                     workspace: "/repo".to_owned(),
                     description: None,
                     supports_claude_channel: Some(false),
+                    session_secret: None,
                 },
+                None,
                 None,
             )
             .await
             .unwrap();
-        broker
+        let codex_reg = broker
             .register(
                 RegisterParams {
                     session_id: Some("codex".to_owned()),
@@ -272,32 +346,43 @@ mod tests {
                     workspace: "/repo".to_owned(),
                     description: None,
                     supports_claude_channel: Some(false),
+                    session_secret: None,
                 },
+                None,
                 None,
             )
             .await
             .unwrap();
 
         let waiter_broker = broker.clone();
+        let agy_id = agy_reg.session.session_id.clone();
         let waiter = tokio::spawn(async move {
             waiter_broker
-                .wait_for_message(WaitForMessageParams {
-                    session_id: "agy".to_owned(),
-                    timeout_seconds: Some(-1),
-                })
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&agy_id),
+                )
                 .await
                 .unwrap()
         });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         broker
-            .send_message(SendMessageParams {
-                from_session: "codex".to_owned(),
-                to_session: "agy".to_owned(),
-                body: "ping from codex".to_owned(),
-                thread_id: None,
-                metadata: BTreeMap::new(),
-            })
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "agy".to_owned(),
+                    body: "ping from codex".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&codex_reg.session.session_id),
+            )
             .await
             .unwrap();
 
@@ -313,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_message_returns_timed_out_when_empty() {
         let broker = test_broker();
-        broker
+        let reg = broker
             .register(
                 RegisterParams {
                     session_id: Some("opencode".to_owned()),
@@ -321,20 +406,96 @@ mod tests {
                     workspace: "/repo".to_owned(),
                     description: None,
                     supports_claude_channel: Some(false),
+                    session_secret: None,
                 },
+                None,
                 None,
             )
             .await
             .unwrap();
 
         let resp = broker
-            .wait_for_message(WaitForMessageParams {
-                session_id: "opencode".to_owned(),
-                timeout_seconds: Some(0),
-            })
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("opencode".to_owned()),
+                    timeout_seconds: Some(0),
+                    session_secret: None,
+                },
+                Some(&reg.session.session_id),
+            )
             .await
             .unwrap();
         assert!(resp.timed_out);
         assert!(resp.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spoofing_another_session_is_rejected() {
+        let broker = test_broker();
+        let agy = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let codex = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("codex".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let err = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: Some("codex".to_owned()),
+                    to_session: "codex".to_owned(),
+                    body: "forged".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&agy.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
+
+        let drain_err = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy".to_owned()),
+                    timeout_seconds: Some(0),
+                    session_secret: None,
+                },
+                Some(&codex.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            drain_err,
+            ToolError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
     }
 }

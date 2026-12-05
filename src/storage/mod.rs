@@ -4,13 +4,14 @@ pub mod sqlite;
 
 use crate::core::{
     BrokerState, DomainError, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
-    SessionId, SessionRecord, TimestampMs,
+    SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Result of registering or refreshing a session in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRegistration {
     pub session: SessionRecord,
+    pub session_secret: SessionSecret,
     pub created: bool,
 }
 
@@ -40,6 +41,12 @@ pub trait BrokerStore: Send {
     ) -> Result<Vec<PeerSummary>, StorageError>;
 
     fn session_exists(&self, session_id: &SessionId) -> Result<bool, StorageError>;
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError>;
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError>;
 
@@ -85,11 +92,20 @@ impl BrokerStore for InMemoryStore {
         Ok(self.state.sessions.contains_key(session_id))
     }
 
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        Ok(self.state.verify_session_secret(session_id, secret))
+    }
+
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
         let outcome = self.state.register(input)?;
         self.state = outcome.state;
         Ok(StoredRegistration {
             session: outcome.session,
+            session_secret: outcome.session_secret,
             created: outcome.created,
         })
     }
