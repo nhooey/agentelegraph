@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-rmcp = { version = "1", features = ["server", "macros", "transport-streamable-http-server"] }
+rmcp = { version = "2", features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
