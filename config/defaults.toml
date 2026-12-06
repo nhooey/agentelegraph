@@ -37,3 +37,56 @@ max_wait_seconds = 0
 # Tracing filter level for broker logs written to stderr.
 # Allowed values: "error", "warn", "info", "debug", "trace".
 level = "info"
+
+[display]
+# Prefix rendered before session registration status lines.
+# Allowed values: any non-empty string.
+register_prefix = "📡 ❯"
+
+# Prefix rendered before inbound (received) peer messages.
+# Allowed values: any non-empty string.
+inbound_prefix = "📩 ❮❮❮"
+
+# Prefix rendered before outbound (sent) peer messages.
+# Allowed values: any non-empty string.
+outbound_prefix = "📤 ❯❯❯"
+
+# Prefix rendered before active session listings.
+# Allowed values: any non-empty string.
+sessions_prefix = "📋 ❯"
+
+# Emoji denoter placed before session identifiers and session counts.
+# Allowed values: any string (empty disables the denoter).
+session_emoji = "🤖"
+
+# Emoji denoter placed before thread subjects.
+# Allowed values: any string (empty disables the denoter).
+thread_emoji = "🧵"
+
+# Emoji denoter placed before message sequence IDs.
+# Allowed values: any string (empty disables the denoter).
+sequence_emoji = "🔖"
+
+# Light connector placed between an emoji denoter and its value.
+# Allowed values: any string (e.g. "·", " ", or "").
+field_connector = "·"
+
+# Separator placed between metadata groups in a message header.
+# Allowed values: any string (e.g. "  " or " · ").
+group_separator = "  "
+
+# Wrap thread subjects in double quotes instead of inline code.
+# Allowed values: true or false.
+quote_thread = true
+
+# Render a decorative underline beneath message headers.
+# Allowed values: true or false.
+underline_headers = true
+
+# Single character repeated to draw header underlines when display.underline_headers is true.
+# Allowed values: single non-empty character (e.g. "─" or "▔").
+underline_char = "─"
+
+# Render message bodies as Markdown blockquotes instead of plain paragraphs.
+# Allowed values: true or false (false avoids terminal blockquote wrap bugs).
+use_blockquote = false

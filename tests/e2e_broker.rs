@@ -340,6 +340,12 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     // 3. Discover peers via list_sessions.
     let listed = agy.call_tool("list_sessions", json!({})).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+    let listed_rendered = listed["rendered"]
+        .as_str()
+        .expect("list_sessions must return rendered Markdown");
+    assert!(listed_rendered.starts_with("📋 ❯ 🤖·`2`\n\n| Session |"));
+    assert!(listed_rendered.contains("`agy-main`"));
+    assert!(listed_rendered.contains("`claude-reviewer`"));
 
     // 4. Park Antigravity on indefinite wait_for_message (-1) from a secondary connection using session_secret.
     let mut agy_waiter = McpHttpClient::connect(&server.base_url, "antigravity-bg").await;
@@ -370,6 +376,17 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await;
     assert_eq!(send_to_agy["pushed_via_claude_channel"], false);
     assert_eq!(send_to_agy["message"]["from_session"], "claude-reviewer");
+    let send_id = send_to_agy["message"]["id"].as_i64().unwrap();
+    let send_rendered = send_to_agy["rendered"]
+        .as_str()
+        .expect("send_message must return rendered Markdown");
+    assert!(
+        send_rendered.starts_with(&format!(
+            "📤 ❯❯❯ 🤖·`agy-main`  🧵·\"pr-1\"  🔖·`{send_id}`  \n"
+        )),
+        "unexpected send_message rendered: {send_rendered:?}"
+    );
+    assert!(send_rendered.ends_with("\nPlease run nix flake check"));
 
     let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
         .await
@@ -380,6 +397,16 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         wait_result["messages"][0]["body"],
         "Please run nix flake check"
     );
+    let wait_rendered = wait_result["rendered"]
+        .as_str()
+        .expect("wait_for_message must return rendered Markdown when messages arrive");
+    assert!(
+        wait_rendered.starts_with(&format!(
+            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·\"pr-1\"  🔖·`{send_id}`  \n"
+        )),
+        "unexpected wait_for_message rendered: {wait_rendered:?}"
+    );
+    assert!(wait_rendered.ends_with("\nPlease run nix flake check"));
 
     // 5. Send from Antigravity to Claude Code and verify live notifications/claude/channel SSE push.
     let sse_reader = tokio::spawn(async move {
@@ -423,7 +450,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let expected_msg_id = send_to_claude["message"]["id"].as_i64().unwrap();
     assert_eq!(
         channel_event["params"]["content"],
-        format!("📩 🔻 ❯ 🤖 agy-main: 🧵 \"pr-1\" 🔖 {expected_msg_id}\nAll checks are green")
+        format!("📩 ❮❮❮ 🤖·agy-main  🧵·\"pr-1\"  🔖·{expected_msg_id}\nAll checks are green")
     );
     assert_eq!(channel_event["params"]["meta"]["from_session"], "agy-main");
     assert_eq!(channel_event["params"]["meta"]["status"], "passed");

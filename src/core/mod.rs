@@ -7,13 +7,17 @@ pub mod model;
 pub mod state;
 
 pub use display::{
-    INBOUND_PREFIX, InboundDisplayCapability, InboundMessageDisplay, InboundMessageSummary,
-    MarkdownDisplay, OUTBOUND_PREFIX, OutboundMessageSummary, PlainTextDisplay,
-    REGISTRATION_PREFIX, SESSIONS_PREFIX, format_inbound_batch_plain,
-    format_inbound_batch_plain_summaries, format_inbound_markdown, format_inbound_markdown_summary,
-    format_inbound_plain, format_inbound_plain_summary, format_outbound_markdown,
-    format_outbound_markdown_summary, format_registration_markdown, format_sessions_markdown,
-    inbound_display_capability,
+    DisplayFormat, INBOUND_PREFIX, InboundDisplayCapability, InboundMessageDisplay,
+    InboundMessageSummary, MarkdownDisplay, OUTBOUND_PREFIX, OutboundMessageSummary,
+    PlainTextDisplay, PreviewMode, REGISTRATION_PREFIX, RenderTarget, SESSIONS_PREFIX,
+    detect_render_target, format_inbound_batch_plain, format_inbound_batch_plain_summaries,
+    format_inbound_batch_plain_summaries_with_style, format_inbound_batch_plain_with_style,
+    format_inbound_markdown, format_inbound_markdown_summary, format_inbound_plain,
+    format_inbound_plain_summary, format_inbound_plain_summary_with_style,
+    format_inbound_plain_with_style, format_message_with_style, format_outbound_markdown,
+    format_outbound_markdown_summary, format_registration_markdown, format_registration_with_style,
+    format_sessions_markdown, format_sessions_with_style, inbound_display_capability,
+    render_example_exchange,
 };
 pub use model::{
     ClientVendor, DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,

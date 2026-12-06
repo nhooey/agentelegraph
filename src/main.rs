@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
+use agentelegraph::core::{PreviewMode, detect_render_target, render_example_exchange};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
 use agentelegraph::launch::{LaunchHarness, RegisterMode, build_launch_spec, exec_launch};
 use agentelegraph::server::serve;
@@ -208,6 +209,32 @@ enum Command {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
+    /// Render a sample peer exchange using the effective [display] configuration.
+    Preview {
+        /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output rendering target (`auto` detects Antigravity/agent context vs interactive TTY).
+        #[arg(long, value_enum, default_value_t = PreviewFormatArg::Auto)]
+        format: PreviewFormatArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PreviewFormatArg {
+    Auto,
+    Terminal,
+    Markdown,
+}
+
+impl From<PreviewFormatArg> for PreviewMode {
+    fn from(value: PreviewFormatArg) -> Self {
+        match value {
+            PreviewFormatArg::Auto => Self::Auto,
+            PreviewFormatArg::Terminal => Self::Terminal,
+            PreviewFormatArg::Markdown => Self::Markdown,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -285,6 +312,7 @@ async fn main() -> ExitCode {
             dry_run,
             extra_args,
         }) => run_launch(harness, name, mode, dry_run, &extra_args),
+        Some(Command::Preview { config, format }) => run_preview(config.as_deref(), format),
         Some(Command::Status { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
             run_status(broker.config.as_deref(), &flags, json).await
@@ -350,10 +378,15 @@ async fn run_hook(action: HookCommand) -> ExitCode {
         }
         HookCommand::ClaudePostWaitForMessage => {
             let mut input = String::new();
-            if std::io::stdin().read_to_string(&mut input).is_ok()
-                && let Some(json_out) = claude::evaluate_post_wait_for_message(&input)
-            {
-                println!("{json_out}");
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let display_fmt = load_from_environment(None, &FlagOverrides::default())
+                    .map(|effective| effective.config.display.to_display_format())
+                    .unwrap_or_default();
+                if let Some(json_out) =
+                    claude::evaluate_post_wait_for_message_with_style(&input, &display_fmt)
+                {
+                    println!("{json_out}");
+                }
             }
             ExitCode::SUCCESS
         }
@@ -875,7 +908,11 @@ async fn run_server(
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let db_path = config.resolved_db_path(home.as_deref());
     let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms)?;
-    let broker = BrokerService::new(Box::new(store), config.sessions.clone());
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        config.sessions.clone(),
+        config.display.to_display_format(),
+    );
 
     let bind_addr = config.bind_addr()?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
@@ -901,6 +938,33 @@ async fn run_server(
     serve(listener, broker, &config, shutdown_signal()).await?;
     tracing::info!("agentelegraph broker stopped");
     Ok(())
+}
+
+fn run_preview(config_path: Option<&std::path::Path>, format: PreviewFormatArg) -> ExitCode {
+    let effective = match load_from_environment(config_path, &FlagOverrides::default()) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let is_tty = std::io::stdout().is_terminal();
+    let in_agent_context = [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "OPENCODE",
+    ]
+    .iter()
+    .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+
+    let target = detect_render_target(format.into(), is_tty, in_agent_context, no_color);
+    let display_fmt = effective.config.display.to_display_format();
+    println!("{}", render_example_exchange(&display_fmt, target));
+    ExitCode::SUCCESS
 }
 
 async fn shutdown_signal() {
@@ -999,6 +1063,20 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(Cli::try_parse_from(["agentelegraph", "preview"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "markdown"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "preview",
+                "--format",
+                "terminal",
+                "--config",
+                "/tmp/config.toml"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "invalid"]).is_err());
     }
 
     #[test]

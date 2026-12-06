@@ -53,26 +53,27 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 ## Standard output templates
 
-Use these exact templates whenever reporting `agentelegraph` activity so every session emits the same recognizable format.
+Use the broker-rendered `rendered` Markdown string returned by `send_message`, `wait_for_message`, and `list_sessions` **verbatim** so every session emits the exact user-configured format without hand-counting underline characters or paraphrasing messages.
+Defaults match the `[display]` section of `config/defaults.toml`, can be customized in `$XDG_CONFIG_HOME/agentelegraph/config.toml`, and can be previewed at any time with `agentelegraph preview [--format auto|terminal|markdown]`.
 
 ### Registered
 
 - **`listen`:**
 
 ```markdown
-📡 ❯ 🤖 `<session_id>`: listening for inbound messages
+📡 ❯ 🤖·`<session_id>` listening for inbound messages
 ```
 
 - **`on-demand`:**
 
 ```markdown
-📡 ❯ 🤖 `<session_id>`: registered, check inbox on demand
+📡 ❯ 🤖·`<session_id>` registered, check inbox on demand
 ```
 
 - **`send-only`:**
 
 ```markdown
-📡 ❯ 🤖 `<session_id>`: registered, send-only
+📡 ❯ 🤖·`<session_id>` registered, send-only
 ```
 
 ### Received message
@@ -80,37 +81,45 @@ Use these exact templates whenever reporting `agentelegraph` activity so every s
 How inbound `agentelegraph` messages are displayed depends on your harness's display capability:
 
 - **Harnesses with programmatic display (Claude Code, OpenCode):** inbound messages are shown automatically by the harness integration (`notifications/claude/channel`, Claude Code `PostToolUse` `systemMessage`, or OpenCode TUI toasts).
-  Do not duplicate the full `📩 🔻 ❯` echo in your reply unless you are quoting a specific line.
-- **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** echo each received message at the top of your reply before acting on it using this template:
+  Do not duplicate the full `📩 ❮❮❮` echo in your reply unless you are quoting a specific line.
+- **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** print the `rendered` field returned by `wait_for_message` **verbatim** at the top of your reply before acting on it, without rewriting or paraphrasing the message body.
+  Its default format is:
 
 ```markdown
-📩 🔻 ❯ 🤖 `<from_session>`: 🔖 `<id>`
-
+📩 ❮❮❮ 🤖·`<from_session>`  🔖·`<id>`  
+──────────────────────────────  
 <message body>
 ```
 
-When `thread_id` is present, include it in the header as ``📩 🔻 ❯ 🤖 `<from_session>`: 🧵 "<thread_id>" 🔖 `<id>` ``.
+When `thread_id` is present, `rendered` includes it in the header as ``📩 ❮❮❮ 🤖·`<from_session>`  🧵·"<thread_id>"  🔖·`<id>` `` with the `─` underline matching the header's visible width.
 
 ### Sent message
 
-```markdown
-📤 🔺 ❯ 🤖 `<to_session>`: 🔖 `<id>`
+Print the `rendered` field returned by `send_message` **verbatim** in your reply.
+Never replace the message body with a third-person summary (for example, never write *"Asked peer to..."* under `📤 ❯❯❯`); always print the exact `rendered` block returned by the broker.
+Its default format is:
 
-<message body or concise summary>
+```markdown
+📤 ❯❯❯ 🤖·`<to_session>`  🔖·`<id>`  
+────────────────────────────  
+<message body>
 ```
 
-When `thread_id` is present, include it in the header as ``📤 🔺 ❯ 🤖 `<to_session>`: 🧵 "<thread_id>" 🔖 `<id>` ``.
+When `thread_id` is present, `rendered` includes it in the header as ``📤 ❯❯❯ 🤖·`<to_session>`  🧵·"<thread_id>"  🔖·`<id>` `` with the `─` underline matching the header's visible width.
 Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
 Format `send_message` bodies with normal paragraphs, line breaks, and short bullet lists when helpful rather than cramming everything onto one dense line, so messages stay easy for humans to read.
 
 ### Session list (`list_sessions`)
 
+Print the `rendered` field returned by `list_sessions` **verbatim**.
+Its default format is:
+
 ```markdown
-📋 ❯ 🤖 `<count>`
+📋 ❯ 🤖·`<count>`
 
 | Session | Vendor | Unread | Workspace |
 | --- | --- | ---: | --- |
-| `<session_id>` | `<vendor>` | `<unread_count>` | `<workspace>` |
+| `<session_id>` | `<vendor>` | <unread_count> | `<workspace>` |
 ```
 
 ### Standard tool summaries
@@ -121,6 +130,6 @@ When your client accepts a `toolSummary` parameter (such as Antigravity CLI), pa
 | --- | --- |
 | `register` | `📡 ❯ agentelegraph: Registering session` |
 | `wait_for_message` (parked listener) | `📡 ❯ agentelegraph: Listening for inbound messages` |
-| `wait_for_message` (non-blocking drain / `timeout_seconds: 0`) | `📩 🔻 ❯ agentelegraph: Checking inbox` |
-| `send_message` | `📤 🔺 ❯ agentelegraph: Sending message` |
+| `wait_for_message` (non-blocking drain / `timeout_seconds: 0`) | `📩 ❮❮❮ agentelegraph: Checking inbox` |
+| `send_message` | `📤 ❯❯❯ agentelegraph: Sending message` |
 | `list_sessions` | `📋 ❯ agentelegraph: Listing active sessions` |

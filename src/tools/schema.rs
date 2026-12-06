@@ -40,6 +40,7 @@ pub struct ListSessionsParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct ListSessionsResponse {
     pub sessions: Vec<PeerSummary>,
+    pub rendered: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -65,6 +66,7 @@ pub struct SendMessageParams {
 pub struct SendMessageResponse {
     pub message: MessageRecord,
     pub pushed_via_claude_channel: bool,
+    pub rendered: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -85,6 +87,8 @@ pub struct WaitForMessageResponse {
     pub timed_out: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
 }
 
 impl WaitForMessageResponse {
@@ -93,6 +97,7 @@ impl WaitForMessageResponse {
             messages: Vec::new(),
             timed_out: false,
             cancelled: true,
+            rendered: None,
         }
     }
 }

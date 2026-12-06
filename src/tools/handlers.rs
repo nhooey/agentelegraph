@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    ClientVendor, DomainError, RegisterInput, SendMessageInput, SessionId, SessionSecret,
-    TimestampMs,
+    ClientVendor, DisplayFormat, DomainError, RegisterInput, RenderTarget, SendMessageInput,
+    SessionId, SessionSecret, TimestampMs, format_message_with_style, format_sessions_with_style,
 };
 use crate::server::hub::WakeupHub;
 use crate::storage::{BrokerStore, StorageError};
@@ -45,15 +45,25 @@ pub struct BrokerService {
     hub: WakeupHub,
     channels: ChannelRegistry,
     sessions_config: SessionsConfig,
+    display: DisplayFormat,
 }
 
 impl BrokerService {
     pub fn new(store: Box<dyn BrokerStore>, sessions_config: SessionsConfig) -> Self {
+        Self::with_display_format(store, sessions_config, DisplayFormat::default())
+    }
+
+    pub fn with_display_format(
+        store: Box<dyn BrokerStore>,
+        sessions_config: SessionsConfig,
+        display_format: DisplayFormat,
+    ) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
             hub: WakeupHub::new(),
-            channels: ChannelRegistry::new(),
+            channels: ChannelRegistry::with_display_format(display_format.clone()),
             sessions_config,
+            display: display_format,
         }
     }
 
@@ -191,7 +201,19 @@ impl BrokerService {
             let store = self.store.lock().await;
             store.list_sessions(now, ttl)?
         };
-        Ok(ListSessionsResponse { sessions })
+        let rows: Vec<(&str, &str, usize, &str)> = sessions
+            .iter()
+            .map(|peer| {
+                (
+                    peer.session_id.as_str(),
+                    peer.vendor.as_label(),
+                    peer.unread_count,
+                    peer.workspace.as_str(),
+                )
+            })
+            .collect();
+        let rendered = format_sessions_with_style(&rows, &self.display, RenderTarget::Markdown);
+        Ok(ListSessionsResponse { sessions, rendered })
     }
 
     pub async fn send_message(
@@ -225,10 +247,20 @@ impl BrokerService {
         self.hub.notify(&to_session);
         // Push over Claude Code MCP Channels if the target has an active channel stream.
         let pushed_via_claude_channel = self.channels.push_message(&message).await;
+        let rendered = format_message_with_style(
+            &self.display.outbound_prefix,
+            message.to_session.as_str(),
+            message.thread_id.as_deref(),
+            message.id.as_i64(),
+            &message.body,
+            &self.display,
+            RenderTarget::Markdown,
+        );
 
         Ok(SendMessageResponse {
             message,
             pushed_via_claude_channel,
+            rendered,
         })
     }
 
@@ -281,10 +313,26 @@ impl BrokerService {
             };
 
             if !drained.is_empty() {
+                let rendered = drained
+                    .iter()
+                    .map(|msg| {
+                        format_message_with_style(
+                            &self.display.inbound_prefix,
+                            msg.from_session.as_str(),
+                            msg.thread_id.as_deref(),
+                            msg.id.as_i64(),
+                            &msg.body,
+                            &self.display,
+                            RenderTarget::Markdown,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
                 break WaitForMessageResponse {
                     messages: drained,
                     timed_out: false,
                     cancelled: false,
+                    rendered: Some(rendered),
                 };
             }
 
@@ -303,6 +351,7 @@ impl BrokerService {
                                 messages: Vec::new(),
                                 timed_out: true,
                                 cancelled: false,
+                                rendered: None,
                             };
                         }
                         () = &mut notified => {}
@@ -963,5 +1012,127 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(resp.cancelled);
+        assert_eq!(resp.rendered, None);
+    }
+
+    #[tokio::test]
+    async fn tool_responses_include_broker_rendered_markdown_with_display_overrides() {
+        let custom_display = DisplayFormat {
+            inbound_prefix: "IN ❮".to_owned(),
+            outbound_prefix: "OUT ❯".to_owned(),
+            sessions_prefix: "PEERS ❯".to_owned(),
+            underline_headers: false,
+            quote_thread: false,
+            ..DisplayFormat::default()
+        };
+        let broker = BrokerService::with_display_format(
+            Box::new(InMemoryStore::new()),
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+            },
+            custom_display,
+        );
+
+        let sender = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("sender-1".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "repo-a".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let receiver = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("receiver-1".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "repo-b".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let listed = broker
+            .list_sessions(ListSessionsParams::default())
+            .await
+            .unwrap();
+        assert!(listed.rendered.starts_with("PEERS ❯ 🤖·`2`\n\n| Session |"));
+        assert!(
+            listed
+                .rendered
+                .contains("| `sender-1` | `antigravity` | 0 | `repo-a` |")
+        );
+
+        let sent = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "receiver-1".to_owned(),
+                    body: "Please run tests".to_owned(),
+                    thread_id: Some("CI check".to_owned()),
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&sender.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sent.rendered,
+            format!(
+                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
+                sent.message.id.as_i64()
+            )
+        );
+
+        let received = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: None,
+                    timeout_seconds: Some(0),
+                    session_secret: None,
+                },
+                Some(&receiver.session.session_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            received.rendered.as_deref(),
+            Some(
+                format!(
+                    "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
+                    sent.message.id.as_i64()
+                )
+                .as_str()
+            )
+        );
+
+        let empty = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: None,
+                    timeout_seconds: Some(0),
+                    session_secret: None,
+                },
+                Some(&receiver.session.session_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.rendered, None);
     }
 }
