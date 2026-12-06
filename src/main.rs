@@ -153,6 +153,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Cancel parked `wait_for_message` listeners on the local broker.
+    CancelWaiter {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Session ID whose parked `wait_for_message` listener should be cancelled.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        session_id: Option<String>,
+        /// Cancel all parked `wait_for_message` listeners across all sessions.
+        #[arg(long, conflicts_with = "session_id")]
+        all: bool,
+        /// Output raw JSON from the broker's /waiters/cancel endpoint.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect shipped defaults or effective merged configuration.
     Config {
         #[command(subcommand)]
@@ -278,6 +292,22 @@ async fn main() -> ExitCode {
         Some(Command::Sessions { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
             run_sessions(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::CancelWaiter {
+            broker,
+            session_id,
+            all,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            run_cancel_waiter(
+                broker.config.as_deref(),
+                &flags,
+                session_id.as_deref(),
+                all,
+                json,
+            )
+            .await
         }
         Some(Command::Serve { overrides }) => {
             let flags = FlagOverrides::from(&overrides);
@@ -665,6 +695,89 @@ async fn run_sessions(
     }
 }
 
+async fn run_cancel_waiter(
+    config_path: Option<&std::path::Path>,
+    flags: &FlagOverrides,
+    session_id: Option<&str>,
+    all: bool,
+    json_output: bool,
+) -> ExitCode {
+    let effective = match load_from_environment(config_path, flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let url = format!("http://{bind_addr}/waiters/cancel");
+    let payload = if all {
+        serde_json::json!({ "all": true })
+    } else if let Some(id) = session_id {
+        serde_json::json!({ "session_id": id })
+    } else {
+        eprintln!("cancel-waiter error: pass <session_id> or --all");
+        return ExitCode::FAILURE;
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let resp = match client.post(&url).json(&payload).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("broker unreachable at {url}: {err}");
+            eprintln!("hint: start the broker with `agentelegraph serve` (or pass --host/--port)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let http_status = resp.status();
+    let body: serde_json::Value = match resp.json().await {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("broker at {url} returned invalid JSON (HTTP {http_status}): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&body) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("cancel-waiter error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if !http_status.is_success() {
+        let error = body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown broker error");
+        eprintln!("cancel-waiter error (HTTP {http_status}): {error}");
+    } else {
+        let cancelled = body
+            .get("cancelled")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        println!("Cancelled {cancelled} parked wait_for_message listener(s).");
+    }
+
+    if http_status.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn format_sessions_table(sessions: &[serde_json::Value]) -> String {
     if sessions.is_empty() {
         return "No active sessions.".to_owned();
@@ -845,6 +958,25 @@ mod tests {
             Cli::try_parse_from(["agentelegraph", "sessions", "--port", "8080", "--json"]).is_ok()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "list", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "cancel-waiter",
+                "agy-main",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "cancel-waiter", "--all", "--port", "8080"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "cancel-waiter"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "cancel-waiter", "agy-main", "--all"]).is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",

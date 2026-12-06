@@ -117,6 +117,41 @@ impl WakeupHub {
         }
     }
 
+    /// Cancels the active waiter for `session_id`, if any, returning `true` if one was cancelled.
+    pub fn cancel_waiter(&self, session_id: &SessionId) -> bool {
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active_waiters.remove(session_id)
+        };
+        if let Some(waiter) = removed {
+            waiter.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels all active waiters across all sessions, returning the number cancelled.
+    pub fn cancel_all_waiters(&self) -> usize {
+        let waiters: Vec<ActiveWaiter> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut state.active_waiters)
+                .into_values()
+                .collect()
+        };
+        let count = waiters.len();
+        for waiter in waiters {
+            waiter.cancel.cancel();
+        }
+        count
+    }
+
     /// Returns the `Notify` handle for `session_id`, creating one if absent.
     pub fn notifier(&self, session_id: &SessionId) -> Arc<Notify> {
         let mut state = self
@@ -218,5 +253,45 @@ mod tests {
             assert!(!state.active_waiters.contains_key(&session));
             assert!(!state.notifiers.contains_key(&session));
         }
+    }
+
+    #[test]
+    fn cancel_waiter_cancels_only_target_session_and_is_idempotent() {
+        let hub = WakeupHub::new();
+        let agy = SessionId::parse("agy-session").unwrap();
+        let codex = SessionId::parse("codex-session").unwrap();
+        let missing = SessionId::parse("no-waiter").unwrap();
+
+        let agy_guard = hub.register_waiter(&agy);
+        let codex_guard = hub.register_waiter(&codex);
+
+        assert!(!hub.cancel_waiter(&missing));
+        assert!(hub.cancel_waiter(&agy));
+        assert!(!hub.cancel_waiter(&agy));
+        assert!(agy_guard.token().is_cancelled());
+        assert!(!codex_guard.token().is_cancelled());
+
+        drop(agy_guard);
+        drop(codex_guard);
+    }
+
+    #[test]
+    fn cancel_all_waiters_cancels_every_active_session() {
+        let hub = WakeupHub::new();
+        let agy = SessionId::parse("agy-session").unwrap();
+        let codex = SessionId::parse("codex-session").unwrap();
+
+        assert_eq!(hub.cancel_all_waiters(), 0);
+
+        let agy_guard = hub.register_waiter(&agy);
+        let codex_guard = hub.register_waiter(&codex);
+
+        assert_eq!(hub.cancel_all_waiters(), 2);
+        assert_eq!(hub.cancel_all_waiters(), 0);
+        assert!(agy_guard.token().is_cancelled());
+        assert!(codex_guard.token().is_cancelled());
+
+        drop(agy_guard);
+        drop(codex_guard);
     }
 }

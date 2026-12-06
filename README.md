@@ -21,6 +21,14 @@ agentelegraph list
 agentelegraph sessions --json
 ```
 
+Cancel parked `wait_for_message` listeners on demand (for example to unblock an `agy` session waiting on an indefinite background listener during `/exit` without `kill -9`) while leaving pending messages intact in SQLite:
+
+```bash
+agentelegraph cancel-waiter <session_id>
+agentelegraph cancel-waiter --all
+agentelegraph cancel-waiter --all --json
+```
+
 Inspect the complete shipped defaults or the effective merged configuration with per-key layer provenance:
 
 ```bash
@@ -44,6 +52,7 @@ The SQLite database directory and file are restricted to the owning user (`u=rwx
 ### Antigravity CLI
 
 Point Antigravity CLI at `http://127.0.0.1:7337/mcp` and configure `wait_for_message` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call and wakes immediately on message arrival.
+If `agy` is waiting on a parked listener during `/exit`, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
 
 ### Claude Code
 
