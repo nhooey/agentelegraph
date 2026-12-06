@@ -44,7 +44,10 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, and an optional short `description`) or use single-call `wait_for_message` auto-register in `listen` mode.
    Save the returned `session_secret` if you need to reconnect or open a secondary background listener after a broker restart.
 2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` when you need fresh peer status and unread counts.
+   Pass an optional `filter` object to `list_sessions` (`session_id` glob, `vendor`, `workspace` glob, `mode`, `status`, `exclude_self`, `exclude_sessions`, `ttl_seconds`) to narrow results programmatically using `*` and `?` globs.
 3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
+   To message multiple matching peers in one call, pass `to_filter` instead of `to_session` along with a required `max_recipients` limit (plus optional `min_recipients`, which defaults to `1`, and `dry_run: true` to preview matched sessions without enqueueing).
+   `to_filter` excludes your own session by default (`exclude_self: true`) and evaluates count guards atomically before enqueueing any messages.
    Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
    Format `send_message` bodies with clean line breaks (such as one sentence per line, paragraph breaks, and short bullet lists) rather than manually wrapping lines at a fixed column width.
    `agentelegraph` preserves your newlines verbatim inside framed messages and lets each terminal or harness wrap paragraphs naturally.

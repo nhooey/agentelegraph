@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    DisplayFormat, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionRecord,
-    TimestampMs,
+    DisplayFormat, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionFilter,
+    SessionId, SessionRecord, TimestampMs,
 };
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -48,6 +48,9 @@ pub struct RegisterResponse {
 pub struct ListSessionsParams {
     /// Optional override for the session liveness window in seconds.
     pub ttl_seconds: Option<u64>,
+    /// Optional faceted filter to narrow returned sessions by session_id glob, vendor, workspace glob, mode, live status, or exclusions.
+    #[serde(default)]
+    pub filter: Option<SessionFilter>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,13 +59,26 @@ pub struct ListSessionsResponse {
     pub rendered: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
     /// Registered session identifier of the sender (optional when this MCP connection is already registered; must match the bound session when provided).
     #[serde(default)]
     pub from_session: Option<String>,
-    /// Registered session identifier of the target peer.
-    pub to_session: String,
+    /// Registered session identifier of a single target peer (mutually exclusive with `to_filter`).
+    #[serde(default)]
+    pub to_session: Option<String>,
+    /// Faceted filter selecting one or more target peers (mutually exclusive with `to_session`; requires `max_recipients`).
+    #[serde(default)]
+    pub to_filter: Option<SessionFilter>,
+    /// Maximum number of recipients allowed when using `to_filter` (required with `to_filter`; fails atomically with zero messages enqueued if matched count exceeds this limit).
+    #[serde(default)]
+    pub max_recipients: Option<usize>,
+    /// Minimum number of recipients required when using `to_filter` (defaults to 1 when `to_filter` is set; pass 0 to allow zero matches without error).
+    #[serde(default)]
+    pub min_recipients: Option<usize>,
+    /// When true with `to_filter`, evaluates the filter and count guards and returns matched recipients without enqueueing any messages.
+    #[serde(default)]
+    pub dry_run: bool,
     /// Message text payload.
     pub body: String,
     /// Optional short, human-readable email-style subject (for example "Round-trip check" or "Release switch") rather than snake_case or kebab-case.
@@ -75,14 +91,37 @@ pub struct SendMessageParams {
     pub session_secret: Option<String>,
 }
 
+/// Per-recipient delivery outcome included in multi-recipient `send_message` responses.
 #[derive(Debug, Clone, Serialize)]
-pub struct SendMessageResponse {
+pub struct RecipientDelivery {
     pub message: MessageRecord,
     pub pushed_via_claude_channel: bool,
     pub recipient_status: RecipientStatus,
     pub recipient_last_seen_at: TimestampMs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMessageResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_via_claude_channel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_status: Option<RecipientStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_last_seen_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliveries: Option<Vec<RecipientDelivery>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_sessions: Option<Vec<SessionId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub rendered: String,
 }
 
@@ -157,7 +196,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         Tool::new(
             "list_sessions",
             format!(
-                "List active and recently seen peer sessions with liveness timestamps and unread message counts. When your client accepts toolSummary, pass \"{} agentelegraph: Listing active sessions\".",
+                "List active and recently seen peer sessions with liveness timestamps and unread message counts, optionally narrowed with a faceted/glob `filter`. When your client accepts toolSummary, pass \"{} agentelegraph: Listing active sessions\".",
                 display.sessions_prefix
             ),
             schema_object::<ListSessionsParams>(),
@@ -165,7 +204,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         Tool::new(
             "send_message",
             format!(
-                "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber. Call directly when to_session is already known; only call list_sessions to discover unknown peers or recover from an unknown target. When your client accepts toolSummary, pass \"{} agentelegraph: Sending message\".",
+                "Enqueue a durable message to a single peer (`to_session`) or to sessions matching a faceted/glob `to_filter` (which requires `max_recipients` and supports `min_recipients` and `dry_run`), immediately notifying any blocked listener or Claude channel subscriber. Call directly when `to_session` is already known; only call `list_sessions` to discover unknown peers or recover from an unknown target. When your client accepts toolSummary, pass \"{} agentelegraph: Sending message\".",
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),

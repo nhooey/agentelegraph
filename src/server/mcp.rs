@@ -125,7 +125,7 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    match broker.list_sessions(params).await {
+                    match broker.list_sessions(params, bound.as_ref()).await {
                         Ok(resp) => ok_json_result(&resp),
                         Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
@@ -137,10 +137,17 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
+                    let requested_from = params.from_session.clone();
                     match broker.send_message(params, bound.as_ref()).await {
                         Ok(resp) => {
                             if bound.is_none() {
-                                handler.set_bound_session(resp.message.from_session.clone());
+                                if let Some(ref msg) = resp.message {
+                                    handler.set_bound_session(msg.from_session.clone());
+                                } else if let Some(ref raw) = requested_from
+                                    && let Ok(parsed) = SessionId::parse(raw)
+                                {
+                                    handler.set_bound_session(parsed);
+                                }
                             }
                             ok_json_result(&resp)
                         }

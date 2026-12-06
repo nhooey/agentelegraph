@@ -250,6 +250,19 @@ impl<'de> Deserialize<'de> for ClientVendor {
     }
 }
 
+impl JsonSchema for ClientVendor {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ClientVendor")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "Client vendor label (e.g. \"antigravity\", \"claude-code\", \"codex\", \"opencode\", or a custom vendor label)."
+        })
+    }
+}
+
 impl ClientVendor {
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         let trimmed = raw.trim();
@@ -313,6 +326,17 @@ impl RegisterMode {
             Self::Listen => "listen",
             Self::OnDemand => "on-demand",
             Self::SendOnly => "send-only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim() {
+            "listen" => Ok(Self::Listen),
+            "on-demand" => Ok(Self::OnDemand),
+            "send-only" => Ok(Self::SendOnly),
+            other => Err(DomainError::InvalidRegisterMode {
+                value: other.to_owned(),
+            }),
         }
     }
 }
@@ -399,6 +423,8 @@ pub struct SessionRecord {
     pub workspace: String,
     pub description: Option<String>,
     pub supports_claude_channel: bool,
+    #[serde(default)]
+    pub mode: RegisterMode,
     pub registered_at: TimestampMs,
     pub last_seen_at: TimestampMs,
 }
@@ -411,6 +437,8 @@ pub struct PeerSummary {
     pub workspace: String,
     pub description: Option<String>,
     pub supports_claude_channel: bool,
+    #[serde(default)]
+    pub mode: RegisterMode,
     pub registered_at: TimestampMs,
     pub last_seen_at: TimestampMs,
     pub unread_count: usize,
@@ -440,6 +468,7 @@ pub struct RegisterInput {
     pub workspace: String,
     pub description: Option<String>,
     pub supports_claude_channel: bool,
+    pub mode: RegisterMode,
     /// True when the calling MCP connection is already bound to `session_id`.
     pub caller_already_bound: bool,
     /// Optional secret provided by the caller when refreshing or re-binding an existing session.
@@ -481,8 +510,24 @@ pub enum DomainError {
     InvalidDeliveryState {
         value: String,
     },
+    InvalidRegisterMode {
+        value: String,
+    },
     EmptyWorkspace,
     EmptyMessageBody,
+    MissingRecipientTarget,
+    AmbiguousRecipientTarget,
+    MissingMaxRecipients,
+    InvalidRecipientBounds {
+        min_recipients: usize,
+        max_recipients: usize,
+    },
+    RecipientCountGuardFailed {
+        matched_count: usize,
+        min_recipients: usize,
+        max_recipients: usize,
+        matched_sessions: Vec<String>,
+    },
     UnknownTargetSession {
         target: SessionId,
     },
@@ -510,8 +555,54 @@ impl fmt::Display for DomainError {
             Self::InvalidDeliveryState { value } => {
                 write!(f, "invalid delivery state: \"{value}\"")
             }
+            Self::InvalidRegisterMode { value } => {
+                write!(f, "invalid register mode: \"{value}\"")
+            }
             Self::EmptyWorkspace => f.write_str("workspace must not be empty"),
             Self::EmptyMessageBody => f.write_str("message body must not be empty"),
+            Self::MissingRecipientTarget => {
+                f.write_str("must supply either `to_session` or `to_filter`")
+            }
+            Self::AmbiguousRecipientTarget => {
+                f.write_str("supply either `to_session` or `to_filter`, not both")
+            }
+            Self::MissingMaxRecipients => f.write_str(
+                "`max_recipients` is required when using `to_filter` to prevent unbounded broadcasts",
+            ),
+            Self::InvalidRecipientBounds {
+                min_recipients,
+                max_recipients,
+            } => write!(
+                f,
+                "invalid recipient bounds: `min_recipients` ({min_recipients}) exceeds `max_recipients` ({max_recipients})"
+            ),
+            Self::RecipientCountGuardFailed {
+                matched_count,
+                min_recipients,
+                max_recipients,
+                matched_sessions,
+            } => {
+                let sessions_list = if matched_sessions.is_empty() {
+                    "none".to_owned()
+                } else {
+                    matched_sessions
+                        .iter()
+                        .map(|id| format!("\"{id}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if *matched_count > *max_recipients {
+                    write!(
+                        f,
+                        "recipient count guard failed: matched {matched_count} sessions ({sessions_list}), which exceeds `max_recipients` ({max_recipients}); zero messages enqueued — tighten `to_filter` or raise `max_recipients`"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "recipient count guard failed: matched {matched_count} sessions ({sessions_list}), which is below `min_recipients` ({min_recipients}); zero messages enqueued — adjust `to_filter` or lower `min_recipients`"
+                    )
+                }
+            }
             Self::UnknownTargetSession { target } => {
                 write!(
                     f,
