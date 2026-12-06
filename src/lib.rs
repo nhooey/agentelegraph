@@ -6,6 +6,7 @@
 pub mod channels;
 pub mod config;
 pub mod core;
+pub mod healthz;
 pub mod hooks;
 pub mod launch;
 pub mod server;

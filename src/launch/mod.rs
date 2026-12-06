@@ -56,7 +56,7 @@ impl RegisterMode {
     }
 }
 
-/// Concrete command line computed for launching a harness from `PATH`.
+/// Concrete command line computed for launching a harness (either from `PATH` or an explicit `--bin` path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
@@ -103,12 +103,16 @@ fn build_prompt(session_name: Option<&str>, mode: RegisterMode) -> String {
 /// When `explicit_name` is `None` and `extra_args` resumes an existing conversation
 /// (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
 /// session keeps its existing native title.
+///
+/// When `bin_override` is `Some` and non-empty, `LaunchSpec.program` uses that exact path
+/// instead of resolving `harness.binary_name()` from `PATH`, preventing wrapper recursion.
 pub fn build_launch_spec(
     harness: LaunchHarness,
     explicit_name: Option<&str>,
     workspace: &Path,
     mode: RegisterMode,
     extra_args: &[String],
+    bin_override: Option<&Path>,
 ) -> LaunchSpec {
     let trimmed_explicit = explicit_name.map(str::trim).filter(|s| !s.is_empty());
     let session_name = match trimmed_explicit {
@@ -142,10 +146,14 @@ pub fn build_launch_spec(
             .collect(),
     };
 
-    LaunchSpec {
-        program: harness.binary_name().to_owned(),
-        args,
-    }
+    let program = bin_override
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(
+            || harness.binary_name().to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+
+    LaunchSpec { program, args }
 }
 
 /// Executes `spec` by replacing the current process on Unix (preserving TTY and wrappers)
@@ -202,6 +210,7 @@ mod tests {
             ws,
             RegisterMode::Listen,
             &extra,
+            None,
         );
         assert_eq!(agy.program, "agy");
         assert_eq!(
@@ -220,6 +229,7 @@ mod tests {
             ws,
             RegisterMode::Listen,
             &extra,
+            None,
         );
         assert_eq!(claude.program, "claude");
         assert_eq!(
@@ -233,8 +243,14 @@ mod tests {
             ]
         );
 
-        let opencode =
-            build_launch_spec(LaunchHarness::Opencode, None, ws, RegisterMode::Listen, &[]);
+        let opencode = build_launch_spec(
+            LaunchHarness::Opencode,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &[],
+            None,
+        );
         assert_eq!(opencode.program, "opencode");
         assert_eq!(
             opencode.args,
@@ -247,6 +263,7 @@ mod tests {
             ws,
             RegisterMode::Listen,
             &[],
+            None,
         );
         assert_eq!(codex.program, "codex");
         assert_eq!(codex.args, ["/agentelegraph register as \"my-codex\""]);
@@ -256,7 +273,14 @@ mod tests {
     fn builds_on_demand_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
         for harness in ALL_HARNESSES {
-            let spec = build_launch_spec(harness, Some("peer-a"), ws, RegisterMode::OnDemand, &[]);
+            let spec = build_launch_spec(
+                harness,
+                Some("peer-a"),
+                ws,
+                RegisterMode::OnDemand,
+                &[],
+                None,
+            );
             assert_eq!(
                 spec.args.last().map(String::as_str),
                 Some("/agentelegraph register as \"peer-a\" (on-demand)")
@@ -268,8 +292,14 @@ mod tests {
     fn builds_send_only_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
         for harness in ALL_HARNESSES {
-            let spec =
-                build_launch_spec(harness, Some("sender-a"), ws, RegisterMode::SendOnly, &[]);
+            let spec = build_launch_spec(
+                harness,
+                Some("sender-a"),
+                ws,
+                RegisterMode::SendOnly,
+                &[],
+                None,
+            );
             assert_eq!(
                 spec.args.last().map(String::as_str),
                 Some("/agentelegraph register as \"sender-a\" (send-only)")
@@ -289,11 +319,18 @@ mod tests {
                 ws,
                 RegisterMode::Listen,
                 &extra,
+                None,
             );
             assert_eq!(claude_listen.args, [flag, "/agentelegraph register"]);
 
-            let agy_on_demand =
-                build_launch_spec(LaunchHarness::Agy, None, ws, RegisterMode::OnDemand, &extra);
+            let agy_on_demand = build_launch_spec(
+                LaunchHarness::Agy,
+                None,
+                ws,
+                RegisterMode::OnDemand,
+                &extra,
+                None,
+            );
             assert_eq!(
                 agy_on_demand.args,
                 [
@@ -309,6 +346,7 @@ mod tests {
                 ws,
                 RegisterMode::SendOnly,
                 &extra,
+                None,
             );
             assert_eq!(
                 codex_send_only.args,
@@ -324,6 +362,7 @@ mod tests {
             ws,
             RegisterMode::Listen,
             &extra,
+            None,
         );
         assert_eq!(
             claude_explicit.args,
@@ -343,5 +382,95 @@ mod tests {
             "agentelegraph"
         );
         assert_eq!(default_session_name(Path::new("/")), "session");
+    }
+
+    #[test]
+    fn bin_override_replaces_program_while_preserving_harness_flags_and_resume_behavior() {
+        let ws = Path::new("/tmp/my-repo");
+        let agy_bin = Path::new("/nix/store/00000000000000000000000000000000-agy-env/bin/agy-env");
+        let agy = build_launch_spec(
+            LaunchHarness::Agy,
+            Some("my-agy"),
+            ws,
+            RegisterMode::Listen,
+            &["--model".to_owned(), "fast".to_owned()],
+            Some(agy_bin),
+        );
+        assert_eq!(
+            agy.program,
+            "/nix/store/00000000000000000000000000000000-agy-env/bin/agy-env"
+        );
+        assert_eq!(
+            agy.args,
+            [
+                "--model",
+                "fast",
+                "--prompt-interactive",
+                "/agentelegraph register as \"my-agy\""
+            ]
+        );
+
+        let claude_bin = Path::new("/opt/wrappers/claude-env");
+        let claude = build_launch_spec(
+            LaunchHarness::Claude,
+            Some("my-claude"),
+            ws,
+            RegisterMode::OnDemand,
+            &["--verbose".to_owned()],
+            Some(claude_bin),
+        );
+        assert_eq!(claude.program, "/opt/wrappers/claude-env");
+        assert_eq!(
+            claude.args,
+            [
+                "--name",
+                "my-claude",
+                "--verbose",
+                "/agentelegraph register as \"my-claude\" (on-demand)"
+            ]
+        );
+
+        let opencode_bin = Path::new("/opt/wrappers/opencode-env");
+        let opencode = build_launch_spec(
+            LaunchHarness::Opencode,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &[],
+            Some(opencode_bin),
+        );
+        assert_eq!(opencode.program, "/opt/wrappers/opencode-env");
+        assert_eq!(
+            opencode.args,
+            ["--prompt", "/agentelegraph register as \"my-repo\""]
+        );
+
+        // Resume flags still omit the forced session name when --bin is set.
+        for flag in ["--continue", "--resume", "-c", "-r"] {
+            let resumed = build_launch_spec(
+                LaunchHarness::Agy,
+                None,
+                ws,
+                RegisterMode::Listen,
+                &[flag.to_owned()],
+                Some(agy_bin),
+            );
+            assert_eq!(resumed.program, agy_bin.to_string_lossy());
+            assert_eq!(
+                resumed.args,
+                [flag, "--prompt-interactive", "/agentelegraph register"]
+            );
+        }
+
+        // Empty --bin falls back to the harness's bare binary name.
+        let empty_override = build_launch_spec(
+            LaunchHarness::Codex,
+            Some("my-codex"),
+            ws,
+            RegisterMode::Listen,
+            &[],
+            Some(Path::new("")),
+        );
+        assert_eq!(empty_override.program, "codex");
     }
 }

@@ -11,6 +11,10 @@ use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
 use agentelegraph::core::{PreviewMode, detect_render_target, render_example_exchange};
+use agentelegraph::healthz::{
+    DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS, DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS, EXIT_BROKER_UNAVAILABLE,
+    HealthzError, fetch_healthz, probe_healthz,
+};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
 use agentelegraph::launch::{LaunchHarness, RegisterMode, build_launch_spec, exec_launch};
 use agentelegraph::server::serve;
@@ -192,16 +196,32 @@ enum Command {
         #[arg(long)]
         service: bool,
     },
-    /// Launch a supported AI CLI from PATH pre-named and registered with agentelegraph.
+    /// Launch a supported AI CLI pre-named and registered with agentelegraph.
     Launch {
-        /// AI CLI harness to exec from PATH.
+        /// AI CLI harness to exec (resolved from PATH unless `--bin` is given).
         harness: LaunchHarness,
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Explicit path to the target executable to exec instead of resolving `<harness>` from PATH.
+        #[arg(long = "bin", value_name = "PATH")]
+        bin: Option<PathBuf>,
         /// Session name to register under (defaults to `<cwd-basename>`).
         #[arg(long)]
         name: Option<String>,
         /// Registration mode controlling how inbound messages are handled.
         #[arg(long, value_enum, default_value_t = RegisterMode::Listen)]
         mode: RegisterMode,
+        /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
+        #[arg(long = "check-broker", alias = "require-broker")]
+        check_broker: bool,
+        /// Timeout in milliseconds for the `--check-broker` `/healthz` probe.
+        #[arg(
+            long = "healthz-timeout-ms",
+            default_value_t = DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS,
+            value_parser = clap::value_parser!(u64).range(1..),
+            value_name = "MS"
+        )]
+        healthz_timeout_ms: u64,
         /// Print the resolved command without executing it.
         #[arg(long)]
         dry_run: bool,
@@ -307,11 +327,28 @@ async fn main() -> ExitCode {
         }) => run_setup(&broker, dry_run, clients, service),
         Some(Command::Launch {
             harness,
+            broker,
+            bin,
             name,
             mode,
+            check_broker,
+            healthz_timeout_ms,
             dry_run,
             extra_args,
-        }) => run_launch(harness, name, mode, dry_run, &extra_args),
+        }) => {
+            run_launch(LaunchRequest {
+                harness,
+                broker: &broker,
+                bin: bin.as_deref(),
+                name: name.as_deref(),
+                mode,
+                check_broker,
+                healthz_timeout_ms,
+                dry_run,
+                extra_args: &extra_args,
+            })
+            .await
+        }
         Some(Command::Preview { config, format }) => run_preview(config.as_deref(), format),
         Some(Command::Status { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
@@ -507,13 +544,43 @@ fn run_setup(
     }
 }
 
-fn run_launch(
+struct LaunchRequest<'a> {
     harness: LaunchHarness,
-    name: Option<String>,
+    broker: &'a BrokerEndpointArgs,
+    bin: Option<&'a std::path::Path>,
+    name: Option<&'a str>,
     mode: RegisterMode,
+    check_broker: bool,
+    healthz_timeout_ms: u64,
     dry_run: bool,
-    extra_args: &[String],
-) -> ExitCode {
+    extra_args: &'a [String],
+}
+
+async fn run_launch(req: LaunchRequest<'_>) -> ExitCode {
+    if req.check_broker {
+        let flags = FlagOverrides::from(req.broker);
+        let effective = match load_from_environment(req.broker.config.as_deref(), &flags) {
+            Ok(effective) => effective,
+            Err(err) => {
+                eprintln!("config error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let bind_addr = match effective.config.bind_addr() {
+            Ok(addr) => addr,
+            Err(err) => {
+                eprintln!("config error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) =
+            probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
+        {
+            eprintln!("launch error: {err}");
+            return ExitCode::from(EXIT_BROKER_UNAVAILABLE);
+        }
+    }
+
     let workspace = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -521,9 +588,16 @@ fn run_launch(
             return ExitCode::FAILURE;
         }
     };
-    let spec = build_launch_spec(harness, name.as_deref(), &workspace, mode, extra_args);
+    let spec = build_launch_spec(
+        req.harness,
+        req.name,
+        &workspace,
+        req.mode,
+        req.extra_args,
+        req.bin,
+    );
 
-    if dry_run {
+    if req.dry_run {
         println!("{}", format_shell_command(&spec.program, &spec.args));
         return ExitCode::SUCCESS;
     }
@@ -531,7 +605,11 @@ fn run_launch(
     match exec_launch(&spec) {
         Ok(code) => code,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+            if req.bin.is_some_and(|p| !p.as_os_str().is_empty()) {
+                eprintln!("launch error: executable {:?} not found", spec.program);
+            } else {
+                eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+            }
             ExitCode::FAILURE
         }
         Err(err) => {
@@ -583,29 +661,30 @@ async fn run_status(
             return ExitCode::FAILURE;
         }
     };
-    let url = format!("http://{bind_addr}/healthz");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let resp = match client.get(&url).send().await {
+    let resp = match fetch_healthz(
+        bind_addr,
+        Duration::from_millis(DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS),
+    )
+    .await
+    {
         Ok(resp) => resp,
         Err(err) => {
-            eprintln!("broker unreachable at {url}: {err}");
-            eprintln!("hint: start the broker with `agentelegraph serve` (or pass --host/--port)");
+            eprintln!("{err}");
+            if matches!(
+                err,
+                HealthzError::Unreachable { .. } | HealthzError::TimedOut { .. }
+            ) {
+                eprintln!(
+                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
+                );
+            }
             return ExitCode::FAILURE;
         }
     };
 
-    let http_status = resp.status();
-    let body: serde_json::Value = match resp.json().await {
-        Ok(val) => val,
-        Err(err) => {
-            eprintln!("broker at {url} returned invalid JSON (HTTP {http_status}): {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let url = resp.url;
+    let status_code = resp.status_code;
+    let body = resp.body;
 
     if json_output {
         match serde_json::to_string_pretty(&body) {
@@ -648,7 +727,7 @@ async fn run_status(
         }
     }
 
-    if http_status.is_success() {
+    if (200..300).contains(&status_code) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -1052,7 +1131,40 @@ mod tests {
             ])
             .is_ok()
         );
-        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--port", "8080"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--bin",
+                "/opt/wrappers/agy-env",
+                "--check-broker",
+                "--healthz-timeout-ms",
+                "250",
+                "--port",
+                "8080",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--require-broker"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--healthz-timeout-ms",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--db-path", ":memory:"])
+                .is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",
@@ -1104,5 +1216,103 @@ mod tests {
         assert!(table.contains("antigravity"));
         assert!(table.contains("claude-review"));
         assert!(table.contains("broker work"));
+    }
+
+    #[test]
+    fn format_shell_command_quotes_bin_override_paths_with_spaces() {
+        let ws = std::path::Path::new("/tmp/my-repo");
+        let spec = build_launch_spec(
+            LaunchHarness::Agy,
+            Some("my-agy"),
+            ws,
+            RegisterMode::Listen,
+            &[],
+            Some(std::path::Path::new("/opt/my wrappers/agy-env")),
+        );
+        assert_eq!(
+            format_shell_command(&spec.program, &spec.args),
+            "'/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"'"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_launch_check_broker_succeeds_when_healthy_and_fails_with_69_when_unavailable() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        // 1. Healthy broker -> ExitCode::SUCCESS with --dry-run
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "ok" })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let broker = BrokerEndpointArgs {
+            config: None,
+            host: Some(addr.ip().to_string()),
+            port: Some(addr.port()),
+        };
+        let ok_code = run_launch(LaunchRequest {
+            harness: LaunchHarness::Agy,
+            broker: &broker,
+            bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
+            name: Some("test-session"),
+            mode: RegisterMode::Listen,
+            check_broker: true,
+            healthz_timeout_ms: 300,
+            dry_run: true,
+            extra_args: &[],
+        })
+        .await;
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        server.abort();
+
+        // 2. Closed port -> EXIT_BROKER_UNAVAILABLE (69)
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_broker = BrokerEndpointArgs {
+            config: None,
+            host: Some(closed_addr.ip().to_string()),
+            port: Some(closed_addr.port()),
+        };
+        let closed_code = run_launch(LaunchRequest {
+            harness: LaunchHarness::Agy,
+            broker: &closed_broker,
+            bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
+            name: Some("test-session"),
+            mode: RegisterMode::Listen,
+            check_broker: true,
+            healthz_timeout_ms: 300,
+            dry_run: true,
+            extra_args: &[],
+        })
+        .await;
+        assert_eq!(closed_code, ExitCode::from(EXIT_BROKER_UNAVAILABLE));
+
+        // 3. Without --check-broker, --dry-run succeeds even on a closed port
+        let unchecked_code = run_launch(LaunchRequest {
+            harness: LaunchHarness::Agy,
+            broker: &closed_broker,
+            bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
+            name: Some("test-session"),
+            mode: RegisterMode::Listen,
+            check_broker: false,
+            healthz_timeout_ms: 300,
+            dry_run: true,
+            extra_args: &[],
+        })
+        .await;
+        assert_eq!(unchecked_code, ExitCode::SUCCESS);
     }
 }
