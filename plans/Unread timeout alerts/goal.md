@@ -22,7 +22,7 @@ Senders also have no lightweight pull-based CLI or HTTP query to inspect whether
 
 - Push read-receipts on every successful `wait_for_message` delivery are out of scope because positive delivery echoes add extra agent turns and noise on every normal exchange.
 - Repeated reminder nag loops or exponential backoff retries after the first unread alert are out of scope; each message triggers at most one alert.
-- Changing the pluggable external storage backend protocol belongs to [Storage plugins](../storage-plugins/readme.md), though the new `BrokerStore` methods stay backend-agnostic so future storage plugins can adopt them cleanly.
+- Changing the pluggable external storage backend protocol belongs to [Storage plugins](../Storage%20plugins/readme.md), though the new `BrokerStore` methods stay backend-agnostic so future storage plugins can adopt them cleanly.
 - Auto-revoking unread messages when the timeout expires is out of scope; senders decide whether to call `revoke_message` or follow up after receiving an alert.
 
 ## Rabbit holes
