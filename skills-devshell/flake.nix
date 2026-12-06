@@ -15,19 +15,10 @@
     # each keeps its own compatible builder.
     #
     # agent-skills-nixpkgs' family combinations, through their own subdir
-    # flake; this repository takes the `applications` family's set.
+    # flake; this repository takes the `applications` and `rust` sets.
     agent-skills-nixpkgs-combinations = {
       url = "github:nhooey/agent-skills-nixpkgs?dir=sources/combinations";
       inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Functional Rust style and conventions.
-    rust-skills = {
-      url = "github:nhooey/rust-skills";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        systems.follows = "systems";
-      };
     };
 
     # Nix language packaging guidance for Rust and launchd packaging work.
@@ -50,8 +41,8 @@
       sources = [
         # The base set, shipped defaults, and changelog skill.
         { source = inputs.agent-skills-nixpkgs-combinations.combinations.applications; }
-        # Rust style and functional architecture guidance.
-        { source = inputs.rust-skills; }
+        # Rust style, functional architecture, async, build-time, and ecosystem guidance.
+        { source = inputs.agent-skills-nixpkgs-combinations.combinations.rust; }
         # Language packaging guidance for Rust binaries and Nix packages.
         {
           source = inputs.nix-skills;
