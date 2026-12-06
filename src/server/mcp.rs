@@ -29,9 +29,10 @@ pub struct BrokerMcpHandler {
 
 impl BrokerMcpHandler {
     pub fn new(broker: BrokerService) -> Self {
+        let tools = tool_definitions(broker.display_format());
         Self {
             broker,
-            tools: tool_definitions(),
+            tools,
             bound_session: Arc::new(Mutex::new(None)),
         }
     }
@@ -153,7 +154,7 @@ impl ServerHandler for BrokerMcpHandler {
                         }
                     };
                     match broker
-                        .wait_for_message(params, bound.as_ref(), context.ct)
+                        .wait_for_message(params, bound.as_ref(), Some(context.peer), context.ct)
                         .await
                     {
                         Ok((session_id, resp)) => {

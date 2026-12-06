@@ -155,6 +155,57 @@ impl BrokerStore for SqliteStore {
         .collect()
     }
 
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError> {
+        struct RawSessionRow {
+            id: String,
+            vendor: String,
+            workspace: String,
+            description: Option<String>,
+            supports_channel: i64,
+            registered_at: i64,
+            last_seen_at: i64,
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT
+                    session_id,
+                    vendor,
+                    workspace,
+                    description,
+                    supports_claude_channel,
+                    registered_at_ms,
+                    last_seen_at_ms
+                 FROM sessions
+                 WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| {
+                    Ok(RawSessionRow {
+                        id: row.get(0)?,
+                        vendor: row.get(1)?,
+                        workspace: row.get(2)?,
+                        description: row.get(3)?,
+                        supports_channel: row.get(4)?,
+                        registered_at: row.get(5)?,
+                        last_seen_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        match row {
+            Some(r) => Ok(Some(SessionRecord {
+                session_id: SessionId::parse(&r.id)?,
+                vendor: ClientVendor::parse(&r.vendor)?,
+                workspace: r.workspace,
+                description: r.description,
+                supports_claude_channel: r.supports_channel != 0,
+                registered_at: TimestampMs::new(r.registered_at)?,
+                last_seen_at: TimestampMs::new(r.last_seen_at)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     fn verify_session_secret(
         &self,
         session_id: &SessionId,

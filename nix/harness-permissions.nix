@@ -1,0 +1,26 @@
+{
+  antigravity.allow = [
+    "mcp(agentelegraph_agentelegraph/*)"
+    "command(agentelegraph session-title)"
+    "command(agentelegraph status)"
+    "command(agentelegraph sessions)"
+    "command(agentelegraph list)"
+    "command(agentelegraph cancel-waiter)"
+    "command(agentelegraph preview)"
+    "command(agentelegraph config show)"
+    "command(agentelegraph config schema)"
+  ];
+
+  claude.allow = [
+    "mcp__plugin_agentelegraph_agentelegraph__*"
+    "mcp__agentelegraph__*"
+    "Bash(agentelegraph session-title:*)"
+    "Bash(agentelegraph status:*)"
+    "Bash(agentelegraph sessions:*)"
+    "Bash(agentelegraph list:*)"
+    "Bash(agentelegraph cancel-waiter:*)"
+    "Bash(agentelegraph preview:*)"
+    "Bash(agentelegraph config show:*)"
+    "Bash(agentelegraph config schema:*)"
+  ];
+}

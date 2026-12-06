@@ -40,6 +40,8 @@ pub trait BrokerStore: Send {
         ttl_seconds: u64,
     ) -> Result<Vec<PeerSummary>, StorageError>;
 
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError>;
+
     fn verify_session_secret(
         &self,
         session_id: &SessionId,
@@ -84,6 +86,10 @@ impl BrokerStore for InMemoryStore {
         ttl_seconds: u64,
     ) -> Result<Vec<PeerSummary>, StorageError> {
         Ok(self.state.list_sessions(now, ttl_seconds))
+    }
+
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError> {
+        Ok(self.state.sessions.get(session_id).cloned())
     }
 
     fn verify_session_secret(

@@ -103,10 +103,7 @@ pub async fn evaluate_payload(
         return Ok(HookDecision::Allow);
     };
 
-    let client = Client::builder()
-        .timeout(CONVERSATION_SERVICE_TIMEOUT)
-        .no_proxy()
-        .build()?;
+    let client = conversation_service_client()?;
     let current_title = get_conversation_title(&client, env).await?;
 
     if current_title.is_none()
@@ -186,7 +183,16 @@ pub fn extract_conversation_title(body: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-async fn get_conversation_title(
+/// Builds a loopback HTTP client configured for Antigravity's local `ConversationService`.
+pub fn conversation_service_client() -> Result<Client, HookError> {
+    Ok(Client::builder()
+        .timeout(CONVERSATION_SERVICE_TIMEOUT)
+        .no_proxy()
+        .build()?)
+}
+
+/// Reads the current conversation title from Antigravity's local `ConversationService`.
+pub async fn get_conversation_title(
     client: &Client,
     env: &ConversationServiceEnv,
 ) -> Result<Option<String>, HookError> {
@@ -207,7 +213,8 @@ async fn get_conversation_title(
     Ok(extract_conversation_title(&body))
 }
 
-async fn update_conversation_title(
+/// Updates the conversation title via Antigravity's local `ConversationService`.
+pub async fn update_conversation_title(
     client: &Client,
     env: &ConversationServiceEnv,
     title: &str,

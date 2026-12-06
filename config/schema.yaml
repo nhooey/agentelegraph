@@ -30,9 +30,18 @@ $defs:
     description: Message and session list display formatting configuration.
     type: object
     properties:
+      body_wrap_width:
+        description: Maximum visible width in characters when word-wrapping framed message body lines (>= 20).
+        type: integer
+        format: uint16
+        maximum: 65535
+        minimum: 20
       field_connector:
         description: Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
         type: string
+      frame_body:
+        description: Frame message bodies inside a rounded box-drawn card (`╭─`, `│`, `╰─`) with word-wrapped lines.
+        type: boolean
       group_separator:
         description: Separator placed between metadata groups in a message header (e.g. "  " or " · ").
         type: string
@@ -45,7 +54,7 @@ $defs:
         type: string
         minLength: 1
       quote_thread:
-        description: Wrap thread subjects in double quotes instead of inline code.
+        description: Wrap thread subjects in double quotes (styled as inline code in Markdown).
         type: boolean
       register_prefix:
         description: Non-empty prefix rendered before session registration status lines.
@@ -65,13 +74,10 @@ $defs:
         description: Emoji denoter placed before thread subjects (empty disables the denoter).
         type: string
       underline_char:
-        description: Single character repeated to draw header underlines when `display.underline_headers` is true.
+        description: Single character repeated to draw header underlines and card rules.
         type: string
       underline_headers:
-        description: Render a decorative underline beneath message headers.
-        type: boolean
-      use_blockquote:
-        description: Render message bodies as Markdown blockquotes instead of plain paragraphs.
+        description: Render a decorative underline beneath message headers when `display.frame_body` is false.
         type: boolean
     additionalProperties: false
     required:
@@ -87,7 +93,8 @@ $defs:
     - quote_thread
     - underline_headers
     - underline_char
-    - use_blockquote
+    - frame_body
+    - body_wrap_width
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
     oneOf:

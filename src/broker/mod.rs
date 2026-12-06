@@ -14,8 +14,9 @@ use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
     ClientVendor, DisplayFormat, DomainError, MessageRecord, RegisterInput, RenderTarget,
-    SendMessageInput, SessionId, SessionRow, SessionSecret, TimestampMs, format_message_with_style,
-    format_sessions_with_style,
+    SendMessageInput, SessionId, SessionRow, SessionSecret, TimestampMs,
+    format_inbound_batch_plain_with_style, format_message_with_style,
+    format_registration_with_style, format_sessions_with_style,
 };
 use crate::protocol::mcp::{
     ListSessionsParams, ListSessionsResponse, RegisterParams, RegisterResponse, SendMessageParams,
@@ -35,6 +36,24 @@ pub enum BrokerError {
     Storage(#[from] StorageError),
     #[error("invalid timeout_seconds ({value}): must be -1 or >= 0")]
     InvalidTimeout { value: i64 },
+    #[error("{}", format_unknown_target_with_peers(target, active_sessions))]
+    UnknownTargetSession {
+        target: SessionId,
+        active_sessions: Vec<SessionId>,
+    },
+}
+
+fn format_unknown_target_with_peers(target: &SessionId, active_sessions: &[SessionId]) -> String {
+    if active_sessions.is_empty() {
+        format!("target session \"{target}\" is not registered; no active sessions are registered")
+    } else {
+        let peers = active_sessions
+            .iter()
+            .map(|id| format!("\"{id}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("target session \"{target}\" is not registered; active sessions: {peers}")
+    }
 }
 
 /// Snapshot of live broker health counters reported by `/healthz`.
@@ -59,7 +78,12 @@ pub enum WaitOutcome {
 impl WaitOutcome {
     /// Converts this outcome into the wire [`WaitForMessageResponse`], rendering delivered
     /// messages with `display`.
-    pub fn into_response(self, display: &DisplayFormat) -> WaitForMessageResponse {
+    pub fn into_response(
+        self,
+        display: &DisplayFormat,
+        echo_rendered: bool,
+        session_secret: Option<String>,
+    ) -> WaitForMessageResponse {
         match self {
             Self::Delivered(messages) => {
                 let rendered = messages
@@ -77,24 +101,34 @@ impl WaitOutcome {
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n");
+                let rendered_plain = format_inbound_batch_plain_with_style(&messages, display);
                 WaitForMessageResponse {
                     messages,
                     timed_out: false,
                     cancelled: false,
+                    echo_rendered,
                     rendered: Some(rendered),
+                    rendered_plain,
+                    session_secret,
                 }
             }
             Self::TimedOut => WaitForMessageResponse {
                 messages: Vec::new(),
                 timed_out: true,
                 cancelled: false,
+                echo_rendered,
                 rendered: None,
+                rendered_plain: None,
+                session_secret,
             },
             Self::Cancelled => WaitForMessageResponse {
                 messages: Vec::new(),
                 timed_out: false,
                 cancelled: true,
+                echo_rendered,
                 rendered: None,
+                rendered_plain: None,
+                session_secret,
             },
         }
     }
@@ -127,6 +161,11 @@ impl BrokerService {
             sessions_config,
             display: display_format,
         }
+    }
+
+    /// Returns the effective [`DisplayFormat`] configured on this broker.
+    pub const fn display_format(&self) -> &DisplayFormat {
+        &self.display
     }
 
     /// Checks storage readiness and returns live session, pending message, and channel counts.
@@ -170,10 +209,11 @@ impl BrokerService {
         let generated_secret = SessionSecret::parse(&Uuid::new_v4().to_string())?;
         let caller_already_bound = bound_session.is_some_and(|bound| *bound == session_id);
 
+        let mode = params.mode.unwrap_or_default();
         let now = now_ms()?;
-        let stored = {
+        let (stored, active_peers) = {
             let mut store = self.store.lock().await;
-            store.register(RegisterInput {
+            let stored = store.register(RegisterInput {
                 session_id: session_id.clone(),
                 vendor,
                 workspace: params.workspace,
@@ -183,7 +223,9 @@ impl BrokerService {
                 provided_secret,
                 generated_secret,
                 now,
-            })?
+            })?;
+            let active_peers = store.list_sessions(now, self.sessions_config.ttl_seconds)?;
+            (stored, active_peers)
         };
 
         if supports_claude_channel {
@@ -194,10 +236,26 @@ impl BrokerService {
             self.channels.unregister_peer(&session_id);
         }
 
+        let rendered = format_registration_with_style(
+            stored.session.session_id.as_str(),
+            mode,
+            &self.display,
+            RenderTarget::Markdown,
+        );
+        let echo_inbound_rendered = !stored
+            .session
+            .vendor
+            .inbound_display_capability()
+            .is_programmatic();
+
         Ok(RegisterResponse {
             session: stored.session,
             session_secret: stored.session_secret.as_str().to_owned(),
             created: stored.created,
+            mode,
+            rendered,
+            echo_inbound_rendered,
+            active_peers,
         })
     }
 
@@ -280,14 +338,27 @@ impl BrokerService {
 
         let message = {
             let mut store = self.store.lock().await;
-            store.send_message(SendMessageInput {
+            match store.send_message(SendMessageInput {
                 from_session,
                 to_session: to_session.clone(),
                 thread_id: params.thread_id,
                 body: params.body,
                 metadata: params.metadata,
                 now,
-            })?
+            }) {
+                Ok(msg) => msg,
+                Err(StorageError::Domain(DomainError::UnknownTargetSession { target })) => {
+                    let active_sessions = store
+                        .list_sessions(now, self.sessions_config.ttl_seconds)
+                        .map(|peers| peers.into_iter().map(|p| p.session_id).collect())
+                        .unwrap_or_default();
+                    return Err(BrokerError::UnknownTargetSession {
+                        target,
+                        active_sessions,
+                    });
+                }
+                Err(err) => return Err(BrokerError::Storage(err)),
+            }
         };
 
         // Immediately wake any parked `wait_for_message` call.
@@ -314,19 +385,74 @@ impl BrokerService {
     /// Waits for unread messages for the authorized session, returning the resolved
     /// [`SessionId`] alongside the wire response so callers can bind unbound connections
     /// without re-parsing parameters.
+    ///
+    /// When the connection is unbound and `session_secret` is omitted, supplying
+    /// `session_id`, `vendor`, and `workspace` auto-registers the session before waiting.
     pub async fn wait_for_message(
         &self,
         params: WaitForMessageParams,
         bound_session: Option<&SessionId>,
+        peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<(SessionId, WaitForMessageResponse), BrokerError> {
-        let session_id = self
-            .resolve_authorized_session(
-                bound_session,
-                params.session_id.as_deref(),
-                params.session_secret.as_deref(),
+        let should_auto_register = bound_session.is_none()
+            && params
+                .session_secret
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && params
+                .session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && params
+                .vendor
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && params
+                .workspace
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let (session_id, echo_rendered, auto_secret) = if should_auto_register {
+            let vendor = params.vendor.unwrap_or_default();
+            let workspace = params.workspace.unwrap_or_default();
+            let reg = self
+                .register(
+                    RegisterParams {
+                        session_id: params.session_id,
+                        vendor,
+                        workspace,
+                        description: params.description,
+                        supports_claude_channel: None,
+                        session_secret: None,
+                        mode: params.mode,
+                    },
+                    None,
+                    peer,
+                )
+                .await?;
+            (
+                reg.session.session_id,
+                reg.echo_inbound_rendered,
+                Some(reg.session_secret),
             )
-            .await?;
+        } else {
+            let session_id = self
+                .resolve_authorized_session(
+                    bound_session,
+                    params.session_id.as_deref(),
+                    params.session_secret.as_deref(),
+                )
+                .await?;
+            let echo_rendered = {
+                let store = self.store.lock().await;
+                store
+                    .get_session(&session_id)?
+                    .is_none_or(|s| !s.vendor.inbound_display_capability().is_programmatic())
+            };
+            (session_id, echo_rendered, None)
+        };
+
         let effective_timeout = resolve_timeout(
             params.timeout_seconds,
             self.sessions_config.max_wait_seconds,
@@ -336,7 +462,7 @@ impl BrokerService {
         if cancel.is_cancelled() {
             return Ok((
                 session_id,
-                WaitOutcome::Cancelled.into_response(&self.display),
+                WaitOutcome::Cancelled.into_response(&self.display, echo_rendered, auto_secret),
             ));
         }
 
@@ -403,7 +529,10 @@ impl BrokerService {
         };
 
         drop(waiter);
-        Ok((session_id, outcome.into_response(&self.display)))
+        Ok((
+            session_id,
+            outcome.into_response(&self.display, echo_rendered, auto_secret),
+        ))
     }
 
     /// Cancels the active `wait_for_message` listener for `session_id`, if any.
@@ -488,6 +617,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -503,6 +633,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -518,9 +649,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&agy_id),
+                    None,
                     CancellationToken::new(),
                 )
                 .await
@@ -565,6 +697,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -577,9 +710,10 @@ mod tests {
                 WaitForMessageParams {
                     session_id: Some("opencode".to_owned()),
                     timeout_seconds: Some(0),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&reg.session.session_id),
+                None,
                 CancellationToken::new(),
             )
             .await
@@ -601,6 +735,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -616,6 +751,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -647,9 +783,10 @@ mod tests {
                 WaitForMessageParams {
                     session_id: Some("agy".to_owned()),
                     timeout_seconds: Some(0),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&codex.session.session_id),
+                None,
                 CancellationToken::new(),
             )
             .await
@@ -672,6 +809,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -687,6 +825,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -704,9 +843,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&agy_id),
+                    None,
                     waiter_cancel,
                 )
                 .await
@@ -745,9 +885,10 @@ mod tests {
                 WaitForMessageParams {
                     session_id: None,
                     timeout_seconds: Some(0),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&agy.session.session_id),
+                None,
                 CancellationToken::new(),
             )
             .await
@@ -770,6 +911,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -785,6 +927,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -801,9 +944,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&first_id),
+                    None,
                     CancellationToken::new(),
                 )
                 .await
@@ -821,9 +965,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&second_id),
+                    None,
                     CancellationToken::new(),
                 )
                 .await
@@ -876,6 +1021,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -891,6 +1037,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -906,9 +1053,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&active_id),
+                    None,
                     CancellationToken::new(),
                 )
                 .await
@@ -924,9 +1072,10 @@ mod tests {
                 WaitForMessageParams {
                     session_id: None,
                     timeout_seconds: Some(-1),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&agy.session.session_id),
+                None,
                 pre_cancelled,
             )
             .await
@@ -985,6 +1134,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -1003,9 +1153,10 @@ mod tests {
                     WaitForMessageParams {
                         session_id: None,
                         timeout_seconds: Some(-1),
-                        session_secret: None,
+                        ..WaitForMessageParams::default()
                     },
                     Some(&waiter_id),
+                    None,
                     waiter_cancel,
                 )
                 .await
@@ -1044,6 +1195,7 @@ mod tests {
             outbound_prefix: "OUT ❯".to_owned(),
             sessions_prefix: "PEERS ❯".to_owned(),
             underline_headers: false,
+            frame_body: false,
             quote_thread: false,
             ..DisplayFormat::default()
         };
@@ -1065,6 +1217,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -1080,6 +1233,7 @@ mod tests {
                     description: None,
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,
@@ -1125,18 +1279,30 @@ mod tests {
                 WaitForMessageParams {
                     session_id: None,
                     timeout_seconds: Some(0),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&receiver.session.session_id),
+                None,
                 CancellationToken::new(),
             )
             .await
             .unwrap();
+        assert!(received.echo_rendered);
         assert_eq!(
             received.rendered.as_deref(),
             Some(
                 format!(
                     "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
+                    sent.message.id.as_i64()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            received.rendered_plain.as_deref(),
+            Some(
+                format!(
+                    "IN ❮ 🤖·sender-1  🧵·CI check  🔖·{}\nPlease run tests",
                     sent.message.id.as_i64()
                 )
                 .as_str()
@@ -1148,13 +1314,85 @@ mod tests {
                 WaitForMessageParams {
                     session_id: None,
                     timeout_seconds: Some(0),
-                    session_secret: None,
+                    ..WaitForMessageParams::default()
                 },
                 Some(&receiver.session.session_id),
+                None,
                 CancellationToken::new(),
             )
             .await
             .unwrap();
         assert_eq!(empty.rendered, None);
+        assert_eq!(empty.rendered_plain, None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_lists_peers() {
+        let broker = test_broker();
+
+        let (resolved_id, drain_resp) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy-auto".to_owned()),
+                    timeout_seconds: Some(0),
+                    vendor: Some("antigravity".to_owned()),
+                    workspace: Some("agentelegraph".to_owned()),
+                    description: Some("auto listener".to_owned()),
+                    mode: Some(crate::core::RegisterMode::Listen),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved_id.as_str(), "agy-auto");
+        assert!(drain_resp.timed_out);
+        assert!(drain_resp.echo_rendered);
+        assert!(drain_resp.session_secret.is_some());
+
+        let claude = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("claude-peer".to_owned()),
+                    vendor: "claude-code".to_owned(),
+                    workspace: "agentelegraph".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(crate::core::RegisterMode::OnDemand),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claude.mode, crate::core::RegisterMode::OnDemand);
+        assert!(!claude.echo_inbound_rendered);
+        assert_eq!(
+            claude.rendered,
+            "📡 ❯ 🤖·`claude-peer` registered, check inbox on demand"
+        );
+        assert_eq!(claude.active_peers.len(), 2);
+
+        let err = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "nonexistent-peer".to_owned(),
+                    body: "hello".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&claude.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nonexistent-peer"), "got: {msg}");
+        assert!(msg.contains("agy-auto"), "got: {msg}");
+        assert!(msg.contains("claude-peer"), "got: {msg}");
     }
 }

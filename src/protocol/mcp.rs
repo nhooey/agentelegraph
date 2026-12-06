@@ -6,7 +6,7 @@ use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{MessageRecord, PeerSummary, SessionRecord};
+use crate::core::{DisplayFormat, MessageRecord, PeerSummary, RegisterMode, SessionRecord};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RegisterParams {
@@ -24,6 +24,9 @@ pub struct RegisterParams {
     /// Optional capability secret from a prior `register` call to re-bind an existing session across reconnects.
     #[serde(default)]
     pub session_secret: Option<String>,
+    /// Registration mode controlling how this session handles inbound messages ("listen", "on-demand", or "send-only"; defaults to "listen").
+    #[serde(default)]
+    pub mode: Option<RegisterMode>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +34,10 @@ pub struct RegisterResponse {
     pub session: SessionRecord,
     pub session_secret: String,
     pub created: bool,
+    pub mode: RegisterMode,
+    pub rendered: String,
+    pub echo_inbound_rendered: bool,
+    pub active_peers: Vec<PeerSummary>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -71,7 +78,7 @@ pub struct SendMessageResponse {
     pub rendered: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
     /// Calling session identifier whose inbox is awaited (optional when this MCP connection is already registered; must match the bound session when provided).
     #[serde(default)]
@@ -81,6 +88,18 @@ pub struct WaitForMessageParams {
     /// Optional capability secret when waiting from an unbound secondary or reconnected connection.
     #[serde(default)]
     pub session_secret: Option<String>,
+    /// Optional client vendor label to auto-register an unbound connection before waiting (requires `session_id` and `workspace`).
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Optional workspace path or repository label when auto-registering an unbound connection before waiting.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Optional human-readable description when auto-registering an unbound connection before waiting.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional registration mode when auto-registering an unbound connection (defaults to "listen").
+    #[serde(default)]
+    pub mode: Option<RegisterMode>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,31 +108,48 @@ pub struct WaitForMessageResponse {
     pub timed_out: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
+    pub echo_rendered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_plain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
 }
 
-/// Builds the four MCP `Tool` definitions with generated JSON Schemas.
-pub fn tool_definitions() -> Vec<Tool> {
+/// Builds the four MCP `Tool` definitions with generated JSON Schemas and dynamic `[display]` `toolSummary` hints.
+pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
     vec![
         Tool::new(
             "register",
-            "Register or refresh the calling agent session with vendor, workspace, and optional description. When PreToolUse parity hooks are active, session_id must match the native session title; supports_claude_channel defaults to true when vendor is \"claude-code\".",
+            format!(
+                "Register or refresh the calling agent session with vendor, workspace, and optional description. When PreToolUse parity hooks are active, session_id must match the native session title; supports_claude_channel defaults to true when vendor is \"claude-code\". When your client accepts toolSummary, pass \"{} agentelegraph: Registering session\".",
+                display.register_prefix
+            ),
             schema_object::<RegisterParams>(),
         ),
         Tool::new(
             "list_sessions",
-            "List active and recently seen peer sessions with liveness timestamps and unread message counts.",
+            format!(
+                "List active and recently seen peer sessions with liveness timestamps and unread message counts. When your client accepts toolSummary, pass \"{} agentelegraph: Listing active sessions\".",
+                display.sessions_prefix
+            ),
             schema_object::<ListSessionsParams>(),
         ),
         Tool::new(
             "send_message",
-            "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber. Call directly when to_session is already known; only call list_sessions to discover unknown peers or recover from an unknown target.",
+            format!(
+                "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber. Call directly when to_session is already known; only call list_sessions to discover unknown peers or recover from an unknown target. When your client accepts toolSummary, pass \"{} agentelegraph: Sending message\".",
+                display.outbound_prefix
+            ),
             schema_object::<SendMessageParams>(),
         ),
         Tool::new(
             "wait_for_message",
-            "Return unread messages for the calling session and mark them delivered; pass timeout_seconds: 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to block until messages arrive.",
+            format!(
+                "Return unread messages for the calling session and mark them delivered; pass timeout_seconds: 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to block until messages arrive. Unbound connections may also supply session_id, vendor, and workspace to auto-register and wait in a single call. When your client accepts toolSummary, pass \"{} agentelegraph: Listening for inbound messages\" when parking a listener or \"{} agentelegraph: Checking inbox\" for a non-blocking drain.",
+                display.register_prefix, display.inbound_prefix
+            ),
             schema_object::<WaitForMessageParams>(),
         ),
     ]

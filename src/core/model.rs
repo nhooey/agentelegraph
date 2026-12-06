@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::core::harness::Harness;
 
@@ -230,44 +231,22 @@ pub fn authorize_registration(
 }
 
 /// Known interactive AI coding agent vendors plus custom labels.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(from = "ClientVendorWire", into = "ClientVendorWire")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClientVendor {
     Known(Harness),
     Other(String),
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum ClientVendorWire {
-    Antigravity,
-    ClaudeCode,
-    Codex,
-    OpenCode,
-    Other(String),
-}
-
-impl From<ClientVendorWire> for ClientVendor {
-    fn from(wire: ClientVendorWire) -> Self {
-        match wire {
-            ClientVendorWire::Antigravity => Self::Known(Harness::Antigravity),
-            ClientVendorWire::ClaudeCode => Self::Known(Harness::ClaudeCode),
-            ClientVendorWire::Codex => Self::Known(Harness::Codex),
-            ClientVendorWire::OpenCode => Self::Known(Harness::OpenCode),
-            ClientVendorWire::Other(label) => Self::Other(label),
-        }
+impl Serialize for ClientVendor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_label())
     }
 }
 
-impl From<ClientVendor> for ClientVendorWire {
-    fn from(vendor: ClientVendor) -> Self {
-        match vendor {
-            ClientVendor::Known(Harness::Antigravity) => Self::Antigravity,
-            ClientVendor::Known(Harness::ClaudeCode) => Self::ClaudeCode,
-            ClientVendor::Known(Harness::Codex) => Self::Codex,
-            ClientVendor::Known(Harness::OpenCode) => Self::OpenCode,
-            ClientVendor::Other(label) => Self::Other(label),
-        }
+impl<'de> Deserialize<'de> for ClientVendor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -303,7 +282,21 @@ impl ClientVendor {
 }
 
 /// Registration mode controlling how a session handles inbound messages.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum RegisterMode {
     /// Register and stay continuously ready for inbound messages via the harness's best non-blocking mechanism.
     #[default]
@@ -474,16 +467,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_vendor_preserves_wire_serde_format() {
+    fn client_vendor_serializes_canonical_string_labels_and_parses_aliases() {
         let cases = [
             (ClientVendor::Known(Harness::Antigravity), "\"antigravity\""),
             (ClientVendor::Known(Harness::ClaudeCode), "\"claude-code\""),
             (ClientVendor::Known(Harness::Codex), "\"codex\""),
-            (ClientVendor::Known(Harness::OpenCode), "\"open-code\""),
-            (
-                ClientVendor::Other("custom".to_owned()),
-                "{\"other\":\"custom\"}",
-            ),
+            (ClientVendor::Known(Harness::OpenCode), "\"opencode\""),
+            (ClientVendor::Other("custom".to_owned()), "\"custom\""),
         ];
 
         for (vendor, expected_json) in cases {
@@ -492,6 +482,12 @@ mod tests {
             let decoded: ClientVendor = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, vendor);
         }
+
+        let alias: ClientVendor = serde_json::from_str("\"open-code\"").unwrap();
+        assert_eq!(alias, ClientVendor::Known(Harness::OpenCode));
+        let agy_alias: ClientVendor = serde_json::from_str("\"agy\"").unwrap();
+        assert_eq!(agy_alias, ClientVendor::Known(Harness::Antigravity));
+        assert!(serde_json::from_str::<ClientVendor>("\"   \"").is_err());
     }
 
     #[test]
