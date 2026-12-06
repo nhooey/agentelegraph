@@ -43,6 +43,14 @@ impl ChannelRegistry {
         guard.remove(session_id);
     }
 
+    /// Returns `true` when `session_id` has a live Claude channel subscriber.
+    pub fn has_subscriber(&self, session_id: &SessionId) -> bool {
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(session_id)
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.peers
             .lock()
@@ -138,6 +146,7 @@ mod tests {
             state: DeliveryState::Pending,
             created_at: TimestampMs::new(12345).unwrap(),
             delivered_at: None,
+            revoked_at: None,
         };
 
         let notif = build_channel_notification_with_style(&message, &DisplayFormat::default());

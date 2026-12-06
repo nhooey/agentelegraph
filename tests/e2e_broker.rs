@@ -1213,3 +1213,182 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("liveness-revoke.sqlite3");
+
+    // Start a broker with a 1-second session TTL so we can observe both Idle and Stale statuses.
+    let flags = FlagOverrides {
+        host: Some("127.0.0.1".to_owned()),
+        port: Some(7337),
+        db_path: Some(db_path.display().to_string()),
+        ttl_seconds: Some(1),
+        ..FlagOverrides::default()
+    };
+    let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
+    let config = effective.config;
+    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        serve_with_sse_keep_alive(
+            listener,
+            broker,
+            &config,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut sender = McpHttpClient::connect(&base_url, "agy-sender").await;
+    let mut receiver = McpHttpClient::connect(&base_url, "codex-receiver").await;
+
+    // 1. Verify `revoke_message` is exposed in tools/list.
+    let listed_tools = sender.list_tools().await;
+    let tools = listed_tools["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|t| t["name"] == "revoke_message"),
+        "revoke_message must be listed in tools/list"
+    );
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-sender",
+                "vendor": "antigravity",
+                "workspace": "agentelegraph"
+            }),
+        )
+        .await;
+    receiver
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-receiver",
+                "vendor": "codex",
+                "workspace": "agentelegraph"
+            }),
+        )
+        .await;
+
+    // 2. Wait past the 1s TTL so codex-receiver becomes stale.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let stale_sent = sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "codex-receiver",
+                "thread_id": "Stale check",
+                "body": "Are you still there?"
+            }),
+        )
+        .await;
+    assert_eq!(stale_sent["recipient_status"], "stale");
+    assert!(stale_sent["recipient_last_seen_at"].as_i64().is_some());
+    let warning = stale_sent["recipient_warning"]
+        .as_str()
+        .expect("stale send must include recipient_warning");
+    assert!(
+        warning.contains("⚠️ 🤖·codex-receiver is not active (last seen ")
+            && warning.contains("UTC) — message queued; call revoke_message to cancel."),
+        "unexpected stale warning: {warning}"
+    );
+    let sent_rendered = stale_sent["rendered"].as_str().unwrap();
+    assert!(
+        sent_rendered.ends_with(warning),
+        "rendered must append warning directly below card: {sent_rendered:?}"
+    );
+    let stale_msg_id = stale_sent["message"]["id"].as_i64().unwrap();
+
+    // 3. Receiver cannot revoke sender's message.
+    let unauth_revoke = receiver
+        .call_tool_raw("revoke_message", json!({ "message_id": stale_msg_id }))
+        .await;
+    assert_eq!(unauth_revoke["isError"], true);
+
+    // 4. Sender revokes the pending message.
+    let revoked = sender
+        .call_tool("revoke_message", json!({ "message_id": stale_msg_id }))
+        .await;
+    assert_eq!(revoked["message"]["state"], "revoked");
+    assert!(revoked["message"]["revoked_at"].as_i64().is_some());
+    assert_eq!(
+        revoked["rendered"],
+        format!("↩️ ❯ 🤖·`codex-receiver`  🔖·`{stale_msg_id}` revoked")
+    );
+
+    // 5. Receiver drains unread: revoked message is never delivered.
+    let empty_drain = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(empty_drain["timed_out"], true);
+    assert!(empty_drain["messages"].as_array().unwrap().is_empty());
+
+    // 6. Send another message (now receiver is Idle because drain refreshed last_seen_at), deliver it,
+    //    and verify revoking an already-delivered message fails with a clear error.
+    let idle_sent = sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "codex-receiver",
+                "body": "Delivered message"
+            }),
+        )
+        .await;
+    assert_eq!(idle_sent["recipient_status"], "idle");
+    let idle_warning = idle_sent["recipient_warning"]
+        .as_str()
+        .expect("idle send must include recipient_warning");
+    assert!(
+        idle_warning.contains("ℹ️ 🤖·codex-receiver is not currently listening (last seen "),
+        "unexpected idle warning: {idle_warning}"
+    );
+    let delivered_msg_id = idle_sent["message"]["id"].as_i64().unwrap();
+
+    let delivered = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(delivered["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(delivered["messages"][0]["id"], delivered_msg_id);
+
+    let revoke_delivered = sender
+        .call_tool_raw("revoke_message", json!({ "message_id": delivered_msg_id }))
+        .await;
+    assert_eq!(revoke_delivered["isError"], true);
+    let err_text = revoke_delivered["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("cannot be revoked") && err_text.contains("delivered"),
+        "unexpected revoke-delivered error: {err_text}"
+    );
+
+    // 7. Verify the revoked row is still preserved in SQLite for auditing.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (state_str, revoked_at_ms): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT delivery_state, revoked_at_ms FROM messages WHERE id = ?1",
+            [stale_msg_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state_str, "revoked");
+    assert!(revoked_at_ms.is_some());
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

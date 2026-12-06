@@ -12,10 +12,11 @@ use serde::Serialize;
 use crate::broker::{BrokerError, BrokerService};
 use crate::core::SessionId;
 use crate::protocol::mcp::{
-    ListSessionsParams, RegisterParams, SendMessageParams, WaitForMessageParams, tool_definitions,
+    ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
+    WaitForMessageParams, tool_definitions,
 };
 
-/// `rmcp::ServerHandler` exposing `agentelegraph`'s four peer-messaging tools
+/// `rmcp::ServerHandler` exposing `agentelegraph`'s five peer-messaging tools
 /// and advertising experimental `claude/channel` support.
 ///
 /// One instance is created per Streamable HTTP `Mcp-Session-Id` connection, so
@@ -67,7 +68,7 @@ impl ServerHandler for BrokerMcpHandler {
         let mut info = ServerInfo::new(capabilities);
         info.server_info = Implementation::new("agentelegraph", crate::VERSION);
         info.instructions = Some(
-            "Local peer-to-peer MCP messaging broker. Call register first, list_sessions to discover peers, send_message to message a peer, and wait_for_message (or Claude Channels notifications) to receive messages."
+            "Local peer-to-peer MCP messaging broker. Call register first, list_sessions to discover peers, send_message to message a peer, revoke_message to cancel a pending outbound message, and wait_for_message (or Claude Channels notifications) to receive messages."
                 .to_owned(),
         );
         info
@@ -137,6 +138,23 @@ impl ServerHandler for BrokerMcpHandler {
                         }
                     };
                     match broker.send_message(params, bound.as_ref()).await {
+                        Ok(resp) => {
+                            if bound.is_none() {
+                                handler.set_bound_session(resp.message.from_session.clone());
+                            }
+                            ok_json_result(&resp)
+                        }
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+                    }
+                }
+                "revoke_message" => {
+                    let params: RevokeMessageParams = match serde_json::from_value(args) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
+                        }
+                    };
+                    match broker.revoke_message(params, bound.as_ref()).await {
                         Ok(resp) => {
                             if bound.is_none() {
                                 handler.set_bound_session(resp.message.from_session.clone());

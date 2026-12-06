@@ -208,12 +208,12 @@ fn render_mcp_config(template: &str, broker_url: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(template) else {
         return template.to_owned();
     };
-    if let Some(entry) = value
-        .get_mut("mcpServers")
-        .and_then(|s| s.get_mut("agentelegraph"))
-        .and_then(Value::as_object_mut)
-    {
-        entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+    if let Some(servers) = value.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        for key in ["broker", "agentelegraph"] {
+            if let Some(entry) = servers.get_mut(key).and_then(Value::as_object_mut) {
+                entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+            }
+        }
     }
     serde_json::to_string_pretty(&value)
         .map(|s| format!("{s}\n"))
@@ -384,7 +384,7 @@ mod tests {
             .find(|f| f.path.ends_with("mcp_config.json"))
             .unwrap();
         let parsed: Value = serde_json::from_str(&agy_mcp.contents).unwrap();
-        let server = &parsed["mcpServers"]["agentelegraph"];
+        let server = &parsed["mcpServers"]["broker"];
 
         assert_eq!(server["url"], "http://127.0.0.1:8444/custom-mcp");
         assert_eq!(server["timeoutSeconds"], -1);
@@ -392,6 +392,7 @@ mod tests {
             "register",
             "list_sessions",
             "send_message",
+            "revoke_message",
             "wait_for_message",
         ] {
             assert_eq!(server["tools"][tool]["eager"], true);

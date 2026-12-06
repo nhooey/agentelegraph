@@ -6,7 +6,10 @@ use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{DisplayFormat, MessageRecord, PeerSummary, RegisterMode, SessionRecord};
+use crate::core::{
+    DisplayFormat, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionRecord,
+    TimestampMs,
+};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RegisterParams {
@@ -76,6 +79,28 @@ pub struct SendMessageParams {
 pub struct SendMessageResponse {
     pub message: MessageRecord,
     pub pushed_via_claude_channel: bool,
+    pub recipient_status: RecipientStatus,
+    pub recipient_last_seen_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_warning: Option<String>,
+    pub rendered: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RevokeMessageParams {
+    /// Positive message identifier returned by `send_message`.
+    pub message_id: i64,
+    /// Registered session identifier of the original sender (optional when this MCP connection is already registered; must match the bound session when provided).
+    #[serde(default)]
+    pub from_session: Option<String>,
+    /// Optional capability secret when revoking from an unbound secondary connection.
+    #[serde(default)]
+    pub session_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RevokeMessageResponse {
+    pub message: MessageRecord,
     pub rendered: String,
 }
 
@@ -118,7 +143,7 @@ pub struct WaitForMessageResponse {
     pub session_secret: Option<String>,
 }
 
-/// Builds the four MCP `Tool` definitions with generated JSON Schemas and dynamic `[display]` `toolSummary` hints.
+/// Builds the five MCP `Tool` definitions with generated JSON Schemas and dynamic `[display]` `toolSummary` hints.
 pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
     vec![
         Tool::new(
@@ -144,6 +169,11 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),
+        ),
+        Tool::new(
+            "revoke_message",
+            "Revoke a previously sent pending message by message_id so it is never delivered to the recipient while preserving the audit record. Only the original sender may revoke a message, and already-delivered messages cannot be revoked. When your client accepts toolSummary, pass \"↩️ ❯ agentelegraph: Revoking message\".",
+            schema_object::<RevokeMessageParams>(),
         ),
         Tool::new(
             "wait_for_message",

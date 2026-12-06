@@ -3,8 +3,8 @@
 pub mod sqlite;
 
 use crate::core::{
-    BrokerState, DomainError, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
-    SessionId, SessionRecord, SessionSecret, TimestampMs,
+    BrokerState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Result of registering or refreshing a session in the store.
@@ -57,6 +57,13 @@ pub trait BrokerStore: Send {
         session_id: &SessionId,
         now: TimestampMs,
     ) -> Result<Vec<MessageRecord>, StorageError>;
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError>;
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError>;
 }
@@ -124,6 +131,17 @@ impl BrokerStore for InMemoryStore {
         let outcome = self.state.drain_unread(session_id, now);
         self.state = outcome.state;
         Ok(outcome.delivered)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        let outcome = self.state.revoke_message(from_session, message_id, now)?;
+        self.state = outcome.state;
+        Ok(outcome.message)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {

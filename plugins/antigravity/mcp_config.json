@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "agentelegraph": {
+    "broker": {
       "url": "http://127.0.0.1:7337/mcp",
       "timeoutSeconds": -1,
       "tools": {
@@ -11,6 +11,9 @@
           "eager": true
         },
         "send_message": {
+          "eager": true
+        },
+        "revoke_message": {
           "eager": true
         },
         "wait_for_message": {
