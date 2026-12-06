@@ -38,29 +38,54 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
 
     let unknown = run_preview(None);
     assert!(
-        unknown.contains(&format!("\n╭{}\n", "─".repeat(79))),
-        "expected 80-col fallback rule in:\n{unknown}"
+        unknown.contains(&format!("\n╭{}╮\n", "─".repeat(78))),
+        "expected 80-col fallback closed box top in:\n{unknown}"
     );
     assert!(
-        unknown.contains(&format!("\n╰{}\n", "─".repeat(79))),
-        "expected 80-col fallback bottom rule in:\n{unknown}"
+        unknown.contains(&format!("\n╰{}╯\n", "─".repeat(78))),
+        "expected 80-col fallback closed box bottom in:\n{unknown}"
     );
 
     let zero_cols = run_preview(Some("0"));
     assert!(
-        zero_cols.contains(&format!("\n╭{}\n", "─".repeat(79))),
-        "expected COLUMNS=0 to fall back to 80-col rule in:\n{zero_cols}"
+        zero_cols.contains(&format!("\n╭{}╮\n", "─".repeat(78))),
+        "expected COLUMNS=0 to fall back to 80-col closed box in:\n{zero_cols}"
     );
 
     let narrow = run_preview(Some("58"));
     assert!(
-        narrow.contains(&format!("\n╭{}\n", "─".repeat(57))),
-        "expected 58-col rule for COLUMNS=58 in:\n{narrow}"
+        narrow.contains(&format!("\n╭{}╮\n", "─".repeat(56))),
+        "expected 58-col closed box for COLUMNS=58 in:\n{narrow}"
+    );
+    assert!(
+        narrow.contains(&format!("\n╰{}╯\n", "─".repeat(56))),
+        "expected 58-col closed box bottom for COLUMNS=58 in:\n{narrow}"
     );
 
     let wide = run_preview(Some("150"));
     assert!(
-        wide.contains(&format!("\n╭{}\n", "─".repeat(119))),
-        "expected 120-col max cap for COLUMNS=150 in:\n{wide}"
+        wide.contains(&format!("\n╭{}╮\n", "─".repeat(118))),
+        "expected 120-col max cap closed box for COLUMNS=150 in:\n{wide}"
+    );
+
+    let md_output = Command::new(bin_path())
+        .args([
+            "preview",
+            "--config",
+            empty_config.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert!(md_output.status.success());
+    let md = String::from_utf8(md_output.stdout).unwrap();
+    assert!(
+        md.contains("\n\n> Hey reviewer — live round-trip check"),
+        "expected Markdown blockquote in preview:\n{md}"
+    );
+    assert!(
+        !md.contains("╭─") && !md.contains("╰─"),
+        "Markdown preview must not draw literal box borders:\n{md}"
     );
 }

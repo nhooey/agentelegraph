@@ -480,7 +480,7 @@ impl BrokerService {
             RenderTarget::Markdown,
         );
         let rendered = match &recipient_warning {
-            Some(warning) => format!("{base_rendered}\n{warning}"),
+            Some(warning) => format!("{base_rendered}\n\n{warning}"),
             None => base_rendered,
         };
 
@@ -642,7 +642,7 @@ impl BrokerService {
         let rendered = if warnings.is_empty() {
             base_rendered
         } else {
-            format!("{base_rendered}\n{}", warnings.join("\n"))
+            format!("{base_rendered}\n\n{}", warnings.join("\n"))
         };
         let count = matched_ids.len();
 
@@ -1572,7 +1572,7 @@ mod tests {
         assert_eq!(
             sent.rendered,
             format!(
-                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests\n{warning}",
+                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests\n\n{warning}",
                 sent_msg.id.as_i64()
             )
         );
@@ -2186,10 +2186,12 @@ mod tests {
         assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
         assert_eq!(deliveries[1].message.to_session.as_str(), "worker-2");
         assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
-        assert!(sent.rendered.contains("│ Line one  \n│ Line two  "));
         assert!(
+            sent.rendered.contains(
+                "\n\n> Line one\n> Line two\n\nℹ️ 🤖·worker-2 is not currently listening"
+            ),
+            "unexpected multi-recipient rendered: {:?}",
             sent.rendered
-                .contains("ℹ️ 🤖·worker-2 is not currently listening")
         );
 
         let (_, w1_resp) = tokio::time::timeout(Duration::from_secs(1), w1_waiter)

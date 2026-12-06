@@ -34,7 +34,7 @@ $defs:
         description: Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
         type: string
       frame_body:
-        description: Frame message bodies inside a rounded box-drawn card (`╭─`, `│`, `╰─`) while preserving sender newlines verbatim.
+        description: Frame message bodies using Markdown blockquotes (`> `) in Markdown output and wrapped rounded box cards (`╭─╮`, `│ │`, `╰─╯`) in terminal output.
         type: boolean
       group_separator:
         description: Separator placed between metadata groups in a message header (e.g. "  " or " · ").
