@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::core::model::{
     DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary, RegisterInput,
     SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace,
-    authorize_registration, normalize_optional_text,
+    normalize_optional_text, resolve_registration,
 };
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
@@ -61,28 +61,20 @@ impl BrokerState {
             .is_some_and(|stored| stored.constant_time_eq(secret))
     }
 
-    /// Registers a session or refreshes an already-registered session's metadata and heartbeat.
+    /// Registers a session, refreshes an authorized session's metadata and heartbeat,
+    /// or reclaims an expired session with no active listener.
     pub fn register(&self, input: RegisterInput) -> Result<RegisterOutcome, DomainError> {
         let workspace = Workspace::parse(&input.workspace)?;
         let description = normalize_optional_text(input.description.as_deref());
 
-        let existing = self.sessions.get(&input.session_id);
-        let existing_secret = self.session_secrets.get(&input.session_id);
-        if let Some(stored_secret) = existing_secret
-            && !authorize_registration(
-                input.caller_already_bound,
-                stored_secret,
-                input.provided_secret.as_ref(),
+        let existing = self.sessions.get(&input.session_id).map(|record| {
+            (
+                record.registered_at,
+                record.last_seen_at,
+                self.session_secrets.get(&input.session_id),
             )
-        {
-            return Err(DomainError::UnauthorizedSession {
-                session_id: input.session_id,
-            });
-        }
-
-        let created = existing.is_none();
-        let registered_at = existing.map_or(input.now, |record| record.registered_at);
-        let session_secret = existing_secret.cloned().unwrap_or(input.generated_secret);
+        });
+        let resolution = resolve_registration(existing, &input)?;
 
         let record = SessionRecord {
             session_id: input.session_id.clone(),
@@ -91,7 +83,7 @@ impl BrokerState {
             description,
             supports_claude_channel: input.supports_claude_channel,
             mode: input.mode,
-            registered_at,
+            registered_at: resolution.registered_at,
             last_seen_at: input.now,
         };
 
@@ -108,7 +100,7 @@ impl BrokerState {
             .map(|(k, v)| (k.clone(), v.clone()))
             .chain(std::iter::once((
                 record.session_id.clone(),
-                session_secret.clone(),
+                resolution.session_secret.clone(),
             )))
             .collect();
 
@@ -120,8 +112,8 @@ impl BrokerState {
                 next_message_id: self.next_message_id,
             },
             session: record,
-            session_secret,
-            created,
+            session_secret: resolution.session_secret,
+            created: resolution.created,
         })
     }
 
@@ -375,6 +367,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("secret-alpha"),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
                 now: ts(1_000),
             })
             .unwrap();
@@ -392,6 +386,8 @@ mod tests {
             caller_already_bound: false,
             provided_secret: Some(sec("wrong-secret")),
             generated_secret: sec("new-secret"),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
             now: ts(2_000),
         });
         assert!(matches!(
@@ -412,6 +408,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: Some(sec("secret-alpha")),
                 generated_secret: sec("ignored-secret"),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
                 now: ts(5_000),
             })
             .unwrap();
@@ -420,6 +418,127 @@ mod tests {
         assert_eq!(second.session.registered_at, ts(1_000));
         assert_eq!(second.session.last_seen_at, ts(5_000));
         assert_eq!(second.session.description.as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn expired_session_without_listener_can_be_reclaimed_and_rotates_secret() {
+        let first = BrokerState::new()
+            .register(RegisterInput {
+                session_id: sid("alpha"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/old".to_owned(),
+                description: Some("old session".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-old"),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(1_000),
+            })
+            .unwrap();
+
+        // At exact TTL boundary (last_seen_at + 60_000 = 61_000), session is still live -> rejected.
+        let at_boundary = first.state.register(RegisterInput {
+            session_id: sid("alpha"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/new".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: sec("secret-new"),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
+            now: ts(61_000),
+        });
+        assert!(matches!(
+            at_boundary,
+            Err(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Past TTL but with an active listener -> still rejected!
+        let with_listener = first.state.register(RegisterInput {
+            session_id: sid("alpha"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/new".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: sec("secret-new"),
+            has_active_listener: true,
+            session_ttl_seconds: 60,
+            now: ts(100_000),
+        });
+        assert!(matches!(
+            with_listener,
+            Err(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Past TTL with no active listener -> reclaimed with fresh secret and updated metadata.
+        let reclaimed = first
+            .state
+            .register(RegisterInput {
+                session_id: sid("alpha"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/new".to_owned(),
+                description: Some("reclaimed".to_owned()),
+                supports_claude_channel: true,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-new"),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(61_001),
+            })
+            .unwrap();
+        assert!(reclaimed.created);
+        assert_eq!(reclaimed.session_secret, sec("secret-new"));
+        assert_eq!(reclaimed.session.registered_at, ts(61_001));
+        assert_eq!(reclaimed.session.last_seen_at, ts(61_001));
+        assert_eq!(
+            reclaimed.session.vendor,
+            ClientVendor::Known(Harness::Codex)
+        );
+        assert_eq!(reclaimed.session.workspace, "/repo/new");
+        assert_eq!(reclaimed.session.description.as_deref(), Some("reclaimed"));
+        assert!(reclaimed.session.supports_claude_channel);
+        assert_eq!(reclaimed.session.mode, RegisterMode::OnDemand);
+
+        // Old secret is now rejected.
+        assert!(
+            !reclaimed
+                .state
+                .verify_session_secret(&sid("alpha"), &sec("secret-old"))
+        );
+        assert!(
+            reclaimed
+                .state
+                .verify_session_secret(&sid("alpha"), &sec("secret-new"))
+        );
+        let stale_reconnect = reclaimed.state.register(RegisterInput {
+            session_id: sid("alpha"),
+            vendor: ClientVendor::Known(Harness::Antigravity),
+            workspace: "/repo/old".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: Some(sec("secret-old")),
+            generated_secret: sec("secret-ignored"),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
+            now: ts(62_000),
+        });
+        assert!(matches!(
+            stale_reconnect,
+            Err(DomainError::UnauthorizedSession { .. })
+        ));
     }
 
     #[test]
@@ -435,6 +554,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s1"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(100),
             })
             .unwrap()
@@ -449,6 +570,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s2"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(100),
             })
             .unwrap()
@@ -510,6 +633,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s3"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(1_000),
             })
             .unwrap()
@@ -524,6 +649,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s4"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(50_000),
             })
             .unwrap()
@@ -573,6 +700,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s1"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(100),
             })
             .unwrap()
@@ -587,6 +716,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s2"),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(100),
             })
             .unwrap()
@@ -693,6 +824,8 @@ mod tests {
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: sec("pa"),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3600,
                     now: ts(1),
                 })
                 .unwrap()
@@ -707,6 +840,8 @@ mod tests {
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: sec("pb"),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3600,
                     now: ts(1),
                 })
                 .unwrap()
