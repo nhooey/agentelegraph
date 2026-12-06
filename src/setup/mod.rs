@@ -112,6 +112,14 @@ pub fn plan_setup(
             }
             Harness::OpenCode => {
                 let config_dir = home_dir.join(".config").join("opencode");
+                let config_path = config_dir.join("opencode.json");
+                let existing = std::fs::read_to_string(&config_path).ok();
+                if let Some(contents) = merge_opencode_mcp_config(existing.as_deref(), broker_url) {
+                    files.push(PlannedFile {
+                        path: config_path,
+                        contents,
+                    });
+                }
                 files.push(PlannedFile {
                     path: config_dir.join("plugins").join("agentelegraph.ts"),
                     contents: OPENCODE_PLUGIN_TS.to_owned(),
@@ -160,6 +168,40 @@ pub fn is_temporary_build_path(path: &Path) -> bool {
         })
         .collect();
     parts.windows(2).any(|w| w == ["target", "debug"])
+}
+
+fn merge_opencode_mcp_config(existing: Option<&str>, broker_url: &str) -> Option<String> {
+    let mut root = match existing {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => map,
+            _ => return None,
+        },
+        None => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "$schema".to_owned(),
+                Value::String("https://opencode.ai/config.json".to_owned()),
+            );
+            map
+        }
+    };
+
+    let mcp_entry = root
+        .entry("mcp")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let mcp_obj = mcp_entry.as_object_mut()?;
+    mcp_obj.insert(
+        "agentelegraph".to_owned(),
+        serde_json::json!({
+            "type": "remote",
+            "url": broker_url,
+            "enabled": true,
+        }),
+    );
+
+    serde_json::to_string_pretty(&Value::Object(root))
+        .ok()
+        .map(|s| format!("{s}\n"))
 }
 
 fn render_mcp_config(template: &str, broker_url: &str) -> String {
@@ -422,5 +464,80 @@ mod tests {
         );
         let err = apply_plan(&files, false).unwrap_err();
         assert!(matches!(err, SetupError::NixManagedPath { .. }));
+    }
+
+    #[test]
+    fn opencode_setup_creates_and_merges_mcp_config_non_destructively() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/usr/local/bin/agentelegraph");
+
+        // Fresh install creates ~/.config/opencode/opencode.json with remote MCP entry.
+        let fresh_files = plan_setup(
+            &[Harness::OpenCode],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:8444/custom-mcp",
+        );
+        let config_file = fresh_files
+            .iter()
+            .find(|f| f.path.ends_with("opencode.json"))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&config_file.contents).unwrap();
+        assert_eq!(parsed["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(parsed["mcp"]["agentelegraph"]["type"], "remote");
+        assert_eq!(
+            parsed["mcp"]["agentelegraph"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+        assert_eq!(parsed["mcp"]["agentelegraph"]["enabled"], true);
+
+        // Existing opencode.json with other settings and MCP servers is merged non-destructively.
+        std::fs::create_dir_all(config_file.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_file.path,
+            r#"{
+  "model": "anthropic/claude-sonnet-4",
+  "mcp": {
+    "other": { "type": "local", "command": ["other-mcp"] }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let merged_files = plan_setup(
+            &[Harness::OpenCode],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:7337/mcp",
+        );
+        let merged = merged_files
+            .iter()
+            .find(|f| f.path.ends_with("opencode.json"))
+            .unwrap();
+        let merged_json: Value = serde_json::from_str(&merged.contents).unwrap();
+        assert_eq!(merged_json["model"], "anthropic/claude-sonnet-4");
+        assert_eq!(merged_json["mcp"]["other"]["type"], "local");
+        assert_eq!(
+            merged_json["mcp"]["agentelegraph"]["url"],
+            "http://127.0.0.1:7337/mcp"
+        );
+
+        // Invalid JSON in existing opencode.json is not clobbered.
+        std::fs::write(&config_file.path, "{ // jsonc comment not valid json").unwrap();
+        let skipped_files = plan_setup(
+            &[Harness::OpenCode],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:7337/mcp",
+        );
+        assert!(
+            !skipped_files
+                .iter()
+                .any(|f| f.path.ends_with("opencode.json"))
+        );
     }
 }

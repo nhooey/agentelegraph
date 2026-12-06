@@ -1,12 +1,16 @@
-//! Claude Code `PreToolUse` and `PostToolUse` hooks for `agentelegraph`.
+//! Claude Code `SessionStart`, `PreToolUse`, and `PostToolUse` hooks for `agentelegraph`.
 //!
-//! - `PreToolUse` (`claude-pre-register`): enforces that `register` uses the session's `custom-title`.
+//! - `SessionStart` (`claude-session-start`): emits resolved `{ session_id, mode, vendor, workspace }` context.
+//! - `PreToolUse` (`claude-pre-register`): enforces `custom-title` parity and auto-populates missing
+//!   `session_id`, `vendor`, `workspace`, `mode`, and cached `session_secret` via `updatedInput`.
+//! - `PostToolUse` (`claude-post-register`): caches `session_secret` in owner-only local state and
+//!   surfaces reconnect `unread_count > 0` via `systemMessage`.
 //! - `PostToolUse` (`claude-post-wait-for-message`): surfaces inbound messages via `systemMessage`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::core::{
     DisplayFormat, InboundMessageSummary, format_inbound_batch_plain_summaries_with_style,
@@ -15,25 +19,196 @@ use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
 };
+use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
+
+/// Environment inputs read by Claude Code hooks (injectable for hermetic tests).
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeHookEnv {
+    pub launch_mode: Option<String>,
+    pub launch_name: Option<String>,
+    pub secrets_dir: Option<PathBuf>,
+}
+
+impl ClaudeHookEnv {
+    /// Reads `AGENTELEGRAPH_LAUNCH_*` and the XDG state directory from the process environment.
+    pub fn from_env() -> Self {
+        let launch_mode = read_non_empty_env(ENV_LAUNCH_MODE);
+        let launch_name = read_non_empty_env(ENV_LAUNCH_NAME);
+        let secrets_dir = default_secrets_dir();
+        Self {
+            launch_mode,
+            launch_name,
+            secrets_dir,
+        }
+    }
+
+    fn normalized_launch_mode(&self) -> Option<&'static str> {
+        normalize_register_mode(self.launch_mode.as_deref()?)
+    }
+
+    fn normalized_launch_name(&self) -> Option<&str> {
+        self.launch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn read_non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn normalize_register_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "listen" => Some("listen"),
+        "on-demand" => Some("on-demand"),
+        "send-only" => Some("send-only"),
+        _ => None,
+    }
+}
+
+/// Resolves `$XDG_STATE_HOME/agentelegraph/secrets` (falling back to `~/.local/state/agentelegraph/secrets`).
+pub fn default_secrets_dir() -> Option<PathBuf> {
+    if let Some(xdg_state) = read_non_empty_env("XDG_STATE_HOME") {
+        return Some(
+            PathBuf::from(xdg_state)
+                .join("agentelegraph")
+                .join("secrets"),
+        );
+    }
+    let home = read_non_empty_env("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("agentelegraph")
+            .join("secrets"),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedSessionState {
+    session_id: String,
+    session_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+}
+
+fn secret_cache_path(secrets_dir: &Path, claude_session_id: &str) -> Option<PathBuf> {
+    let trimmed = claude_session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
+        return None;
+    }
+    Some(secrets_dir.join(format!("{sanitized}.json")))
+}
+
+fn load_cached_secret(secrets_dir: &Path, claude_session_id: &str) -> Option<CachedSessionState> {
+    let path = secret_cache_path(secrets_dir, claude_session_id)?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CachedSessionState>(&contents).ok()
+}
+
+fn save_cached_secret(
+    secrets_dir: &Path,
+    claude_session_id: &str,
+    state: &CachedSessionState,
+) -> Result<(), std::io::Error> {
+    let Some(path) = secret_cache_path(secrets_dir, claude_session_id) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(secrets_dir)?;
+    restrict_dir_permissions(secrets_dir)?;
+    let payload = serde_json::to_string_pretty(state)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_file(&path, payload.as_bytes())
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    // u=rwx,go= (owner-only directory access)
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // u=rw,go= (owner-only secret cache file)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    std::fs::write(path, bytes)
+}
 
 #[derive(Debug, Deserialize)]
 struct ClaudePreToolUsePayload {
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
     tool_input: Value,
     #[serde(default)]
     transcript_path: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
-/// Evaluates a Claude Code `PreToolUse` JSON payload against the transcript file on disk.
+/// Evaluates a Claude Code `PreToolUse` JSON payload against the transcript file on disk
+/// with an empty [`ClaudeHookEnv`] (used by tests and callers without env overrides).
 pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
+    evaluate_pre_register_with_env(raw_json, &ClaudeHookEnv::default())
+}
+
+/// Evaluates a Claude Code `PreToolUse` JSON payload for `register`, enforcing `custom-title`
+/// parity while auto-populating missing `session_id`, `vendor`, `workspace`, `mode`, and
+/// cached `session_secret` via `updatedInput`.
+pub fn evaluate_pre_register_with_env(
+    raw_json: &str,
+    env: &ClaudeHookEnv,
+) -> Result<HookDecision, HookError> {
     let payload: ClaudePreToolUsePayload = serde_json::from_str(raw_json)?;
     if !is_register_tool_name(&payload.tool_name) {
         return Ok(HookDecision::Allow);
     }
 
-    let requested = payload.tool_input.get("session_id").and_then(Value::as_str);
+    let requested = payload
+        .tool_input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let native_title = match payload.transcript_path.as_deref() {
         Some(path) if !path.trim().is_empty() => match read_transcript_title(Path::new(path)) {
@@ -47,11 +222,89 @@ pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
         _ => None,
     };
 
-    Ok(validate_session_name_parity(
-        requested,
-        native_title.as_deref(),
-        "run `/rename <name>`",
-    ))
+    let Some(title) = native_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(validate_session_name_parity(
+            requested,
+            None,
+            "run `/rename <name>`",
+        ));
+    };
+
+    if let Some(req) = requested
+        && req != title
+    {
+        return Ok(validate_session_name_parity(
+            Some(req),
+            Some(title),
+            "run `/rename <name>`",
+        ));
+    }
+
+    let mut updated = payload
+        .tool_input
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+    let mut modified = false;
+
+    if requested.is_none() {
+        updated.insert("session_id".to_owned(), Value::String(title.to_owned()));
+        modified = true;
+    }
+
+    if is_missing_string_field(&updated, "vendor") {
+        updated.insert("vendor".to_owned(), Value::String("claude-code".to_owned()));
+        modified = true;
+    }
+
+    if is_missing_string_field(&updated, "workspace")
+        && let Some(cwd) = payload
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        updated.insert("workspace".to_owned(), Value::String(cwd.to_owned()));
+        modified = true;
+    }
+
+    if is_missing_string_field(&updated, "mode")
+        && let Some(mode) = env.normalized_launch_mode()
+    {
+        updated.insert("mode".to_owned(), Value::String(mode.to_owned()));
+        modified = true;
+    }
+
+    if is_missing_string_field(&updated, "session_secret")
+        && let (Some(secrets_dir), Some(claude_sid)) =
+            (env.secrets_dir.as_deref(), payload.session_id.as_deref())
+        && let Some(cached) = load_cached_secret(secrets_dir, claude_sid)
+        && cached.session_id == title
+        && !cached.session_secret.trim().is_empty()
+    {
+        updated.insert(
+            "session_secret".to_owned(),
+            Value::String(cached.session_secret),
+        );
+        modified = true;
+    }
+
+    if modified {
+        Ok(HookDecision::AllowWithUpdatedInput(Value::Object(updated)))
+    } else {
+        Ok(HookDecision::Allow)
+    }
+}
+
+fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty)
 }
 
 fn read_transcript_title(path: &Path) -> Result<Option<String>, std::io::Error> {
@@ -78,11 +331,130 @@ pub fn extract_latest_custom_title(jsonl: &str) -> Option<String> {
 }
 
 #[derive(Debug, Deserialize)]
+struct ClaudeSessionStartPayload {
+    #[serde(default)]
+    transcript_path: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// Evaluates a Claude Code `SessionStart` JSON payload, emitting compact `additionalContext`
+/// with resolved `{ session_id, mode, vendor, workspace }` when available.
+pub fn evaluate_session_start_with_env(raw_json: &str, env: &ClaudeHookEnv) -> Option<Value> {
+    let payload: ClaudeSessionStartPayload = serde_json::from_str(raw_json).ok()?;
+
+    let transcript_title = payload
+        .transcript_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|path| read_transcript_title(Path::new(path)).ok().flatten());
+
+    let session_id =
+        transcript_title.or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
+    let mode = env.normalized_launch_mode();
+    let workspace = payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if session_id.is_none() && mode.is_none() && workspace.is_none() {
+        return None;
+    }
+
+    let mut ctx = Map::new();
+    ctx.insert("vendor".to_owned(), Value::String("claude-code".to_owned()));
+    if let Some(id) = session_id {
+        ctx.insert("session_id".to_owned(), Value::String(id));
+    }
+    if let Some(m) = mode {
+        ctx.insert("mode".to_owned(), Value::String(m.to_owned()));
+    }
+    if let Some(ws) = workspace {
+        ctx.insert("workspace".to_owned(), Value::String(ws.to_owned()));
+    }
+
+    let summary = serde_json::to_string(&Value::Object(ctx)).ok()?;
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": format!("agentelegraph session context: {summary}"),
+        }
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 struct ClaudePostToolUsePayload {
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
     tool_response: Value,
+}
+
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `register`.
+///
+/// Caches the returned `session_secret` keyed by Claude's internal `session_id` (when available)
+/// and returns `Some({"systemMessage": "..."})` when `unread_count > 0` so reconnecting sessions
+/// immediately see missed messages.
+pub fn evaluate_post_register_with_env(raw_json: &str, env: &ClaudeHookEnv) -> Option<Value> {
+    let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
+    if !payload.tool_name.is_empty() && !is_register_tool_name(&payload.tool_name) {
+        return None;
+    }
+
+    let envelope = unwrap_tool_response_json_matching(&payload.tool_response, |map| {
+        map.contains_key("session_secret") && map.contains_key("session")
+    })?;
+
+    let registered_id = envelope
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let session_secret = envelope
+        .get("session_secret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mode = envelope
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(normalize_register_mode)
+        .map(ToOwned::to_owned);
+
+    if let (Some(secrets_dir), Some(claude_sid)) =
+        (env.secrets_dir.as_deref(), payload.session_id.as_deref())
+    {
+        let cached = CachedSessionState {
+            session_id: registered_id.to_owned(),
+            session_secret: session_secret.to_owned(),
+            mode,
+        };
+        let _ = save_cached_secret(secrets_dir, claude_sid, &cached);
+    }
+
+    let unread_count = envelope
+        .get("unread_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if unread_count == 0 {
+        return None;
+    }
+
+    let noun = if unread_count == 1 {
+        "message"
+    } else {
+        "messages"
+    };
+    Some(json!({
+        "systemMessage": format!(
+            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
+        )
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +496,8 @@ pub fn evaluate_post_wait_for_message_with_style(
 }
 
 fn extract_wait_for_message_records(tool_response: &Value) -> Option<Vec<InboundMessageWire>> {
-    let envelope = unwrap_tool_response_json(tool_response)?;
+    let envelope =
+        unwrap_tool_response_json_matching(tool_response, |map| map.contains_key("messages"))?;
     let raw_messages = envelope.get("messages")?.as_array()?;
     let parsed: Vec<InboundMessageWire> = raw_messages
         .iter()
@@ -137,27 +510,30 @@ fn extract_wait_for_message_records(tool_response: &Value) -> Option<Vec<Inbound
     }
 }
 
-fn unwrap_tool_response_json(value: &Value) -> Option<Value> {
+fn unwrap_tool_response_json_matching<F>(value: &Value, matches: F) -> Option<Value>
+where
+    F: Fn(&Map<String, Value>) -> bool + Copy,
+{
     match value {
         Value::Object(map) => {
-            if map.contains_key("messages") {
+            if matches(map) {
                 return Some(value.clone());
             }
             if let Some(Value::Array(blocks)) = map.get("content") {
-                return extract_from_content_blocks(blocks);
+                return extract_from_content_blocks(blocks, matches);
             }
             None
         }
-        Value::Array(blocks) => extract_from_content_blocks(blocks),
+        Value::Array(blocks) => extract_from_content_blocks(blocks, matches),
         Value::String(raw) => {
             let parsed = serde_json::from_str::<Value>(raw).ok()?;
             match parsed {
-                Value::Object(ref map) if map.contains_key("messages") => Some(parsed),
+                Value::Object(ref map) if matches(map) => Some(parsed),
                 Value::Object(ref map) => map
                     .get("content")
                     .and_then(Value::as_array)
-                    .and_then(|blocks| extract_from_content_blocks(blocks)),
-                Value::Array(ref blocks) => extract_from_content_blocks(blocks),
+                    .and_then(|blocks| extract_from_content_blocks(blocks, matches)),
+                Value::Array(ref blocks) => extract_from_content_blocks(blocks, matches),
                 Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
             }
         }
@@ -165,21 +541,22 @@ fn unwrap_tool_response_json(value: &Value) -> Option<Value> {
     }
 }
 
-fn extract_from_content_blocks(blocks: &[Value]) -> Option<Value> {
+fn extract_from_content_blocks<F>(blocks: &[Value], matches: F) -> Option<Value>
+where
+    F: Fn(&Map<String, Value>) -> bool + Copy,
+{
     blocks.iter().find_map(|block| {
         let text = block.get("text").and_then(Value::as_str)?;
         let parsed = serde_json::from_str::<Value>(text).ok()?;
-        let has_messages = parsed
-            .as_object()
-            .is_some_and(|map| map.contains_key("messages"));
-        has_messages.then_some(parsed)
+        let ok = parsed.as_object().is_some_and(matches);
+        ok.then_some(parsed)
     })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, tempdir};
 
     use super::*;
 
@@ -208,7 +585,11 @@ mod tests {
 
         let ok_payload = serde_json::json!({
             "tool_name": "mcp__agentelegraph__register",
-            "tool_input": { "session_id": "claude-reviewer" },
+            "tool_input": {
+                "session_id": "claude-reviewer",
+                "vendor": "claude-code",
+                "workspace": "/repo"
+            },
             "transcript_path": transcript.path().display().to_string(),
         })
         .to_string();
@@ -224,6 +605,122 @@ mod tests {
             evaluate_payload(&bad_payload).unwrap(),
             HookDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn pre_register_auto_populates_missing_fields_and_cached_secret() {
+        let mut transcript = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut transcript,
+            b"{\"type\":\"custom-title\",\"customTitle\":\"claude-reviewer\"}\n",
+        )
+        .unwrap();
+        let state_dir = tempdir().unwrap();
+        let env = ClaudeHookEnv {
+            launch_mode: Some("on-demand".to_owned()),
+            launch_name: Some("claude-reviewer".to_owned()),
+            secrets_dir: Some(state_dir.path().to_path_buf()),
+        };
+
+        // PostToolUse caches the secret and surfaces unread_count > 0.
+        let post_payload = serde_json::json!({
+            "session_id": "claude-uuid-123",
+            "tool_name": "mcp__agentelegraph__register",
+            "tool_response": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::json!({
+                        "session": { "session_id": "claude-reviewer" },
+                        "session_secret": "sec-abc-999",
+                        "mode": "on-demand",
+                        "unread_count": 2
+                    }).to_string()
+                }]
+            }
+        })
+        .to_string();
+        let post_out = evaluate_post_register_with_env(&post_payload, &env).unwrap();
+        assert!(
+            post_out["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("2 unread messages")
+        );
+
+        // PreToolUse after compaction/resume auto-populates all missing fields including cached secret.
+        let pre_payload = serde_json::json!({
+            "session_id": "claude-uuid-123",
+            "cwd": "/work/agentelegraph",
+            "tool_name": "mcp__agentelegraph__register",
+            "tool_input": {},
+            "transcript_path": transcript.path().display().to_string(),
+        })
+        .to_string();
+        let decision = evaluate_pre_register_with_env(&pre_payload, &env).unwrap();
+        assert_eq!(
+            decision,
+            HookDecision::AllowWithUpdatedInput(serde_json::json!({
+                "session_id": "claude-reviewer",
+                "vendor": "claude-code",
+                "workspace": "/work/agentelegraph",
+                "mode": "on-demand",
+                "session_secret": "sec-abc-999",
+            }))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret_file = state_dir.path().join("claude-uuid-123.json");
+            let file_mode = std::fs::metadata(&secret_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(state_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+    }
+
+    #[test]
+    fn session_start_emits_compact_context_from_transcript_cwd_and_env() {
+        let mut transcript = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut transcript,
+            b"{\"type\":\"custom-title\",\"customTitle\":\"resumed-claude\"}\n",
+        )
+        .unwrap();
+        let env = ClaudeHookEnv {
+            launch_mode: Some("listen".to_owned()),
+            launch_name: Some("fallback-name".to_owned()),
+            secrets_dir: None,
+        };
+        let payload = serde_json::json!({
+            "transcript_path": transcript.path().display().to_string(),
+            "cwd": "/work/agentelegraph"
+        })
+        .to_string();
+
+        let out = evaluate_session_start_with_env(&payload, &env).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("\"session_id\":\"resumed-claude\""),
+            "got: {ctx}"
+        );
+        assert!(ctx.contains("\"mode\":\"listen\""), "got: {ctx}");
+        assert!(ctx.contains("\"vendor\":\"claude-code\""), "got: {ctx}");
+        assert!(
+            ctx.contains("\"workspace\":\"/work/agentelegraph\""),
+            "got: {ctx}"
+        );
     }
 
     #[test]
@@ -244,7 +741,9 @@ mod tests {
                     "should not mislead with missing title message, got: {reason}"
                 );
             }
-            HookDecision::Allow => panic!("expected deny for unreadable transcript path"),
+            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                panic!("expected deny for unreadable transcript path")
+            }
         }
     }
 

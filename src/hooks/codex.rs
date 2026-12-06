@@ -90,7 +90,9 @@ mod tests {
                     "should not mislead with missing title message, got: {reason}"
                 );
             }
-            HookDecision::Allow => panic!("expected deny for unreadable rollout path"),
+            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                panic!("expected deny for unreadable rollout path")
+            }
         }
     }
 }

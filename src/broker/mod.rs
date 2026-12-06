@@ -247,6 +247,10 @@ impl BrokerService {
             .vendor
             .inbound_display_capability()
             .is_programmatic();
+        let unread_count = active_peers
+            .iter()
+            .find(|peer| peer.session_id == stored.session.session_id)
+            .map_or(0, |peer| peer.unread_count);
 
         Ok(RegisterResponse {
             session: stored.session,
@@ -255,6 +259,7 @@ impl BrokerService {
             mode,
             rendered,
             echo_inbound_rendered,
+            unread_count,
             active_peers,
         })
     }
@@ -1394,5 +1399,80 @@ mod tests {
         assert!(msg.contains("nonexistent-peer"), "got: {msg}");
         assert!(msg.contains("agy-auto"), "got: {msg}");
         assert!(msg.contains("claude-peer"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn register_reports_pending_unread_count_on_reconnect() {
+        let broker = test_broker();
+        let receiver = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("claude-reconnect".to_owned()),
+                    vendor: "claude-code".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(crate::core::RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receiver.unread_count, 0);
+
+        let sender = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-sender".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        for body in ["first missed note", "second missed note"] {
+            broker
+                .send_message(
+                    SendMessageParams {
+                        from_session: None,
+                        to_session: "claude-reconnect".to_owned(),
+                        body: body.to_owned(),
+                        thread_id: None,
+                        metadata: BTreeMap::new(),
+                        session_secret: None,
+                    },
+                    Some(&sender.session.session_id),
+                )
+                .await
+                .unwrap();
+        }
+
+        let reconnected = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("claude-reconnect".to_owned()),
+                    vendor: "claude-code".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: Some(receiver.session_secret.clone()),
+                    mode: Some(crate::core::RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!reconnected.created);
+        assert_eq!(reconnected.unread_count, 2);
     }
 }

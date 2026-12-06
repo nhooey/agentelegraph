@@ -10,14 +10,23 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
     Allow,
+    AllowWithUpdatedInput(Value),
     Deny { reason: String },
 }
 
 impl HookDecision {
-    /// Serializes a deny decision as the standard Claude Code `PreToolUse` JSON envelope.
+    /// Serializes a deny or updated-input allow decision as the standard Claude Code
+    /// `PreToolUse` JSON envelope.
     pub fn to_pre_tool_use_json(&self) -> Option<Value> {
         match self {
             Self::Allow => None,
+            Self::AllowWithUpdatedInput(updated_input) => Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": updated_input,
+                }
+            })),
             Self::Deny { reason } => Some(json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -31,7 +40,7 @@ impl HookDecision {
     /// Serializes an allow or deny decision in Antigravity's `PreToolUse` JSON schema.
     pub fn to_antigravity_pre_tool_use_json(&self) -> Value {
         match self {
-            Self::Allow => json!({ "decision": "allow" }),
+            Self::Allow | Self::AllowWithUpdatedInput(_) => json!({ "decision": "allow" }),
             Self::Deny { reason } => json!({
                 "decision": "deny",
                 "reason": reason,
@@ -126,7 +135,21 @@ mod tests {
                 assert!(reason.contains("\"other\""));
                 assert!(reason.contains("\"my-session\""));
             }
-            HookDecision::Allow => panic!("expected deny on mismatch"),
+            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                panic!("expected deny on mismatch")
+            }
         }
+
+        let updated = HookDecision::AllowWithUpdatedInput(json!({ "session_id": "my-session" }));
+        assert_eq!(
+            updated.to_pre_tool_use_json(),
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": { "session_id": "my-session" },
+                }
+            }))
+        );
     }
 }

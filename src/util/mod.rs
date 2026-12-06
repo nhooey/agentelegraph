@@ -28,7 +28,19 @@ pub fn shell_quote(arg: &str) -> String {
 
 /// Formats a command and its arguments as a copy-pastable POSIX shell command line.
 pub fn format_shell_command(program: &str, args: &[String]) -> String {
-    std::iter::once(shell_quote(program))
+    format_shell_command_with_env(&[], program, args)
+}
+
+/// Formats leading `KEY=VALUE` environment assignments, a command, and its arguments
+/// as a copy-pastable POSIX shell command line.
+pub fn format_shell_command_with_env(
+    env: &[(String, String)],
+    program: &str,
+    args: &[String],
+) -> String {
+    env.iter()
+        .map(|(key, value)| format!("{key}={}", shell_quote(value)))
+        .chain(std::iter::once(shell_quote(program)))
         .chain(args.iter().map(|arg| shell_quote(arg)))
         .collect::<Vec<_>>()
         .join(" ")

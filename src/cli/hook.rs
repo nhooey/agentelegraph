@@ -8,19 +8,40 @@ use super::HookCommand;
 
 pub async fn run(action: HookCommand) -> ExitCode {
     match action {
+        HookCommand::ClaudeSessionStart => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let env = claude::ClaudeHookEnv::from_env();
+                if let Some(json_out) = claude::evaluate_session_start_with_env(&input, &env) {
+                    println!("{json_out}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
         HookCommand::ClaudePreRegister => {
             let mut input = String::new();
             if let Err(err) = std::io::stdin().read_to_string(&mut input) {
                 eprintln!("hook error: {err}");
                 return ExitCode::FAILURE;
             }
-            match claude::evaluate_payload(&input) {
+            let env = claude::ClaudeHookEnv::from_env();
+            match claude::evaluate_pre_register_with_env(&input, &env) {
                 Ok(decision) => emit_hook_decision(&decision),
                 Err(err) => {
                     eprintln!("hook error: {err}");
                     ExitCode::FAILURE
                 }
             }
+        }
+        HookCommand::ClaudePostRegister => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let env = claude::ClaudeHookEnv::from_env();
+                if let Some(json_out) = claude::evaluate_post_register_with_env(&input, &env) {
+                    println!("{json_out}");
+                }
+            }
+            ExitCode::SUCCESS
         }
         HookCommand::ClaudePostWaitForMessage => {
             let mut input = String::new();
@@ -60,7 +81,7 @@ pub async fn run(action: HookCommand) -> ExitCode {
         } => {
             let decision = codex::check_rollout_file(&rollout, &session_id);
             match decision {
-                HookDecision::Allow => ExitCode::SUCCESS,
+                HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => ExitCode::SUCCESS,
                 HookDecision::Deny { reason } => {
                     eprintln!("{reason}");
                     ExitCode::FAILURE

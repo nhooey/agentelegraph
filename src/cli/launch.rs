@@ -6,7 +6,7 @@ use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
 use agentelegraph::launch::{build_launch_spec, exec_launch};
-use agentelegraph::util::format_shell_command;
+use agentelegraph::util::format_shell_command_with_env;
 
 use super::BrokerEndpointArgs;
 
@@ -64,7 +64,10 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
     );
 
     if req.dry_run {
-        println!("{}", format_shell_command(&spec.program, &spec.args));
+        println!(
+            "{}",
+            format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -104,8 +107,8 @@ mod tests {
             Some(Path::new("/opt/my wrappers/agy-env")),
         );
         assert_eq!(
-            format_shell_command(&spec.program, &spec.args),
-            "'/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"'"
+            format_shell_command_with_env(&spec.env, &spec.program, &spec.args),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"'"
         );
     }
 

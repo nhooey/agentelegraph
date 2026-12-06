@@ -5,11 +5,19 @@ use std::path::Path;
 
 pub use crate::core::{Harness, RegisterMode};
 
-/// Concrete command line computed for launching a harness (either from `PATH` or an explicit `--bin` path).
+/// Environment variable carrying the structured registration mode from `agentelegraph launch`.
+pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";
+/// Environment variable carrying the resolved session name from `agentelegraph launch`
+/// (set when an explicit `--name` or non-resume workspace default applies).
+pub const ENV_LAUNCH_NAME: &str = "AGENTELEGRAPH_LAUNCH_NAME";
+
+/// Concrete command line and environment overrides computed for launching a harness
+/// (either from `PATH` or an explicit `--bin` path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
 }
 
 /// Derives a fallback session name from the workspace directory basename.
@@ -70,6 +78,10 @@ pub fn build_launch_spec(
         None => Some(default_session_name(workspace)),
     };
     let prompt = build_prompt(session_name.as_deref(), mode);
+    let mut env = vec![(ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned())];
+    if let Some(ref name) = session_name {
+        env.push((ENV_LAUNCH_NAME.to_owned(), name.clone()));
+    }
 
     let args = match harness {
         Harness::Antigravity => extra_args
@@ -102,7 +114,7 @@ pub fn build_launch_spec(
             |path| path.to_string_lossy().into_owned(),
         );
 
-    LaunchSpec { program, args }
+    LaunchSpec { program, args, env }
 }
 
 /// Executes `spec` by replacing the current process on Unix (preserving TTY and wrappers)
@@ -110,6 +122,9 @@ pub fn build_launch_spec(
 pub fn exec_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io::Error> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
 
     #[cfg(unix)]
     {
@@ -147,6 +162,13 @@ mod tests {
             None,
         );
         assert_eq!(agy.program, "agy");
+        assert_eq!(
+            agy.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "my-agy".to_owned()),
+            ]
+        );
         assert_eq!(
             agy.args,
             [
@@ -250,6 +272,10 @@ mod tests {
                 None,
             );
             assert_eq!(claude_listen.args, [flag, "/agentelegraph register"]);
+            assert_eq!(
+                claude_listen.env,
+                vec![(ENV_LAUNCH_MODE.to_owned(), "listen".to_owned())]
+            );
 
             let agy_on_demand = build_launch_spec(
                 Harness::Antigravity,
@@ -299,6 +325,13 @@ mod tests {
                 "renamed-session",
                 "--continue",
                 "/agentelegraph register as \"renamed-session\""
+            ]
+        );
+        assert_eq!(
+            claude_explicit.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "renamed-session".to_owned()),
             ]
         );
     }
