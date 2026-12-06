@@ -5,8 +5,11 @@ use std::time::Duration;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
-use agentelegraph::launch::{build_launch_spec, exec_launch};
-use agentelegraph::util::format_shell_command_with_env;
+use agentelegraph::hooks::timing::{
+    RegisterTimingRecord, default_register_timing_dir, record_register_timing,
+};
+use agentelegraph::launch::{ENV_LAUNCH_NAME, build_launch_spec, exec_launch};
+use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use super::BrokerEndpointArgs;
 
@@ -69,6 +72,21 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
         );
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(timing_dir) = default_register_timing_dir() {
+        let session_id = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == ENV_LAUNCH_NAME)
+            .map(|(_, v)| v.clone());
+        let record = RegisterTimingRecord {
+            started_at_ms: now_unix_ms(),
+            workspace: workspace.to_string_lossy().into_owned(),
+            session_id,
+            conversation_id: None,
+        };
+        let _ = record_register_timing(&timing_dir, &record, false);
     }
 
     match exec_launch(&spec) {

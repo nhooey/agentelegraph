@@ -28,6 +28,23 @@ impl TestServer {
     }
 
     async fn start_with_sse_keep_alive(db_path: &Path, sse_keep_alive: Option<Duration>) -> Self {
+        Self::start_with_options(db_path, sse_keep_alive, None).await
+    }
+
+    async fn start_with_timing_dir(db_path: &Path, timing_dir: &Path) -> Self {
+        Self::start_with_options(
+            db_path,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            Some(timing_dir.to_path_buf()),
+        )
+        .await
+    }
+
+    async fn start_with_options(
+        db_path: &Path,
+        sse_keep_alive: Option<Duration>,
+        timing_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let flags = FlagOverrides {
             host: Some("127.0.0.1".to_owned()),
             port: Some(7337),
@@ -41,7 +58,8 @@ impl TestServer {
             Box::new(store),
             config.sessions.clone(),
             config.display.clone(),
-        );
+        )
+        .with_timing_dir(timing_dir);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1687,6 +1705,115 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert!(other_inbox["messages"].as_array().unwrap().is_empty());
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("broker.db");
+    let timing_dir = dir.path().join("register-timing");
+    let server = TestServer::start_with_timing_dir(&db_path, &timing_dir).await;
+
+    let mut client = McpHttpClient::connect(&server.base_url, "agy").await;
+
+    // 1. Simulate Antigravity PreInvocation hook firing 4.2s before `register`.
+    let started_at_ms = agentelegraph::util::now_unix_ms() - 4_200;
+    let hook_payload = json!({
+        "conversationId": "conv-e2e-1",
+        "cwd": "/work/agentelegraph",
+        "lastUserInput": "/agentelegraph register as \"agentelegraph\"",
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1
+    })
+    .to_string();
+    assert!(
+        agentelegraph::hooks::antigravity::handle_prompt_submit_with_dir(
+            &hook_payload,
+            Some(&timing_dir),
+            started_at_ms,
+        )
+    );
+
+    let reg = client
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agentelegraph",
+                "vendor": "antigravity",
+                "workspace": "/work/agentelegraph"
+            }),
+        )
+        .await;
+
+    let duration_ms = reg["duration_ms"]
+        .as_u64()
+        .expect("register must return duration_ms when prompt-submit timestamp was recorded");
+    assert!(
+        (4_200..=15_000).contains(&duration_ms),
+        "unexpected duration_ms: {duration_ms}"
+    );
+    let expected_humantime = agentelegraph::core::format_humantime_ms(duration_ms);
+    let expected_rendered =
+        format!("📡 ❯ 🤖·`agentelegraph` listening for inbound messages ({expected_humantime})");
+    assert_eq!(reg["rendered"].as_str(), Some(expected_rendered.as_str()));
+
+    // 2. Subsequent register without a new prompt-submit timestamp omits duration_ms (consume-once).
+    let reg_again = client
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agentelegraph",
+                "vendor": "antigravity",
+                "workspace": "/work/agentelegraph"
+            }),
+        )
+        .await;
+    assert!(
+        reg_again.get("duration_ms").is_none(),
+        "duration_ms must be omitted when no timing record is present"
+    );
+    assert_eq!(
+        reg_again["rendered"].as_str(),
+        Some("📡 ❯ 🤖·`agentelegraph` listening for inbound messages")
+    );
+
+    // 3. Single-call `wait_for_message` auto-register also consumes the timing record.
+    let mut auto_client = McpHttpClient::connect(&server.base_url, "claude").await;
+    let claude_hook = json!({
+        "session_id": "claude-e2e-2",
+        "cwd": "/work/agentelegraph",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "/agentelegraph register as \"claude-auto\""
+    })
+    .to_string();
+    assert!(agentelegraph::hooks::claude::handle_prompt_submit_with_dir(
+        &claude_hook,
+        Some(&timing_dir),
+        agentelegraph::util::now_unix_ms() - 1_500,
+    ));
+    let auto_wait = auto_client
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "claude-auto",
+                "vendor": "claude-code",
+                "workspace": "/work/agentelegraph",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(auto_wait["timed_out"], true);
+    let remaining_json = std::fs::read_dir(&timing_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert_eq!(
+        remaining_json, 0,
+        "wait_for_message auto-register must consume the pending timing file"
+    );
 
     server.stop().await;
 }

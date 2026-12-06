@@ -1,5 +1,12 @@
 {
   "hooks": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agentelegraph hook antigravity-prompt-submit",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "(.*(agentelegraph|broker).*register|call_mcp_tool)",

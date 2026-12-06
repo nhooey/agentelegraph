@@ -318,12 +318,16 @@ pub enum ConfigCommand {
 pub enum HookCommand {
     /// Emit resolved session context on Claude Code SessionStart (reads SessionStart JSON from stdin).
     ClaudeSessionStart,
+    /// Record `/agentelegraph register` start timestamp on Claude Code UserPromptSubmit (reads JSON from stdin).
+    ClaudePromptSubmit,
     /// Enforce Claude Code session custom-title parity and auto-populate missing `register` inputs (reads PreToolUse JSON from stdin).
     ClaudePreRegister,
     /// Cache `session_secret` and surface reconnect unread counts after Claude Code `register` (reads PostToolUse JSON from stdin).
     ClaudePostRegister,
     /// Display inbound `wait_for_message` results via Claude Code's PostToolUse `systemMessage`.
     ClaudePostWaitForMessage,
+    /// Record `/agentelegraph register` start timestamp on Antigravity PreInvocation (reads JSON from stdin).
+    AntigravityPromptSubmit,
     /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
     AntigravityPreRegister,
     /// Verify a Codex rollout JSONL file's title matches `session_id`.
@@ -488,7 +492,11 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-session-start"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-prompt-submit"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-post-register"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "hook", "antigravity-prompt-submit"]).is_ok()
+        );
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",
