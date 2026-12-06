@@ -203,9 +203,9 @@ pub enum Command {
         /// Session name / conversation title to register under (defaults to `<cwd-basename>`).
         #[arg(long, visible_alias = "session-title", value_name = "NAME")]
         name: Option<String>,
-        /// Registration mode controlling how inbound messages are handled.
-        #[arg(long, value_enum, default_value_t = RegisterModeArg::Listen)]
-        mode: RegisterModeArg,
+        /// Registration mode controlling how inbound messages are handled (defaults to `listen`, or inherits `AGENTELEGRAPH_LAUNCH_MODE` on wrapper re-entry).
+        #[arg(long, value_enum)]
+        mode: Option<RegisterModeArg>,
         /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
         #[arg(long = "check-broker", alias = "require-broker")]
         check_broker: bool,
@@ -372,7 +372,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 broker: &broker,
                 bin: bin.as_deref(),
                 name: name.as_deref(),
-                mode: mode.into(),
+                mode: mode.map(RegisterMode::from),
                 check_broker,
                 healthz_timeout_ms,
                 dry_run,

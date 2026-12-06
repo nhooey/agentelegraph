@@ -170,6 +170,35 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
     }
 }
 
+/// Returns true when `extra_args` already carries a prompt flag for `harness`
+/// so re-entrant wrapper launches do not append a duplicate prompt.
+///
+/// Scanning stops at a literal `--` separator.
+#[must_use]
+pub fn has_existing_prompt_arg(harness: Harness, extra_args: &[String]) -> bool {
+    for arg in extra_args {
+        if arg == "--" {
+            break;
+        }
+        match harness {
+            Harness::Antigravity => {
+                if matches!(arg.as_str(), "--prompt-interactive" | "-i")
+                    || arg.starts_with("--prompt-interactive=")
+                {
+                    return true;
+                }
+            }
+            Harness::OpenCode => {
+                if arg == "--prompt" || arg.starts_with("--prompt=") {
+                    return true;
+                }
+            }
+            Harness::ClaudeCode | Harness::Codex => {}
+        }
+    }
+    false
+}
+
 /// Builds the exact program and argument vector to launch `harness` in the requested mode.
 ///
 /// Session title precedence:
@@ -191,11 +220,49 @@ pub fn build_launch_spec(
     extra_args: &[String],
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
+    build_launch_spec_with_inherited(
+        harness,
+        explicit_name,
+        None,
+        workspace,
+        mode,
+        extra_args,
+        bin_override,
+    )
+}
+
+/// Variant of [`build_launch_spec`] that also accepts an `inherited_name` (for example from
+/// `AGENTELEGRAPH_LAUNCH_NAME` when a wrapper re-invokes `agentelegraph launch`).
+///
+/// Session title precedence:
+/// 1. Explicit `explicit_name` (`--session-title` / `--name` passed before `--`)
+/// 2. `--session-title` (all harnesses) or native `--name` (Claude Code only) intercepted
+///    from `extra_args` (last non-empty wins; stripped from forwarded args)
+/// 3. Inherited `inherited_name` (e.g. `AGENTELEGRAPH_LAUNCH_NAME` on wrapper re-entry)
+/// 4. When none of the above are given and `extra_args` resumes an existing conversation
+///    (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
+///    session keeps its existing native title
+/// 5. Otherwise, defaults to the workspace directory basename
+///
+/// For `Harness::Antigravity` (`--prompt-interactive` / `-i`) and `Harness::OpenCode`
+/// (`--prompt`), if `extra_args` already carries a prompt flag, no duplicate prompt flag
+/// is appended.
+#[must_use]
+pub fn build_launch_spec_with_inherited(
+    harness: Harness,
+    explicit_name: Option<&str>,
+    inherited_name: Option<&str>,
+    workspace: &Path,
+    mode: RegisterMode,
+    extra_args: &[String],
+    bin_override: Option<&Path>,
+) -> LaunchSpec {
     let (extracted_title, filtered_extra_args) =
         extract_session_title_from_extra_args(harness, extra_args);
     let trimmed_explicit = explicit_name
         .and_then(trim_non_empty)
-        .or(extracted_title.as_deref());
+        .or(extracted_title.as_deref())
+        .or_else(|| inherited_name.and_then(trim_non_empty));
     let (session_name, name_source) = match trimmed_explicit {
         Some(name) => (Some(name.to_owned()), NameSource::Explicit),
         None if is_resuming_session(&filtered_extra_args) => (None, NameSource::ResumedTitle),
@@ -210,21 +277,34 @@ pub fn build_launch_spec(
         env.push((ENV_LAUNCH_NAME.to_owned(), name.clone()));
     }
 
+    let has_prompt = has_existing_prompt_arg(harness, &filtered_extra_args);
     let args = match harness {
-        Harness::Antigravity => filtered_extra_args
-            .into_iter()
-            .chain(["--prompt-interactive".to_owned(), prompt])
-            .collect(),
+        Harness::Antigravity => {
+            if has_prompt {
+                filtered_extra_args
+            } else {
+                filtered_extra_args
+                    .into_iter()
+                    .chain(["--prompt-interactive".to_owned(), prompt])
+                    .collect()
+            }
+        }
         Harness::ClaudeCode => session_name
             .into_iter()
             .flat_map(|name| ["--name".to_owned(), name])
             .chain(filtered_extra_args)
             .chain(std::iter::once(prompt))
             .collect(),
-        Harness::OpenCode => filtered_extra_args
-            .into_iter()
-            .chain(["--prompt".to_owned(), prompt])
-            .collect(),
+        Harness::OpenCode => {
+            if has_prompt {
+                filtered_extra_args
+            } else {
+                filtered_extra_args
+                    .into_iter()
+                    .chain(["--prompt".to_owned(), prompt])
+                    .collect()
+            }
+        }
         Harness::Codex => filtered_extra_args
             .into_iter()
             .chain(std::iter::once(prompt))
@@ -826,6 +906,100 @@ mod tests {
         assert_eq!(
             filtered,
             ["--model", "fast", "--", "--session-title", "literal-arg"]
+        );
+    }
+
+    #[test]
+    fn wrapper_reentry_inherits_name_and_does_not_duplicate_interactive_prompt() {
+        let worktree = Path::new("/tmp/git-marshal.worktrees/add-c-flag");
+        let existing_prompt = "/agentelegraph register as \"git-marshal\"";
+
+        // Antigravity: `--prompt-interactive`, `--prompt-interactive=...`, and `-i`
+        // are never duplicated, and inherited `AGENTELEGRAPH_LAUNCH_NAME` overrides cwd basename.
+        for extra in [
+            vec![
+                "--prompt-interactive".to_owned(),
+                existing_prompt.to_owned(),
+            ],
+            vec![format!("--prompt-interactive={existing_prompt}")],
+            vec!["-i".to_owned(), existing_prompt.to_owned()],
+        ] {
+            let spec = build_launch_spec_with_inherited(
+                Harness::Antigravity,
+                None,
+                Some("git-marshal"),
+                worktree,
+                RegisterMode::Listen,
+                &extra,
+                Some(Path::new("/opt/wrappers/agy-env")),
+            );
+            assert_eq!(spec.args, extra);
+            assert_eq!(
+                spec.env,
+                vec![
+                    (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                    (ENV_LAUNCH_NAME.to_owned(), "git-marshal".to_owned()),
+                ]
+            );
+        }
+
+        // Trailing `--prompt-interactive` preserved on re-entry is still extractable by PTY proxy.
+        let agy_reentry = build_launch_spec_with_inherited(
+            Harness::Antigravity,
+            None,
+            Some("git-marshal"),
+            worktree,
+            RegisterMode::Listen,
+            &[
+                "--prompt-interactive".to_owned(),
+                existing_prompt.to_owned(),
+            ],
+            Some(Path::new("/opt/wrappers/agy-env")),
+        );
+        let (stripped, extracted_prompt) = agy_reentry.take_agy_interactive_prompt().unwrap();
+        assert!(stripped.args.is_empty());
+        assert_eq!(extracted_prompt, existing_prompt);
+
+        // OpenCode: `--prompt` and `--prompt=...` are never duplicated.
+        for extra in [
+            vec!["--prompt".to_owned(), existing_prompt.to_owned()],
+            vec![format!("--prompt={existing_prompt}")],
+        ] {
+            let spec = build_launch_spec_with_inherited(
+                Harness::OpenCode,
+                None,
+                Some("git-marshal"),
+                worktree,
+                RegisterMode::Listen,
+                &extra,
+                None,
+            );
+            assert_eq!(spec.args, extra);
+            assert_eq!(
+                spec.env,
+                vec![
+                    (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                    (ENV_LAUNCH_NAME.to_owned(), "git-marshal".to_owned()),
+                ]
+            );
+        }
+
+        // Explicit `--session-title` in `extra_args` still wins over inherited env name.
+        let override_spec = build_launch_spec_with_inherited(
+            Harness::Antigravity,
+            None,
+            Some("outer-name"),
+            worktree,
+            RegisterMode::Listen,
+            &["--session-title".to_owned(), "inner-override".to_owned()],
+            None,
+        );
+        assert_eq!(
+            override_spec.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "inner-override".to_owned()),
+            ]
         );
     }
 }

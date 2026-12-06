@@ -10,6 +10,7 @@ use axum::routing::get;
 use tokio::net::TcpListener;
 
 use agentelegraph::healthz::EXIT_BROKER_UNAVAILABLE;
+use agentelegraph::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
@@ -105,6 +106,8 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
 
     // 3. Claude native `--name` after `--` is adopted and emitted once.
     let claude_native_name = Command::new(bin_path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
         .args(["launch", "--dry-run", "claude", "--", "--name", "My Task"])
         .output()
         .unwrap();
@@ -116,6 +119,50 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     assert_eq!(
         String::from_utf8_lossy(&claude_native_name.stdout).trim(),
         "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' claude --name 'My Task' '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+    );
+}
+
+#[test]
+fn launch_dry_run_wrapper_reentry_preserves_env_name_and_avoids_duplicate_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let worktree = temp.path().join("add-c-flag");
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let output = Command::new(bin_path())
+        .current_dir(&worktree)
+        .env(ENV_LAUNCH_NAME, "git-marshal")
+        .env(ENV_LAUNCH_MODE, "listen")
+        .args([
+            "launch",
+            "--dry-run",
+            "--bin",
+            "/opt/wrappers/agy-env",
+            "agy",
+            "--",
+            "--prompt-interactive",
+            "/agentelegraph register as \"git-marshal\"",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=git-marshal /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"git-marshal\"'"
+    );
+    assert_eq!(
+        stdout.matches("--prompt-interactive").count(),
+        1,
+        "expected exactly one --prompt-interactive, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("add-c-flag"),
+        "worktree basename must not override inherited AGENTELEGRAPH_LAUNCH_NAME: {stdout:?}"
     );
 }
 
