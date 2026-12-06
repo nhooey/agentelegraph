@@ -156,3 +156,14 @@ Run the declarative `plan` -> `apply` -> `verify` -> `teardown` integration suit
 nix run .#mux-integration-test -- --help
 nix run .#mux-integration-test -- run --backend tmux --scenario mock
 ```
+
+## Upstream `agy` workaround retirement canaries
+
+Verify whether tracked upstream Antigravity CLI (`agy`) bugs still reproduce in the installed `agy` binary against an isolated local mock MCP server (`check-agy-workarounds --help`):
+
+```bash
+nix run .#check-agy-workarounds -- --dry-run --json
+nix run .#check-agy-workarounds -- --check all
+```
+
+Exit code `0` means the upstream bugs still reproduce (keep the workarounds), `1` means one or more bugs are fixed (and prints which workaround files can be removed), and `2` means the probe was inconclusive.

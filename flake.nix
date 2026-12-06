@@ -177,6 +177,18 @@
             text = builtins.readFile ./tools/agentelegraph-mux-e2e;
           };
 
+          checkAgyWorkaroundsApp = pkgs.writeShellApplication {
+            name = "check-agy-workarounds";
+            runtimeInputs = [
+              agentelegraph
+              pkgs.git
+              pkgs.tmux
+            ];
+            text = ''
+              exec check-agy-workarounds "$@"
+            '';
+          };
+
           integrationTestApp = pkgs.writeShellApplication {
             name = "agentelegraph-integration-test";
             runtimeInputs = [
@@ -281,6 +293,11 @@
           };
 
           apps = {
+            check-agy-workarounds = {
+              type = "app";
+              program = pkgs.lib.getExe checkAgyWorkaroundsApp;
+              meta.description = "Run upstream Antigravity CLI (agy) workaround retirement canaries against a local mock MCP server";
+            };
             integration-test = {
               type = "app";
               program = pkgs.lib.getExe integrationTestApp;
@@ -336,6 +353,21 @@
                 }
                 ''
                   shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh} ${./tests/fixtures/mock_agy_mcp_ready.sh} ${./tests/fixtures/mock_agy_tmux_exit_hang.sh}
+                  touch "$out"
+                '';
+
+            agy-workaround-canary =
+              pkgs.runCommand "check-agy-workaround-canary"
+                {
+                  nativeBuildInputs = [
+                    checkAgyWorkaroundsApp
+                    pkgs.jq
+                  ];
+                }
+                ''
+                  check-agy-workarounds --help > /dev/null
+                  check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 2' > /dev/null
+                  check-agy-workarounds --check exit-hang --dry-run --json | jq --exit-status '.planned_probes[0].name == "exit-hang" and (.planned_probes | length) == 1' > /dev/null
                   touch "$out"
                 '';
 

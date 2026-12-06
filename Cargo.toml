@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "agentelegraph-live-test"
 path = "src/bin/live_agents_test.rs"
 
+[[bin]]
+name = "check-agy-workarounds"
+path = "src/bin/check_agy_workarounds.rs"
+
 [features]
 default = ["bundled-sqlite"]
 bundled-sqlite = ["rusqlite/bundled"]
