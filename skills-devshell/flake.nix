@@ -43,11 +43,6 @@
         { source = inputs.agent-skills-nixpkgs-combinations.combinations.applications; }
         # Rust style, functional architecture, async, build-time, and ecosystem guidance.
         { source = inputs.agent-skills-nixpkgs-combinations.combinations.rust; }
-        # Language packaging guidance for Rust binaries and Nix packages.
-        {
-          source = inputs.nix-skills;
-          skills = [ "nix-language-packaging" ];
-        }
       ];
     };
 }
