@@ -21,6 +21,19 @@ pub const KNOWN_KEYS: &[&str] = &[
     "sessions.ttl_seconds",
     "sessions.max_wait_seconds",
     "logging.level",
+    "display.register_prefix",
+    "display.inbound_prefix",
+    "display.outbound_prefix",
+    "display.sessions_prefix",
+    "display.session_emoji",
+    "display.thread_emoji",
+    "display.sequence_emoji",
+    "display.field_connector",
+    "display.group_separator",
+    "display.quote_thread",
+    "display.underline_headers",
+    "display.underline_char",
+    "display.use_blockquote",
 ];
 
 /// Validated runtime configuration.
@@ -31,6 +44,7 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     pub sessions: SessionsConfig,
     pub logging: LoggingConfig,
+    pub display: DisplayConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -59,6 +73,45 @@ pub struct SessionsConfig {
 #[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     pub level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayConfig {
+    pub register_prefix: String,
+    pub inbound_prefix: String,
+    pub outbound_prefix: String,
+    pub sessions_prefix: String,
+    pub session_emoji: String,
+    pub thread_emoji: String,
+    pub sequence_emoji: String,
+    pub field_connector: String,
+    pub group_separator: String,
+    pub quote_thread: bool,
+    pub underline_headers: bool,
+    pub underline_char: String,
+    pub use_blockquote: bool,
+}
+
+impl DisplayConfig {
+    /// Converts this loaded configuration section into the core [`crate::core::display::DisplayFormat`].
+    pub fn to_display_format(&self) -> crate::core::display::DisplayFormat {
+        crate::core::display::DisplayFormat {
+            register_prefix: self.register_prefix.clone(),
+            inbound_prefix: self.inbound_prefix.clone(),
+            outbound_prefix: self.outbound_prefix.clone(),
+            sessions_prefix: self.sessions_prefix.clone(),
+            session_emoji: self.session_emoji.clone(),
+            thread_emoji: self.thread_emoji.clone(),
+            sequence_emoji: self.sequence_emoji.clone(),
+            field_connector: self.field_connector.clone(),
+            group_separator: self.group_separator.clone(),
+            quote_thread: self.quote_thread,
+            underline_headers: self.underline_headers,
+            underline_char: self.underline_char.clone(),
+            use_blockquote: self.use_blockquote,
+        }
+    }
 }
 
 /// Origin layer for an effective configuration value.
@@ -158,7 +211,7 @@ impl AppConfig {
 impl EffectiveConfig {
     /// Renders the effective configuration with inline provenance comments.
     pub fn render_with_provenance(&self) -> String {
-        let entries: [(&str, String); 8] = [
+        let entries: [(&str, String); 21] = [
             ("server.host", format!("{:?}", self.config.server.host)),
             ("server.port", self.config.server.port.to_string()),
             (
@@ -182,6 +235,58 @@ impl EffectiveConfig {
                 self.config.sessions.max_wait_seconds.to_string(),
             ),
             ("logging.level", format!("{:?}", self.config.logging.level)),
+            (
+                "display.register_prefix",
+                format!("{:?}", self.config.display.register_prefix),
+            ),
+            (
+                "display.inbound_prefix",
+                format!("{:?}", self.config.display.inbound_prefix),
+            ),
+            (
+                "display.outbound_prefix",
+                format!("{:?}", self.config.display.outbound_prefix),
+            ),
+            (
+                "display.sessions_prefix",
+                format!("{:?}", self.config.display.sessions_prefix),
+            ),
+            (
+                "display.session_emoji",
+                format!("{:?}", self.config.display.session_emoji),
+            ),
+            (
+                "display.thread_emoji",
+                format!("{:?}", self.config.display.thread_emoji),
+            ),
+            (
+                "display.sequence_emoji",
+                format!("{:?}", self.config.display.sequence_emoji),
+            ),
+            (
+                "display.field_connector",
+                format!("{:?}", self.config.display.field_connector),
+            ),
+            (
+                "display.group_separator",
+                format!("{:?}", self.config.display.group_separator),
+            ),
+            (
+                "display.quote_thread",
+                self.config.display.quote_thread.to_string(),
+            ),
+            (
+                "display.underline_headers",
+                self.config.display.underline_headers.to_string(),
+            ),
+            (
+                "display.underline_char",
+                format!("{:?}", self.config.display.underline_char),
+            ),
+            (
+                "display.use_blockquote",
+                self.config.display.use_blockquote.to_string(),
+            ),
         ];
 
         entries
@@ -578,6 +683,29 @@ fn validate_config(
             reason: "must be one of \"error\", \"warn\", \"info\", \"debug\", \"trace\"".to_owned(),
         });
     }
+    for (key, value) in [
+        ("display.register_prefix", &config.display.register_prefix),
+        ("display.inbound_prefix", &config.display.inbound_prefix),
+        ("display.outbound_prefix", &config.display.outbound_prefix),
+        ("display.sessions_prefix", &config.display.sessions_prefix),
+    ] {
+        if value.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                key: key.to_owned(),
+                value: value.clone(),
+                source_label: source_of(key),
+                reason: "must not be empty".to_owned(),
+            });
+        }
+    }
+    if config.display.underline_headers && config.display.underline_char.chars().count() != 1 {
+        return Err(ConfigError::InvalidValue {
+            key: "display.underline_char".to_owned(),
+            value: config.display.underline_char.clone(),
+            source_label: source_of("display.underline_char"),
+            reason: "must be a single character when display.underline_headers is true".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -714,5 +842,64 @@ mod tests {
             !msg.contains("did you mean"),
             "should not suggest distant key, got: {msg}"
         );
+    }
+
+    #[test]
+    fn display_format_default_matches_shipped_defaults() {
+        let effective = load_config(None, &BTreeMap::new(), &FlagOverrides::default()).unwrap();
+        assert_eq!(
+            effective.config.display.to_display_format(),
+            crate::core::display::DisplayFormat::default()
+        );
+    }
+
+    #[test]
+    fn sparse_display_overrides_merge_and_validate() {
+        let user_toml = r#"
+[display]
+inbound_prefix = "IN ❮"
+underline_char = "═"
+quote_thread = false
+"#;
+        let effective = load_config(
+            Some((Path::new("user.toml"), user_toml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(effective.config.display.inbound_prefix, "IN ❮");
+        assert_eq!(effective.config.display.outbound_prefix, "📤 ❯❯❯");
+        assert_eq!(effective.config.display.underline_char, "═");
+        assert!(!effective.config.display.quote_thread);
+        assert_eq!(
+            effective.provenance.get("display.inbound_prefix"),
+            Some(&ConfigSource::User(PathBuf::from("user.toml")))
+        );
+        assert_eq!(
+            effective.provenance.get("display.outbound_prefix"),
+            Some(&ConfigSource::Defaults)
+        );
+
+        let bad_underline = load_config(
+            Some((
+                Path::new("user.toml"),
+                "[display]\nunderline_headers = true\nunderline_char = \"--\"\n",
+            )),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(bad_underline.to_string().contains("display.underline_char"));
+
+        let empty_prefix = load_config(
+            Some((
+                Path::new("user.toml"),
+                "[display]\ninbound_prefix = \"   \"\n",
+            )),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(empty_prefix.to_string().contains("display.inbound_prefix"));
     }
 }

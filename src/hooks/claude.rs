@@ -8,7 +8,9 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::core::{InboundMessageSummary, format_inbound_batch_plain_summaries};
+use crate::core::{
+    DisplayFormat, InboundMessageSummary, format_inbound_batch_plain_summaries_with_style,
+};
 use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
@@ -92,12 +94,21 @@ struct InboundMessageWire {
     body: String,
 }
 
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message`.
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using the default
+/// [`DisplayFormat`].
 ///
 /// Returns `Some({"systemMessage": "..."})` when one or more messages were returned,
 /// or `None` for timeouts, empty batches, other tools, or unparseable payloads so the
 /// hook never fails a tool call.
 pub fn evaluate_post_wait_for_message(raw_json: &str) -> Option<Value> {
+    evaluate_post_wait_for_message_with_style(raw_json, &DisplayFormat::default())
+}
+
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using `fmt`.
+pub fn evaluate_post_wait_for_message_with_style(
+    raw_json: &str,
+    fmt: &DisplayFormat,
+) -> Option<Value> {
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
     if !payload.tool_name.is_empty() && !is_wait_for_message_tool_name(&payload.tool_name) {
         return None;
@@ -114,7 +125,7 @@ pub fn evaluate_post_wait_for_message(raw_json: &str) -> Option<Value> {
         })
         .collect();
 
-    let formatted = format_inbound_batch_plain_summaries(&summaries)?;
+    let formatted = format_inbound_batch_plain_summaries_with_style(&summaries, fmt)?;
     Some(json!({ "systemMessage": formatted }))
 }
 
@@ -270,7 +281,20 @@ mod tests {
         let out = evaluate_post_wait_for_message(&payload).unwrap();
         assert_eq!(
             out["systemMessage"],
-            "📩 🔻 ❯ 🤖 agy-main: 🧵 \"pr-42\" 🔖 3\nChecks passed\n📩 🔻 ❯ 🤖 codex-1: 🔖 4\nSecond note"
+            "📩 ❮❮❮ 🤖·agy-main  🧵·\"pr-42\"  🔖·3\nChecks passed\n📩 ❮❮❮ 🤖·codex-1  🔖·4\nSecond note"
+        );
+
+        let custom_fmt = DisplayFormat {
+            inbound_prefix: "IN".to_owned(),
+            field_connector: ":".to_owned(),
+            group_separator: " | ".to_owned(),
+            quote_thread: false,
+            ..DisplayFormat::default()
+        };
+        let custom_out = evaluate_post_wait_for_message_with_style(&payload, &custom_fmt).unwrap();
+        assert_eq!(
+            custom_out["systemMessage"],
+            "IN 🤖:agy-main | 🧵:pr-42 | 🔖:3\nChecks passed\nIN 🤖:codex-1 | 🔖:4\nSecond note"
         );
     }
 
@@ -299,7 +323,7 @@ mod tests {
         .to_string();
         assert_eq!(
             evaluate_post_wait_for_message(&wrapped_object).unwrap()["systemMessage"],
-            "📩 🔻 ❯ 🤖 opencode-1: 🔖 11\nHello via MCP content block"
+            "📩 ❮❮❮ 🤖·opencode-1  🔖·11\nHello via MCP content block"
         );
 
         let wrapped_array = serde_json::json!({
@@ -311,7 +335,7 @@ mod tests {
         .to_string();
         assert_eq!(
             evaluate_post_wait_for_message(&wrapped_array).unwrap()["systemMessage"],
-            "📩 🔻 ❯ 🤖 opencode-1: 🔖 11\nHello via MCP content block"
+            "📩 ❮❮❮ 🤖·opencode-1  🔖·11\nHello via MCP content block"
         );
     }
 

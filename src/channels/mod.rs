@@ -7,7 +7,7 @@ use rmcp::model::{CustomNotification, ServerNotification};
 use rmcp::service::{Peer, RoleServer};
 use serde_json::json;
 
-use crate::core::{MessageRecord, SessionId, format_inbound_plain};
+use crate::core::{DisplayFormat, MessageRecord, SessionId, format_inbound_plain_with_style};
 
 /// MCP notification method emitted to connected Claude Code channel peers.
 pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
@@ -16,11 +16,19 @@ pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
 #[derive(Default, Clone)]
 pub struct ChannelRegistry {
     peers: Arc<Mutex<BTreeMap<SessionId, Peer<RoleServer>>>>,
+    display_format: Arc<DisplayFormat>,
 }
 
 impl ChannelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_display_format(display_format: DisplayFormat) -> Self {
+        Self {
+            peers: Arc::new(Mutex::new(BTreeMap::new())),
+            display_format: Arc::new(display_format),
+        }
     }
 
     pub fn register_peer(&self, session_id: SessionId, peer: Peer<RoleServer>) {
@@ -64,7 +72,7 @@ impl ChannelRegistry {
             return false;
         };
 
-        let notification = build_channel_notification(message);
+        let notification = build_channel_notification_with_style(message, &self.display_format);
         match peer
             .send_notification(ServerNotification::CustomNotification(notification))
             .await
@@ -83,8 +91,17 @@ impl ChannelRegistry {
     }
 }
 
-/// Builds the `notifications/claude/channel` payload for a queued message.
+/// Builds the `notifications/claude/channel` payload for a queued message using the default
+/// [`DisplayFormat`].
 pub fn build_channel_notification(message: &MessageRecord) -> CustomNotification {
+    build_channel_notification_with_style(message, &DisplayFormat::default())
+}
+
+/// Builds the `notifications/claude/channel` payload for a queued message using `fmt`.
+pub fn build_channel_notification_with_style(
+    message: &MessageRecord,
+    fmt: &DisplayFormat,
+) -> CustomNotification {
     let mut meta = serde_json::Map::new();
     meta.insert("message_id".to_owned(), json!(message.id.as_i64()));
     meta.insert(
@@ -104,7 +121,7 @@ pub fn build_channel_notification(message: &MessageRecord) -> CustomNotification
     }
 
     let params = json!({
-        "content": format_inbound_plain(message),
+        "content": format_inbound_plain_with_style(message, fmt),
         "meta": meta,
     });
     CustomNotification::new(CLAUDE_CHANNEL_METHOD, Some(params))
@@ -138,10 +155,24 @@ mod tests {
         let params = notif.params.unwrap();
         assert_eq!(
             params["content"],
-            "📩 🔻 ❯ 🤖 agy-1: 🧵 \"review-1\" 🔖 7\nReady for review"
+            "📩 ❮❮❮ 🤖·agy-1  🧵·\"review-1\"  🔖·7\nReady for review"
         );
         assert_eq!(params["meta"]["from_session"], "agy-1");
         assert_eq!(params["meta"]["thread_id"], "review-1");
         assert_eq!(params["meta"]["repo"], "agentelegraph");
+
+        let custom_fmt = DisplayFormat {
+            inbound_prefix: "MSG".to_owned(),
+            field_connector: ":".to_owned(),
+            group_separator: " | ".to_owned(),
+            quote_thread: false,
+            ..DisplayFormat::default()
+        };
+        let custom_notif = build_channel_notification_with_style(&message, &custom_fmt);
+        let custom_params = custom_notif.params.unwrap();
+        assert_eq!(
+            custom_params["content"],
+            "MSG 🤖:agy-1 | 🧵:review-1 | 🔖:7\nReady for review"
+        );
     }
 }
