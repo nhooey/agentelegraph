@@ -280,6 +280,7 @@ mod tests {
                     description: Some("client test".to_owned()),
                     supports_claude_channel: Some(false),
                     session_secret: None,
+                    mode: None,
                 },
                 None,
                 None,

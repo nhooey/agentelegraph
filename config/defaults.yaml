@@ -46,11 +46,13 @@ display:
   field_connector: "·"
   # Separator placed between metadata groups in a message header.
   group_separator: "  "
-  # Wrap thread subjects in double quotes instead of inline code.
+  # Wrap thread subjects in double quotes (styled as inline code in Markdown).
   quote_thread: true
-  # Render a decorative underline beneath message headers.
+  # Render a decorative underline beneath message headers when display.frame_body is false.
   underline_headers: true
-  # Single character repeated to draw header underlines when display.underline_headers is true.
+  # Single character repeated to draw header underlines and card rules.
   underline_char: "─"
-  # Render message bodies as Markdown blockquotes instead of plain paragraphs.
-  use_blockquote: false
+  # Frame message bodies inside a rounded box-drawn card with word-wrapped lines.
+  frame_body: true
+  # Maximum visible width in characters when word-wrapping framed message body lines.
+  body_wrap_width: 76

@@ -6,6 +6,7 @@ mod hook;
 mod launch;
 mod preview;
 mod serve;
+mod session_title;
 mod sessions;
 mod setup;
 mod status;
@@ -232,6 +233,18 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = PreviewFormatArg::Auto)]
         format: PreviewFormatArg,
     },
+    /// Read or update the current Antigravity conversation title via local ConversationService.
+    SessionTitle {
+        /// Unconditionally set the conversation title to `<NAME>`.
+        #[arg(long, value_name = "NAME", conflicts_with = "ensure")]
+        set: Option<String>,
+        /// Set the conversation title to `<DEFAULT>` only if it is currently unset.
+        #[arg(long, value_name = "DEFAULT", conflicts_with = "set")]
+        ensure: Option<String>,
+        /// Output structured JSON (`{"title": ..., "updated": ...}`).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -360,6 +373,9 @@ pub async fn run(cli: Cli) -> ExitCode {
             .await
         }
         Some(Command::Preview { config, format }) => preview::run(config.as_deref(), format),
+        Some(Command::SessionTitle { set, ensure, json }) => {
+            session_title::run(set.as_deref(), ensure.as_deref(), json).await
+        }
         Some(Command::Status { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
             status::run(broker.config.as_deref(), &flags, json).await
@@ -494,5 +510,36 @@ mod tests {
         assert!(Cli::try_parse_from(["agentelegraph", "config", "show"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "config", "show", "--defaults"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "config", "schema"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "session-title"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "session-title",
+                "--ensure",
+                "agentelegraph"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "session-title",
+                "--set",
+                "agy-main",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "session-title",
+                "--set",
+                "a",
+                "--ensure",
+                "b"
+            ])
+            .is_err()
+        );
     }
 }

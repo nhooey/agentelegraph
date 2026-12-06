@@ -44,7 +44,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "display.quote_thread",
     "display.underline_headers",
     "display.underline_char",
-    "display.use_blockquote",
+    "display.frame_body",
+    "display.body_wrap_width",
 ];
 
 /// Validated runtime configuration for `agentelegraph`.
@@ -773,12 +774,22 @@ fn validate_config(
             });
         }
     }
-    if config.display.underline_headers && config.display.underline_char.chars().count() != 1 {
+    if (config.display.underline_headers || config.display.frame_body)
+        && config.display.underline_char.chars().count() != 1
+    {
         return Err(ConfigError::InvalidValue {
             key: "display.underline_char".to_owned(),
             value: config.display.underline_char.clone(),
             source_label: source_of("display.underline_char"),
-            reason: "must be a single character when display.underline_headers is true".to_owned(),
+            reason: "must be a single character when display.underline_headers or display.frame_body is true".to_owned(),
+        });
+    }
+    if config.display.body_wrap_width < 20 {
+        return Err(ConfigError::InvalidValue {
+            key: "display.body_wrap_width".to_owned(),
+            value: config.display.body_wrap_width.to_string(),
+            source_label: source_of("display.body_wrap_width"),
+            reason: "must be >= 20".to_owned(),
         });
     }
     Ok(())
@@ -1029,5 +1040,13 @@ display:
         )
         .unwrap_err();
         assert!(empty_prefix.to_string().contains("display.inbound_prefix"));
+
+        let narrow_wrap = load_config(
+            Some((Path::new("user.yaml"), "display:\n  body_wrap_width: 19\n")),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(narrow_wrap.to_string().contains("display.body_wrap_width"));
     }
 }

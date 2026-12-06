@@ -142,6 +142,35 @@ impl McpHttpClient {
         }
     }
 
+    async fn list_tools(&mut self) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let resp = self
+            .http
+            .post(&self.mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &self.session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        let envelope = parse_mcp_response_body(&body);
+        assert!(
+            envelope.get("error").is_none(),
+            "unexpected MCP protocol error: {envelope}"
+        );
+        envelope["result"].clone()
+    }
+
     async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -386,17 +415,18 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .expect("send_message must return rendered Markdown");
     assert!(
         send_rendered.starts_with(&format!(
-            "📤 ❯❯❯ 🤖·`agy-main`  🧵·\"pr-1\"  🔖·`{send_id}`  \n"
+            "📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`  \n╭"
         )),
         "unexpected send_message rendered: {send_rendered:?}"
     );
-    assert!(send_rendered.ends_with("\nPlease run nix flake check"));
+    assert!(send_rendered.contains("\n│ Please run nix flake check  \n╰"));
 
     let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
         .await
         .expect("parked wait_for_message should wake immediately")
         .unwrap();
     assert_eq!(wait_result["timed_out"], false);
+    assert_eq!(wait_result["echo_rendered"], true);
     assert_eq!(
         wait_result["messages"][0]["body"],
         "Please run nix flake check"
@@ -406,11 +436,20 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .expect("wait_for_message must return rendered Markdown when messages arrive");
     assert!(
         wait_rendered.starts_with(&format!(
-            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·\"pr-1\"  🔖·`{send_id}`  \n"
+            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  \n╭"
         )),
         "unexpected wait_for_message rendered: {wait_rendered:?}"
     );
-    assert!(wait_rendered.ends_with("\nPlease run nix flake check"));
+    assert!(wait_rendered.contains("\n│ Please run nix flake check  \n╰"));
+    assert_eq!(
+        wait_result["rendered_plain"].as_str(),
+        Some(
+            format!(
+                "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"pr-1\"  🔖·{send_id}\nPlease run nix flake check"
+            )
+            .as_str()
+        )
+    );
 
     // 5. Send from Antigravity to Claude Code and verify live notifications/claude/channel SSE push.
     let sse_reader = tokio::spawn(async move {
@@ -1046,6 +1085,21 @@ display:
     let mut sender = McpHttpClient::connect(&base_url, "codex-sender").await;
     let mut receiver = McpHttpClient::connect(&base_url, "agy-receiver").await;
 
+    let listed_tools = sender.list_tools().await;
+    let tools = listed_tools["tools"].as_array().unwrap();
+    let send_tool = tools
+        .iter()
+        .find(|t| t["name"] == "send_message")
+        .expect("send_message tool must be listed");
+    assert!(
+        send_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("OUT >> agentelegraph: Sending message"),
+        "expected dynamic display.outbound_prefix in tool description, got: {}",
+        send_tool["description"]
+    );
+
     sender
         .call_tool(
             "register",
@@ -1093,4 +1147,69 @@ display:
 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("auto-register.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-auto").await;
+    let mut opencode = McpHttpClient::connect(&server.base_url, "opencode-peer").await;
+
+    // 1. Register opencode peer and verify canonical vendor string + enriched fields.
+    let oc_reg = opencode
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "oc-peer",
+                "vendor": "opencode",
+                "workspace": "agentelegraph",
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    assert_eq!(oc_reg["session"]["vendor"], "opencode");
+    assert_eq!(oc_reg["mode"], "on-demand");
+    assert_eq!(oc_reg["echo_inbound_rendered"], false);
+    assert_eq!(
+        oc_reg["rendered"],
+        "📡 ❯ 🤖·`oc-peer` registered, check inbox on demand"
+    );
+    assert_eq!(oc_reg["active_peers"].as_array().unwrap().len(), 1);
+
+    // 2. Unbound agy client auto-registers + drains in a single wait_for_message call.
+    let auto_wait = agy
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "agy-single-call",
+                "vendor": "antigravity",
+                "workspace": "agentelegraph",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(auto_wait["timed_out"], true);
+    assert_eq!(auto_wait["echo_rendered"], true);
+    assert!(auto_wait["session_secret"].as_str().is_some());
+
+    // 3. Connection is now bound: agy can send directly without calling register.
+    let unknown_err = agy
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "missing-peer",
+                "body": "ping"
+            }),
+        )
+        .await;
+    assert_eq!(unknown_err["isError"], true);
+    let err_text = unknown_err["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("missing-peer"), "got: {err_text}");
+    assert!(err_text.contains("oc-peer"), "got: {err_text}");
+    assert!(err_text.contains("agy-single-call"), "got: {err_text}");
+
+    server.stop().await;
 }

@@ -54,6 +54,7 @@
       packageForSystem = system: self.packages.${system}.agentelegraph;
       homeManagerModule = import ./nix/home-manager-module.nix packageForSystem;
       darwinModule = import ./nix/darwin-module.nix packageForSystem;
+      harnessPermissions = import ./nix/harness-permissions.nix;
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import systems;
@@ -74,6 +75,10 @@
       };
 
       flake = {
+        lib = {
+          inherit harnessPermissions;
+        };
+
         homeManagerModules = {
           agentelegraph = homeManagerModule;
           default = homeManagerModule;
@@ -293,6 +298,31 @@
                 default = { };
               };
             } (cfg: cfg.environment.systemPackages);
+
+            harness-permissions =
+              let
+                agyAllow = harnessPermissions.antigravity.allow;
+                claudeAllow = harnessPermissions.claude.allow;
+                allRules = agyAllow ++ claudeAllow;
+                hasSessionTitle =
+                  (builtins.any (pkgs.lib.hasInfix "session-title") agyAllow)
+                  && (builtins.any (pkgs.lib.hasInfix "session-title") claudeAllow);
+                hasForbidden = builtins.any (
+                  rule: (pkgs.lib.hasInfix "setup" rule) || (pkgs.lib.hasInfix "serve" rule)
+                ) allRules;
+                serialized = builtins.toJSON harnessPermissions;
+              in
+              assert pkgs.lib.assertMsg (
+                builtins.isList agyAllow && agyAllow != [ ] && builtins.isList claudeAllow && claudeAllow != [ ]
+              ) "harnessPermissions must export non-empty antigravity.allow and claude.allow lists";
+              assert pkgs.lib.assertMsg hasSessionTitle
+                "harnessPermissions must include session-title in both antigravity.allow and claude.allow";
+              assert pkgs.lib.assertMsg (!hasForbidden) "harnessPermissions must exclude setup and serve";
+              pkgs.runCommand "check-harness-permissions" { } ''
+                printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
+                grep -q "session-title" "$out"
+                ! grep -qE "setup|serve" "$out"
+              '';
           };
 
           devshells.default = {
