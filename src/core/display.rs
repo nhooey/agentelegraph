@@ -524,6 +524,31 @@ pub fn format_revoke_with_style(
     )
 }
 
+/// Formats a millisecond duration into a compact human-readable string (pure `std`).
+///
+/// - `< 1000ms` → `"420ms"`
+/// - `< 60s` → `"4.2s"` (rounded to nearest tenth of a second, promoting `60.0s` to `"1m"`)
+/// - `>= 60s` → `"1m 12s"` (or `"1m"` when remaining seconds are zero)
+pub fn format_humantime_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let tenths = ms.saturating_add(50) / 100;
+    if tenths < 600 {
+        let secs = tenths / 10;
+        let frac = tenths % 10;
+        return format!("{secs}.{frac}s");
+    }
+    let total_secs = ms.saturating_add(500) / 1_000;
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    if rem_secs == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem_secs}s")
+    }
+}
+
 /// Formats a registration status line using the configured [`DisplayFormat`] and [`RenderTarget`].
 pub fn format_registration_with_style(
     session_id: &str,
@@ -545,6 +570,22 @@ pub fn format_registration_with_style(
         RegisterMode::SendOnly => "registered, send-only",
     };
     format!("{} {session} {status}", fmt.register_prefix)
+}
+
+/// Formats a registration status line with an optional end-to-end duration suffix
+/// (for example, ` (4.2s)`), omitting the suffix cleanly when `duration_ms` is `None`.
+pub fn format_registration_with_style_and_duration(
+    session_id: &str,
+    mode: RegisterMode,
+    duration_ms: Option<u64>,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    let base = format_registration_with_style(session_id, mode, fmt, target);
+    match duration_ms {
+        Some(ms) => format!("{base} ({})", format_humantime_ms(ms)),
+        None => base,
+    }
 }
 
 /// Formats a peer message (inbound or outbound) using [`DisplayFormat`] and [`RenderTarget`]
@@ -1534,6 +1575,26 @@ mod tests {
             ),
             "📡 ❯ 🤖·`agy-main` registered, send-only"
         );
+        assert_eq!(
+            format_registration_with_style_and_duration(
+                "agentelegraph",
+                RegisterMode::Listen,
+                Some(4_200),
+                &fmt,
+                RenderTarget::Markdown
+            ),
+            "📡 ❯ 🤖·`agentelegraph` listening for inbound messages (4.2s)"
+        );
+        assert_eq!(
+            format_registration_with_style_and_duration(
+                "agentelegraph",
+                RegisterMode::Listen,
+                None,
+                &fmt,
+                RenderTarget::Markdown
+            ),
+            "📡 ❯ 🤖·`agentelegraph` listening for inbound messages"
+        );
 
         assert_eq!(
             format_sessions_with_style(&[], &fmt, RenderTarget::Markdown),
@@ -1855,5 +1916,21 @@ mod tests {
             "📤 ❯❯❯ [dry-run] 🤖·`2 recipients`  \nMatched: `worker-1`, `worker-2`  "
         ));
         assert!(dry_rendered.contains(&format!("╭{expected_bar}  ")));
+    }
+
+    #[test]
+    fn format_humantime_ms_formats_milliseconds_tenths_and_minutes() {
+        assert_eq!(format_humantime_ms(0), "0ms");
+        assert_eq!(format_humantime_ms(420), "420ms");
+        assert_eq!(format_humantime_ms(999), "999ms");
+        assert_eq!(format_humantime_ms(1_000), "1.0s");
+        assert_eq!(format_humantime_ms(4_200), "4.2s");
+        assert_eq!(format_humantime_ms(4_249), "4.2s");
+        assert_eq!(format_humantime_ms(4_250), "4.3s");
+        assert_eq!(format_humantime_ms(59_949), "59.9s");
+        assert_eq!(format_humantime_ms(59_950), "1m");
+        assert_eq!(format_humantime_ms(60_000), "1m");
+        assert_eq!(format_humantime_ms(72_000), "1m 12s");
+        assert_eq!(format_humantime_ms(72_500), "1m 13s");
     }
 }

@@ -2,7 +2,8 @@ use std::io::Read;
 use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
+use agentelegraph::hooks::{HookDecision, antigravity, claude, codex, timing};
+use agentelegraph::util::now_unix_ms;
 
 use super::HookCommand;
 
@@ -15,6 +16,15 @@ pub async fn run(action: HookCommand) -> ExitCode {
                 if let Some(json_out) = claude::evaluate_session_start_with_env(&input, &env) {
                     println!("{json_out}");
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        HookCommand::ClaudePromptSubmit => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let dir = timing::default_register_timing_dir();
+                let _ =
+                    claude::handle_prompt_submit_with_dir(&input, dir.as_deref(), now_unix_ms());
             }
             ExitCode::SUCCESS
         }
@@ -55,6 +65,19 @@ pub async fn run(action: HookCommand) -> ExitCode {
                     println!("{json_out}");
                 }
             }
+            ExitCode::SUCCESS
+        }
+        HookCommand::AntigravityPromptSubmit => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let dir = timing::default_register_timing_dir();
+                let _ = antigravity::handle_prompt_submit_with_dir(
+                    &input,
+                    dir.as_deref(),
+                    now_unix_ms(),
+                );
+            }
+            println!("{{}}");
             ExitCode::SUCCESS
         }
         HookCommand::AntigravityPreRegister => {

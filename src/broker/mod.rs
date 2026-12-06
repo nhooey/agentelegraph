@@ -2,6 +2,7 @@
 
 pub mod hub;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +18,11 @@ use crate::core::{
     MultiRecipientItem, RecipientStatus, RegisterInput, RenderTarget, SendMessageInput, SendTarget,
     SessionFilter, SessionId, SessionRow, SessionSecret, TimestampMs, check_recipient_count_guard,
     format_inbound_batch_plain_with_style, format_message_with_style,
-    format_multi_message_with_style, format_recipient_warning, format_registration_with_style,
-    format_revoke_with_style, format_sessions_with_style, resolve_send_target,
+    format_multi_message_with_style, format_recipient_warning,
+    format_registration_with_style_and_duration, format_revoke_with_style,
+    format_sessions_with_style, resolve_send_target,
 };
+use crate::hooks::timing::{consume_register_timing, default_register_timing_dir};
 use crate::protocol::mcp::{
     ListSessionsParams, ListSessionsResponse, RecipientDelivery, RegisterParams, RegisterResponse,
     RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
@@ -145,6 +148,7 @@ pub struct BrokerService {
     channels: ChannelRegistry,
     sessions_config: SessionsConfig,
     display: DisplayFormat,
+    timing_dir: Option<PathBuf>,
 }
 
 impl BrokerService {
@@ -163,7 +167,15 @@ impl BrokerService {
             channels: ChannelRegistry::with_display_format(display_format.clone()),
             sessions_config,
             display: display_format,
+            timing_dir: default_register_timing_dir(),
         }
+    }
+
+    /// Overrides the directory used to look up and consume prompt-submit registration timestamps.
+    #[must_use]
+    pub fn with_timing_dir(mut self, timing_dir: Option<PathBuf>) -> Self {
+        self.timing_dir = timing_dir;
+        self
     }
 
     /// Returns the effective [`DisplayFormat`] configured on this broker.
@@ -240,9 +252,18 @@ impl BrokerService {
             self.channels.unregister_peer(&session_id);
         }
 
-        let rendered = format_registration_with_style(
+        let duration_ms = self.timing_dir.as_deref().and_then(|dir| {
+            consume_register_timing(
+                dir,
+                stored.session.workspace.as_str(),
+                stored.session.session_id.as_str(),
+                now.as_i64(),
+            )
+        });
+        let rendered = format_registration_with_style_and_duration(
             stored.session.session_id.as_str(),
             mode,
+            duration_ms,
             &self.display,
             RenderTarget::Markdown,
         );
@@ -265,6 +286,7 @@ impl BrokerService {
             echo_inbound_rendered,
             unread_count,
             active_peers,
+            duration_ms,
         })
     }
 

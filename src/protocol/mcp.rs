@@ -42,6 +42,8 @@ pub struct RegisterResponse {
     pub echo_inbound_rendered: bool,
     pub unread_count: usize,
     pub active_peers: Vec<PeerSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
