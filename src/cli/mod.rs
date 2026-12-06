@@ -200,8 +200,8 @@ pub enum Command {
         /// Explicit path to the target executable to exec instead of resolving `<harness>` from PATH.
         #[arg(long = "bin", value_name = "PATH")]
         bin: Option<PathBuf>,
-        /// Session name to register under (defaults to `<cwd-basename>`).
-        #[arg(long)]
+        /// Session name / conversation title to register under (defaults to `<cwd-basename>`).
+        #[arg(long, visible_alias = "session-title", value_name = "NAME")]
         name: Option<String>,
         /// Registration mode controlling how inbound messages are handled.
         #[arg(long, value_enum, default_value_t = RegisterModeArg::Listen)]
@@ -476,6 +476,16 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["agentelegraph", "launch", "agy", "--require-broker"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--session-title",
+                "My Task"
+            ])
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from([
