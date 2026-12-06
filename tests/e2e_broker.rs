@@ -37,7 +37,11 @@ impl TestServer {
         let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
         let config = effective.config;
         let store = SqliteStore::open(db_path, config.storage.busy_timeout_ms).unwrap();
-        let broker = BrokerService::new(Box::new(store), config.sessions.clone());
+        let broker = BrokerService::with_display_format(
+            Box::new(store),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1018,7 +1022,7 @@ display:
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
-        config.display.to_display_format(),
+        config.display.clone(),
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

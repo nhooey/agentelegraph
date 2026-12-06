@@ -94,17 +94,11 @@ struct InboundMessageWire {
     body: String,
 }
 
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using the default
-/// [`DisplayFormat`].
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using `fmt`.
 ///
 /// Returns `Some({"systemMessage": "..."})` when one or more messages were returned,
 /// or `None` for timeouts, empty batches, other tools, or unparseable payloads so the
 /// hook never fails a tool call.
-pub fn evaluate_post_wait_for_message(raw_json: &str) -> Option<Value> {
-    evaluate_post_wait_for_message_with_style(raw_json, &DisplayFormat::default())
-}
-
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using `fmt`.
 pub fn evaluate_post_wait_for_message_with_style(
     raw_json: &str,
     fmt: &DisplayFormat,
@@ -278,7 +272,8 @@ mod tests {
         })
         .to_string();
 
-        let out = evaluate_post_wait_for_message(&payload).unwrap();
+        let default_fmt = DisplayFormat::default();
+        let out = evaluate_post_wait_for_message_with_style(&payload, &default_fmt).unwrap();
         assert_eq!(
             out["systemMessage"],
             "📩 ❮❮❮ 🤖·agy-main  🧵·\"pr-42\"  🔖·3\nChecks passed\n📩 ❮❮❮ 🤖·codex-1  🔖·4\nSecond note"
@@ -312,6 +307,7 @@ mod tests {
         })
         .to_string();
 
+        let default_fmt = DisplayFormat::default();
         let wrapped_object = serde_json::json!({
             "tool_name": "mcp__agentelegraph__wait_for_message",
             "tool_response": {
@@ -322,7 +318,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            evaluate_post_wait_for_message(&wrapped_object).unwrap()["systemMessage"],
+            evaluate_post_wait_for_message_with_style(&wrapped_object, &default_fmt).unwrap()["systemMessage"],
             "📩 ❮❮❮ 🤖·opencode-1  🔖·11\nHello via MCP content block"
         );
 
@@ -334,13 +330,14 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            evaluate_post_wait_for_message(&wrapped_array).unwrap()["systemMessage"],
+            evaluate_post_wait_for_message_with_style(&wrapped_array, &default_fmt).unwrap()["systemMessage"],
             "📩 ❮❮❮ 🤖·opencode-1  🔖·11\nHello via MCP content block"
         );
     }
 
     #[test]
     fn post_wait_for_message_ignores_empty_timed_out_other_tools_and_invalid_json() {
+        let default_fmt = DisplayFormat::default();
         let timed_out = serde_json::json!({
             "tool_name": "mcp__agentelegraph__wait_for_message",
             "tool_response": {
@@ -349,7 +346,10 @@ mod tests {
             }
         })
         .to_string();
-        assert_eq!(evaluate_post_wait_for_message(&timed_out), None);
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style(&timed_out, &default_fmt),
+            None
+        );
 
         let other_tool = serde_json::json!({
             "tool_name": "mcp__agentelegraph__list_sessions",
@@ -358,8 +358,14 @@ mod tests {
             }
         })
         .to_string();
-        assert_eq!(evaluate_post_wait_for_message(&other_tool), None);
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style(&other_tool, &default_fmt),
+            None
+        );
 
-        assert_eq!(evaluate_post_wait_for_message("not valid json"), None);
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style("not valid json", &default_fmt),
+            None
+        );
     }
 }

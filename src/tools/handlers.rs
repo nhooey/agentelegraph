@@ -9,8 +9,9 @@ use uuid::Uuid;
 use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    ClientVendor, DisplayFormat, DomainError, RegisterInput, RenderTarget, SendMessageInput,
-    SessionId, SessionSecret, TimestampMs, format_message_with_style, format_sessions_with_style,
+    ClientVendor, DisplayFormat, DomainError, MessageRecord, RegisterInput, RenderTarget,
+    SendMessageInput, SessionId, SessionRow, SessionSecret, TimestampMs, format_message_with_style,
+    format_sessions_with_style,
 };
 use crate::server::hub::WakeupHub;
 use crate::storage::{BrokerStore, StorageError};
@@ -36,6 +37,61 @@ pub struct HealthMetrics {
     pub active_sessions: usize,
     pub pending_messages: usize,
     pub channel_subscribers: usize,
+}
+
+/// Mutually exclusive outcome of a `wait_for_message` call.
+///
+/// Makes illegal flag combinations (`timed_out && cancelled`, `timed_out && !messages.is_empty()`)
+/// unrepresentable before converting into [`WaitForMessageResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Delivered(Vec<MessageRecord>),
+    TimedOut,
+    Cancelled,
+}
+
+impl WaitOutcome {
+    /// Converts this outcome into the wire [`WaitForMessageResponse`], rendering delivered
+    /// messages with `display`.
+    pub fn into_response(self, display: &DisplayFormat) -> WaitForMessageResponse {
+        match self {
+            Self::Delivered(messages) => {
+                let rendered = messages
+                    .iter()
+                    .map(|msg| {
+                        format_message_with_style(
+                            &display.inbound_prefix,
+                            msg.from_session.as_str(),
+                            msg.thread_id.as_deref(),
+                            msg.id.as_i64(),
+                            &msg.body,
+                            display,
+                            RenderTarget::Markdown,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                WaitForMessageResponse {
+                    messages,
+                    timed_out: false,
+                    cancelled: false,
+                    rendered: Some(rendered),
+                }
+            }
+            Self::TimedOut => WaitForMessageResponse {
+                messages: Vec::new(),
+                timed_out: true,
+                cancelled: false,
+                rendered: None,
+            },
+            Self::Cancelled => WaitForMessageResponse {
+                messages: Vec::new(),
+                timed_out: false,
+                cancelled: true,
+                rendered: None,
+            },
+        }
+    }
 }
 
 /// Shared broker service coordinating storage, in-process wakeups, and Claude channel push.
@@ -201,17 +257,7 @@ impl BrokerService {
             let store = self.store.lock().await;
             store.list_sessions(now, ttl)?
         };
-        let rows: Vec<(&str, &str, usize, &str)> = sessions
-            .iter()
-            .map(|peer| {
-                (
-                    peer.session_id.as_str(),
-                    peer.vendor.as_label(),
-                    peer.unread_count,
-                    peer.workspace.as_str(),
-                )
-            })
-            .collect();
+        let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
         let rendered = format_sessions_with_style(&rows, &self.display, RenderTarget::Markdown);
         Ok(ListSessionsResponse { sessions, rendered })
     }
@@ -284,7 +330,7 @@ impl BrokerService {
         let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
 
         if cancel.is_cancelled() {
-            return Ok(WaitForMessageResponse::cancelled());
+            return Ok(WaitOutcome::Cancelled.into_response(&self.display));
         }
 
         let waiter = self.hub.register_waiter(&session_id);
@@ -292,9 +338,9 @@ impl BrokerService {
         let superseded = waiter.token();
         let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
 
-        let response = loop {
+        let outcome = loop {
             if cancel.is_cancelled() || superseded.is_cancelled() {
-                break WaitForMessageResponse::cancelled();
+                break WaitOutcome::Cancelled;
             }
 
             // Register interest before checking storage so a concurrent `send_message`
@@ -307,33 +353,13 @@ impl BrokerService {
             let drained = {
                 let mut store = self.store.lock().await;
                 if cancel.is_cancelled() || superseded.is_cancelled() {
-                    break WaitForMessageResponse::cancelled();
+                    break WaitOutcome::Cancelled;
                 }
                 store.drain_unread(&session_id, now)?
             };
 
             if !drained.is_empty() {
-                let rendered = drained
-                    .iter()
-                    .map(|msg| {
-                        format_message_with_style(
-                            &self.display.inbound_prefix,
-                            msg.from_session.as_str(),
-                            msg.thread_id.as_deref(),
-                            msg.id.as_i64(),
-                            &msg.body,
-                            &self.display,
-                            RenderTarget::Markdown,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                break WaitForMessageResponse {
-                    messages: drained,
-                    timed_out: false,
-                    cancelled: false,
-                    rendered: Some(rendered),
-                };
+                break WaitOutcome::Delivered(drained);
             }
 
             match deadline {
@@ -341,18 +367,13 @@ impl BrokerService {
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
-                            break WaitForMessageResponse::cancelled();
+                            break WaitOutcome::Cancelled;
                         }
                         () = superseded.cancelled() => {
-                            break WaitForMessageResponse::cancelled();
+                            break WaitOutcome::Cancelled;
                         }
                         () = tokio::time::sleep_until(until) => {
-                            break WaitForMessageResponse {
-                                messages: Vec::new(),
-                                timed_out: true,
-                                cancelled: false,
-                                rendered: None,
-                            };
+                            break WaitOutcome::TimedOut;
                         }
                         () = &mut notified => {}
                         () = tokio::time::sleep(heartbeat_interval) => {}
@@ -362,10 +383,10 @@ impl BrokerService {
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
-                            break WaitForMessageResponse::cancelled();
+                            break WaitOutcome::Cancelled;
                         }
                         () = superseded.cancelled() => {
-                            break WaitForMessageResponse::cancelled();
+                            break WaitOutcome::Cancelled;
                         }
                         () = &mut notified => {}
                         () = tokio::time::sleep(heartbeat_interval) => {}
@@ -375,7 +396,7 @@ impl BrokerService {
         };
 
         drop(waiter);
-        Ok(response)
+        Ok(outcome.into_response(&self.display))
     }
 
     /// Cancels the active `wait_for_message` listener for `session_id`, if any.

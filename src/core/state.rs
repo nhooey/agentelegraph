@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace,
+    authorize_registration, normalize_optional_text,
 };
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
@@ -55,31 +56,21 @@ impl BrokerState {
 
     /// Registers a session or refreshes an already-registered session's metadata and heartbeat.
     pub fn register(&self, input: RegisterInput) -> Result<RegisterOutcome, DomainError> {
-        let workspace = input.workspace.trim();
-        if workspace.is_empty() {
-            return Err(DomainError::EmptyWorkspace);
-        }
-
-        let description = input
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned);
+        let workspace = Workspace::parse(&input.workspace)?;
+        let description = normalize_optional_text(input.description.as_deref());
 
         let existing = self.sessions.get(&input.session_id);
         let existing_secret = self.session_secrets.get(&input.session_id);
-        if let Some(stored_secret) = existing_secret {
-            let authorized = input.caller_already_bound
-                || input
-                    .provided_secret
-                    .as_ref()
-                    .is_some_and(|provided| stored_secret.constant_time_eq(provided));
-            if !authorized {
-                return Err(DomainError::UnauthorizedSession {
-                    session_id: input.session_id,
-                });
-            }
+        if let Some(stored_secret) = existing_secret
+            && !authorize_registration(
+                input.caller_already_bound,
+                stored_secret,
+                input.provided_secret.as_ref(),
+            )
+        {
+            return Err(DomainError::UnauthorizedSession {
+                session_id: input.session_id,
+            });
         }
 
         let created = existing.is_none();
@@ -89,7 +80,7 @@ impl BrokerState {
         let record = SessionRecord {
             session_id: input.session_id.clone(),
             vendor: input.vendor,
-            workspace: workspace.to_owned(),
+            workspace: workspace.into_inner(),
             description,
             supports_claude_channel: input.supports_claude_channel,
             registered_at,
@@ -156,9 +147,7 @@ impl BrokerState {
 
     /// Enqueues a durable message to a registered target session.
     pub fn send_message(&self, input: SendMessageInput) -> Result<EnqueueOutcome, DomainError> {
-        if input.body.trim().is_empty() {
-            return Err(DomainError::EmptyMessageBody);
-        }
+        let body = MessageBody::parse(&input.body)?;
         if !self.sessions.contains_key(&input.to_session) {
             return Err(DomainError::UnknownTargetSession {
                 target: input.to_session,
@@ -166,19 +155,14 @@ impl BrokerState {
         }
 
         let id = MessageId::new(self.next_message_id.max(1))?;
-        let thread_id = input
-            .thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned);
+        let thread_id = normalize_optional_text(input.thread_id.as_deref());
 
         let message = MessageRecord {
             id,
             from_session: input.from_session,
             to_session: input.to_session,
             thread_id,
-            body: input.body,
+            body: body.into_inner(),
             metadata: input.metadata,
             state: DeliveryState::Pending,
             created_at: input.now,

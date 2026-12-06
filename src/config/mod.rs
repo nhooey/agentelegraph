@@ -144,61 +144,7 @@ pub struct LoggingConfig {
 }
 
 /// Message and session list display formatting configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DisplayConfig {
-    /// Non-empty prefix rendered before session registration status lines.
-    #[schemars(length(min = 1))]
-    pub register_prefix: String,
-    /// Non-empty prefix rendered before inbound (received) peer messages.
-    #[schemars(length(min = 1))]
-    pub inbound_prefix: String,
-    /// Non-empty prefix rendered before outbound (sent) peer messages.
-    #[schemars(length(min = 1))]
-    pub outbound_prefix: String,
-    /// Non-empty prefix rendered before active session listings.
-    #[schemars(length(min = 1))]
-    pub sessions_prefix: String,
-    /// Emoji denoter placed before session identifiers and session counts (empty disables the denoter).
-    pub session_emoji: String,
-    /// Emoji denoter placed before thread subjects (empty disables the denoter).
-    pub thread_emoji: String,
-    /// Emoji denoter placed before message sequence IDs (empty disables the denoter).
-    pub sequence_emoji: String,
-    /// Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
-    pub field_connector: String,
-    /// Separator placed between metadata groups in a message header (e.g. "  " or " · ").
-    pub group_separator: String,
-    /// Wrap thread subjects in double quotes instead of inline code.
-    pub quote_thread: bool,
-    /// Render a decorative underline beneath message headers.
-    pub underline_headers: bool,
-    /// Single character repeated to draw header underlines when `display.underline_headers` is true.
-    pub underline_char: String,
-    /// Render message bodies as Markdown blockquotes instead of plain paragraphs.
-    pub use_blockquote: bool,
-}
-
-impl DisplayConfig {
-    /// Converts this loaded configuration section into the core [`crate::core::display::DisplayFormat`].
-    pub fn to_display_format(&self) -> crate::core::display::DisplayFormat {
-        crate::core::display::DisplayFormat {
-            register_prefix: self.register_prefix.clone(),
-            inbound_prefix: self.inbound_prefix.clone(),
-            outbound_prefix: self.outbound_prefix.clone(),
-            sessions_prefix: self.sessions_prefix.clone(),
-            session_emoji: self.session_emoji.clone(),
-            thread_emoji: self.thread_emoji.clone(),
-            sequence_emoji: self.sequence_emoji.clone(),
-            field_connector: self.field_connector.clone(),
-            group_separator: self.group_separator.clone(),
-            quote_thread: self.quote_thread,
-            underline_headers: self.underline_headers,
-            underline_char: self.underline_char.clone(),
-            use_blockquote: self.use_blockquote,
-        }
-    }
-}
+pub use crate::core::DisplayFormat as DisplayConfig;
 
 /// Renders the JSON Schema for [`AppConfig`] serialized as YAML.
 pub fn render_schema_yaml() -> Result<String, ConfigError> {
@@ -1030,7 +976,7 @@ mod tests {
     fn display_format_default_matches_shipped_defaults() {
         let effective = load_config(None, &BTreeMap::new(), &FlagOverrides::default()).unwrap();
         assert_eq!(
-            effective.config.display.to_display_format(),
+            effective.config.display,
             crate::core::display::DisplayFormat::default()
         );
     }
