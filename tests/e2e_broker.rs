@@ -455,7 +455,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     assert_eq!(
         wait_rendered,
         format!(
-            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n\n> Please run nix flake check"
+            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  🕒·`just now`\n\n> Please run nix flake check"
         ),
         "unexpected wait_for_message rendered: {wait_rendered:?}"
     );
@@ -463,7 +463,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         wait_result["rendered_plain"].as_str(),
         Some(
             format!(
-                "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"pr-1\"  🔖·{send_id}\nPlease run nix flake check"
+                "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"pr-1\"  🔖·{send_id}  🕒·just now\nPlease run nix flake check"
             )
             .as_str()
         )

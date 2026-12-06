@@ -85,6 +85,14 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
         "expected Markdown blockquote in preview:\n{md}"
     );
     assert!(
+        md.contains("📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`"),
+        "expected inbound send-age humantime in Markdown preview:\n{md}"
+    );
+    assert!(
+        unknown.contains("📩 ❮❮❮ 🤖·ops-agent  🔖·14  🕒·2m 15s ago"),
+        "expected inbound send-age humantime in terminal preview:\n{unknown}"
+    );
+    assert!(
         !md.contains("╭─") && !md.contains("╰─"),
         "Markdown preview must not draw literal box borders:\n{md}"
     );

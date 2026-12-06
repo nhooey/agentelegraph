@@ -62,6 +62,8 @@ pub fn inbound_display_capability(vendor: &str) -> InboundDisplayCapability {
     }
 }
 
+const AGE_EMOJI: &str = "🕒";
+
 /// Minimal borrowed fields needed to render an inbound message banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboundMessageSummary<'a> {
@@ -69,6 +71,8 @@ pub struct InboundMessageSummary<'a> {
     pub from_session: &'a str,
     pub thread_id: Option<&'a str>,
     pub body: &'a str,
+    pub created_at: Option<TimestampMs>,
+    pub delivered_at: Option<TimestampMs>,
 }
 
 impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
@@ -78,6 +82,8 @@ impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
             from_session: msg.from_session.as_str(),
             thread_id: msg.thread_id.as_deref(),
             body: msg.body.as_str(),
+            created_at: Some(msg.created_at),
+            delivered_at: msg.delivered_at,
         }
     }
 }
@@ -123,14 +129,44 @@ pub fn format_inbound_plain_summary_with_style(
     msg: &InboundMessageSummary<'_>,
     fmt: &DisplayFormat,
 ) -> String {
-    format_message_with_style(
+    let sent_age = msg
+        .created_at
+        .zip(msg.delivered_at)
+        .map(|(created, delivered)| format_relative_age(delivered, created));
+    format_message_with_style_and_age(
         &fmt.inbound_prefix,
         msg.from_session,
         msg.thread_id,
         msg.id,
+        sent_age.as_deref(),
         msg.body,
         fmt,
         RenderTarget::Plain,
+        None,
+    )
+}
+
+/// Formats an inbound [`MessageRecord`] with its relative send-age (`created_at` to
+/// `delivered_at.unwrap_or(now)`) using [`DisplayFormat`], [`RenderTarget`], and an
+/// optional detected `terminal_width`.
+pub fn format_inbound_message_with_style(
+    msg: &MessageRecord,
+    now: TimestampMs,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    let sent_age = format_relative_age(msg.delivered_at.unwrap_or(now), msg.created_at);
+    format_message_with_style_and_age(
+        &fmt.inbound_prefix,
+        msg.from_session.as_str(),
+        msg.thread_id.as_deref(),
+        msg.id.as_i64(),
+        Some(&sent_age),
+        &msg.body,
+        fmt,
+        target,
+        terminal_width,
     )
 }
 
@@ -776,6 +812,34 @@ pub fn format_message_with_style_and_width(
     target: RenderTarget,
     terminal_width: Option<u16>,
 ) -> String {
+    format_message_with_style_and_age(
+        prefix,
+        peer_session,
+        thread_id,
+        id,
+        None,
+        body,
+        fmt,
+        target,
+        terminal_width,
+    )
+}
+
+/// Formats a peer message (inbound or outbound) using [`DisplayFormat`], [`RenderTarget`],
+/// an optional relative send-age label (rendered after the sequence ID on inbound messages),
+/// and an optional detected `terminal_width`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_message_with_style_and_age(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    sent_age: Option<&str>,
+    body: &str,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
     let session_part = format_denoted_field(
         &fmt.session_emoji,
         &fmt.field_connector,
@@ -794,23 +858,29 @@ pub fn format_message_with_style_and_width(
         target,
     );
 
-    let meta = match normalized_thread_id(thread_id) {
-        Some(thread) => {
-            let thread_part = format_denoted_field(
-                &fmt.thread_emoji,
-                &fmt.field_connector,
-                thread,
-                !fmt.quote_thread,
-                fmt.quote_thread,
-                target,
-            );
-            format!(
-                "{session_part}{}{thread_part}{}{seq_part}",
-                fmt.group_separator, fmt.group_separator
-            )
-        }
-        None => format!("{session_part}{}{seq_part}", fmt.group_separator),
-    };
+    let mut meta_parts = vec![session_part];
+    if let Some(thread) = normalized_thread_id(thread_id) {
+        meta_parts.push(format_denoted_field(
+            &fmt.thread_emoji,
+            &fmt.field_connector,
+            thread,
+            !fmt.quote_thread,
+            fmt.quote_thread,
+            target,
+        ));
+    }
+    meta_parts.push(seq_part);
+    if let Some(age) = sent_age.map(str::trim).filter(|s| !s.is_empty()) {
+        meta_parts.push(format_denoted_field(
+            AGE_EMOJI,
+            &fmt.field_connector,
+            age,
+            true,
+            false,
+            target,
+        ));
+    }
+    let meta = meta_parts.join(&fmt.group_separator);
 
     let header_line = format!("{prefix} {meta}");
     let body_lines = normalized_body_lines(body);
@@ -1178,22 +1248,24 @@ pub fn render_example_exchange_with_width(
         terminal_width,
     );
 
-    let inbound_threaded = format_message_with_style_and_width(
+    let inbound_threaded = format_message_with_style_and_age(
         &fmt.inbound_prefix,
         "reviewer-agy",
         Some("Round-trip check"),
         13,
+        Some("just now"),
         "Received!\nPR #42 is green and ready to merge.",
         fmt,
         target,
         terminal_width,
     );
 
-    let inbound_unthreaded = format_message_with_style_and_width(
+    let inbound_unthreaded = format_message_with_style_and_age(
         &fmt.inbound_prefix,
         "ops-agent",
         None,
         14,
+        Some("2m 15s ago"),
         "Switch complete — `agentelegraph` daemon restarted cleanly.",
         fmt,
         target,
@@ -1933,8 +2005,12 @@ mod tests {
             "📤 ❯❯❯ 🤖·`reviewer-agy`  🧵·`\"Round-trip check\"`  🔖·`12`\n\n> Hey reviewer"
         ));
         assert!(md_preview.contains(
-            "📩 ❮❮❮ 🤖·`reviewer-agy`  🧵·`\"Round-trip check\"`  🔖·`13`\n\n> Received!"
+            "📩 ❮❮❮ 🤖·`reviewer-agy`  🧵·`\"Round-trip check\"`  🔖·`13`  🕒·`just now`\n\n> Received!"
         ));
+        assert!(
+            md_preview
+                .contains("📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`\n\n> Switch complete")
+        );
         assert!(!md_preview.contains("╭─"));
         assert!(!md_preview.contains("╰─"));
         assert!(md_preview.contains("📋 ❯ 🤖·`3`"));
@@ -1967,6 +2043,70 @@ mod tests {
         );
         assert!(term_wide.contains(&format!("╭{}╮", "─".repeat(118))));
         assert!(term_wide.contains(&format!("╰{}╯", "─".repeat(118))));
+    }
+
+    #[test]
+    fn format_inbound_message_includes_relative_send_age_across_targets() {
+        let fmt = DisplayFormat::default();
+        let created = TimestampMs::new(1_796_574_000_000).unwrap();
+
+        let cases = [
+            (0_i64, "just now"),
+            (45_000, "45s ago"),
+            ((5 * 60 + 10) * 1000, "5m 10s ago"),
+            ((2 * 3600 + 3 * 60) * 1000, "2h 3m ago"),
+        ];
+
+        for (delta_ms, expected_age) in cases {
+            let delivered = TimestampMs::new(created.as_i64() + delta_ms).unwrap();
+            let mut msg = sample_message(57, "claude-reviewer", Some("PR review"), "Looks good.");
+            msg.created_at = created;
+            msg.delivered_at = Some(delivered);
+
+            assert_eq!(
+                format_inbound_message_with_style(
+                    &msg,
+                    delivered,
+                    &fmt,
+                    RenderTarget::Markdown,
+                    None,
+                ),
+                format!(
+                    "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"PR review\"`  🔖·`57`  🕒·`{expected_age}`\n\n> Looks good."
+                )
+            );
+
+            let terminal = format_inbound_message_with_style(
+                &msg,
+                delivered,
+                &fmt,
+                RenderTarget::Terminal { color: false },
+                Some(40),
+            );
+            assert!(
+                terminal.starts_with(&format!(
+                    "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"PR review\"  🔖·57  🕒·{expected_age}\n╭"
+                )),
+                "unexpected terminal header: {terminal:?}"
+            );
+
+            assert_eq!(
+                format_inbound_plain_with_style(&msg, &fmt),
+                format!(
+                    "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"PR review\"  🔖·57  🕒·{expected_age}\nLooks good."
+                )
+            );
+        }
+
+        // When delivered_at is None, format_inbound_message_with_style falls back to `now`.
+        let mut pending = sample_message(58, "ops-agent", None, "Pending delivery");
+        pending.created_at = created;
+        pending.delivered_at = None;
+        let now = TimestampMs::new(created.as_i64() + 12_000).unwrap();
+        assert_eq!(
+            format_inbound_message_with_style(&pending, now, &fmt, RenderTarget::Markdown, None),
+            "📩 ❮❮❮ 🤖·`ops-agent`  🔖·`58`  🕒·`12s ago`\n\n> Pending delivery"
+        );
     }
 
     #[test]

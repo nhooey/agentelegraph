@@ -17,8 +17,8 @@ use crate::core::{
     ClientVendor, DisplayFormat, DomainError, MessageBody, MessageId, MessageRecord,
     MultiRecipientItem, RecipientStatus, RegisterInput, RenderTarget, SendMessageInput, SendTarget,
     SessionFilter, SessionId, SessionRow, SessionSecret, TimestampMs, check_recipient_count_guard,
-    format_inbound_batch_plain_with_style, format_message_with_style,
-    format_multi_message_with_style, format_recipient_warning,
+    format_inbound_batch_plain_with_style, format_inbound_message_with_style,
+    format_message_with_style, format_multi_message_with_style, format_recipient_warning,
     format_registration_with_style_and_duration, format_revoke_with_style,
     format_sessions_with_style, resolve_send_target,
 };
@@ -89,20 +89,19 @@ impl WaitOutcome {
         display: &DisplayFormat,
         echo_rendered: bool,
         session_secret: Option<String>,
+        now: TimestampMs,
     ) -> WaitForMessageResponse {
         match self {
             Self::Delivered(messages) => {
                 let rendered = messages
                     .iter()
                     .map(|msg| {
-                        format_message_with_style(
-                            &display.inbound_prefix,
-                            msg.from_session.as_str(),
-                            msg.thread_id.as_deref(),
-                            msg.id.as_i64(),
-                            &msg.body,
+                        format_inbound_message_with_style(
+                            msg,
+                            now,
                             display,
                             RenderTarget::Markdown,
+                            None,
                         )
                     })
                     .collect::<Vec<_>>()
@@ -791,7 +790,12 @@ impl BrokerService {
         if cancel.is_cancelled() {
             return Ok((
                 session_id,
-                WaitOutcome::Cancelled.into_response(&self.display, echo_rendered, auto_secret),
+                WaitOutcome::Cancelled.into_response(
+                    &self.display,
+                    echo_rendered,
+                    auto_secret,
+                    now_ms()?,
+                ),
             ));
         }
 
@@ -860,7 +864,7 @@ impl BrokerService {
         drop(waiter);
         Ok((
             session_id,
-            outcome.into_response(&self.display, echo_rendered, auto_secret),
+            outcome.into_response(&self.display, echo_rendered, auto_secret, now_ms()?),
         ))
     }
 
@@ -1617,7 +1621,7 @@ mod tests {
             received.rendered.as_deref(),
             Some(
                 format!(
-                    "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
+                    "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`  🕒·`just now`\n\nPlease run tests",
                     sent_msg.id.as_i64()
                 )
                 .as_str()
@@ -1627,7 +1631,7 @@ mod tests {
             received.rendered_plain.as_deref(),
             Some(
                 format!(
-                    "IN ❮ 🤖·sender-1  🧵·CI check  🔖·{}\nPlease run tests",
+                    "IN ❮ 🤖·sender-1  🧵·CI check  🔖·{}  🕒·just now\nPlease run tests",
                     sent_msg.id.as_i64()
                 )
                 .as_str()
