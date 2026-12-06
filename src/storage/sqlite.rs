@@ -6,14 +6,15 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
     ClientVendor, DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary,
-    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
-    Workspace, authorize_registration, normalize_optional_text,
+    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    TimestampMs, Workspace, authorize_registration, normalize_optional_text,
 };
 use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_session_secrets.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_revoked_state.sql");
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_session_mode.sql");
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -83,6 +84,13 @@ impl SqliteStore {
                 params![3_i64, current_unix_ms()],
             )?;
         }
+        if current_version < 4 {
+            tx.execute_batch(MIGRATION_0004)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![4_i64, current_unix_ms()],
+            )?;
+        }
 
         tx.commit()?;
         Ok(())
@@ -112,6 +120,7 @@ impl BrokerStore for SqliteStore {
                 s.workspace,
                 s.description,
                 s.supports_claude_channel,
+                s.mode,
                 s.registered_at_ms,
                 s.last_seen_at_ms,
                 (
@@ -125,39 +134,44 @@ impl BrokerStore for SqliteStore {
              ORDER BY s.session_id ASC",
         )?;
 
+        struct RawPeerRow {
+            session_id: String,
+            vendor: String,
+            workspace: String,
+            description: Option<String>,
+            supports_channel: i64,
+            mode: String,
+            registered_at: i64,
+            last_seen_at: i64,
+            unread_count: i64,
+        }
+
         let rows = stmt.query_map(params![cutoff], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
+            Ok(RawPeerRow {
+                session_id: row.get(0)?,
+                vendor: row.get(1)?,
+                workspace: row.get(2)?,
+                description: row.get(3)?,
+                supports_channel: row.get(4)?,
+                mode: row.get(5)?,
+                registered_at: row.get(6)?,
+                last_seen_at: row.get(7)?,
+                unread_count: row.get(8)?,
+            })
         })?;
 
         rows.map(|row_res| {
-            let (
-                session_id,
-                vendor,
-                workspace,
-                description,
-                supports_channel,
-                registered_at,
-                last_seen_at,
-                unread_count,
-            ) = row_res?;
+            let row = row_res?;
             Ok(PeerSummary {
-                session_id: SessionId::parse(&session_id)?,
-                vendor: ClientVendor::parse(&vendor)?,
-                workspace,
-                description,
-                supports_claude_channel: supports_channel != 0,
-                registered_at: TimestampMs::new(registered_at)?,
-                last_seen_at: TimestampMs::new(last_seen_at)?,
-                unread_count: usize::try_from(unread_count).unwrap_or(0),
+                session_id: SessionId::parse(&row.session_id)?,
+                vendor: ClientVendor::parse(&row.vendor)?,
+                workspace: row.workspace,
+                description: row.description,
+                supports_claude_channel: row.supports_channel != 0,
+                mode: RegisterMode::parse(&row.mode)?,
+                registered_at: TimestampMs::new(row.registered_at)?,
+                last_seen_at: TimestampMs::new(row.last_seen_at)?,
+                unread_count: usize::try_from(row.unread_count).unwrap_or(0),
             })
         })
         .collect()
@@ -170,6 +184,7 @@ impl BrokerStore for SqliteStore {
             workspace: String,
             description: Option<String>,
             supports_channel: i64,
+            mode: String,
             registered_at: i64,
             last_seen_at: i64,
         }
@@ -182,6 +197,7 @@ impl BrokerStore for SqliteStore {
                     workspace,
                     description,
                     supports_claude_channel,
+                    mode,
                     registered_at_ms,
                     last_seen_at_ms
                  FROM sessions
@@ -194,8 +210,9 @@ impl BrokerStore for SqliteStore {
                         workspace: row.get(2)?,
                         description: row.get(3)?,
                         supports_channel: row.get(4)?,
-                        registered_at: row.get(5)?,
-                        last_seen_at: row.get(6)?,
+                        mode: row.get(5)?,
+                        registered_at: row.get(6)?,
+                        last_seen_at: row.get(7)?,
                     })
                 },
             )
@@ -207,6 +224,7 @@ impl BrokerStore for SqliteStore {
                 workspace: r.workspace,
                 description: r.description,
                 supports_claude_channel: r.supports_channel != 0,
+                mode: RegisterMode::parse(&r.mode)?,
                 registered_at: TimestampMs::new(r.registered_at)?,
                 last_seen_at: TimestampMs::new(r.last_seen_at)?,
             })),
@@ -277,15 +295,17 @@ impl BrokerStore for SqliteStore {
                 workspace,
                 description,
                 supports_claude_channel,
+                mode,
                 registered_at_ms,
                 last_seen_at_ms,
                 session_secret
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(session_id) DO UPDATE SET
                 vendor = excluded.vendor,
                 workspace = excluded.workspace,
                 description = excluded.description,
                 supports_claude_channel = excluded.supports_claude_channel,
+                mode = excluded.mode,
                 last_seen_at_ms = excluded.last_seen_at_ms,
                 session_secret = COALESCE(sessions.session_secret, excluded.session_secret)",
             params![
@@ -294,6 +314,7 @@ impl BrokerStore for SqliteStore {
                 workspace.as_str(),
                 description.as_deref(),
                 i64::from(input.supports_claude_channel),
+                input.mode.as_str(),
                 registered_at.as_i64(),
                 input.now.as_i64(),
                 session_secret.as_str(),
@@ -309,6 +330,7 @@ impl BrokerStore for SqliteStore {
                 workspace: workspace.into_inner(),
                 description,
                 supports_claude_channel: input.supports_claude_channel,
+                mode: input.mode,
                 registered_at,
                 last_seen_at: input.now,
             },
@@ -649,6 +671,7 @@ mod tests {
                     workspace: "/repo/app".to_owned(),
                     description: Some("main session".to_owned()),
                     supports_claude_channel: false,
+                    mode: RegisterMode::OnDemand,
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: SessionSecret::parse("sec-agy-1").unwrap(),
@@ -662,6 +685,7 @@ mod tests {
                     workspace: "/repo/app".to_owned(),
                     description: None,
                     supports_claude_channel: true,
+                    mode: RegisterMode::Listen,
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: SessionSecret::parse("sec-claude-1").unwrap(),
@@ -708,6 +732,7 @@ mod tests {
         assert_eq!(peers.len(), 2);
         let agy = peers.iter().find(|p| p.session_id == sid("agy-1")).unwrap();
         assert_eq!(agy.unread_count, 1);
+        assert_eq!(agy.mode, RegisterMode::OnDemand);
 
         let delivered = reopened.drain_unread(&sid("agy-1"), ts(2_500)).unwrap();
         assert_eq!(delivered.len(), 1);
@@ -735,6 +760,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: SessionSecret::parse("sec-sender").unwrap(),
@@ -748,6 +774,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: SessionSecret::parse("sec-receiver").unwrap(),

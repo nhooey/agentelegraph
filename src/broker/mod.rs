@@ -13,14 +13,15 @@ use uuid::Uuid;
 use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    ClientVendor, DisplayFormat, DomainError, MessageId, MessageRecord, RecipientStatus,
-    RegisterInput, RenderTarget, SendMessageInput, SessionId, SessionRow, SessionSecret,
-    TimestampMs, format_inbound_batch_plain_with_style, format_message_with_style,
-    format_recipient_warning, format_registration_with_style, format_revoke_with_style,
-    format_sessions_with_style,
+    ClientVendor, DisplayFormat, DomainError, MessageBody, MessageId, MessageRecord,
+    MultiRecipientItem, RecipientStatus, RegisterInput, RenderTarget, SendMessageInput, SendTarget,
+    SessionFilter, SessionId, SessionRow, SessionSecret, TimestampMs, check_recipient_count_guard,
+    format_inbound_batch_plain_with_style, format_message_with_style,
+    format_multi_message_with_style, format_recipient_warning, format_registration_with_style,
+    format_revoke_with_style, format_sessions_with_style, resolve_send_target,
 };
 use crate::protocol::mcp::{
-    ListSessionsParams, ListSessionsResponse, RegisterParams, RegisterResponse,
+    ListSessionsParams, ListSessionsResponse, RecipientDelivery, RegisterParams, RegisterResponse,
     RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
     WaitForMessageParams, WaitForMessageResponse,
 };
@@ -221,6 +222,7 @@ impl BrokerService {
                 workspace: params.workspace,
                 description: params.description,
                 supports_claude_channel,
+                mode,
                 caller_already_bound,
                 provided_secret,
                 generated_secret,
@@ -311,18 +313,44 @@ impl BrokerService {
         }
     }
 
+    fn has_active_listener(&self, session_id: &SessionId) -> bool {
+        self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
+    }
+
     pub async fn list_sessions(
         &self,
         params: ListSessionsParams,
+        bound_session: Option<&SessionId>,
     ) -> Result<ListSessionsResponse, BrokerError> {
         let now = now_ms()?;
-        let ttl = params
+        let effective_ttl = params
             .ttl_seconds
+            .or_else(|| params.filter.as_ref().and_then(|f| f.ttl_seconds))
             .unwrap_or(self.sessions_config.ttl_seconds);
-        let sessions = {
-            let store = self.store.lock().await;
-            store.list_sessions(now, ttl)?
+        let fetch_ttl = if params
+            .filter
+            .as_ref()
+            .is_some_and(SessionFilter::includes_stale)
+        {
+            u64::MAX
+        } else {
+            effective_ttl
         };
+        let mut sessions = {
+            let store = self.store.lock().await;
+            store.list_sessions(now, fetch_ttl)?
+        };
+        if let Some(filter) = params.filter.as_ref() {
+            sessions.retain(|peer| {
+                let status = RecipientStatus::classify(
+                    self.has_active_listener(&peer.session_id),
+                    peer.last_seen_at,
+                    now,
+                    effective_ttl,
+                );
+                filter.matches(peer, status, bound_session, false)
+            });
+        }
         let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
         let rendered = format_sessions_with_style(&rows, &self.display, RenderTarget::Markdown);
         Ok(ListSessionsResponse { sessions, rendered })
@@ -340,17 +368,66 @@ impl BrokerService {
                 params.session_secret.as_deref(),
             )
             .await?;
-        let to_session = SessionId::parse(&params.to_session)?;
+        let target = resolve_send_target(
+            params.to_session.as_deref(),
+            params.to_filter,
+            params.min_recipients,
+            params.max_recipients,
+            params.dry_run,
+        )?;
         let now = now_ms()?;
 
+        match target {
+            SendTarget::Single(to_session) => {
+                self.send_single_message(
+                    from_session,
+                    to_session,
+                    params.thread_id,
+                    params.body,
+                    params.metadata,
+                    now,
+                )
+                .await
+            }
+            SendTarget::Filtered {
+                filter,
+                min_recipients,
+                max_recipients,
+                dry_run,
+            } => {
+                self.send_filtered_message(
+                    from_session,
+                    filter,
+                    min_recipients,
+                    max_recipients,
+                    dry_run,
+                    params.thread_id,
+                    params.body,
+                    params.metadata,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_single_message(
+        &self,
+        from_session: SessionId,
+        to_session: SessionId,
+        thread_id: Option<String>,
+        body: String,
+        metadata: std::collections::BTreeMap<String, String>,
+        now: TimestampMs,
+    ) -> Result<SendMessageResponse, BrokerError> {
         let (message, recipient_last_seen_at) = {
             let mut store = self.store.lock().await;
             let message = match store.send_message(SendMessageInput {
                 from_session,
                 to_session: to_session.clone(),
-                thread_id: params.thread_id,
-                body: params.body,
-                metadata: params.metadata,
+                thread_id,
+                body,
+                metadata,
                 now,
             }) {
                 Ok(msg) => msg,
@@ -408,11 +485,177 @@ impl BrokerService {
         };
 
         Ok(SendMessageResponse {
-            message,
-            pushed_via_claude_channel,
-            recipient_status,
-            recipient_last_seen_at,
+            message: Some(message),
+            pushed_via_claude_channel: Some(pushed_via_claude_channel),
+            recipient_status: Some(recipient_status),
+            recipient_last_seen_at: Some(recipient_last_seen_at),
             recipient_warning,
+            deliveries: None,
+            matched_sessions: None,
+            recipients_count: None,
+            dry_run: false,
+            rendered,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_filtered_message(
+        &self,
+        from_session: SessionId,
+        filter: SessionFilter,
+        min_recipients: usize,
+        max_recipients: usize,
+        dry_run: bool,
+        thread_id: Option<String>,
+        body: String,
+        metadata: std::collections::BTreeMap<String, String>,
+        now: TimestampMs,
+    ) -> Result<SendMessageResponse, BrokerError> {
+        let validated_body = MessageBody::parse(&body)?;
+        let effective_ttl = filter
+            .ttl_seconds
+            .unwrap_or(self.sessions_config.ttl_seconds);
+        let fetch_ttl = if filter.includes_stale() {
+            u64::MAX
+        } else {
+            effective_ttl
+        };
+
+        let (matched_ids, enqueued) = {
+            let mut store = self.store.lock().await;
+            let candidates = store.list_sessions(now, fetch_ttl)?;
+            let matched: Vec<(SessionId, TimestampMs)> = candidates
+                .into_iter()
+                .filter(|peer| {
+                    let status = RecipientStatus::classify(
+                        self.has_active_listener(&peer.session_id),
+                        peer.last_seen_at,
+                        now,
+                        effective_ttl,
+                    );
+                    filter.matches(peer, status, Some(&from_session), true)
+                })
+                .map(|peer| (peer.session_id, peer.last_seen_at))
+                .collect();
+
+            let matched_ids: Vec<SessionId> = matched.iter().map(|(id, _)| id.clone()).collect();
+            // Atomic guard check BEFORE enqueueing any messages.
+            check_recipient_count_guard(&matched_ids, min_recipients, max_recipients)?;
+
+            if dry_run {
+                (matched_ids, Vec::new())
+            } else {
+                let mut enqueued = Vec::with_capacity(matched.len());
+                for (to_session, last_seen_at) in matched {
+                    let msg = store.send_message(SendMessageInput {
+                        from_session: from_session.clone(),
+                        to_session,
+                        thread_id: thread_id.clone(),
+                        body: validated_body.as_str().to_owned(),
+                        metadata: metadata.clone(),
+                        now,
+                    })?;
+                    enqueued.push((msg, last_seen_at));
+                }
+                (matched_ids, enqueued)
+            }
+        };
+
+        if dry_run {
+            let items: Vec<MultiRecipientItem<'_>> = matched_ids
+                .iter()
+                .map(|id| MultiRecipientItem {
+                    session_id: id.as_str(),
+                    message_id: None,
+                })
+                .collect();
+            let rendered = format_multi_message_with_style(
+                &self.display.outbound_prefix,
+                &items,
+                thread_id.as_deref(),
+                validated_body.as_str(),
+                true,
+                &self.display,
+                RenderTarget::Markdown,
+            );
+            let count = matched_ids.len();
+            return Ok(SendMessageResponse {
+                message: None,
+                pushed_via_claude_channel: None,
+                recipient_status: None,
+                recipient_last_seen_at: None,
+                recipient_warning: None,
+                deliveries: Some(Vec::new()),
+                matched_sessions: Some(matched_ids),
+                recipients_count: Some(count),
+                dry_run: true,
+                rendered,
+            });
+        }
+
+        let mut deliveries = Vec::with_capacity(enqueued.len());
+        let mut warnings = Vec::new();
+        for (message, recipient_last_seen_at) in enqueued {
+            let had_waiter = self.hub.has_active_waiter(&message.to_session);
+            self.hub.notify(&message.to_session);
+            let pushed_via_claude_channel = self.channels.push_message(&message).await;
+            let has_listener = had_waiter
+                || pushed_via_claude_channel
+                || self.channels.has_subscriber(&message.to_session);
+            let recipient_status =
+                RecipientStatus::classify(has_listener, recipient_last_seen_at, now, effective_ttl);
+            let recipient_warning = format_recipient_warning(
+                message.to_session.as_str(),
+                recipient_status,
+                recipient_last_seen_at,
+                now,
+                &self.display,
+            );
+            if let Some(ref warning) = recipient_warning {
+                warnings.push(warning.clone());
+            }
+            deliveries.push(RecipientDelivery {
+                message,
+                pushed_via_claude_channel,
+                recipient_status,
+                recipient_last_seen_at,
+                recipient_warning,
+            });
+        }
+
+        let items: Vec<MultiRecipientItem<'_>> = deliveries
+            .iter()
+            .map(|d| MultiRecipientItem {
+                session_id: d.message.to_session.as_str(),
+                message_id: Some(d.message.id.as_i64()),
+            })
+            .collect();
+        let base_rendered = format_multi_message_with_style(
+            &self.display.outbound_prefix,
+            &items,
+            thread_id.as_deref(),
+            validated_body.as_str(),
+            false,
+            &self.display,
+            RenderTarget::Markdown,
+        );
+        let rendered = if warnings.is_empty() {
+            base_rendered
+        } else {
+            format!("{base_rendered}\n{}", warnings.join("\n"))
+        };
+        let count = matched_ids.len();
+
+        Ok(SendMessageResponse {
+            message: None,
+            pushed_via_claude_channel: None,
+            recipient_status: None,
+            recipient_last_seen_at: None,
+            recipient_warning: None,
+            deliveries: Some(deliveries),
+            matched_sessions: Some(matched_ids),
+            recipients_count: Some(count),
+            dry_run: false,
             rendered,
         })
     }
@@ -653,8 +896,7 @@ fn now_ms() -> Result<TimestampMs, DomainError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::BTreeMap;
-
+    use crate::core::{Harness, RegisterMode};
     use crate::storage::InMemoryStore;
 
     use super::*;
@@ -727,12 +969,9 @@ mod tests {
         broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "agy".to_owned(),
+                    to_session: Some("agy".to_owned()),
                     body: "ping from codex".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&codex_reg.session.session_id),
             )
@@ -827,11 +1066,9 @@ mod tests {
             .send_message(
                 SendMessageParams {
                     from_session: Some("codex".to_owned()),
-                    to_session: "codex".to_owned(),
+                    to_session: Some("codex".to_owned()),
                     body: "forged".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&agy.session.session_id),
             )
@@ -932,12 +1169,9 @@ mod tests {
         broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "agy".to_owned(),
+                    to_session: Some("agy".to_owned()),
                     body: "delivered to live waiter".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&codex.session.session_id),
             )
@@ -1051,12 +1285,9 @@ mod tests {
         broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "agy".to_owned(),
+                    to_session: Some("agy".to_owned()),
                     body: "only for live waiter".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&codex.session.session_id),
             )
@@ -1151,12 +1382,9 @@ mod tests {
         broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "agy".to_owned(),
+                    to_session: Some("agy".to_owned()),
                     body: "active waiter unaffected".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&codex.session.session_id),
             )
@@ -1230,7 +1458,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1300)).await;
 
         let listed = broker
-            .list_sessions(ListSessionsParams::default())
+            .list_sessions(ListSessionsParams::default(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -1306,7 +1534,7 @@ mod tests {
             .unwrap();
 
         let listed = broker
-            .list_sessions(ListSessionsParams::default())
+            .list_sessions(ListSessionsParams::default(), None)
             .await
             .unwrap();
         assert!(listed.rendered.starts_with("PEERS ❯ 🤖·`2`\n\n| Session |"));
@@ -1319,18 +1547,20 @@ mod tests {
         let sent = broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "receiver-1".to_owned(),
+                    to_session: Some("receiver-1".to_owned()),
                     body: "Please run tests".to_owned(),
                     thread_id: Some("CI check".to_owned()),
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&sender.session.session_id),
             )
             .await
             .unwrap();
-        assert_eq!(sent.recipient_status, RecipientStatus::Idle);
+        assert_eq!(sent.recipient_status, Some(RecipientStatus::Idle));
+        let sent_msg = sent
+            .message
+            .as_ref()
+            .expect("1:1 send must include message");
         let warning = sent
             .recipient_warning
             .as_deref()
@@ -1343,7 +1573,7 @@ mod tests {
             sent.rendered,
             format!(
                 "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests\n{warning}",
-                sent.message.id.as_i64()
+                sent_msg.id.as_i64()
             )
         );
 
@@ -1366,7 +1596,7 @@ mod tests {
             Some(
                 format!(
                     "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
-                    sent.message.id.as_i64()
+                    sent_msg.id.as_i64()
                 )
                 .as_str()
             )
@@ -1376,7 +1606,7 @@ mod tests {
             Some(
                 format!(
                     "IN ❮ 🤖·sender-1  🧵·CI check  🔖·{}\nPlease run tests",
-                    sent.message.id.as_i64()
+                    sent_msg.id.as_i64()
                 )
                 .as_str()
             )
@@ -1452,12 +1682,9 @@ mod tests {
         let err = broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "nonexistent-peer".to_owned(),
+                    to_session: Some("nonexistent-peer".to_owned()),
                     body: "hello".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&claude.session.session_id),
             )
@@ -1511,12 +1738,9 @@ mod tests {
             broker
                 .send_message(
                     SendMessageParams {
-                        from_session: None,
-                        to_session: "claude-reconnect".to_owned(),
+                        to_session: Some("claude-reconnect".to_owned()),
                         body: body.to_owned(),
-                        thread_id: None,
-                        metadata: BTreeMap::new(),
-                        session_secret: None,
+                        ..SendMessageParams::default()
                     },
                     Some(&sender.session.session_id),
                 )
@@ -1584,30 +1808,31 @@ mod tests {
         let idle_sent = broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "receiver".to_owned(),
+                    to_session: Some("receiver".to_owned()),
                     body: "cancel me".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&sender.session.session_id),
             )
             .await
             .unwrap();
-        assert_eq!(idle_sent.recipient_status, RecipientStatus::Idle);
+        assert_eq!(idle_sent.recipient_status, Some(RecipientStatus::Idle));
         assert!(idle_sent.recipient_warning.is_some());
         assert!(
             idle_sent
                 .rendered
                 .contains("ℹ️ 🤖·receiver is not currently listening")
         );
+        let idle_msg = idle_sent
+            .message
+            .as_ref()
+            .expect("1:1 send must include message");
 
         // 2. Revoking the pending message succeeds and formats confirmation.
         let revoked = broker
             .revoke_message(
                 RevokeMessageParams {
-                    message_id: idle_sent.message.id.as_i64(),
+                    message_id: idle_msg.id.as_i64(),
                     from_session: None,
                     session_secret: None,
                 },
@@ -1618,10 +1843,7 @@ mod tests {
         assert_eq!(revoked.message.state, crate::core::DeliveryState::Revoked);
         assert_eq!(
             revoked.rendered,
-            format!(
-                "↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked",
-                idle_sent.message.id.as_i64()
-            )
+            format!("↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked", idle_msg.id.as_i64())
         );
 
         // 3. Park a waiter for receiver and send again: status should be Listening with no warning.
@@ -1647,18 +1869,15 @@ mod tests {
         let live_sent = broker
             .send_message(
                 SendMessageParams {
-                    from_session: None,
-                    to_session: "receiver".to_owned(),
+                    to_session: Some("receiver".to_owned()),
                     body: "live ping".to_owned(),
-                    thread_id: None,
-                    metadata: BTreeMap::new(),
-                    session_secret: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&sender.session.session_id),
             )
             .await
             .unwrap();
-        assert_eq!(live_sent.recipient_status, RecipientStatus::Listening);
+        assert_eq!(live_sent.recipient_status, Some(RecipientStatus::Listening));
         assert_eq!(live_sent.recipient_warning, None);
 
         let (_, wait_resp) = tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -1667,5 +1886,332 @@ mod tests {
             .unwrap();
         assert_eq!(wait_resp.messages.len(), 1);
         assert_eq!(wait_resp.messages[0].body, "live ping");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards() {
+        let broker = test_broker();
+
+        let coord = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("coord".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/git/agentelegraph".to_owned(),
+                    description: Some("coordinator".to_owned()),
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::SendOnly),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let w1 = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("worker-1".to_owned()),
+                    vendor: "claude-code".to_owned(),
+                    workspace: "/git/agentelegraph".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let w2 = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("worker-2".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/git/agentelegraph".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::OnDemand),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let _other = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("worker-other".to_owned()),
+                    vendor: "opencode".to_owned(),
+                    workspace: "/git/other-repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Park a live waiter on worker-1 so worker-1 is Listening while worker-2 is Idle.
+        let waiter_broker = broker.clone();
+        let w1_id = w1.session.session_id.clone();
+        let w1_waiter = tokio::spawn(async move {
+            waiter_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        timeout_seconds: Some(-1),
+                        ..WaitForMessageParams::default()
+                    },
+                    Some(&w1_id),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 1. list_sessions with faceted filter (workspace glob + status + exclude_self default false).
+        let listed_listening = broker
+            .list_sessions(
+                ListSessionsParams {
+                    ttl_seconds: None,
+                    filter: Some(SessionFilter {
+                        workspace: Some("*/agentelegraph".to_owned()),
+                        status: vec![RecipientStatus::Listening],
+                        ..SessionFilter::default()
+                    }),
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed_listening.sessions.len(), 1);
+        assert_eq!(listed_listening.sessions[0].session_id.as_str(), "worker-1");
+
+        // list_sessions includes self by default when not excluded.
+        let listed_all_repo = broker
+            .list_sessions(
+                ListSessionsParams {
+                    ttl_seconds: None,
+                    filter: Some(SessionFilter {
+                        workspace: Some("*/agentelegraph".to_owned()),
+                        ..SessionFilter::default()
+                    }),
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap();
+        let repo_ids: Vec<&str> = listed_all_repo
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(repo_ids, vec!["coord", "worker-1", "worker-2"]);
+
+        // 2. to_filter without max_recipients fails cleanly.
+        let missing_max = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        workspace: Some("*/agentelegraph".to_owned()),
+                        ..SessionFilter::default()
+                    }),
+                    body: "blocked".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing_max,
+            BrokerError::Domain(DomainError::MissingMaxRecipients)
+        ));
+
+        // 3. max_recipients guard failure enqueues ZERO messages and reports matched IDs.
+        let too_many = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        workspace: Some("*/agentelegraph".to_owned()),
+                        ..SessionFilter::default()
+                    }),
+                    max_recipients: Some(1),
+                    body: "must not enqueue".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        let BrokerError::Domain(DomainError::RecipientCountGuardFailed {
+            matched_count,
+            max_recipients,
+            matched_sessions,
+            ..
+        }) = too_many
+        else {
+            panic!("expected RecipientCountGuardFailed, got {too_many:?}");
+        };
+        assert_eq!(matched_count, 2);
+        assert_eq!(max_recipients, 1);
+        // coord was excluded by default exclude_self = true!
+        assert_eq!(matched_sessions, vec!["worker-1", "worker-2"]);
+
+        // Verify zero messages were enqueued to worker-2.
+        let (_, w2_empty) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(0),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&w2.session.session_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(w2_empty.messages.is_empty());
+
+        // 4. dry_run returns matched sessions and rendered card without enqueueing.
+        let dry = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        session_id: Some("worker-?".to_owned()),
+                        vendor: vec![
+                            ClientVendor::Known(Harness::ClaudeCode),
+                            ClientVendor::Known(Harness::Codex),
+                        ],
+                        ..SessionFilter::default()
+                    }),
+                    max_recipients: Some(2),
+                    dry_run: true,
+                    body: "dry run check".to_owned(),
+                    thread_id: Some("Sync".to_owned()),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.recipients_count, Some(2));
+        assert_eq!(
+            dry.matched_sessions
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(SessionId::as_str)
+                .collect::<Vec<_>>(),
+            vec!["worker-1", "worker-2"]
+        );
+        assert!(dry.deliveries.as_ref().unwrap().is_empty());
+        assert!(dry.rendered.contains("[dry-run]"));
+
+        // 5. min_recipients default 1 rejects 0 matches; explicit min_recipients: 0 succeeds.
+        let zero_err = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        session_id: Some("no-such-*".to_owned()),
+                        ..SessionFilter::default()
+                    }),
+                    max_recipients: Some(2),
+                    body: "nobody home".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_err,
+            BrokerError::Domain(DomainError::RecipientCountGuardFailed {
+                matched_count: 0,
+                min_recipients: 1,
+                ..
+            })
+        ));
+
+        let zero_ok = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        session_id: Some("no-such-*".to_owned()),
+                        ..SessionFilter::default()
+                    }),
+                    min_recipients: Some(0),
+                    max_recipients: Some(2),
+                    body: "optional broadcast".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_ok.recipients_count, Some(0));
+        assert!(zero_ok.deliveries.as_ref().unwrap().is_empty());
+
+        // 6. Real multi-recipient send delivers to both workers and wakes worker-1's waiter!
+        let sent = broker
+            .send_message(
+                SendMessageParams {
+                    to_filter: Some(SessionFilter {
+                        workspace: Some("*/agentelegraph".to_owned()),
+                        mode: vec![RegisterMode::Listen, RegisterMode::OnDemand],
+                        ..SessionFilter::default()
+                    }),
+                    max_recipients: Some(2),
+                    body: "Line one\nLine two".to_owned(),
+                    thread_id: Some("Release sync".to_owned()),
+                    ..SendMessageParams::default()
+                },
+                Some(&coord.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert!(!sent.dry_run);
+        assert_eq!(sent.recipients_count, Some(2));
+        let deliveries = sent.deliveries.as_ref().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].message.to_session.as_str(), "worker-1");
+        assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
+        assert_eq!(deliveries[1].message.to_session.as_str(), "worker-2");
+        assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
+        assert!(sent.rendered.contains("│ Line one  \n│ Line two  "));
+        assert!(
+            sent.rendered
+                .contains("ℹ️ 🤖·worker-2 is not currently listening")
+        );
+
+        let (_, w1_resp) = tokio::time::timeout(Duration::from_secs(1), w1_waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(w1_resp.messages.len(), 1);
+        assert_eq!(w1_resp.messages[0].body, "Line one\nLine two");
+
+        let (_, w2_resp) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(0),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&w2.session.session_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w2_resp.messages.len(), 1);
+        assert_eq!(w2_resp.messages[0].body, "Line one\nLine two");
     }
 }

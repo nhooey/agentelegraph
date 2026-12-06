@@ -687,6 +687,191 @@ pub fn format_message_with_style_and_width(
     }
 }
 
+/// One recipient entry in a multi-recipient `send_message` rendered card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiRecipientItem<'a> {
+    pub session_id: &'a str,
+    pub message_id: Option<i64>,
+}
+
+/// Formats a multi-recipient (or dry-run) outbound message using [`DisplayFormat`] and
+/// [`RenderTarget`] with unknown terminal width (uses `fmt.rule_fallback_width`).
+pub fn format_multi_message_with_style(
+    prefix: &str,
+    recipients: &[MultiRecipientItem<'_>],
+    thread_id: Option<&str>,
+    body: &str,
+    dry_run: bool,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    format_multi_message_with_style_and_width(
+        prefix, recipients, thread_id, body, dry_run, fmt, target, None,
+    )
+}
+
+/// Formats a multi-recipient (or dry-run) outbound message using [`DisplayFormat`],
+/// [`RenderTarget`], and an optional detected `terminal_width`, preserving body newlines
+/// verbatim and bounding horizontal rules to `fmt.effective_rule_width(terminal_width)`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_multi_message_with_style_and_width(
+    prefix: &str,
+    recipients: &[MultiRecipientItem<'_>],
+    thread_id: Option<&str>,
+    body: &str,
+    dry_run: bool,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    let count = recipients.len();
+    let count_label = if count == 1 {
+        "1 recipient".to_owned()
+    } else {
+        format!("{count} recipients")
+    };
+    let session_part = format_denoted_field(
+        &fmt.session_emoji,
+        &fmt.field_connector,
+        &count_label,
+        true,
+        false,
+        target,
+    );
+
+    let ids: Vec<i64> = recipients.iter().filter_map(|r| r.message_id).collect();
+    let seq_part = if dry_run || ids.is_empty() {
+        None
+    } else {
+        let id_summary = match ids.as_slice() {
+            [only] => only.to_string(),
+            [a, b] => format!("{a}, {b}"),
+            [a, b, c] => format!("{a}, {b}, {c}"),
+            [first, .., last] => format!("{first}..={last}"),
+            [] => String::new(),
+        };
+        Some(format_denoted_field(
+            &fmt.sequence_emoji,
+            &fmt.field_connector,
+            &id_summary,
+            true,
+            false,
+            target,
+        ))
+    };
+
+    let mut meta_parts = vec![session_part];
+    if let Some(thread) = normalized_thread_id(thread_id) {
+        meta_parts.push(format_denoted_field(
+            &fmt.thread_emoji,
+            &fmt.field_connector,
+            thread,
+            !fmt.quote_thread,
+            fmt.quote_thread,
+            target,
+        ));
+    }
+    if let Some(seq) = seq_part {
+        meta_parts.push(seq);
+    }
+    let meta = meta_parts.join(&fmt.group_separator);
+    let header_line = if dry_run {
+        format!("{prefix} [dry-run] {meta}")
+    } else {
+        format!("{prefix} {meta}")
+    };
+
+    let recipients_label = if dry_run { "Matched" } else { "Recipients" };
+    let recipients_summary = if recipients.is_empty() {
+        "(none)".to_owned()
+    } else {
+        recipients
+            .iter()
+            .map(|item| match (target, item.message_id) {
+                (RenderTarget::Markdown, Some(id)) => format!("`{}` (#{id})", item.session_id),
+                (RenderTarget::Markdown, None) => format!("`{}`", item.session_id),
+                (RenderTarget::Plain | RenderTarget::Terminal { .. }, Some(id)) => {
+                    format!("{} (#{id})", item.session_id)
+                }
+                (RenderTarget::Plain | RenderTarget::Terminal { .. }, None) => {
+                    item.session_id.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let recipients_line = format!("{recipients_label}: {recipients_summary}");
+
+    let body_lines = normalized_body_lines(body);
+    if body_lines.is_empty() {
+        return match target {
+            RenderTarget::Markdown => format!("{header_line}  \n{recipients_line}"),
+            RenderTarget::Plain | RenderTarget::Terminal { .. } => {
+                format!("{header_line}\n{recipients_line}")
+            }
+        };
+    }
+
+    match (fmt.frame_body, target) {
+        (true, RenderTarget::Markdown) => {
+            let rule_width = fmt.effective_rule_width(terminal_width);
+            let bar_ch = fmt.underline_char.chars().next().unwrap_or('─');
+            let bar = repeat_rule_chars(bar_ch, rule_width.saturating_sub(1));
+            std::iter::once(format!("{header_line}  "))
+                .chain(std::iter::once(format!("{recipients_line}  ")))
+                .chain(std::iter::once(format!("╭{bar}  ")))
+                .chain(body_lines.iter().map(|line| {
+                    if line.trim().is_empty() {
+                        "│  ".to_owned()
+                    } else {
+                        format!("│ {line}  ")
+                    }
+                }))
+                .chain(std::iter::once(format!("╰{bar}")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        (true, RenderTarget::Terminal { color }) => {
+            let rule_width = fmt.effective_rule_width(terminal_width);
+            let bar_ch = fmt.underline_char.chars().next().unwrap_or('─');
+            let bar = repeat_rule_chars(bar_ch, rule_width.saturating_sub(1));
+            let (top, empty_line, prefix_str, bottom) = if color {
+                (
+                    format!("\x1b[2m╭{bar}\x1b[0m"),
+                    "\x1b[2m│\x1b[0m",
+                    "\x1b[2m│\x1b[0m ",
+                    format!("\x1b[2m╰{bar}\x1b[0m"),
+                )
+            } else {
+                (format!("╭{bar}"), "│", "│ ", format!("╰{bar}"))
+            };
+            std::iter::once(header_line)
+                .chain(std::iter::once(recipients_line))
+                .chain(std::iter::once(top))
+                .chain(body_lines.iter().map(|line| {
+                    if line.trim().is_empty() {
+                        empty_line.to_owned()
+                    } else {
+                        format!("{prefix_str}{line}")
+                    }
+                }))
+                .chain(std::iter::once(bottom))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        (true | false, RenderTarget::Plain)
+        | (false, RenderTarget::Markdown | RenderTarget::Terminal { .. }) => {
+            let normalized_body = body_lines
+                .iter()
+                .map(|line| if line.trim().is_empty() { "" } else { *line })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let header = format_optional_underline(&header_line, fmt, target, terminal_width);
+            format!("{header}\n{recipients_line}\n{normalized_body}")
+        }
+    }
+}
+
 /// Formats active sessions using [`DisplayFormat`] and [`RenderTarget`].
 pub fn format_sessions_with_style(
     rows: &[SessionRow<'_>],
@@ -1361,6 +1546,7 @@ mod tests {
             workspace: "agentelegraph".to_owned(),
             description: Some("reviewer".to_owned()),
             supports_claude_channel: true,
+            mode: RegisterMode::Listen,
             registered_at: TimestampMs::new(1000).unwrap(),
             last_seen_at: TimestampMs::new(2000).unwrap(),
             unread_count: 2,
@@ -1606,5 +1792,68 @@ mod tests {
             format_revoke_with_style("peer-a", 42, &fmt, RenderTarget::Markdown),
             "↩️ ❯ 🤖·`peer-a`  🔖·`42` revoked"
         );
+    }
+
+    #[test]
+    fn format_multi_message_preserves_newlines_bounds_rules_and_supports_dry_run() {
+        let fmt = DisplayFormat::default();
+        let long_line = "This line is intentionally longer than eighty characters to verify multi-recipient cards preserve newlines verbatim without hard wrapping.";
+        let body = format!("{long_line}\n\n- second line\n");
+        let items = [
+            MultiRecipientItem {
+                session_id: "worker-1",
+                message_id: Some(10),
+            },
+            MultiRecipientItem {
+                session_id: "worker-2",
+                message_id: Some(11),
+            },
+        ];
+
+        let rendered = format_multi_message_with_style(
+            &fmt.outbound_prefix,
+            &items,
+            Some("Deploy sync"),
+            &body,
+            false,
+            &fmt,
+            RenderTarget::Markdown,
+        );
+        let expected_bar = "─".repeat(79);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines[0],
+            "📤 ❯❯❯ 🤖·`2 recipients`  🧵·`\"Deploy sync\"`  🔖·`10, 11`  "
+        );
+        assert_eq!(lines[1], "Recipients: `worker-1` (#10), `worker-2` (#11)  ");
+        assert_eq!(lines[2], format!("╭{expected_bar}  "));
+        assert_eq!(lines[3], format!("│ {long_line}  "));
+        assert_eq!(lines[4], "│  ");
+        assert_eq!(lines[5], "│ - second line  ");
+        assert_eq!(lines[6], format!("╰{expected_bar}"));
+
+        let dry_items = [
+            MultiRecipientItem {
+                session_id: "worker-1",
+                message_id: None,
+            },
+            MultiRecipientItem {
+                session_id: "worker-2",
+                message_id: None,
+            },
+        ];
+        let dry_rendered = format_multi_message_with_style(
+            &fmt.outbound_prefix,
+            &dry_items,
+            None,
+            "Preview only",
+            true,
+            &fmt,
+            RenderTarget::Markdown,
+        );
+        assert!(dry_rendered.starts_with(
+            "📤 ❯❯❯ [dry-run] 🤖·`2 recipients`  \nMatched: `worker-1`, `worker-2`  "
+        ));
+        assert!(dry_rendered.contains(&format!("╭{expected_bar}  ")));
     }
 }

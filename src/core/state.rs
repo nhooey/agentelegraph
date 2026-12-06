@@ -90,6 +90,7 @@ impl BrokerState {
             workspace: workspace.into_inner(),
             description,
             supports_claude_channel: input.supports_claude_channel,
+            mode: input.mode,
             registered_at,
             last_seen_at: input.now,
         };
@@ -144,6 +145,7 @@ impl BrokerState {
                     workspace: session.workspace.clone(),
                     description: session.description.clone(),
                     supports_claude_channel: session.supports_claude_channel,
+                    mode: session.mode,
                     registered_at: session.registered_at,
                     last_seen_at: session.last_seen_at,
                     unread_count,
@@ -345,7 +347,7 @@ mod tests {
 
     use super::*;
     use crate::core::harness::Harness;
-    use crate::core::model::ClientVendor;
+    use crate::core::model::{ClientVendor, RegisterMode};
 
     fn sid(s: &str) -> SessionId {
         SessionId::parse(s).unwrap()
@@ -369,6 +371,7 @@ mod tests {
                 workspace: "/repo/a".to_owned(),
                 description: Some("first".to_owned()),
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("secret-alpha"),
@@ -385,6 +388,7 @@ mod tests {
             workspace: "/repo/b".to_owned(),
             description: None,
             supports_claude_channel: false,
+            mode: RegisterMode::Listen,
             caller_already_bound: false,
             provided_secret: Some(sec("wrong-secret")),
             generated_secret: sec("new-secret"),
@@ -404,6 +408,7 @@ mod tests {
                 workspace: "/repo/a".to_owned(),
                 description: Some("updated".to_owned()),
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: Some(sec("secret-alpha")),
                 generated_secret: sec("ignored-secret"),
@@ -426,6 +431,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: true,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s1"),
@@ -439,6 +445,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s2"),
@@ -499,6 +506,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s3"),
@@ -512,6 +520,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s4"),
@@ -560,6 +569,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s1"),
@@ -573,6 +583,7 @@ mod tests {
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
+                mode: RegisterMode::Listen,
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: sec("s2"),
@@ -678,6 +689,7 @@ mod tests {
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: sec("pa"),
@@ -691,6 +703,7 @@ mod tests {
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: true,
+                    mode: RegisterMode::Listen,
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: sec("pb"),

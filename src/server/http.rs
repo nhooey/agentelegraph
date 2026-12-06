@@ -133,7 +133,10 @@ async fn healthz_handler(
 
 async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
     let ttl_seconds = broker.session_ttl_seconds();
-    match broker.list_sessions(ListSessionsParams::default()).await {
+    match broker
+        .list_sessions(ListSessionsParams::default(), None)
+        .await
+    {
         Ok(resp) => {
             let sessions = resp
                 .sessions

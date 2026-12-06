@@ -1480,3 +1480,220 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-faceted.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut coord = McpHttpClient::connect(&server.base_url, "coord").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-worker").await;
+    let mut codex = McpHttpClient::connect(&server.base_url, "codex-worker").await;
+    let mut other = McpHttpClient::connect(&server.base_url, "other-worker").await;
+
+    coord
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "coord",
+                "vendor": "antigravity",
+                "workspace": "/git/agentelegraph",
+                "mode": "send-only"
+            }),
+        )
+        .await;
+    claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-claude",
+                "vendor": "claude-code",
+                "workspace": "/git/agentelegraph",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    codex
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-codex",
+                "vendor": "codex",
+                "workspace": "/git/agentelegraph",
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    other
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-other",
+                "vendor": "opencode",
+                "workspace": "/git/other-repo",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // 1. Faceted list_sessions query: workspace glob + mode list + exclude_self.
+    let listed = coord
+        .call_tool(
+            "list_sessions",
+            json!({
+                "filter": {
+                    "session_id": "worker-*",
+                    "workspace": "*/agentelegraph",
+                    "mode": ["listen", "on-demand"],
+                    "exclude_self": true
+                }
+            }),
+        )
+        .await;
+    let listed_ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, vec!["worker-claude", "worker-codex"]);
+
+    // 2. Mutual exclusion and missing max_recipients return structured tool errors.
+    let both_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "worker-codex",
+                "to_filter": { "session_id": "worker-*" },
+                "max_recipients": 2,
+                "body": "invalid"
+            }),
+        )
+        .await;
+    assert_eq!(both_err["isError"], true);
+    assert!(
+        both_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not both")
+    );
+
+    let no_max_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_filter": { "workspace": "*/agentelegraph" },
+                "body": "unbounded"
+            }),
+        )
+        .await;
+    assert_eq!(no_max_err["isError"], true);
+    assert!(
+        no_max_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("max_recipients")
+    );
+
+    // 3. Exceeding max_recipients fails atomically with ZERO rows inserted in SQLite.
+    let guard_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_filter": { "workspace": "*/agentelegraph" },
+                "max_recipients": 1,
+                "body": "must not persist"
+            }),
+        )
+        .await;
+    assert_eq!(guard_err["isError"], true);
+    let guard_text = guard_err["content"][0]["text"].as_str().unwrap();
+    assert!(guard_text.contains("matched 2 sessions"));
+    assert!(guard_text.contains("worker-claude"));
+    assert!(guard_text.contains("worker-codex"));
+
+    // 4. dry_run returns matched sessions without inserting any messages.
+    let dry = coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_filter": {
+                    "workspace": "*/agentelegraph",
+                    "vendor": ["claude-code", "codex"]
+                },
+                "max_recipients": 2,
+                "dry_run": true,
+                "thread_id": "Dry run check",
+                "body": "Preview line 1\nPreview line 2"
+            }),
+        )
+        .await;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["recipients_count"], 2);
+    assert_eq!(
+        dry["matched_sessions"],
+        json!(["worker-claude", "worker-codex"])
+    );
+    assert!(dry["rendered"].as_str().unwrap().contains("[dry-run]"));
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        count_before, 0,
+        "guard failure and dry_run must enqueue zero messages"
+    );
+
+    // 5. Real multi-recipient send delivers to both workers and preserves newlines.
+    let sent = coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_filter": {
+                    "workspace": "*/agentelegraph",
+                    "exclude_sessions": ["worker-other"]
+                },
+                "max_recipients": 2,
+                "thread_id": "Broadcast test",
+                "body": "First line\nSecond line"
+            }),
+        )
+        .await;
+    assert!(sent.get("dry_run").is_none());
+    assert_eq!(sent["recipients_count"], 2);
+    assert_eq!(sent["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sent["matched_sessions"],
+        json!(["worker-claude", "worker-codex"])
+    );
+    let rendered = sent["rendered"].as_str().unwrap();
+    assert!(rendered.contains("🤖·`2 recipients`"));
+    assert!(rendered.contains("│ First line  \n│ Second line  "));
+
+    let claude_inbox = claude
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(claude_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        claude_inbox["messages"][0]["body"],
+        "First line\nSecond line"
+    );
+
+    let codex_inbox = codex
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(codex_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        codex_inbox["messages"][0]["body"],
+        "First line\nSecond line"
+    );
+
+    let other_inbox = other
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(other_inbox["messages"].as_array().unwrap().is_empty());
+
+    server.stop().await;
+}
