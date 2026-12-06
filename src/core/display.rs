@@ -1,22 +1,13 @@
 //! Pure inbound message display capabilities and canonical message formatters.
 //!
-//! Uses `std` alone with immutable values and algebraic data types so every
-//! harness integration (MCP Channels, hooks, TUI plugins, and skill fallback)
-//! shares one canonical formatting contract.
+//! Uses immutable values and algebraic data types so every harness integration
+//! (MCP Channels, hooks, TUI plugins, and skill fallback) shares one canonical
+//! formatting contract.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::core::model::{ClientVendor, MessageRecord, PeerSummary, RegisterMode};
-
-/// Canonical visual prefix used for registration confirmations.
-pub const REGISTRATION_PREFIX: &str = "📡 ❯";
-
-/// Canonical visual prefix used for all displayed inbound `agentelegraph` messages.
-pub const INBOUND_PREFIX: &str = "📩 ❮❮❮";
-
-/// Canonical visual prefix used for all displayed outbound `agentelegraph` messages.
-pub const OUTBOUND_PREFIX: &str = "📤 ❯❯❯";
-
-/// Canonical visual prefix used for displayed `list_sessions` tables.
-pub const SESSIONS_PREFIX: &str = "📋 ❯";
 
 /// How an interactive agent harness displays inbound `agentelegraph` messages
 /// to the human user.
@@ -89,168 +80,24 @@ impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
     }
 }
 
-/// Pure renderer abstraction for displaying inbound peer messages across harnesses.
-pub trait InboundMessageDisplay {
-    type Output;
-
-    /// Returns the display capability implemented by this renderer.
-    fn capability(&self) -> InboundDisplayCapability;
-
-    /// Formats a single inbound message.
-    fn render_message(&self, message: &MessageRecord) -> Self::Output;
-
-    /// Formats a batch of inbound messages, returning `None` when empty.
-    fn render_batch(&self, messages: &[MessageRecord]) -> Option<Self::Output>;
-}
-
-/// Plain-text renderer used by MCP Channels, `PostToolUse` `systemMessage`, and TUI toasts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlainTextDisplay {
-    capability: InboundDisplayCapability,
-    format: DisplayFormat,
-}
-
-impl PlainTextDisplay {
-    pub fn new(capability: InboundDisplayCapability) -> Self {
-        Self {
-            capability,
-            format: DisplayFormat::default(),
-        }
-    }
-
-    pub const fn with_format(capability: InboundDisplayCapability, format: DisplayFormat) -> Self {
-        Self { capability, format }
-    }
-}
-
-impl InboundMessageDisplay for PlainTextDisplay {
-    type Output = String;
-
-    fn capability(&self) -> InboundDisplayCapability {
-        self.capability
-    }
-
-    fn render_message(&self, message: &MessageRecord) -> Self::Output {
-        format_inbound_plain_with_style(message, &self.format)
-    }
-
-    fn render_batch(&self, messages: &[MessageRecord]) -> Option<Self::Output> {
-        format_inbound_batch_plain_with_style(messages, &self.format)
-    }
-}
-
-/// Markdown renderer matching the `SKILL.md` fallback echo format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MarkdownDisplay;
-
-impl InboundMessageDisplay for MarkdownDisplay {
-    type Output = String;
-
-    fn capability(&self) -> InboundDisplayCapability {
-        InboundDisplayCapability::SkillEcho
-    }
-
-    fn render_message(&self, message: &MessageRecord) -> Self::Output {
-        format_inbound_markdown(message)
-    }
-
-    fn render_batch(&self, messages: &[MessageRecord]) -> Option<Self::Output> {
-        if messages.is_empty() {
-            None
-        } else {
-            Some(
-                messages
-                    .iter()
-                    .map(format_inbound_markdown)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            )
-        }
-    }
-}
-
-/// Minimal borrowed fields needed to render an outbound message confirmation.
+/// Minimal borrowed fields needed to render a row in an active-sessions listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutboundMessageSummary<'a> {
-    pub id: i64,
-    pub to_session: &'a str,
-    pub thread_id: Option<&'a str>,
-    pub body: &'a str,
+pub struct SessionRow<'a> {
+    pub session_id: &'a str,
+    pub vendor: &'a str,
+    pub unread_count: usize,
+    pub workspace: &'a str,
 }
 
-impl<'a> From<&'a MessageRecord> for OutboundMessageSummary<'a> {
-    fn from(msg: &'a MessageRecord) -> Self {
+impl<'a> From<&'a PeerSummary> for SessionRow<'a> {
+    fn from(peer: &'a PeerSummary) -> Self {
         Self {
-            id: msg.id.as_i64(),
-            to_session: msg.to_session.as_str(),
-            thread_id: msg.thread_id.as_deref(),
-            body: msg.body.as_str(),
+            session_id: peer.session_id.as_str(),
+            vendor: peer.vendor.as_label(),
+            unread_count: peer.unread_count,
+            workspace: peer.workspace.as_str(),
         }
     }
-}
-
-/// Formats an inbound message as Markdown with the canonical `📩 ❮❮❮` header and underline.
-pub fn format_inbound_markdown(msg: &MessageRecord) -> String {
-    format_inbound_markdown_summary(&InboundMessageSummary::from(msg))
-}
-
-/// Formats an [`InboundMessageSummary`] as Markdown using the default [`DisplayFormat`].
-pub fn format_inbound_markdown_summary(msg: &InboundMessageSummary<'_>) -> String {
-    let fmt = DisplayFormat::default();
-    format_message_with_style(
-        &fmt.inbound_prefix,
-        msg.from_session,
-        msg.thread_id,
-        msg.id,
-        msg.body,
-        &fmt,
-        RenderTarget::Markdown,
-    )
-}
-
-/// Formats an outbound message as Markdown with the canonical `📤 ❯❯❯` header and underline.
-pub fn format_outbound_markdown(msg: &MessageRecord) -> String {
-    format_outbound_markdown_summary(&OutboundMessageSummary::from(msg))
-}
-
-/// Formats an [`OutboundMessageSummary`] as Markdown using the default [`DisplayFormat`].
-pub fn format_outbound_markdown_summary(msg: &OutboundMessageSummary<'_>) -> String {
-    let fmt = DisplayFormat::default();
-    format_message_with_style(
-        &fmt.outbound_prefix,
-        msg.to_session,
-        msg.thread_id,
-        msg.id,
-        msg.body,
-        &fmt,
-        RenderTarget::Markdown,
-    )
-}
-
-/// Formats a session registration confirmation as Markdown with the canonical `📡 ❯` prefix.
-pub fn format_registration_markdown(session_id: &str, mode: RegisterMode) -> String {
-    format_registration_with_style(
-        session_id,
-        mode,
-        &DisplayFormat::default(),
-        RenderTarget::Markdown,
-    )
-}
-
-/// Formats active peer sessions as a Markdown table with the canonical `📋 ❯` header.
-pub fn format_sessions_markdown(sessions: &[PeerSummary]) -> String {
-    let rows: Vec<(&str, &str, usize, &str)> = sessions
-        .iter()
-        .map(|peer| {
-            (
-                peer.session_id.as_str(),
-                peer.vendor.as_label(),
-                peer.unread_count,
-                peer.workspace.as_str(),
-            )
-        })
-        .collect();
-    format_sessions_with_style(&rows, &DisplayFormat::default(), RenderTarget::Markdown)
 }
 
 fn format_blockquote(body: &str) -> String {
@@ -270,20 +117,9 @@ fn format_blockquote(body: &str) -> String {
     }
 }
 
-/// Formats an inbound message as plain text for terminal `systemMessage`, TUI toasts,
-/// and MCP channel notifications using the default [`DisplayFormat`].
-pub fn format_inbound_plain(msg: &MessageRecord) -> String {
-    format_inbound_plain_with_style(msg, &DisplayFormat::default())
-}
-
 /// Formats an inbound message as plain text using the provided [`DisplayFormat`].
 pub fn format_inbound_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
     format_inbound_plain_summary_with_style(&InboundMessageSummary::from(msg), fmt)
-}
-
-/// Formats an [`InboundMessageSummary`] as plain text using the default [`DisplayFormat`].
-pub fn format_inbound_plain_summary(msg: &InboundMessageSummary<'_>) -> String {
-    format_inbound_plain_summary_with_style(msg, &DisplayFormat::default())
 }
 
 /// Formats an [`InboundMessageSummary`] as plain text using the provided [`DisplayFormat`].
@@ -291,73 +127,15 @@ pub fn format_inbound_plain_summary_with_style(
     msg: &InboundMessageSummary<'_>,
     fmt: &DisplayFormat,
 ) -> String {
-    let target = RenderTarget::Terminal { color: false };
-    let session_part = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
+    format_message_with_style(
+        &fmt.inbound_prefix,
         msg.from_session,
-        false,
-        false,
-        target,
-    );
-    let id_text = msg.id.to_string();
-    let seq_part = format_denoted_field(
-        &fmt.sequence_emoji,
-        &fmt.field_connector,
-        &id_text,
-        false,
-        false,
-        target,
-    );
-    let meta = match normalized_thread_id(msg.thread_id) {
-        Some(thread) => {
-            let thread_part = format_denoted_field(
-                &fmt.thread_emoji,
-                &fmt.field_connector,
-                thread,
-                false,
-                fmt.quote_thread,
-                target,
-            );
-            format!(
-                "{session_part}{}{thread_part}{}{seq_part}",
-                fmt.group_separator, fmt.group_separator
-            )
-        }
-        None => format!("{session_part}{}{seq_part}", fmt.group_separator),
-    };
-
-    format!("{} {meta}\n{}", fmt.inbound_prefix, msg.body)
-}
-
-/// Formats a batch of inbound [`MessageRecord`] values as plain text, returning `None` when empty.
-pub fn format_inbound_batch_plain(messages: &[MessageRecord]) -> Option<String> {
-    format_inbound_batch_plain_with_style(messages, &DisplayFormat::default())
-}
-
-/// Formats a batch of inbound [`MessageRecord`] values as plain text using `fmt`,
-/// returning `None` when empty.
-pub fn format_inbound_batch_plain_with_style(
-    messages: &[MessageRecord],
-    fmt: &DisplayFormat,
-) -> Option<String> {
-    if messages.is_empty() {
-        return None;
-    }
-    Some(
-        messages
-            .iter()
-            .map(|msg| format_inbound_plain_with_style(msg, fmt))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        msg.thread_id,
+        msg.id,
+        msg.body,
+        fmt,
+        RenderTarget::Plain,
     )
-}
-
-/// Formats a batch of [`InboundMessageSummary`] values as plain text, returning `None` when empty.
-pub fn format_inbound_batch_plain_summaries(
-    messages: &[InboundMessageSummary<'_>],
-) -> Option<String> {
-    format_inbound_batch_plain_summaries_with_style(messages, &DisplayFormat::default())
 }
 
 /// Formats a batch of [`InboundMessageSummary`] values as plain text using `fmt`,
@@ -382,31 +160,49 @@ fn normalized_thread_id(thread_id: Option<&str>) -> Option<&str> {
     thread_id.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// User-configurable formatting options loaded from `display` in `config/defaults.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Message and session list display formatting configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DisplayFormat {
+    /// Non-empty prefix rendered before session registration status lines.
+    #[schemars(length(min = 1))]
     pub register_prefix: String,
+    /// Non-empty prefix rendered before inbound (received) peer messages.
+    #[schemars(length(min = 1))]
     pub inbound_prefix: String,
+    /// Non-empty prefix rendered before outbound (sent) peer messages.
+    #[schemars(length(min = 1))]
     pub outbound_prefix: String,
+    /// Non-empty prefix rendered before active session listings.
+    #[schemars(length(min = 1))]
     pub sessions_prefix: String,
+    /// Emoji denoter placed before session identifiers and session counts (empty disables the denoter).
     pub session_emoji: String,
+    /// Emoji denoter placed before thread subjects (empty disables the denoter).
     pub thread_emoji: String,
+    /// Emoji denoter placed before message sequence IDs (empty disables the denoter).
     pub sequence_emoji: String,
+    /// Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
     pub field_connector: String,
+    /// Separator placed between metadata groups in a message header (e.g. "  " or " · ").
     pub group_separator: String,
+    /// Wrap thread subjects in double quotes instead of inline code.
     pub quote_thread: bool,
+    /// Render a decorative underline beneath message headers.
     pub underline_headers: bool,
+    /// Single character repeated to draw header underlines when `display.underline_headers` is true.
     pub underline_char: String,
+    /// Render message bodies as Markdown blockquotes instead of plain paragraphs.
     pub use_blockquote: bool,
 }
 
 impl Default for DisplayFormat {
     fn default() -> Self {
         Self {
-            register_prefix: REGISTRATION_PREFIX.to_owned(),
-            inbound_prefix: INBOUND_PREFIX.to_owned(),
-            outbound_prefix: OUTBOUND_PREFIX.to_owned(),
-            sessions_prefix: SESSIONS_PREFIX.to_owned(),
+            register_prefix: "📡 ❯".to_owned(),
+            inbound_prefix: "📩 ❮❮❮".to_owned(),
+            outbound_prefix: "📤 ❯❯❯".to_owned(),
+            sessions_prefix: "📋 ❯".to_owned(),
             session_emoji: "🤖".to_owned(),
             thread_emoji: "🧵".to_owned(),
             sequence_emoji: "🔖".to_owned(),
@@ -423,6 +219,9 @@ impl Default for DisplayFormat {
 /// Output target selected for rendering formatted output and example previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderTarget {
+    /// Compact plain text with zero backticks, underlines, blockquotes, or ANSI escapes
+    /// (used for MCP Channels, `PostToolUse` `systemMessage`, and TUI toasts).
+    Plain,
     /// Clean GFM Markdown for Antigravity CLI / agent chat surfaces (zero ANSI escapes).
     Markdown,
     /// Direct terminal output with Unicode box-drawn tables and optional ANSI styling.
@@ -467,6 +266,13 @@ fn format_denoted_field(
     target: RenderTarget,
 ) -> String {
     let styled_value = match target {
+        RenderTarget::Plain => {
+            if as_quoted {
+                format!("\"{value}\"")
+            } else {
+                value.to_owned()
+            }
+        }
         RenderTarget::Markdown => {
             if as_quoted {
                 format!("\"{value}\"")
@@ -502,13 +308,14 @@ fn format_denoted_field(
 }
 
 fn format_optional_underline(header: &str, fmt: &DisplayFormat, target: RenderTarget) -> String {
-    if !fmt.underline_headers {
+    if matches!(target, RenderTarget::Plain) || !fmt.underline_headers {
         return header.to_owned();
     }
     let ch = fmt.underline_char.chars().next().unwrap_or('─');
     let plain_len = strip_ansi_and_backticks_width(header);
     let bar: String = std::iter::repeat_n(ch, plain_len).collect();
     match target {
+        RenderTarget::Plain => header.to_owned(),
         RenderTarget::Markdown => format!("{header}  \n{bar}  "),
         RenderTarget::Terminal { color: true } => format!("{header}\n\x1b[2m{bar}\x1b[0m"),
         RenderTarget::Terminal { color: false } => format!("{header}\n{bar}"),
@@ -539,23 +346,23 @@ fn strip_ansi_and_backticks_width(s: &str) -> usize {
 }
 
 fn format_body_with_style(body: &str, fmt: &DisplayFormat, target: RenderTarget) -> String {
-    if fmt.use_blockquote {
-        match target {
-            RenderTarget::Markdown => format_blockquote(body),
-            RenderTarget::Terminal { color } => body
-                .lines()
-                .map(|line| {
-                    if color {
-                        format!("  \x1b[2m│\x1b[0m {line}")
-                    } else {
-                        format!("  │ {line}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
-    } else {
-        body.to_owned()
+    if !fmt.use_blockquote || matches!(target, RenderTarget::Plain) {
+        return body.to_owned();
+    }
+    match target {
+        RenderTarget::Plain => body.to_owned(),
+        RenderTarget::Markdown => format_blockquote(body),
+        RenderTarget::Terminal { color } => body
+            .lines()
+            .map(|line| {
+                if color {
+                    format!("  \x1b[2m│\x1b[0m {line}")
+                } else {
+                    format!("  │ {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -632,7 +439,7 @@ pub fn format_message_with_style(
     let rendered_body = format_body_with_style(body, fmt, target);
     if rendered_body.is_empty() {
         header
-    } else if fmt.underline_headers {
+    } else if matches!(target, RenderTarget::Plain) || fmt.underline_headers {
         format!("{header}\n{rendered_body}")
     } else {
         format!("{header}\n\n{rendered_body}")
@@ -641,7 +448,7 @@ pub fn format_message_with_style(
 
 /// Formats active sessions using [`DisplayFormat`] and [`RenderTarget`].
 pub fn format_sessions_with_style(
-    rows: &[(&str, &str, usize, &str)],
+    rows: &[SessionRow<'_>],
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
@@ -663,8 +470,11 @@ pub fn format_sessions_with_style(
         RenderTarget::Markdown => {
             let md_rows = rows
                 .iter()
-                .map(|(session, vendor, unread, workspace)| {
-                    format!("| `{session}` | `{vendor}` | {unread} | `{workspace}` |")
+                .map(|row| {
+                    format!(
+                        "| `{}` | `{}` | {} | `{}` |",
+                        row.session_id, row.vendor, row.unread_count, row.workspace
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -672,28 +482,29 @@ pub fn format_sessions_with_style(
                 "{header}\n\n| Session | Vendor | Unread | Workspace |\n| --- | --- | ---: | --- |\n{md_rows}"
             )
         }
-        RenderTarget::Terminal { color } => {
+        RenderTarget::Plain | RenderTarget::Terminal { .. } => {
+            let color = matches!(target, RenderTarget::Terminal { color: true });
             let w0 = rows
                 .iter()
-                .map(|r| r.0.len())
+                .map(|r| r.session_id.len())
                 .max()
                 .unwrap_or(0)
                 .max("Session".len());
             let w1 = rows
                 .iter()
-                .map(|r| r.1.len())
+                .map(|r| r.vendor.len())
                 .max()
                 .unwrap_or(0)
                 .max("Vendor".len());
             let w2 = rows
                 .iter()
-                .map(|r| r.2.to_string().len())
+                .map(|r| r.unread_count.to_string().len())
                 .max()
                 .unwrap_or(0)
                 .max("Unread".len());
             let w3 = rows
                 .iter()
-                .map(|r| r.3.len())
+                .map(|r| r.workspace.len())
                 .max()
                 .unwrap_or(0)
                 .max("Workspace".len());
@@ -715,7 +526,11 @@ pub fn format_sessions_with_style(
             };
             let body_rows = rows
                 .iter()
-                .map(|(session, vendor, unread, workspace)| {
+                .map(|row| {
+                    let session = row.session_id;
+                    let vendor = row.vendor;
+                    let unread = row.unread_count;
+                    let workspace = row.workspace;
                     if color {
                         format!(
                             "│ \x1b[36m{session:<w0$}\x1b[0m │ {vendor:<w1$} │ {unread:>w2$} │ {workspace:<w3$} │"
@@ -739,7 +554,7 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
             let bar = "═".repeat(strip_ansi_and_backticks_width(&format!("{emoji} {title}")));
             format!("\x1b[1;35m{emoji} {title}\x1b[0m\n\x1b[2;35m{bar}\x1b[0m")
         }
-        RenderTarget::Terminal { color: false } => {
+        RenderTarget::Plain | RenderTarget::Terminal { color: false } => {
             let bar = "═".repeat(strip_ansi_and_backticks_width(&format!("{emoji} {title}")));
             format!("{emoji} {title}\n{bar}")
         }
@@ -761,7 +576,7 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
                 )
             }
         }
-        RenderTarget::Terminal { color: false } => {
+        RenderTarget::Plain | RenderTarget::Terminal { color: false } => {
             if suffix.is_empty() {
                 format!("● [{ts}] {prefix} agentelegraph: {action}")
             } else {
@@ -771,11 +586,11 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
     };
     let stack = |lines: &[String]| match target {
         RenderTarget::Markdown => lines.join("  \n"),
-        RenderTarget::Terminal { .. } => lines.join("\n"),
+        RenderTarget::Plain | RenderTarget::Terminal { .. } => lines.join("\n"),
     };
     let section_gap = match target {
         RenderTarget::Markdown => "\n\n---\n\n",
-        RenderTarget::Terminal { .. } => "\n\n\n",
+        RenderTarget::Plain | RenderTarget::Terminal { .. } => "\n\n\n",
     };
 
     let reg_listen =
@@ -817,9 +632,24 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
 
     let sessions = format_sessions_with_style(
         &[
-            ("agentelegraph", "antigravity", 0, "agentelegraph"),
-            ("reviewer-agy", "antigravity", 0, "api-service"),
-            ("ops-agent", "claude-code", 1, "infra-config"),
+            SessionRow {
+                session_id: "agentelegraph",
+                vendor: "antigravity",
+                unread_count: 0,
+                workspace: "agentelegraph",
+            },
+            SessionRow {
+                session_id: "reviewer-agy",
+                vendor: "antigravity",
+                unread_count: 0,
+                workspace: "api-service",
+            },
+            SessionRow {
+                session_id: "ops-agent",
+                vendor: "claude-code",
+                unread_count: 1,
+                workspace: "infra-config",
+            },
         ],
         fmt,
         target,
@@ -963,11 +793,20 @@ mod tests {
 
     #[test]
     fn format_markdown_handles_single_line_multiline_and_thread_id() {
+        let fmt = DisplayFormat::default();
         let single = sample_message(4, "agy-1", None, "Ready for review");
         let single_expected_header = "📩 ❮❮❮ 🤖·`agy-1`  🔖·`4`";
         let single_bar = "─".repeat(strip_ansi_and_backticks_width(single_expected_header));
         assert_eq!(
-            format_inbound_markdown(&single),
+            format_message_with_style(
+                &fmt.inbound_prefix,
+                single.from_session.as_str(),
+                single.thread_id.as_deref(),
+                single.id.as_i64(),
+                &single.body,
+                &fmt,
+                RenderTarget::Markdown,
+            ),
             format!("{single_expected_header}  \n{single_bar}  \nReady for review")
         );
 
@@ -980,18 +819,35 @@ mod tests {
         let threaded_header = "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·\"PR review\"  🔖·`12`";
         let threaded_bar = "─".repeat(strip_ansi_and_backticks_width(threaded_header));
         assert_eq!(
-            format_inbound_markdown(&threaded_multiline),
+            format_message_with_style(
+                &fmt.inbound_prefix,
+                threaded_multiline.from_session.as_str(),
+                threaded_multiline.thread_id.as_deref(),
+                threaded_multiline.id.as_i64(),
+                &threaded_multiline.body,
+                &fmt,
+                RenderTarget::Markdown,
+            ),
             format!("{threaded_header}  \n{threaded_bar}  \nLine one\n\nLine three")
         );
     }
 
     #[test]
     fn format_outbound_registration_and_sessions_markdown_match_canonical_templates() {
+        let fmt = DisplayFormat::default();
         let single = sample_message(4, "agy-1", None, "Ready for review");
         let single_header = "📤 ❯❯❯ 🤖·`receiver`  🔖·`4`";
         let single_bar = "─".repeat(strip_ansi_and_backticks_width(single_header));
         assert_eq!(
-            format_outbound_markdown(&single),
+            format_message_with_style(
+                &fmt.outbound_prefix,
+                single.to_session.as_str(),
+                single.thread_id.as_deref(),
+                single.id.as_i64(),
+                &single.body,
+                &fmt,
+                RenderTarget::Markdown,
+            ),
             format!("{single_header}  \n{single_bar}  \nReady for review")
         );
 
@@ -999,24 +855,50 @@ mod tests {
         let threaded_header = "📤 ❯❯❯ 🤖·`receiver`  🧵·\"PR review\"  🔖·`12`";
         let threaded_bar = "─".repeat(strip_ansi_and_backticks_width(threaded_header));
         assert_eq!(
-            format_outbound_markdown(&threaded),
+            format_message_with_style(
+                &fmt.outbound_prefix,
+                threaded.to_session.as_str(),
+                threaded.thread_id.as_deref(),
+                threaded.id.as_i64(),
+                &threaded.body,
+                &fmt,
+                RenderTarget::Markdown,
+            ),
             format!("{threaded_header}  \n{threaded_bar}  \nLine one\nLine two")
         );
 
         assert_eq!(
-            format_registration_markdown("agy-main", RegisterMode::Listen),
+            format_registration_with_style(
+                "agy-main",
+                RegisterMode::Listen,
+                &fmt,
+                RenderTarget::Markdown
+            ),
             "📡 ❯ 🤖·`agy-main` listening for inbound messages"
         );
         assert_eq!(
-            format_registration_markdown("agy-main", RegisterMode::OnDemand),
+            format_registration_with_style(
+                "agy-main",
+                RegisterMode::OnDemand,
+                &fmt,
+                RenderTarget::Markdown
+            ),
             "📡 ❯ 🤖·`agy-main` registered, check inbox on demand"
         );
         assert_eq!(
-            format_registration_markdown("agy-main", RegisterMode::SendOnly),
+            format_registration_with_style(
+                "agy-main",
+                RegisterMode::SendOnly,
+                &fmt,
+                RenderTarget::Markdown
+            ),
             "📡 ❯ 🤖·`agy-main` registered, send-only"
         );
 
-        assert_eq!(format_sessions_markdown(&[]), "📋 ❯ 🤖·`0`");
+        assert_eq!(
+            format_sessions_with_style(&[], &fmt, RenderTarget::Markdown),
+            "📋 ❯ 🤖·`0`"
+        );
 
         let peer = PeerSummary {
             session_id: SessionId::parse("claude-1").unwrap(),
@@ -1028,56 +910,55 @@ mod tests {
             last_seen_at: TimestampMs::new(2000).unwrap(),
             unread_count: 2,
         };
+        let rows = [SessionRow::from(&peer)];
         assert_eq!(
-            format_sessions_markdown(&[peer]),
+            format_sessions_with_style(&rows, &fmt, RenderTarget::Markdown),
             "📋 ❯ 🤖·`1`\n\n| Session | Vendor | Unread | Workspace |\n| --- | --- | ---: | --- |\n| `claude-1` | `claude-code` | 2 | `agentelegraph` |"
         );
     }
 
     #[test]
     fn format_plain_handles_optional_thread_id_and_multiline_body() {
+        let fmt = DisplayFormat::default();
         let simple = sample_message(5, "codex-1", None, "Build succeeded");
         assert_eq!(
-            format_inbound_plain(&simple),
+            format_inbound_plain_with_style(&simple, &fmt),
             "📩 ❮❮❮ 🤖·codex-1  🔖·5\nBuild succeeded"
         );
 
         let threaded = sample_message(9, "agy-main", Some("CI run"), "Checks green\nAll 42 passed");
         assert_eq!(
-            format_inbound_plain(&threaded),
+            format_inbound_plain_with_style(&threaded, &fmt),
             "📩 ❮❮❮ 🤖·agy-main  🧵·\"CI run\"  🔖·9\nChecks green\nAll 42 passed"
         );
 
         let blank_thread = sample_message(10, "agy-main", Some("   "), "Blank thread ignored");
         assert_eq!(
-            format_inbound_plain(&blank_thread),
+            format_inbound_plain_with_style(&blank_thread, &fmt),
             "📩 ❮❮❮ 🤖·agy-main  🔖·10\nBlank thread ignored"
         );
     }
 
     #[test]
-    fn format_batch_plain_returns_none_for_empty_and_joins_multiple() {
-        assert_eq!(format_inbound_batch_plain(&[]), None);
+    fn format_batch_plain_summaries_returns_none_for_empty_and_joins_multiple() {
+        let fmt = DisplayFormat::default();
+        assert_eq!(
+            format_inbound_batch_plain_summaries_with_style(&[], &fmt),
+            None
+        );
 
         let m1 = sample_message(1, "agy-1", None, "First");
         let m2 = sample_message(2, "codex-1", Some("Round-trip check"), "Second");
+        let summaries = [
+            InboundMessageSummary::from(&m1),
+            InboundMessageSummary::from(&m2),
+        ];
         assert_eq!(
-            format_inbound_batch_plain(&[m1.clone(), m2.clone()]),
+            format_inbound_batch_plain_summaries_with_style(&summaries, &fmt),
             Some(
                 "📩 ❮❮❮ 🤖·agy-1  🔖·1\nFirst\n📩 ❮❮❮ 🤖·codex-1  🧵·\"Round-trip check\"  🔖·2\nSecond"
                     .to_owned()
             )
-        );
-
-        let plain_display =
-            PlainTextDisplay::new(InboundDisplayCapability::ProgrammaticChannelAndHook);
-        assert_eq!(
-            plain_display.capability(),
-            InboundDisplayCapability::ProgrammaticChannelAndHook
-        );
-        assert_eq!(
-            plain_display.render_batch(&[m1.clone(), m2.clone()]),
-            format_inbound_batch_plain(&[m1.clone(), m2.clone()])
         );
 
         let custom_fmt = DisplayFormat {
@@ -1088,27 +969,12 @@ mod tests {
             field_connector: "".to_owned(),
             group_separator: " | ".to_owned(),
             quote_thread: false,
+            use_blockquote: true,
             ..DisplayFormat::default()
         };
-        let custom_plain = PlainTextDisplay::with_format(
-            InboundDisplayCapability::ProgrammaticChannelAndHook,
-            custom_fmt,
-        );
         assert_eq!(
-            custom_plain.render_message(&m2),
+            format_inbound_plain_with_style(&m2, &custom_fmt),
             "IN @codex-1 | #Round-trip check | id=2\nSecond"
-        );
-
-        let md_display = MarkdownDisplay;
-        assert_eq!(md_display.capability(), InboundDisplayCapability::SkillEcho);
-        assert_eq!(md_display.render_batch(&[]), None);
-        assert_eq!(
-            md_display.render_batch(&[m1.clone(), m2.clone()]),
-            Some(format!(
-                "{}\n\n{}",
-                format_inbound_markdown(&m1),
-                format_inbound_markdown(&m2)
-            ))
         );
     }
 

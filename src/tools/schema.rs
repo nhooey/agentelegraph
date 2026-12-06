@@ -91,17 +91,6 @@ pub struct WaitForMessageResponse {
     pub rendered: Option<String>,
 }
 
-impl WaitForMessageResponse {
-    pub fn cancelled() -> Self {
-        Self {
-            messages: Vec::new(),
-            timed_out: false,
-            cancelled: true,
-            rendered: None,
-        }
-    }
-}
-
 /// Builds the four MCP `Tool` definitions with generated JSON Schemas.
 pub fn tool_definitions() -> Vec<Tool> {
     vec![

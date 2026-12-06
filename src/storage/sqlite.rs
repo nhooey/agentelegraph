@@ -5,8 +5,9 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
-    ClientVendor, DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    ClientVendor, DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary,
+    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    Workspace, authorize_registration, normalize_optional_text,
 };
 use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
@@ -177,16 +178,8 @@ impl BrokerStore for SqliteStore {
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
-        let workspace = input.workspace.trim();
-        if workspace.is_empty() {
-            return Err(StorageError::Domain(DomainError::EmptyWorkspace));
-        }
-        let description = input
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned);
+        let workspace = Workspace::parse(&input.workspace)?;
+        let description = normalize_optional_text(input.description.as_deref());
 
         let tx = self
             .conn
@@ -203,12 +196,11 @@ impl BrokerStore for SqliteStore {
         let (created, registered_at, session_secret) = match existing {
             Some((ms, Some(raw_secret))) => {
                 let stored_secret = SessionSecret::parse(&raw_secret)?;
-                let authorized = input.caller_already_bound
-                    || input
-                        .provided_secret
-                        .as_ref()
-                        .is_some_and(|provided| stored_secret.constant_time_eq(provided));
-                if !authorized {
+                if !authorize_registration(
+                    input.caller_already_bound,
+                    &stored_secret,
+                    input.provided_secret.as_ref(),
+                ) {
                     return Err(StorageError::Domain(DomainError::UnauthorizedSession {
                         session_id: input.session_id,
                     }));
@@ -240,7 +232,7 @@ impl BrokerStore for SqliteStore {
             params![
                 input.session_id.as_str(),
                 input.vendor.as_label(),
-                workspace,
+                workspace.as_str(),
                 description.as_deref(),
                 i64::from(input.supports_claude_channel),
                 registered_at.as_i64(),
@@ -255,7 +247,7 @@ impl BrokerStore for SqliteStore {
             session: SessionRecord {
                 session_id: input.session_id,
                 vendor: input.vendor,
-                workspace: workspace.to_owned(),
+                workspace: workspace.into_inner(),
                 description,
                 supports_claude_channel: input.supports_claude_channel,
                 registered_at,
@@ -267,16 +259,8 @@ impl BrokerStore for SqliteStore {
     }
 
     fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {
-        if input.body.trim().is_empty() {
-            return Err(StorageError::Domain(DomainError::EmptyMessageBody));
-        }
-
-        let thread_id = input
-            .thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned);
+        let body = MessageBody::parse(&input.body)?;
+        let thread_id = normalize_optional_text(input.thread_id.as_deref());
         let metadata_json = serde_json::to_string(&input.metadata)?;
 
         let tx = self
@@ -311,7 +295,7 @@ impl BrokerStore for SqliteStore {
                 input.from_session.as_str(),
                 input.to_session.as_str(),
                 thread_id.as_deref(),
-                &input.body,
+                body.as_str(),
                 &metadata_json,
                 input.now.as_i64(),
             ],
@@ -325,7 +309,7 @@ impl BrokerStore for SqliteStore {
             from_session: input.from_session,
             to_session: input.to_session,
             thread_id,
-            body: input.body,
+            body: body.into_inner(),
             metadata: input.metadata,
             state: DeliveryState::Pending,
             created_at: input.now,

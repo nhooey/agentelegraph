@@ -469,7 +469,7 @@ async fn run_hook(action: HookCommand) -> ExitCode {
             let mut input = String::new();
             if std::io::stdin().read_to_string(&mut input).is_ok() {
                 let display_fmt = load_from_environment(None, &FlagOverrides::default())
-                    .map(|effective| effective.config.display.to_display_format())
+                    .map(|effective| effective.config.display)
                     .unwrap_or_default();
                 if let Some(json_out) =
                     claude::evaluate_post_wait_for_message_with_style(&input, &display_fmt)
@@ -1042,7 +1042,7 @@ async fn run_server(
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
-        config.display.to_display_format(),
+        config.display.clone(),
     );
 
     let bind_addr = config.bind_addr()?;
@@ -1087,8 +1087,10 @@ fn run_preview(config_path: Option<&std::path::Path>, format: PreviewFormatArg) 
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
 
     let target = detect_render_target(format.into(), is_tty, in_agent_context, no_color);
-    let display_fmt = effective.config.display.to_display_format();
-    println!("{}", render_example_exchange(&display_fmt, target));
+    println!(
+        "{}",
+        render_example_exchange(&effective.config.display, target)
+    );
     ExitCode::SUCCESS
 }
 

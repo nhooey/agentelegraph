@@ -20,10 +20,6 @@ pub struct ChannelRegistry {
 }
 
 impl ChannelRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn with_display_format(display_format: DisplayFormat) -> Self {
         Self {
             peers: Arc::new(Mutex::new(BTreeMap::new())),
@@ -91,12 +87,6 @@ impl ChannelRegistry {
     }
 }
 
-/// Builds the `notifications/claude/channel` payload for a queued message using the default
-/// [`DisplayFormat`].
-pub fn build_channel_notification(message: &MessageRecord) -> CustomNotification {
-    build_channel_notification_with_style(message, &DisplayFormat::default())
-}
-
 /// Builds the `notifications/claude/channel` payload for a queued message using `fmt`.
 pub fn build_channel_notification_with_style(
     message: &MessageRecord,
@@ -150,7 +140,7 @@ mod tests {
             delivered_at: None,
         };
 
-        let notif = build_channel_notification(&message);
+        let notif = build_channel_notification_with_style(&message, &DisplayFormat::default());
         assert_eq!(notif.method, CLAUDE_CHANNEL_METHOD);
         let params = notif.params.unwrap();
         assert_eq!(

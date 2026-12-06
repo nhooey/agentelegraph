@@ -152,6 +152,83 @@ impl fmt::Display for MessageId {
     }
 }
 
+/// Validated non-empty workspace path or repository label.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Workspace(String);
+
+impl Workspace {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Err(DomainError::EmptyWorkspace)
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated non-blank message body (preserves original whitespace and indentation).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MessageBody(String);
+
+impl MessageBody {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.trim().is_empty() {
+            Err(DomainError::EmptyMessageBody)
+        } else {
+            Ok(Self(raw.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for MessageBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Trims an optional text field, collapsing blank strings to `None`.
+pub fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Returns `true` when a caller is authorized to refresh or re-bind an existing session
+/// with `stored_secret` (either already bound on this connection or matching `provided_secret`
+/// in constant time).
+pub fn authorize_registration(
+    caller_bound: bool,
+    stored_secret: &SessionSecret,
+    provided_secret: Option<&SessionSecret>,
+) -> bool {
+    caller_bound || provided_secret.is_some_and(|provided| stored_secret.constant_time_eq(provided))
+}
+
 /// Known interactive AI coding agent vendors plus custom labels.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(from = "ClientVendorWire", into = "ClientVendorWire")]
@@ -423,5 +500,38 @@ mod tests {
         assert_eq!(RegisterMode::Listen.as_str(), "listen");
         assert_eq!(RegisterMode::OnDemand.as_str(), "on-demand");
         assert_eq!(RegisterMode::SendOnly.as_str(), "send-only");
+    }
+
+    #[test]
+    fn domain_validation_and_registration_authorization_helpers_enforce_invariants() {
+        assert_eq!(
+            Workspace::parse("  /repo/app  ").unwrap().as_str(),
+            "/repo/app"
+        );
+        assert_eq!(Workspace::parse("   "), Err(DomainError::EmptyWorkspace));
+
+        assert_eq!(
+            MessageBody::parse("  indented line\n").unwrap().as_str(),
+            "  indented line\n"
+        );
+        assert_eq!(
+            MessageBody::parse(" \n\t "),
+            Err(DomainError::EmptyMessageBody)
+        );
+
+        assert_eq!(
+            normalize_optional_text(Some("  topic  ")).as_deref(),
+            Some("topic")
+        );
+        assert_eq!(normalize_optional_text(Some("   ")), None);
+        assert_eq!(normalize_optional_text(None), None);
+
+        let stored = SessionSecret::parse("secret-1").unwrap();
+        let wrong = SessionSecret::parse("secret-2").unwrap();
+        assert!(authorize_registration(true, &stored, None));
+        assert!(authorize_registration(true, &stored, Some(&wrong)));
+        assert!(authorize_registration(false, &stored, Some(&stored)));
+        assert!(!authorize_registration(false, &stored, Some(&wrong)));
+        assert!(!authorize_registration(false, &stored, None));
     }
 }
