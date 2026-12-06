@@ -6,3 +6,4 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 ## Active plans
 
 - [Storage plugins](storage-plugins/readme.md): pluggable storage backend protocol, configuration, supervised runtime, shared conformance suite, and Nix packaging.
+- [Unread timeout alerts](unread-timeout-alerts/readme.md): delayed "not-read" notifications for pending peer messages, durable at-most-once alert scheduling, anti-loop safety invariants, rendering, and pull-based delivery status.
