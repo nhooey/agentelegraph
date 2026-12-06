@@ -871,4 +871,55 @@ mod tests {
             prop_assert_eq!(got, non_blank);
         }
     }
+
+    #[test]
+    fn register_rejects_nix_store_workspace_paths() {
+        let state = BrokerState::new();
+        for raw in [
+            "/nix/store",
+            "/nix/store/abc123-claude-skill-demo-0.1.0/share/claude-skills",
+            "  /nix/store/abc123-claude-skill-demo-0.1.0/share/claude-skills  ",
+        ] {
+            let err = state
+                .register(RegisterInput {
+                    session_id: sid("nix-peer"),
+                    vendor: ClientVendor::Known(Harness::Antigravity),
+                    workspace: raw.to_owned(),
+                    description: None,
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: sec("secret-nix"),
+                    has_active_listener: false,
+                    session_ttl_seconds: 60,
+                    now: ts(1_000),
+                })
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DomainError::NixStoreWorkspace {
+                    workspace: raw.trim().to_owned(),
+                }
+            );
+        }
+
+        let ok = state
+            .register(RegisterInput {
+                session_id: sid("ok-peer"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/nix-skills".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-ok"),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(1_000),
+            })
+            .unwrap();
+        assert_eq!(ok.session.workspace, "/repo/nix-skills");
+    }
 }

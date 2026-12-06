@@ -2210,3 +2210,83 @@ async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_register() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("nix-store-workspace.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut client = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let nix_skill_path =
+        "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills";
+
+    // 1. `register` rejects `/nix/store` and `/nix/store/...` paths with an actionable error.
+    for bad_workspace in ["/nix/store", nix_skill_path] {
+        let reg_err = client
+            .call_tool_raw(
+                "register",
+                json!({
+                    "session_id": "bad-register",
+                    "vendor": "antigravity",
+                    "workspace": bad_workspace
+                }),
+            )
+            .await;
+        assert_eq!(reg_err["isError"], true);
+        let err_text = reg_err["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_text.contains("repository checkout root directory")
+                && err_text.contains("/nix/store")
+                && err_text.contains(bad_workspace),
+            "unexpected register error for {bad_workspace:?}: {err_text}"
+        );
+    }
+
+    // 2. `wait_for_message` auto-register rejects `/nix/store/...` (including surrounding whitespace).
+    let wait_err = client
+        .call_tool_raw(
+            "wait_for_message",
+            json!({
+                "session_id": "bad-auto-register",
+                "vendor": "antigravity",
+                "workspace": format!("  {nix_skill_path}  "),
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(wait_err["isError"], true);
+    let wait_err_text = wait_err["content"][0]["text"].as_str().unwrap();
+    assert!(
+        wait_err_text.contains("repository checkout root directory")
+            && wait_err_text.contains("/nix/store")
+            && wait_err_text.contains(nix_skill_path),
+        "unexpected wait_for_message error: {wait_err_text}"
+    );
+
+    // 3. Neither rejected attempt registered a session.
+    let listed = client.call_tool("list_sessions", json!({})).await;
+    assert!(listed["sessions"].as_array().unwrap().is_empty());
+
+    // 4. Passing a real checkout path containing `nix` elsewhere succeeds via auto-register.
+    let ok = client
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "good-auto-register",
+                "vendor": "antigravity",
+                "workspace": "/repo/nix-skills",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(ok["timed_out"], true);
+
+    let listed_after = client.call_tool("list_sessions", json!({})).await;
+    let sessions = listed_after["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_id"], "good-auto-register");
+    assert_eq!(sessions[0]["workspace"], "/repo/nix-skills");
+
+    server.stop().await;
+}

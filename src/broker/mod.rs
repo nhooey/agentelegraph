@@ -17,11 +17,11 @@ use crate::config::SessionsConfig;
 use crate::core::{
     ClientVendor, DisplayFormat, DomainError, MessageBody, MessageId, MessageRecord,
     MultiRecipientItem, RecipientStatus, RegisterInput, RenderTarget, SendMessageInput, SendTarget,
-    SessionFilter, SessionId, SessionRow, SessionSecret, TimestampMs, check_recipient_count_guard,
-    format_inbound_batch_plain_with_style, format_inbound_message_with_style,
-    format_message_with_style, format_multi_message_with_style, format_recipient_warning,
-    format_registration_with_style_and_duration, format_revoke_with_style,
-    format_sessions_with_style, resolve_send_target,
+    SessionFilter, SessionId, SessionRow, SessionSecret, TimestampMs, Workspace,
+    check_recipient_count_guard, format_inbound_batch_plain_with_style,
+    format_inbound_message_with_style, format_message_with_style, format_multi_message_with_style,
+    format_recipient_warning, format_registration_with_style_and_duration,
+    format_revoke_with_style, format_sessions_with_style, resolve_send_target,
 };
 use crate::hooks::timing::{consume_register_timing, default_register_timing_dir};
 use crate::protocol::mcp::{
@@ -230,6 +230,7 @@ impl BrokerService {
             .unwrap_or_else(|| format!("session-{}", Uuid::new_v4()));
         let session_id = SessionId::parse(&raw_id)?;
         let vendor = ClientVendor::parse(&params.vendor)?;
+        let workspace = Workspace::parse(&params.workspace)?;
         let supports_claude_channel = params
             .supports_claude_channel
             .unwrap_or_else(|| vendor.default_supports_claude_channel());
@@ -249,7 +250,7 @@ impl BrokerService {
             let stored = store.register(RegisterInput {
                 session_id: session_id.clone(),
                 vendor,
-                workspace: params.workspace,
+                workspace: workspace.into_inner(),
                 description: params.description,
                 supports_claude_channel,
                 mode,
