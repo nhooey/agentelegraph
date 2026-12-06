@@ -420,6 +420,12 @@ mod tests {
                     .as_str()
                     .unwrap();
                 assert!(cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
+                if file.path.to_string_lossy().contains(".gemini") {
+                    assert_eq!(
+                        parsed["hooks"]["PreToolUse"][0]["matcher"],
+                        "(.*(agentelegraph|broker).*register|call_mcp_tool)"
+                    );
+                }
                 if let Some(post_cmd) =
                     parsed["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str()
                 {

@@ -111,6 +111,8 @@
             || (pkgs.lib.hasSuffix "launchd-agent.plist.in" path)
             || (pkgs.lib.hasSuffix "SKILL.md" path)
             || (pkgs.lib.hasInfix "/plugins/" path)
+            || (pkgs.lib.hasInfix "/tools/" path)
+            || (pkgs.lib.hasInfix "/tests/fixtures/" path)
             || (craneLib.filterCargoSources path type);
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
@@ -147,6 +149,33 @@
           );
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
+
+          muxE2eAssetsDir = pkgs.runCommand "agentelegraph-mux-e2e-assets" { } ''
+            mkdir --parents "$out/plugins" "$out/skills"
+            cp --recursive ${./plugins}/. "$out/plugins/"
+            cp --recursive ${./skills}/. "$out/skills/"
+          '';
+
+          muxE2eApp = pkgs.writeShellApplication {
+            name = "agentelegraph-mux-e2e";
+            runtimeInputs = [
+              agentelegraph
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.curl
+              pkgs.git
+              pkgs.jq
+              pkgs.python3
+              pkgs.sqlite
+              pkgs.tmux
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+            runtimeEnv = {
+              AGENTELEGRAPH_MUX_E2E_LIB_DIR = "${./tools/lib}";
+              AGENTELEGRAPH_MUX_E2E_ASSETS_DIR = "${muxE2eAssetsDir}";
+            };
+            text = builtins.readFile ./tools/agentelegraph-mux-e2e;
+          };
 
           integrationTestApp = pkgs.writeShellApplication {
             name = "agentelegraph-integration-test";
@@ -200,6 +229,7 @@
             programs = {
               nixfmt.enable = true;
               rustfmt.enable = true;
+              shfmt.enable = true;
             };
           };
 
@@ -246,17 +276,26 @@
 
           packages = {
             inherit agentelegraph;
+            agentelegraph-mux-e2e = muxE2eApp;
             default = agentelegraph;
           };
 
-          apps.integration-test = {
-            type = "app";
-            program = pkgs.lib.getExe integrationTestApp;
-            meta.description = "Run a live ring-relay MCP integration test across Nix-packaged claude, agy, codex, and opencode CLIs";
+          apps = {
+            integration-test = {
+              type = "app";
+              program = pkgs.lib.getExe integrationTestApp;
+              meta.description = "Run a live ring-relay MCP integration test across Nix-packaged claude, agy, codex, and opencode CLIs";
+            };
+            mux-integration-test = {
+              type = "app";
+              program = pkgs.lib.getExe muxE2eApp;
+              meta.description = "Run declarative multiplexer integration tests for agentelegraph across tmux or cmux";
+            };
           };
 
           checks = {
             inherit agentelegraph;
+            agentelegraph-mux-e2e = muxE2eApp;
             claude-plugin = config.packages.plugin;
             antigravity-plugin = config.packages.antigravity-plugin;
             codex-plugin = config.packages.codex-plugin;
@@ -274,8 +313,48 @@
               commonArgs
               // {
                 inherit cargoArtifacts;
+                nativeBuildInputs =
+                  commonArgs.nativeBuildInputs
+                  ++ [
+                    pkgs.bash
+                    pkgs.coreutils
+                    pkgs.curl
+                    pkgs.git
+                    pkgs.jq
+                    pkgs.python3
+                    pkgs.sqlite
+                    pkgs.tmux
+                  ]
+                  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
               }
             );
+
+            mux-e2e-shellcheck =
+              pkgs.runCommand "check-mux-e2e-shellcheck"
+                {
+                  nativeBuildInputs = [ pkgs.shellcheck ];
+                }
+                ''
+                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh}
+                  touch "$out"
+                '';
+
+            mux-e2e-cli =
+              pkgs.runCommand "check-mux-e2e-cli"
+                {
+                  nativeBuildInputs = [
+                    muxE2eApp
+                    pkgs.jq
+                    pkgs.python3
+                  ];
+                }
+                ''
+                  agentelegraph-mux-e2e --help > /dev/null
+                  agentelegraph-mux-e2e plan --backend tmux --scenario mock --run-id check-tmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "tmux"' > /dev/null
+                  agentelegraph-mux-e2e plan --backend cmux --scenario live --agents agy,claude --run-id check-cmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "cmux"' > /dev/null
+                  agentelegraph-mux-e2e --dry-run --backend tmux --scenario mock --run-id check-dry --state-dir "$TMPDIR" > /dev/null
+                  touch "$out"
+                '';
 
             home-manager-module-eval = evalModuleCheck "home-manager-module" homeManagerModule {
               home.packages = pkgs.lib.mkOption {
@@ -326,14 +405,30 @@
           };
 
           devshells.default = {
+            commands = [
+              # test
+              {
+                category = "test";
+                name = "agentelegraph-mux-e2e";
+                help = "Run declarative mux integration tests across tmux or cmux";
+                package = muxE2eApp;
+              }
+            ];
             packages = [
               pkgs.cargo
               pkgs.clippy
+              pkgs.coreutils
+              pkgs.curl
               pkgs.git
+              pkgs.jq
+              pkgs.python3
               pkgs.rust-analyzer
               pkgs.rustc
               pkgs.rustfmt
+              pkgs.shellcheck
+              pkgs.shfmt
               pkgs.sqlite
+              pkgs.tmux
             ];
           };
         };

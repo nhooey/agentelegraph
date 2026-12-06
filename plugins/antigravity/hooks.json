@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "(.*agentelegraph.*register|call_mcp_tool)",
+        "matcher": "(.*(agentelegraph|broker).*register|call_mcp_tool)",
         "hooks": [
           {
             "type": "command",

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::core::{
     DisplayFormat, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionFilter,
@@ -13,22 +14,15 @@ use crate::core::{
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RegisterParams {
-    /// Optional caller-supplied session identifier. Auto-generated when omitted. When PreToolUse session-name parity hooks are active, must match the host CLI's native session title.
     pub session_id: Option<String>,
-    /// Client vendor label (e.g. "antigravity", "claude-code", "codex", "opencode").
+    /// antigravity|claude-code|codex|opencode
     pub vendor: String,
-    /// Workspace path or repository label for peer discovery.
     pub workspace: String,
-    /// Optional human-readable description of what this session is working on.
     pub description: Option<String>,
-    /// Whether this client accepts `notifications/claude/channel` push notifications (defaults to true when vendor is "claude-code", false otherwise).
-    #[serde(default)]
     pub supports_claude_channel: Option<bool>,
-    /// Optional capability secret from a prior `register` call to re-bind an existing session across reconnects.
-    #[serde(default)]
     pub session_secret: Option<String>,
-    /// Registration mode controlling how this session handles inbound messages ("listen", "on-demand", or "send-only"; defaults to "listen").
-    #[serde(default)]
+    /// listen|on-demand|send-only
+    #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
 }
 
@@ -44,12 +38,30 @@ pub struct RegisterResponse {
     pub active_peers: Vec<PeerSummary>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct CompactSessionFilterSchema {
+    session_id: Option<String>,
+    #[serde(default)]
+    vendor: Vec<String>,
+    workspace: Option<String>,
+    /// listen|on-demand|send-only
+    #[serde(default)]
+    mode: Vec<String>,
+    /// listening|idle|stale
+    #[serde(default)]
+    status: Vec<String>,
+    exclude_self: Option<bool>,
+    #[serde(default)]
+    exclude_sessions: Vec<String>,
+    ttl_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Optional override for the session liveness window in seconds.
     pub ttl_seconds: Option<u64>,
-    /// Optional faceted filter to narrow returned sessions by session_id glob, vendor, workspace glob, mode, live status, or exclusions.
     #[serde(default)]
+    #[schemars(with = "Option<CompactSessionFilterSchema>")]
     pub filter: Option<SessionFilter>,
 }
 
@@ -61,33 +73,23 @@ pub struct ListSessionsResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
-    /// Registered session identifier of the sender (optional when this MCP connection is already registered; must match the bound session when provided).
-    #[serde(default)]
     pub from_session: Option<String>,
-    /// Registered session identifier of a single target peer (mutually exclusive with `to_filter`).
     #[serde(default)]
     pub to_session: Option<String>,
-    /// Faceted filter selecting one or more target peers (mutually exclusive with `to_session`; requires `max_recipients`).
     #[serde(default)]
+    #[schemars(with = "Option<CompactSessionFilterSchema>")]
     pub to_filter: Option<SessionFilter>,
-    /// Maximum number of recipients allowed when using `to_filter` (required with `to_filter`; fails atomically with zero messages enqueued if matched count exceeds this limit).
     #[serde(default)]
     pub max_recipients: Option<usize>,
-    /// Minimum number of recipients required when using `to_filter` (defaults to 1 when `to_filter` is set; pass 0 to allow zero matches without error).
     #[serde(default)]
     pub min_recipients: Option<usize>,
-    /// When true with `to_filter`, evaluates the filter and count guards and returns matched recipients without enqueueing any messages.
     #[serde(default)]
     pub dry_run: bool,
-    /// Message text payload.
     pub body: String,
-    /// Optional short, human-readable email-style subject (for example "Round-trip check" or "Release switch") rather than snake_case or kebab-case.
+    /// Subject.
     pub thread_id: Option<String>,
-    /// Optional string key-value metadata attached to the message.
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
-    /// Optional capability secret when sending from an unbound secondary connection.
-    #[serde(default)]
     pub session_secret: Option<String>,
 }
 
@@ -127,13 +129,8 @@ pub struct SendMessageResponse {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RevokeMessageParams {
-    /// Positive message identifier returned by `send_message`.
     pub message_id: i64,
-    /// Registered session identifier of the original sender (optional when this MCP connection is already registered; must match the bound session when provided).
-    #[serde(default)]
     pub from_session: Option<String>,
-    /// Optional capability secret when revoking from an unbound secondary connection.
-    #[serde(default)]
     pub session_secret: Option<String>,
 }
 
@@ -145,25 +142,14 @@ pub struct RevokeMessageResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
-    /// Calling session identifier whose inbox is awaited (optional when this MCP connection is already registered; must match the bound session when provided).
-    #[serde(default)]
     pub session_id: Option<String>,
-    /// Optional wait timeout in seconds. Pass 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to wait indefinitely.
     pub timeout_seconds: Option<i64>,
-    /// Optional capability secret when waiting from an unbound secondary or reconnected connection.
-    #[serde(default)]
     pub session_secret: Option<String>,
-    /// Optional client vendor label to auto-register an unbound connection before waiting (requires `session_id` and `workspace`).
-    #[serde(default)]
     pub vendor: Option<String>,
-    /// Optional workspace path or repository label when auto-registering an unbound connection before waiting.
-    #[serde(default)]
     pub workspace: Option<String>,
-    /// Optional human-readable description when auto-registering an unbound connection before waiting.
-    #[serde(default)]
     pub description: Option<String>,
-    /// Optional registration mode when auto-registering an unbound connection (defaults to "listen").
-    #[serde(default)]
+    /// listen|on-demand|send-only
+    #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
 }
 
@@ -182,13 +168,13 @@ pub struct WaitForMessageResponse {
     pub session_secret: Option<String>,
 }
 
-/// Builds the five MCP `Tool` definitions with generated JSON Schemas and dynamic `[display]` `toolSummary` hints.
+/// Builds the five MCP `Tool` definitions with compact Draft 2020-12 JSON Schemas and dynamic `[display]` `toolSummary` hints.
 pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
     vec![
         Tool::new(
             "register",
             format!(
-                "Register or refresh the calling agent session with vendor, workspace, and optional description. When PreToolUse parity hooks are active, session_id must match the native session title; supports_claude_channel defaults to true when vendor is \"claude-code\". When your client accepts toolSummary, pass \"{} agentelegraph: Registering session\".",
+                "Register session. toolSummary: \"{} agentelegraph: Registering session\"",
                 display.register_prefix
             ),
             schema_object::<RegisterParams>(),
@@ -196,7 +182,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         Tool::new(
             "list_sessions",
             format!(
-                "List active and recently seen peer sessions with liveness timestamps and unread message counts, optionally narrowed with a faceted/glob `filter`. When your client accepts toolSummary, pass \"{} agentelegraph: Listing active sessions\".",
+                "List active peers (optional glob/facet filter). toolSummary: \"{} agentelegraph: Listing active sessions\"",
                 display.sessions_prefix
             ),
             schema_object::<ListSessionsParams>(),
@@ -204,20 +190,21 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         Tool::new(
             "send_message",
             format!(
-                "Enqueue a durable message to a single peer (`to_session`) or to sessions matching a faceted/glob `to_filter` (which requires `max_recipients` and supports `min_recipients` and `dry_run`), immediately notifying any blocked listener or Claude channel subscriber. Call directly when `to_session` is already known; only call `list_sessions` to discover unknown peers or recover from an unknown target. When your client accepts toolSummary, pass \"{} agentelegraph: Sending message\".",
+                "Send peer message (to_session or to_filter+max_recipients). toolSummary: \"{} agentelegraph: Sending message\"",
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),
         ),
         Tool::new(
             "revoke_message",
-            "Revoke a previously sent pending message by message_id so it is never delivered to the recipient while preserving the audit record. Only the original sender may revoke a message, and already-delivered messages cannot be revoked. When your client accepts toolSummary, pass \"↩️ ❯ agentelegraph: Revoking message\".",
+            "Revoke unread message. toolSummary: \"↩️ ❯ agentelegraph: Revoking message\""
+                .to_owned(),
             schema_object::<RevokeMessageParams>(),
         ),
         Tool::new(
             "wait_for_message",
             format!(
-                "Return unread messages for the calling session and mark them delivered; pass timeout_seconds: 0 for an immediate non-blocking drain, > 0 for a bounded wait, or omit / pass -1 to block until messages arrive. Unbound connections may also supply session_id, vendor, and workspace to auto-register and wait in a single call. When your client accepts toolSummary, pass \"{} agentelegraph: Listening for inbound messages\" when parking a listener or \"{} agentelegraph: Checking inbox\" for a non-blocking drain.",
+                "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: \"{} agentelegraph: Listening for inbound messages\" / \"{} agentelegraph: Checking inbox\"",
                 display.register_prefix, display.inbound_prefix
             ),
             schema_object::<WaitForMessageParams>(),
@@ -225,10 +212,411 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
     ]
 }
 
+fn collapse_nullable_any_of(map: JsonObject) -> JsonObject {
+    let Some(Value::Array(variants)) = map.get("anyOf") else {
+        return map;
+    };
+    if variants.len() != 2 {
+        return map;
+    }
+    let is_null_variant = |v: &Value| {
+        v.as_object().is_some_and(|obj| {
+            obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("null")
+        })
+    };
+    let primary = if is_null_variant(&variants[0]) {
+        variants[1].as_object()
+    } else if is_null_variant(&variants[1]) {
+        variants[0].as_object()
+    } else {
+        None
+    };
+    let Some(primary_obj) = primary else {
+        return map;
+    };
+    let Some(primary_type) = primary_obj.get("type").and_then(Value::as_str) else {
+        return map;
+    };
+
+    let mut collapsed = primary_obj.clone();
+    collapsed.insert(
+        "type".to_owned(),
+        Value::Array(vec![
+            Value::String(primary_type.to_owned()),
+            Value::String("null".to_owned()),
+        ]),
+    );
+    for (key, value) in map {
+        if key != "anyOf" {
+            collapsed.entry(key).or_insert(value);
+        }
+    }
+    collapsed
+}
+
+fn compact_property_schema(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let collapsed = collapse_nullable_any_of(map);
+            Value::Object(
+                collapsed
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        !matches!(key.as_str(), "default" | "format" | "minimum" | "title")
+                    })
+                    .map(|(key, val)| match (key.as_str(), val) {
+                        ("properties", Value::Object(props)) => (
+                            key,
+                            Value::Object(
+                                props
+                                    .into_iter()
+                                    .map(|(prop_name, prop_schema)| {
+                                        (prop_name, compact_property_schema(prop_schema))
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        ("items", item_schema) => (key, compact_property_schema(item_schema)),
+                        (_, other) => (key, other),
+                    })
+                    .collect(),
+            )
+        }
+        other @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Array(_)) => other,
+    }
+}
+
+fn compact_schema_map(map: JsonObject) -> JsonObject {
+    map.into_iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "title" | "description"))
+        .map(|(key, value)| match (key.as_str(), value) {
+            ("properties", Value::Object(props)) => (
+                key,
+                Value::Object(
+                    props
+                        .into_iter()
+                        .map(|(prop_name, prop_schema)| {
+                            (prop_name, compact_property_schema(prop_schema))
+                        })
+                        .collect(),
+                ),
+            ),
+            (_, other) => (key, other),
+        })
+        .collect()
+}
+
 fn schema_object<T: JsonSchema>() -> JsonObject {
-    let schema = schemars::schema_for!(T);
+    let settings = schemars::generate::SchemaSettings::draft2020_12().with(|s| {
+        s.inline_subschemas = true;
+    });
+    let schema = settings.into_generator().into_root_schema_for::<T>();
     match serde_json::to_value(schema) {
-        Ok(serde_json::Value::Object(map)) => map,
+        Ok(Value::Object(map)) => compact_schema_map(map),
         _ => JsonObject::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn tool_schemas_are_flat_draft_2020_12_without_defs_or_polymorphic_refs() {
+        let tools = tool_definitions(&DisplayFormat::default());
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            [
+                "register",
+                "list_sessions",
+                "send_message",
+                "revoke_message",
+                "wait_for_message",
+            ]
+        );
+
+        for tool in &tools {
+            let schema = tool.schema_as_json_value();
+            assert_eq!(
+                schema.get("$schema").and_then(Value::as_str),
+                Some("https://json-schema.org/draft/2020-12/schema"),
+                "tool {} must preserve Draft 2020-12 $schema",
+                tool.name
+            );
+            assert_eq!(
+                schema.get("type").and_then(Value::as_str),
+                Some("object"),
+                "tool {} root schema must be type: object",
+                tool.name
+            );
+
+            let serialized_schema = serde_json::to_string(&schema).unwrap();
+            for forbidden in [
+                "$defs",
+                "oneOf",
+                "anyOf",
+                "$ref",
+                "\"default\"",
+                "\"format\"",
+                "\"minimum\"",
+                "\"title\"",
+                "\"additionalProperties\":false",
+            ] {
+                assert!(
+                    !serialized_schema.contains(forbidden),
+                    "tool {} schema unexpectedly contains {forbidden}: {serialized_schema}",
+                    tool.name
+                );
+            }
+        }
+
+        let register = tools.iter().find(|t| t.name == "register").unwrap();
+        assert_eq!(
+            register.input_schema.get("required"),
+            Some(&json!(["vendor", "workspace"]))
+        );
+        assert_eq!(
+            register.input_schema["properties"]["mode"],
+            json!({
+                "description": "listen|on-demand|send-only",
+                "type": ["string", "null"],
+            })
+        );
+
+        let list = tools.iter().find(|t| t.name == "list_sessions").unwrap();
+        assert!(list.input_schema.get("required").is_none());
+        assert_eq!(
+            list.input_schema["properties"]["ttl_seconds"],
+            json!({ "type": ["integer", "null"] })
+        );
+
+        let send = tools.iter().find(|t| t.name == "send_message").unwrap();
+        assert_eq!(send.input_schema.get("required"), Some(&json!(["body"])));
+        assert_eq!(
+            send.input_schema["properties"]["metadata"],
+            json!({
+                "additionalProperties": { "type": "string" },
+                "type": "object",
+            })
+        );
+        assert!(
+            list.input_schema["properties"]["filter"]
+                .get("required")
+                .is_none(),
+            "list_sessions.filter must not mark optional Vec facets required"
+        );
+        assert!(
+            send.input_schema["properties"]["to_filter"]
+                .get("required")
+                .is_none(),
+            "send_message.to_filter must not mark optional Vec facets required"
+        );
+        for field in [
+            "session_id",
+            "vendor",
+            "workspace",
+            "mode",
+            "status",
+            "exclude_self",
+            "exclude_sessions",
+            "ttl_seconds",
+        ] {
+            assert!(
+                list.input_schema["properties"]["filter"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "list_sessions.filter missing {field}"
+            );
+            assert!(
+                send.input_schema["properties"]["to_filter"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "send_message.to_filter missing {field}"
+            );
+        }
+
+        let revoke = tools.iter().find(|t| t.name == "revoke_message").unwrap();
+        assert_eq!(
+            revoke.input_schema.get("required"),
+            Some(&json!(["message_id"]))
+        );
+
+        let wait = tools.iter().find(|t| t.name == "wait_for_message").unwrap();
+        assert!(wait.input_schema.get("required").is_none());
+        assert_eq!(
+            wait.input_schema["properties"]["mode"],
+            json!({
+                "description": "listen|on-demand|send-only",
+                "type": ["string", "null"],
+            })
+        );
+    }
+
+    #[test]
+    fn params_deserialize_wire_compatible_with_valid_null_omitted_and_invalid_modes() {
+        let reg_omitted: RegisterParams = serde_json::from_value(json!({
+            "vendor": "antigravity",
+            "workspace": "agentelegraph",
+        }))
+        .unwrap();
+        assert_eq!(reg_omitted.mode, None);
+        assert_eq!(reg_omitted.session_id, None);
+        assert_eq!(reg_omitted.supports_claude_channel, None);
+        assert_eq!(reg_omitted.session_secret, None);
+
+        let reg_null: RegisterParams = serde_json::from_value(json!({
+            "vendor": "antigravity",
+            "workspace": "agentelegraph",
+            "mode": null,
+            "supports_claude_channel": null,
+            "session_secret": null,
+        }))
+        .unwrap();
+        assert_eq!(reg_null.mode, None);
+
+        for (raw, expected) in [
+            ("listen", RegisterMode::Listen),
+            ("on-demand", RegisterMode::OnDemand),
+            ("send-only", RegisterMode::SendOnly),
+        ] {
+            let parsed_reg: RegisterParams = serde_json::from_value(json!({
+                "vendor": "codex",
+                "workspace": "agentelegraph",
+                "mode": raw,
+            }))
+            .unwrap();
+            assert_eq!(parsed_reg.mode, Some(expected));
+
+            let parsed_wait: WaitForMessageParams = serde_json::from_value(json!({
+                "mode": raw,
+            }))
+            .unwrap();
+            assert_eq!(parsed_wait.mode, Some(expected));
+        }
+
+        assert!(
+            serde_json::from_value::<RegisterParams>(json!({
+                "vendor": "antigravity",
+                "workspace": "agentelegraph",
+                "mode": "invalid-mode",
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<WaitForMessageParams>(json!({
+                "mode": "invalid-mode",
+            }))
+            .is_err()
+        );
+
+        let wait_empty: WaitForMessageParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(wait_empty.mode, None);
+        assert_eq!(wait_empty.timeout_seconds, None);
+
+        let wait_null: WaitForMessageParams = serde_json::from_value(json!({
+            "session_id": null,
+            "timeout_seconds": null,
+            "session_secret": null,
+            "vendor": null,
+            "workspace": null,
+            "description": null,
+            "mode": null,
+        }))
+        .unwrap();
+        assert_eq!(wait_null.mode, None);
+
+        let send_min: SendMessageParams = serde_json::from_value(json!({
+            "to_session": "peer",
+            "body": "hello",
+        }))
+        .unwrap();
+        assert!(send_min.metadata.is_empty());
+        assert_eq!(send_min.from_session, None);
+
+        let revoke_min: RevokeMessageParams = serde_json::from_value(json!({
+            "message_id": 42,
+        }))
+        .unwrap();
+        assert_eq!(revoke_min.message_id, 42);
+        assert_eq!(revoke_min.from_session, None);
+
+        let list_empty: ListSessionsParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(list_empty.ttl_seconds, None);
+    }
+
+    #[test]
+    fn serialized_tool_catalog_stays_within_compact_byte_caps() {
+        let tools = tool_definitions(&DisplayFormat::default());
+        let sizes: BTreeMap<&str, usize> = tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name.as_ref(),
+                    serde_json::to_string(tool).unwrap().len(),
+                )
+            })
+            .collect();
+        let total: usize = sizes.values().sum();
+
+        assert!(
+            sizes["list_sessions"] <= 830,
+            "list_sessions={} all={sizes:?} total={total}",
+            sizes["list_sessions"]
+        );
+        assert!(
+            sizes["revoke_message"] <= 385,
+            "revoke_message={} all={sizes:?} total={total}",
+            sizes["revoke_message"]
+        );
+        assert!(
+            sizes["send_message"] <= 1_230,
+            "send_message={} all={sizes:?} total={total}",
+            sizes["send_message"]
+        );
+        assert!(
+            sizes["register"] <= 630,
+            "register={} all={sizes:?} total={total}",
+            sizes["register"]
+        );
+        assert!(
+            sizes["wait_for_message"] <= 650,
+            "wait_for_message={} all={sizes:?} total={total}",
+            sizes["wait_for_message"]
+        );
+        assert!(total <= 3_700, "total={total} all={sizes:?}");
+    }
+
+    #[test]
+    fn tool_descriptions_reflect_custom_display_prefixes() {
+        let display = DisplayFormat {
+            register_prefix: "REG >".to_owned(),
+            inbound_prefix: "IN <".to_owned(),
+            outbound_prefix: "OUT >".to_owned(),
+            sessions_prefix: "LIST >".to_owned(),
+            ..DisplayFormat::default()
+        };
+        let tools = tool_definitions(&display);
+        let by_name: BTreeMap<&str, &str> = tools
+            .iter()
+            .map(|t| (t.name.as_ref(), t.description.as_deref().unwrap()))
+            .collect();
+
+        assert!(by_name["register"].contains("REG > agentelegraph: Registering session"));
+        assert!(by_name["list_sessions"].contains("LIST > agentelegraph: Listing active sessions"));
+        assert!(by_name["send_message"].contains("OUT > agentelegraph: Sending message"));
+        assert!(by_name["revoke_message"].contains("agentelegraph: Revoking message"));
+        assert!(
+            by_name["wait_for_message"]
+                .contains("REG > agentelegraph: Listening for inbound messages")
+        );
+        assert!(by_name["wait_for_message"].contains("IN < agentelegraph: Checking inbox"));
     }
 }

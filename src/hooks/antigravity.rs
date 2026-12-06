@@ -141,7 +141,7 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Regist
         let Some(tool) = args.get("ToolName").and_then(Value::as_str) else {
             return RegisterHookInput::NotRegisterTool;
         };
-        if !server.contains("agentelegraph") || tool != "register" {
+        if !is_broker_server_name(server) || tool != "register" {
             return RegisterHookInput::NotRegisterTool;
         }
         let session_id = args
@@ -164,6 +164,10 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Regist
         .map(str::trim)
         .filter(|s| !s.is_empty());
     RegisterHookInput::Register { session_id }
+}
+
+fn is_broker_server_name(server: &str) -> bool {
+    server.contains("agentelegraph") || server == "broker" || server.ends_with("_broker")
 }
 
 /// Pure extraction of a conversation's title from a `GetConversation` JSON response.
@@ -332,23 +336,76 @@ mod tests {
             HookDecision::Deny { .. }
         ));
 
-        // 3. Antigravity protojson `toolCall` with `call_mcp_tool` works for plugin-prefixed server.
-        let call_mcp_match = json!({
-            "toolCall": {
-                "id": "toolu_01",
-                "name": "call_mcp_tool",
-                "args": {
-                    "ServerName": "agentelegraph_agentelegraph",
-                    "ToolName": "register",
-                    "Arguments": { "session_id": "agy-alpha" }
+        // 3. Antigravity protojson `toolCall` with `call_mcp_tool` works for plugin-prefixed and raw broker keys.
+        for server_name in [
+            "agentelegraph_broker",
+            "agentelegraph_agentelegraph",
+            "agentelegraph",
+            "broker",
+        ] {
+            let call_mcp_match = json!({
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": server_name,
+                        "ToolName": "register",
+                        "Arguments": { "session_id": "agy-alpha" }
+                    }
                 }
-            }
-        })
-        .to_string();
-        assert_eq!(
-            evaluate_payload(&call_mcp_match, Some(&env)).await.unwrap(),
-            HookDecision::Allow
-        );
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_payload(&call_mcp_match, Some(&env)).await.unwrap(),
+                HookDecision::Allow,
+                "ServerName={server_name} must enforce parity and allow matching title"
+            );
+
+            let call_mcp_mismatch = json!({
+                "toolCall": {
+                    "id": "toolu_02",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": server_name,
+                        "ToolName": "register",
+                        "Arguments": { "session_id": "agy-wrong" }
+                    }
+                }
+            })
+            .to_string();
+            assert!(
+                matches!(
+                    evaluate_payload(&call_mcp_mismatch, Some(&env))
+                        .await
+                        .unwrap(),
+                    HookDecision::Deny { .. }
+                ),
+                "ServerName={server_name} must deny divergent session_id"
+            );
+        }
+
+        // Unrelated servers (including similarly named prefixes like `brokerage`) are ignored.
+        for ignored_server in ["brokerage", "other_server"] {
+            let call_mcp_ignored = json!({
+                "toolCall": {
+                    "id": "toolu_03",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": ignored_server,
+                        "ToolName": "register",
+                        "Arguments": { "session_id": "agy-wrong" }
+                    }
+                }
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_payload(&call_mcp_ignored, Some(&env))
+                    .await
+                    .unwrap(),
+                HookDecision::Allow,
+                "ServerName={ignored_server} should not be treated as agentelegraph broker"
+            );
+        }
 
         let call_mcp_other = json!({
             "toolCall": {
