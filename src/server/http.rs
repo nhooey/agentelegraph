@@ -1,12 +1,13 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -19,15 +20,47 @@ use crate::core::SessionId;
 use crate::server::mcp::BrokerMcpHandler;
 use crate::tools::{BrokerService, ListSessionsParams};
 
+/// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
+/// and long-running `POST /mcp` (`wait_for_message`) streams.
+pub const DEFAULT_SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// Builds the `rmcp` local session manager configured for long-lived parked listeners.
+///
+/// `rmcp`'s `SessionConfig::default()` sets `keep_alive` to 300 seconds, which terminates
+/// the session worker (and any parked `wait_for_message` or standalone `GET /mcp` stream)
+/// whenever no JSON-RPC traffic crosses the worker loop for 5 minutes — even while SSE
+/// keep-alive comment frames are flushed on the HTTP response stream.
+pub fn build_session_manager() -> LocalSessionManager {
+    let mut session_config = SessionConfig::default();
+    session_config.keep_alive = None;
+    let mut manager = LocalSessionManager::default();
+    manager.session_config = session_config;
+    manager
+}
+
+/// Builds the `rmcp` Streamable HTTP server configuration with explicit SSE keep-alive.
+pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default().with_sse_keep_alive(sse_keep_alive)
+}
+
 /// Builds the Axum router mounting Streamable HTTP MCP at `config.server.mcp_path`,
 /// `/healthz` for liveness and SQLite readiness checks, `/sessions` for active peer inspection,
 /// and `POST /waiters/cancel` for unblocking parked `wait_for_message` listeners.
 pub fn build_router(broker: BrokerService, config: &AppConfig) -> Router {
+    build_router_with_sse_keep_alive(broker, config, Some(DEFAULT_SSE_KEEP_ALIVE))
+}
+
+/// Builds the Axum router with a custom SSE keep-alive interval (primarily for tests).
+pub fn build_router_with_sse_keep_alive(
+    broker: BrokerService,
+    config: &AppConfig,
+    sse_keep_alive: Option<Duration>,
+) -> Router {
     let mcp_broker = broker.clone();
     let mcp_service = StreamableHttpService::new(
         move || Ok(BrokerMcpHandler::new(mcp_broker.clone())),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        Arc::new(build_session_manager()),
+        build_mcp_server_config(sse_keep_alive),
     );
 
     Router::new()
@@ -48,7 +81,28 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let router = build_router(broker, config);
+    serve_with_sse_keep_alive(
+        listener,
+        broker,
+        config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the HTTP server on `listener` with a custom SSE keep-alive interval until `shutdown` completes.
+pub async fn serve_with_sse_keep_alive<F>(
+    listener: TcpListener,
+    broker: BrokerService,
+    config: &AppConfig,
+    sse_keep_alive: Option<Duration>,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let router = build_router_with_sse_keep_alive(broker, config, sse_keep_alive);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
@@ -169,4 +223,21 @@ async fn cancel_waiters_handler(
     };
 
     (StatusCode::OK, Json(json!({ "cancelled": cancelled })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_manager_disables_idle_worker_timeout() {
+        let manager = build_session_manager();
+        assert_eq!(manager.session_config.keep_alive, None);
+    }
+
+    #[test]
+    fn mcp_server_config_sets_explicit_sse_keep_alive() {
+        let config = build_mcp_server_config(Some(DEFAULT_SSE_KEEP_ALIVE));
+        assert_eq!(config.sse_keep_alive, Some(Duration::from_secs(15)));
+    }
 }
