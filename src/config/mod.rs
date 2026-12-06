@@ -45,7 +45,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "display.underline_headers",
     "display.underline_char",
     "display.frame_body",
-    "display.body_wrap_width",
+    "display.rule_max_width",
+    "display.rule_fallback_width",
 ];
 
 /// Validated runtime configuration for `agentelegraph`.
@@ -186,11 +187,12 @@ pub struct FlagOverrides {
     pub log_level: Option<String>,
 }
 
-/// Merged configuration paired with per-key provenance.
+/// Merged configuration paired with per-key provenance and deprecation warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
     pub config: AppConfig,
     pub provenance: BTreeMap<String, ConfigSource>,
+    pub warnings: Vec<String>,
 }
 
 /// Typed errors returned when loading or validating configuration.
@@ -363,11 +365,13 @@ pub fn load_config(
 
     let mut merged = serde_yaml_ng::Value::Mapping(base_map.clone());
     let mut provenance = BTreeMap::new();
+    let mut warnings = Vec::new();
     record_leaf_sources(&base_map, "", &ConfigSource::Defaults, &mut provenance);
 
     if let Some((path, contents)) = user_file {
         let label = path.display().to_string();
-        let user_map = parse_yaml_mapping(contents, &label)?;
+        let mut user_map = parse_yaml_mapping(contents, &label)?;
+        migrate_deprecated_keys(&mut user_map, &label, &mut warnings);
         validate_keys(&user_map, &label)?;
         let source = ConfigSource::User(path.to_path_buf());
         merged = merge_values(merged, serde_yaml_ng::Value::Mapping(user_map.clone()));
@@ -395,7 +399,11 @@ pub fn load_config(
 
     validate_config(&config, &provenance)?;
 
-    Ok(EffectiveConfig { config, provenance })
+    Ok(EffectiveConfig {
+        config,
+        provenance,
+        warnings,
+    })
 }
 
 /// Convenience shell helper reading the user config file (if present) and `std::env::vars()`.
@@ -433,7 +441,39 @@ pub fn load_from_environment(
     let user_ref = loaded_user
         .as_ref()
         .map(|(path, text)| (path.as_path(), text.as_str()));
-    load_config(user_ref, &env_vars, flags)
+    let effective = load_config(user_ref, &env_vars, flags)?;
+    for warning in &effective.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(effective)
+}
+
+fn migrate_deprecated_keys(
+    mapping: &mut serde_yaml_ng::Mapping,
+    source_label: &str,
+    warnings: &mut Vec<String>,
+) {
+    let display_key = serde_yaml_ng::Value::String("display".to_owned());
+    let Some(serde_yaml_ng::Value::Mapping(display_map)) = mapping.get_mut(&display_key) else {
+        return;
+    };
+
+    let old_key = serde_yaml_ng::Value::String("body_wrap_width".to_owned());
+    let Some(old_val) = display_map.remove(&old_key) else {
+        return;
+    };
+
+    let new_key = serde_yaml_ng::Value::String("rule_max_width".to_owned());
+    if display_map.contains_key(&new_key) {
+        warnings.push(format!(
+            "deprecated config key \"display.body_wrap_width\" in {source_label} will be removed in v0.2.0; ignoring it because \"display.rule_max_width\" is already set"
+        ));
+    } else {
+        display_map.insert(new_key, old_val);
+        warnings.push(format!(
+            "deprecated config key \"display.body_wrap_width\" in {source_label} will be removed in v0.2.0; body line wrapping was removed, mapping value to \"display.rule_max_width\" (use \"display.rule_max_width\" and \"display.rule_fallback_width\" instead)"
+        ));
+    }
 }
 
 fn parse_yaml_mapping(
@@ -784,11 +824,19 @@ fn validate_config(
             reason: "must be a single character when display.underline_headers or display.frame_body is true".to_owned(),
         });
     }
-    if config.display.body_wrap_width < 20 {
+    if config.display.rule_max_width < 20 {
         return Err(ConfigError::InvalidValue {
-            key: "display.body_wrap_width".to_owned(),
-            value: config.display.body_wrap_width.to_string(),
-            source_label: source_of("display.body_wrap_width"),
+            key: "display.rule_max_width".to_owned(),
+            value: config.display.rule_max_width.to_string(),
+            source_label: source_of("display.rule_max_width"),
+            reason: "must be >= 20".to_owned(),
+        });
+    }
+    if config.display.rule_fallback_width < 20 {
+        return Err(ConfigError::InvalidValue {
+            key: "display.rule_fallback_width".to_owned(),
+            value: config.display.rule_fallback_width.to_string(),
+            source_label: source_of("display.rule_fallback_width"),
             reason: "must be >= 20".to_owned(),
         });
     }
@@ -1041,12 +1089,68 @@ display:
         .unwrap_err();
         assert!(empty_prefix.to_string().contains("display.inbound_prefix"));
 
-        let narrow_wrap = load_config(
+        let narrow_max = load_config(
+            Some((Path::new("user.yaml"), "display:\n  rule_max_width: 19\n")),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(narrow_max.to_string().contains("display.rule_max_width"));
+
+        let narrow_fallback = load_config(
+            Some((
+                Path::new("user.yaml"),
+                "display:\n  rule_fallback_width: 19\n",
+            )),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            narrow_fallback
+                .to_string()
+                .contains("display.rule_fallback_width")
+        );
+    }
+
+    #[test]
+    fn deprecated_body_wrap_width_warns_and_maps_to_rule_max_width() {
+        let mapped = load_config(
+            Some((Path::new("user.yaml"), "display:\n  body_wrap_width: 96\n")),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(mapped.config.display.rule_max_width, 96);
+        assert_eq!(mapped.config.display.rule_fallback_width, 80);
+        assert_eq!(
+            mapped.provenance.get("display.rule_max_width"),
+            Some(&ConfigSource::User(PathBuf::from("user.yaml")))
+        );
+        assert_eq!(mapped.warnings.len(), 1);
+        assert!(mapped.warnings[0].contains("display.body_wrap_width"));
+        assert!(mapped.warnings[0].contains("display.rule_max_width"));
+        assert!(mapped.warnings[0].contains("v0.2.0"));
+
+        let explicit_takes_precedence = load_config(
+            Some((
+                Path::new("user.yaml"),
+                "display:\n  body_wrap_width: 72\n  rule_max_width: 108\n",
+            )),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(explicit_takes_precedence.config.display.rule_max_width, 108);
+        assert_eq!(explicit_takes_precedence.warnings.len(), 1);
+        assert!(explicit_takes_precedence.warnings[0].contains("ignoring it"));
+
+        let too_small = load_config(
             Some((Path::new("user.yaml"), "display:\n  body_wrap_width: 19\n")),
             &BTreeMap::new(),
             &FlagOverrides::default(),
         )
         .unwrap_err();
-        assert!(narrow_wrap.to_string().contains("display.body_wrap_width"));
+        assert!(too_small.to_string().contains("display.rule_max_width"));
     }
 }
