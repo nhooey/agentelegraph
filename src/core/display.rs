@@ -7,7 +7,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::core::model::{ClientVendor, MessageRecord, PeerSummary, RegisterMode};
+use crate::core::model::{
+    ClientVendor, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, TimestampMs,
+};
 
 /// How an interactive agent harness displays inbound `agentelegraph` messages
 /// to the human user.
@@ -411,6 +413,127 @@ fn wrap_body_lines(body: &str, max_width: usize) -> Vec<String> {
     body.split('\n')
         .flat_map(|raw_line| wrap_single_line(raw_line, limit))
         .collect()
+}
+
+/// Formats a human-readable relative age between `now` and `then` (pure `std`).
+pub fn format_relative_age(now: TimestampMs, then: TimestampMs) -> String {
+    let diff_ms = now.as_i64().saturating_sub(then.as_i64()).max(0);
+    let secs = diff_ms / 1000;
+    if secs < 5 {
+        "just now".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        if rem_secs == 0 {
+            format!("{mins}m ago")
+        } else {
+            format!("{mins}m {rem_secs}s ago")
+        }
+    } else if secs < 86_400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h ago")
+        } else {
+            format!("{hours}h {mins}m ago")
+        }
+    } else {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        if hours == 0 {
+            format!("{days}d ago")
+        } else {
+            format!("{days}d {hours}h ago")
+        }
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's
+/// pure civil-from-days algorithm (zero external date crates).
+pub fn format_utc_timestamp(ts: TimestampMs) -> String {
+    let total_secs = ts.as_i64().div_euclid(1000);
+    let days = total_secs.div_euclid(86_400);
+    let sec_of_day = total_secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Formats a liveness warning for `send_message` when the target recipient is not actively listening.
+pub fn format_recipient_warning(
+    to_session: &str,
+    status: RecipientStatus,
+    last_seen_at: TimestampMs,
+    now: TimestampMs,
+    fmt: &DisplayFormat,
+) -> Option<String> {
+    if matches!(status, RecipientStatus::Listening) {
+        return None;
+    }
+    let session_label = format_denoted_field(
+        &fmt.session_emoji,
+        &fmt.field_connector,
+        to_session,
+        false,
+        false,
+        RenderTarget::Plain,
+    );
+    let relative = format_relative_age(now, last_seen_at);
+    let absolute = format_utc_timestamp(last_seen_at);
+    match status {
+        RecipientStatus::Listening => None,
+        RecipientStatus::Idle => Some(format!(
+            "ℹ️ {session_label} is not currently listening (last seen {relative} · {absolute}) — message queued."
+        )),
+        RecipientStatus::Stale => Some(format!(
+            "⚠️ {session_label} is not active (last seen {relative} · {absolute}) — message queued; call revoke_message to cancel."
+        )),
+    }
+}
+
+/// Formats a message revocation confirmation line using [`DisplayFormat`] and [`RenderTarget`].
+pub fn format_revoke_with_style(
+    to_session: &str,
+    id: i64,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    let session_part = format_denoted_field(
+        &fmt.session_emoji,
+        &fmt.field_connector,
+        to_session,
+        true,
+        false,
+        target,
+    );
+    let id_text = id.to_string();
+    let seq_part = format_denoted_field(
+        &fmt.sequence_emoji,
+        &fmt.field_connector,
+        &id_text,
+        true,
+        false,
+        target,
+    );
+    format!(
+        "↩️ ❯ {session_part}{}{seq_part} revoked",
+        fmt.group_separator
+    )
 }
 
 /// Formats a registration status line using the configured [`DisplayFormat`] and [`RenderTarget`].
@@ -838,6 +961,7 @@ mod tests {
             state: DeliveryState::Pending,
             created_at: TimestampMs::new(1000).unwrap(),
             delivered_at: None,
+            revoked_at: None,
         }
     }
 
@@ -1208,5 +1332,83 @@ mod tests {
         assert!(!term_plain.contains('\x1b'));
         assert!(term_plain.contains("┌"));
         assert!(term_plain.contains("┘"));
+    }
+
+    #[test]
+    fn format_relative_age_and_utc_timestamp_match_known_values() {
+        assert_eq!(
+            format_utc_timestamp(TimestampMs::new(0).unwrap()),
+            "1970-01-01 00:00:00 UTC"
+        );
+        assert_eq!(
+            format_utc_timestamp(TimestampMs::new(1_709_251_199_000).unwrap()),
+            "2024-02-29 23:59:59 UTC"
+        );
+        assert_eq!(
+            format_utc_timestamp(TimestampMs::new(1_796_574_000_000).unwrap()),
+            "2026-12-06 16:20:00 UTC"
+        );
+
+        let base = TimestampMs::new(1_796_574_000_000).unwrap();
+        assert_eq!(
+            format_relative_age(TimestampMs::new(base.as_i64() + 3_000).unwrap(), base),
+            "just now"
+        );
+        assert_eq!(
+            format_relative_age(TimestampMs::new(base.as_i64() + 45_000).unwrap(), base),
+            "45s ago"
+        );
+        assert_eq!(
+            format_relative_age(TimestampMs::new(base.as_i64() + 180_000).unwrap(), base),
+            "3m ago"
+        );
+        assert_eq!(
+            format_relative_age(TimestampMs::new(base.as_i64() + 192_000).unwrap(), base),
+            "3m 12s ago"
+        );
+        assert_eq!(
+            format_relative_age(
+                TimestampMs::new(base.as_i64() + (2 * 3600 + 14 * 60) * 1000).unwrap(),
+                base
+            ),
+            "2h 14m ago"
+        );
+        assert_eq!(
+            format_relative_age(
+                TimestampMs::new(base.as_i64() + (3 * 86_400 + 5 * 3600) * 1000).unwrap(),
+                base
+            ),
+            "3d 5h ago"
+        );
+    }
+
+    #[test]
+    fn format_recipient_warning_and_revoke_match_expected_templates() {
+        let fmt = DisplayFormat::default();
+        let last_seen = TimestampMs::new(1_796_574_000_000).unwrap();
+        let now = TimestampMs::new(last_seen.as_i64() + (2 * 3600 + 14 * 60) * 1000).unwrap();
+
+        assert_eq!(
+            format_recipient_warning("peer-a", RecipientStatus::Listening, last_seen, now, &fmt),
+            None
+        );
+        assert_eq!(
+            format_recipient_warning("peer-a", RecipientStatus::Idle, last_seen, now, &fmt),
+            Some(
+                "ℹ️ 🤖·peer-a is not currently listening (last seen 2h 14m ago · 2026-12-06 16:20:00 UTC) — message queued."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            format_recipient_warning("peer-a", RecipientStatus::Stale, last_seen, now, &fmt),
+            Some(
+                "⚠️ 🤖·peer-a is not active (last seen 2h 14m ago · 2026-12-06 16:20:00 UTC) — message queued; call revoke_message to cancel."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            format_revoke_with_style("peer-a", 42, &fmt, RenderTarget::Markdown),
+            "↩️ ❯ 🤖·`peer-a`  🔖·`42` revoked"
+        );
     }
 }

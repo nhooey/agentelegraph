@@ -1,6 +1,6 @@
 {
   antigravity.allow = [
-    "mcp(agentelegraph_agentelegraph/*)"
+    "mcp(agentelegraph_broker/*)"
     "command(agentelegraph session-title)"
     "command(agentelegraph status)"
     "command(agentelegraph sessions)"

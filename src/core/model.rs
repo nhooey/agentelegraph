@@ -317,12 +317,57 @@ impl RegisterMode {
     }
 }
 
+/// Liveness status of a message recipient at send time.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipientStatus {
+    /// Recipient currently has an active `wait_for_message` listener or live Claude channel subscriber.
+    Listening,
+    /// Recipient was seen within `sessions.ttl_seconds` but has no active listener right now.
+    Idle,
+    /// Recipient's last heartbeat is older than `sessions.ttl_seconds` and has no active listener.
+    Stale,
+}
+
+impl RecipientStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listening => "listening",
+            Self::Idle => "idle",
+            Self::Stale => "stale",
+        }
+    }
+
+    /// Classifies a recipient's liveness at `now` given active listener/subscriber presence,
+    /// its `last_seen_at` timestamp, and the configured session TTL in seconds.
+    pub fn classify(
+        has_active_listener: bool,
+        last_seen_at: TimestampMs,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Self {
+        if has_active_listener {
+            return Self::Listening;
+        }
+        let ttl_ms = i64::try_from(ttl_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let age_ms = now.as_i64().saturating_sub(last_seen_at.as_i64());
+        if age_ms > ttl_ms {
+            Self::Stale
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 /// Delivery lifecycle for a queued peer message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
     Pending,
     Delivered,
+    Revoked,
 }
 
 impl DeliveryState {
@@ -330,6 +375,7 @@ impl DeliveryState {
         match self {
             Self::Pending => "pending",
             Self::Delivered => "delivered",
+            Self::Revoked => "revoked",
         }
     }
 
@@ -337,6 +383,7 @@ impl DeliveryState {
         match raw {
             "pending" => Ok(Self::Pending),
             "delivered" => Ok(Self::Delivered),
+            "revoked" => Ok(Self::Revoked),
             other => Err(DomainError::InvalidDeliveryState {
                 value: other.to_owned(),
             }),
@@ -381,6 +428,8 @@ pub struct MessageRecord {
     pub state: DeliveryState,
     pub created_at: TimestampMs,
     pub delivered_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<TimestampMs>,
 }
 
 /// Input to `register`.
@@ -414,16 +463,39 @@ pub struct SendMessageInput {
 /// Typed domain errors returned as values by pure core functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
-    InvalidSessionId { reason: String },
-    InvalidSessionSecret { reason: String },
-    InvalidMessageId { value: i64 },
-    InvalidTimestamp { value: i64 },
-    InvalidVendor { reason: String },
-    InvalidDeliveryState { value: String },
+    InvalidSessionId {
+        reason: String,
+    },
+    InvalidSessionSecret {
+        reason: String,
+    },
+    InvalidMessageId {
+        value: i64,
+    },
+    InvalidTimestamp {
+        value: i64,
+    },
+    InvalidVendor {
+        reason: String,
+    },
+    InvalidDeliveryState {
+        value: String,
+    },
     EmptyWorkspace,
     EmptyMessageBody,
-    UnknownTargetSession { target: SessionId },
-    UnauthorizedSession { session_id: SessionId },
+    UnknownTargetSession {
+        target: SessionId,
+    },
+    UnknownMessage {
+        message_id: MessageId,
+    },
+    MessageNotRevocable {
+        message_id: MessageId,
+        state: DeliveryState,
+    },
+    UnauthorizedSession {
+        session_id: SessionId,
+    },
     SessionNotBound,
 }
 
@@ -444,6 +516,16 @@ impl fmt::Display for DomainError {
                 write!(
                     f,
                     "target session \"{target}\" is not registered; call `list_sessions` to see active peers"
+                )
+            }
+            Self::UnknownMessage { message_id } => {
+                write!(f, "message {message_id} was not found")
+            }
+            Self::MessageNotRevocable { message_id, state } => {
+                write!(
+                    f,
+                    "message {message_id} cannot be revoked because its state is \"{}\"",
+                    state.as_str()
                 )
             }
             Self::UnauthorizedSession { session_id } => {

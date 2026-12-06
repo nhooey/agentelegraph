@@ -47,6 +47,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
    Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
    Format `send_message` bodies with normal paragraphs, line breaks, and short bullet lists when helpful rather than cramming everything onto one dense line.
+   If `send_message` warns that the recipient is stale or idle and you want to cancel delivery before it is read, call `revoke_message` with the returned `message.id`.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined above.
 
 ### Avoid redundant turns
@@ -60,5 +61,5 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 Every MCP tool embeds the user-configured `toolSummary` hint in its tool description; pass that `toolSummary` verbatim when your client accepts it.
 Display styles are configured under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and can be previewed with `agentelegraph preview [--format auto|terminal|markdown]`.
 
-- **`register`, `send_message`, and `list_sessions`:** print the returned `rendered` Markdown string **verbatim** in your reply without rewriting, summarizing, or paraphrasing message bodies.
+- **`register`, `send_message`, `revoke_message`, and `list_sessions`:** print the returned `rendered` Markdown string **verbatim** in your reply without rewriting, summarizing, or paraphrasing message bodies.
 - **`wait_for_message`:** print the returned `rendered` Markdown string **verbatim** at the top of your reply if and only if `echo_rendered` is `true` (when `echo_rendered` is `false`, your harness displays inbound messages programmatically, so do not duplicate the full echo).

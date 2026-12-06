@@ -13,14 +13,16 @@ use uuid::Uuid;
 use crate::channels::ChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    ClientVendor, DisplayFormat, DomainError, MessageRecord, RegisterInput, RenderTarget,
-    SendMessageInput, SessionId, SessionRow, SessionSecret, TimestampMs,
-    format_inbound_batch_plain_with_style, format_message_with_style,
-    format_registration_with_style, format_sessions_with_style,
+    ClientVendor, DisplayFormat, DomainError, MessageId, MessageRecord, RecipientStatus,
+    RegisterInput, RenderTarget, SendMessageInput, SessionId, SessionRow, SessionSecret,
+    TimestampMs, format_inbound_batch_plain_with_style, format_message_with_style,
+    format_recipient_warning, format_registration_with_style, format_revoke_with_style,
+    format_sessions_with_style,
 };
 use crate::protocol::mcp::{
-    ListSessionsParams, ListSessionsResponse, RegisterParams, RegisterResponse, SendMessageParams,
-    SendMessageResponse, WaitForMessageParams, WaitForMessageResponse,
+    ListSessionsParams, ListSessionsResponse, RegisterParams, RegisterResponse,
+    RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
+    WaitForMessageParams, WaitForMessageResponse,
 };
 use crate::storage::{BrokerStore, StorageError};
 use crate::util::now_unix_ms;
@@ -341,9 +343,9 @@ impl BrokerService {
         let to_session = SessionId::parse(&params.to_session)?;
         let now = now_ms()?;
 
-        let message = {
+        let (message, recipient_last_seen_at) = {
             let mut store = self.store.lock().await;
-            match store.send_message(SendMessageInput {
+            let message = match store.send_message(SendMessageInput {
                 from_session,
                 to_session: to_session.clone(),
                 thread_id: params.thread_id,
@@ -363,14 +365,35 @@ impl BrokerService {
                     });
                 }
                 Err(err) => return Err(BrokerError::Storage(err)),
-            }
+            };
+            let recipient_last_seen_at = store
+                .get_session(&to_session)?
+                .map_or(now, |record| record.last_seen_at);
+            (message, recipient_last_seen_at)
         };
 
+        let had_waiter = self.hub.has_active_waiter(&to_session);
         // Immediately wake any parked `wait_for_message` call.
         self.hub.notify(&to_session);
         // Push over Claude Code MCP Channels if the target has an active channel stream.
         let pushed_via_claude_channel = self.channels.push_message(&message).await;
-        let rendered = format_message_with_style(
+        let has_listener =
+            had_waiter || pushed_via_claude_channel || self.channels.has_subscriber(&to_session);
+        let recipient_status = RecipientStatus::classify(
+            has_listener,
+            recipient_last_seen_at,
+            now,
+            self.sessions_config.ttl_seconds,
+        );
+        let recipient_warning = format_recipient_warning(
+            message.to_session.as_str(),
+            recipient_status,
+            recipient_last_seen_at,
+            now,
+            &self.display,
+        );
+
+        let base_rendered = format_message_with_style(
             &self.display.outbound_prefix,
             message.to_session.as_str(),
             message.thread_id.as_deref(),
@@ -379,12 +402,48 @@ impl BrokerService {
             &self.display,
             RenderTarget::Markdown,
         );
+        let rendered = match &recipient_warning {
+            Some(warning) => format!("{base_rendered}\n{warning}"),
+            None => base_rendered,
+        };
 
         Ok(SendMessageResponse {
             message,
             pushed_via_claude_channel,
+            recipient_status,
+            recipient_last_seen_at,
+            recipient_warning,
             rendered,
         })
+    }
+
+    /// Revokes a pending message previously sent by the authorized caller.
+    pub async fn revoke_message(
+        &self,
+        params: RevokeMessageParams,
+        bound_session: Option<&SessionId>,
+    ) -> Result<RevokeMessageResponse, BrokerError> {
+        let from_session = self
+            .resolve_authorized_session(
+                bound_session,
+                params.from_session.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await?;
+        let message_id = MessageId::new(params.message_id)?;
+        let now = now_ms()?;
+
+        let message = {
+            let mut store = self.store.lock().await;
+            store.revoke_message(&from_session, message_id, now)?
+        };
+        let rendered = format_revoke_with_style(
+            message.to_session.as_str(),
+            message.id.as_i64(),
+            &self.display,
+            RenderTarget::Markdown,
+        );
+        Ok(RevokeMessageResponse { message, rendered })
     }
 
     /// Waits for unread messages for the authorized session, returning the resolved
@@ -1271,10 +1330,19 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(sent.recipient_status, RecipientStatus::Idle);
+        let warning = sent
+            .recipient_warning
+            .as_deref()
+            .expect("idle recipient should include recipient_warning");
+        assert!(
+            warning.starts_with("ℹ️ 🤖·receiver-1 is not currently listening (last seen "),
+            "unexpected warning: {warning}"
+        );
         assert_eq!(
             sent.rendered,
             format!(
-                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests",
+                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests\n{warning}",
                 sent.message.id.as_i64()
             )
         );
@@ -1474,5 +1542,130 @@ mod tests {
             .unwrap();
         assert!(!reconnected.created);
         assert_eq!(reconnected.unread_count, 2);
+    }
+
+    #[tokio::test]
+    async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
+        let broker = test_broker();
+        let sender = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("sender".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let receiver = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("receiver".to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Sending to an idle peer emits Idle status + warning in rendered.
+        let idle_sent = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "receiver".to_owned(),
+                    body: "cancel me".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&sender.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idle_sent.recipient_status, RecipientStatus::Idle);
+        assert!(idle_sent.recipient_warning.is_some());
+        assert!(
+            idle_sent
+                .rendered
+                .contains("ℹ️ 🤖·receiver is not currently listening")
+        );
+
+        // 2. Revoking the pending message succeeds and formats confirmation.
+        let revoked = broker
+            .revoke_message(
+                RevokeMessageParams {
+                    message_id: idle_sent.message.id.as_i64(),
+                    from_session: None,
+                    session_secret: None,
+                },
+                Some(&sender.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.message.state, crate::core::DeliveryState::Revoked);
+        assert_eq!(
+            revoked.rendered,
+            format!(
+                "↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked",
+                idle_sent.message.id.as_i64()
+            )
+        );
+
+        // 3. Park a waiter for receiver and send again: status should be Listening with no warning.
+        let waiter_broker = broker.clone();
+        let recv_id = receiver.session.session_id.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        ..WaitForMessageParams::default()
+                    },
+                    Some(&recv_id),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let live_sent = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: None,
+                    to_session: "receiver".to_owned(),
+                    body: "live ping".to_owned(),
+                    thread_id: None,
+                    metadata: BTreeMap::new(),
+                    session_secret: None,
+                },
+                Some(&sender.session.session_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_sent.recipient_status, RecipientStatus::Listening);
+        assert_eq!(live_sent.recipient_warning, None);
+
+        let (_, wait_resp) = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait_resp.messages.len(), 1);
+        assert_eq!(wait_resp.messages[0].body, "live ping");
     }
 }

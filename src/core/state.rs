@@ -38,6 +38,13 @@ pub struct DeliverOutcome {
     pub delivered: Vec<MessageRecord>,
 }
 
+/// Result of revoking a pending outbound message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeOutcome {
+    pub state: BrokerState,
+    pub message: MessageRecord,
+}
+
 impl BrokerState {
     pub fn new() -> Self {
         Self {
@@ -167,6 +174,7 @@ impl BrokerState {
             state: DeliveryState::Pending,
             created_at: input.now,
             delivered_at: None,
+            revoked_at: None,
         };
 
         let messages = self
@@ -243,6 +251,58 @@ impl BrokerState {
             },
             delivered,
         }
+    }
+
+    /// Revokes a pending message sent by `from_session`, preserving the record with `DeliveryState::Revoked`.
+    pub fn revoke_message(
+        &self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<RevokeOutcome, DomainError> {
+        let Some(existing) = self.messages.get(&message_id) else {
+            return Err(DomainError::UnknownMessage { message_id });
+        };
+        if existing.from_session != *from_session {
+            return Err(DomainError::UnauthorizedSession {
+                session_id: from_session.clone(),
+            });
+        }
+        if existing.state != DeliveryState::Pending {
+            return Err(DomainError::MessageNotRevocable {
+                message_id,
+                state: existing.state,
+            });
+        }
+
+        let revoked = MessageRecord {
+            state: DeliveryState::Revoked,
+            revoked_at: Some(now),
+            ..existing.clone()
+        };
+
+        let messages = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if *id == message_id {
+                    revoked.clone()
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        Ok(RevokeOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                next_message_id: self.next_message_id,
+            },
+            message: revoked,
+        })
     }
 
     /// Prunes sessions whose heartbeat is older than `ttl_seconds`, keeping active sessions and their messages intact.
@@ -474,6 +534,138 @@ mod tests {
         assert!(!pruned.sessions.contains_key(&sid("stale")));
         assert!(pruned.sessions.contains_key(&sid("active")));
         assert_eq!(pruned.messages.len(), 1);
+    }
+
+    #[test]
+    fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
+        use crate::core::model::RecipientStatus;
+
+        assert_eq!(
+            RecipientStatus::classify(true, ts(1_000), ts(10_000_000), 60),
+            RecipientStatus::Listening
+        );
+        assert_eq!(
+            RecipientStatus::classify(false, ts(1_000), ts(61_000), 60),
+            RecipientStatus::Idle
+        );
+        assert_eq!(
+            RecipientStatus::classify(false, ts(1_000), ts(61_001), 60),
+            RecipientStatus::Stale
+        );
+
+        let state = BrokerState::new()
+            .register(RegisterInput {
+                session_id: sid("sender"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s1"),
+                now: ts(100),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("receiver"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("s2"),
+                now: ts(100),
+            })
+            .unwrap()
+            .state;
+
+        let first = state
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                body: "to be revoked".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(200),
+            })
+            .unwrap();
+        let second = first
+            .state
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                body: "to be delivered".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(201),
+            })
+            .unwrap();
+
+        // Unknown message fails.
+        assert_eq!(
+            second
+                .state
+                .revoke_message(&sid("sender"), MessageId::new(999).unwrap(), ts(250)),
+            Err(DomainError::UnknownMessage {
+                message_id: MessageId::new(999).unwrap()
+            })
+        );
+
+        // Non-sender cannot revoke.
+        assert_eq!(
+            second
+                .state
+                .revoke_message(&sid("receiver"), first.message.id, ts(250)),
+            Err(DomainError::UnauthorizedSession {
+                session_id: sid("receiver")
+            })
+        );
+
+        // Sender revokes first message.
+        let revoked = second
+            .state
+            .revoke_message(&sid("sender"), first.message.id, ts(260))
+            .unwrap();
+        assert_eq!(revoked.message.state, DeliveryState::Revoked);
+        assert_eq!(revoked.message.revoked_at, Some(ts(260)));
+        assert_eq!(revoked.state.messages.len(), 2);
+
+        // Double revoke is rejected as not revocable.
+        assert_eq!(
+            revoked
+                .state
+                .revoke_message(&sid("sender"), first.message.id, ts(261)),
+            Err(DomainError::MessageNotRevocable {
+                message_id: first.message.id,
+                state: DeliveryState::Revoked
+            })
+        );
+
+        // Unread count only counts pending messages.
+        let peers = revoked.state.list_sessions(ts(270), 3600);
+        let receiver = peers
+            .iter()
+            .find(|p| p.session_id == sid("receiver"))
+            .unwrap();
+        assert_eq!(receiver.unread_count, 1);
+
+        // Drain delivers only the second message.
+        let drained = revoked.state.drain_unread(&sid("receiver"), ts(300));
+        assert_eq!(drained.delivered.len(), 1);
+        assert_eq!(drained.delivered[0].id, second.message.id);
+
+        // Already-delivered message cannot be revoked.
+        assert_eq!(
+            drained
+                .state
+                .revoke_message(&sid("sender"), second.message.id, ts(310)),
+            Err(DomainError::MessageNotRevocable {
+                message_id: second.message.id,
+                state: DeliveryState::Delivered
+            })
+        );
     }
 
     proptest! {

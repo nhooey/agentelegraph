@@ -140,6 +140,15 @@ impl WakeupHub {
         count
     }
 
+    /// Returns `true` when `session_id` currently has an active parked `wait_for_message` listener.
+    pub fn has_active_waiter(&self, session_id: &SessionId) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiters.contains_key(session_id)
+    }
+
     /// Wakes the active waiter for `session_id`, if one is currently parked.
     pub fn notify(&self, session_id: &SessionId) {
         let notifier = {

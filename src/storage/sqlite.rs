@@ -13,6 +13,7 @@ use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_session_secrets.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_revoked_state.sql");
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -73,6 +74,13 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 params![2_i64, current_unix_ms()],
+            )?;
+        }
+        if current_version < 3 {
+            tx.execute_batch(MIGRATION_0003)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![3_i64, current_unix_ms()],
             )?;
         }
 
@@ -365,6 +373,7 @@ impl BrokerStore for SqliteStore {
             state: DeliveryState::Pending,
             created_at: input.now,
             delivered_at: None,
+            revoked_at: None,
         })
     }
 
@@ -440,9 +449,108 @@ impl BrokerStore for SqliteStore {
                     state: DeliveryState::Delivered,
                     created_at: TimestampMs::new(row.created_at)?,
                     delivered_at: Some(now),
+                    revoked_at: None,
                 })
             })
             .collect()
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        struct RawMessageRow {
+            id: i64,
+            from_session: String,
+            to_session: String,
+            thread_id: Option<String>,
+            body: String,
+            metadata_json: String,
+            delivery_state: String,
+            created_at: i64,
+            delivered_at: Option<i64>,
+        }
+
+        let row = tx
+            .query_row(
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    body,
+                    metadata_json,
+                    delivery_state,
+                    created_at_ms,
+                    delivered_at_ms
+                 FROM messages
+                 WHERE id = ?1",
+                params![message_id.as_i64()],
+                |row| {
+                    Ok(RawMessageRow {
+                        id: row.get(0)?,
+                        from_session: row.get(1)?,
+                        to_session: row.get(2)?,
+                        thread_id: row.get(3)?,
+                        body: row.get(4)?,
+                        metadata_json: row.get(5)?,
+                        delivery_state: row.get(6)?,
+                        created_at: row.get(7)?,
+                        delivered_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(row) = row else {
+            return Err(StorageError::Domain(DomainError::UnknownMessage {
+                message_id,
+            }));
+        };
+
+        let row_from = SessionId::parse(&row.from_session)?;
+        if row_from != *from_session {
+            return Err(StorageError::Domain(DomainError::UnauthorizedSession {
+                session_id: from_session.clone(),
+            }));
+        }
+
+        let state = DeliveryState::parse(&row.delivery_state)?;
+        if state != DeliveryState::Pending {
+            return Err(StorageError::Domain(DomainError::MessageNotRevocable {
+                message_id,
+                state,
+            }));
+        }
+
+        tx.execute(
+            "UPDATE messages
+             SET delivery_state = 'revoked', revoked_at_ms = ?1
+             WHERE id = ?2 AND delivery_state = 'pending'",
+            params![now.as_i64(), message_id.as_i64()],
+        )?;
+        tx.commit()?;
+
+        let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
+        let delivered_at = row.delivered_at.map(TimestampMs::new).transpose()?;
+        Ok(MessageRecord {
+            id: MessageId::new(row.id)?,
+            from_session: row_from,
+            to_session: SessionId::parse(&row.to_session)?,
+            thread_id: row.thread_id,
+            body: row.body,
+            metadata,
+            state: DeliveryState::Revoked,
+            created_at: TimestampMs::new(row.created_at)?,
+            delivered_at,
+            revoked_at: Some(now),
+        })
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
@@ -612,5 +720,112 @@ mod tests {
 
         let second_drain = reopened.drain_unread(&sid("agy-1"), ts(2_600)).unwrap();
         assert!(second_drain.is_empty());
+    }
+
+    #[test]
+    fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("revoke.sqlite3");
+        let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+
+        store
+            .register(RegisterInput {
+                session_id: sid("sender"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-sender").unwrap(),
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("receiver"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-receiver").unwrap(),
+                now: ts(1_000),
+            })
+            .unwrap();
+
+        let pending = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: Some("Cancel me".to_owned()),
+                body: "oops wrong peer".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_100),
+            })
+            .unwrap();
+        let kept = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                body: "keep this".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_200),
+            })
+            .unwrap();
+
+        // Unauthorized revocation by recipient fails.
+        let unauth = store
+            .revoke_message(&sid("receiver"), pending.id, ts(1_250))
+            .unwrap_err();
+        assert!(matches!(
+            unauth,
+            StorageError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Authorized revocation succeeds.
+        let revoked = store
+            .revoke_message(&sid("sender"), pending.id, ts(1_300))
+            .unwrap();
+        assert_eq!(revoked.state, DeliveryState::Revoked);
+        assert_eq!(revoked.revoked_at, Some(ts(1_300)));
+
+        // Audit row remains in SQLite with delivery_state = 'revoked' and revoked_at_ms set.
+        let (state_str, revoked_at_ms): (String, Option<i64>) = store
+            .conn
+            .query_row(
+                "SELECT delivery_state, revoked_at_ms FROM messages WHERE id = ?1",
+                params![pending.id.as_i64()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_str, "revoked");
+        assert_eq!(revoked_at_ms, Some(1_300));
+
+        // Only the non-revoked message is counted as unread and delivered.
+        let peers = store.list_sessions(ts(1_400), 3600).unwrap();
+        let receiver = peers
+            .iter()
+            .find(|p| p.session_id == sid("receiver"))
+            .unwrap();
+        assert_eq!(receiver.unread_count, 1);
+
+        let delivered = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].id, kept.id);
+
+        // Already-delivered message cannot be revoked.
+        let delivered_err = store
+            .revoke_message(&sid("sender"), kept.id, ts(1_600))
+            .unwrap_err();
+        assert!(matches!(
+            delivered_err,
+            StorageError::Domain(DomainError::MessageNotRevocable {
+                state: DeliveryState::Delivered,
+                ..
+            })
+        ));
     }
 }
