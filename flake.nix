@@ -411,10 +411,11 @@
                 category = "test";
                 name = "agentelegraph-mux-e2e";
                 help = "Run declarative mux integration tests across tmux or cmux";
-                package = muxE2eApp;
+                command = ''exec "$PRJ_ROOT/tools/agentelegraph-mux-e2e" "$@"'';
               }
             ];
             packages = [
+              pkgs.bash
               pkgs.cargo
               pkgs.clippy
               pkgs.coreutils
@@ -429,7 +430,8 @@
               pkgs.shfmt
               pkgs.sqlite
               pkgs.tmux
-            ];
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
           };
         };
     };
