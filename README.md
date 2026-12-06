@@ -92,7 +92,7 @@ agentelegraph launch codex --name my-codex
 agentelegraph launch claude -- --continue
 ```
 
-Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
+Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--bin <path>` to execute an explicit binary path instead of resolving `<harness>` from `PATH` (preventing wrapper recursion), `--check-broker` (with optional `--healthz-timeout-ms <ms>`, default 300 ms, plus `--host`/`--port`/`--config`) to fail fast with exit code `69` if the broker's `/healthz` endpoint is unreachable or unhealthy, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
 When resuming an existing conversation (`--continue`, `--resume`, `-c`, or `-r`) without an explicit `--name`, `agentelegraph launch` preserves the session's existing native title instead of forcing a rename.
 
 ## macOS launchd and Nix modules
