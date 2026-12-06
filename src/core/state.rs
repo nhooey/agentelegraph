@@ -300,6 +300,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::core::harness::Harness;
     use crate::core::model::ClientVendor;
 
     fn sid(s: &str) -> SessionId {
@@ -320,7 +321,7 @@ mod tests {
         let first = state
             .register(RegisterInput {
                 session_id: sid("alpha"),
-                vendor: ClientVendor::Antigravity,
+                vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo/a".to_owned(),
                 description: Some("first".to_owned()),
                 supports_claude_channel: false,
@@ -336,7 +337,7 @@ mod tests {
         // Unbound caller without matching secret cannot hijack the session.
         let hijack = first.state.register(RegisterInput {
             session_id: sid("alpha"),
-            vendor: ClientVendor::Codex,
+            vendor: ClientVendor::Known(Harness::Codex),
             workspace: "/repo/b".to_owned(),
             description: None,
             supports_claude_channel: false,
@@ -355,7 +356,7 @@ mod tests {
             .state
             .register(RegisterInput {
                 session_id: sid("alpha"),
-                vendor: ClientVendor::Antigravity,
+                vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo/a".to_owned(),
                 description: Some("updated".to_owned()),
                 supports_claude_channel: false,
@@ -377,7 +378,7 @@ mod tests {
         let state = BrokerState::new()
             .register(RegisterInput {
                 session_id: sid("sender"),
-                vendor: ClientVendor::ClaudeCode,
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: true,
@@ -390,7 +391,7 @@ mod tests {
             .state
             .register(RegisterInput {
                 session_id: sid("receiver"),
-                vendor: ClientVendor::Antigravity,
+                vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
@@ -450,7 +451,7 @@ mod tests {
         let state = BrokerState::new()
             .register(RegisterInput {
                 session_id: sid("stale"),
-                vendor: ClientVendor::Codex,
+                vendor: ClientVendor::Known(Harness::Codex),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
@@ -463,7 +464,7 @@ mod tests {
             .state
             .register(RegisterInput {
                 session_id: sid("active"),
-                vendor: ClientVendor::OpenCode,
+                vendor: ClientVendor::Known(Harness::OpenCode),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: false,
@@ -497,7 +498,7 @@ mod tests {
             let mut state = BrokerState::new()
                 .register(RegisterInput {
                     session_id: sid("a"),
-                    vendor: ClientVendor::Antigravity,
+                    vendor: ClientVendor::Known(Harness::Antigravity),
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: false,
@@ -510,7 +511,7 @@ mod tests {
                 .state
                 .register(RegisterInput {
                     session_id: sid("b"),
-                    vendor: ClientVendor::ClaudeCode,
+                    vendor: ClientVendor::Known(Harness::ClaudeCode),
                     workspace: "/w".to_owned(),
                     description: None,
                     supports_claude_channel: true,

@@ -3,6 +3,7 @@
 //! Uses `std` alone with immutable values, algebraic data types, and deterministic collections.
 
 pub mod display;
+pub mod harness;
 pub mod model;
 pub mod state;
 
@@ -19,8 +20,9 @@ pub use display::{
     format_sessions_markdown, format_sessions_with_style, inbound_display_capability,
     render_example_exchange,
 };
+pub use harness::{AGENT_CONTEXT_ENV_VARS, Harness};
 pub use model::{
     ClientVendor, DeliveryState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    RegisterMode, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 pub use state::{BrokerState, DeliverOutcome, EnqueueOutcome, RegisterOutcome};

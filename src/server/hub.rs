@@ -9,20 +9,19 @@ use crate::core::SessionId;
 #[derive(Debug)]
 struct ActiveWaiter {
     generation: u64,
+    notify: Arc<Notify>,
     cancel: CancellationToken,
 }
 
 #[derive(Debug, Default)]
 struct HubState {
-    notifiers: BTreeMap<SessionId, Arc<Notify>>,
-    active_waiters: BTreeMap<SessionId, ActiveWaiter>,
+    waiters: BTreeMap<SessionId, ActiveWaiter>,
     next_generation: u64,
 }
 
 /// RAII registration for a single active `wait_for_message` listener on a session.
 ///
-/// Dropping the guard removes this waiter's entry (unless already superseded by a newer
-/// waiter) and garbage-collects the session's `Notify` handle if no other clones remain.
+/// Dropping the guard removes this waiter's entry unless already superseded by a newer waiter.
 #[derive(Debug)]
 pub struct WaiterGuard {
     hub: WakeupHub,
@@ -50,17 +49,11 @@ impl Drop for WaiterGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state
-            .active_waiters
+            .waiters
             .get(&self.session_id)
             .is_some_and(|entry| entry.generation == self.generation)
         {
-            state.active_waiters.remove(&self.session_id);
-        }
-        if let Some(existing) = state.notifiers.get(&self.session_id)
-            && Arc::ptr_eq(existing, &self.notifier)
-            && Arc::strong_count(existing) == 2
-        {
-            state.notifiers.remove(&self.session_id);
+            state.waiters.remove(&self.session_id);
         }
     }
 }
@@ -81,27 +74,24 @@ impl WakeupHub {
     /// Registers a new active waiter for `session_id`, cancelling any previously
     /// registered waiter for the same session.
     pub fn register_waiter(&self, session_id: &SessionId) -> WaiterGuard {
+        let notifier = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
-        let (generation, notifier, previous) = {
+        let (generation, previous) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.next_generation = state.next_generation.wrapping_add(1);
             let generation = state.next_generation;
-            let notifier = state
-                .notifiers
-                .entry(session_id.clone())
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone();
-            let previous = state.active_waiters.insert(
+            let previous = state.waiters.insert(
                 session_id.clone(),
                 ActiveWaiter {
                     generation,
+                    notify: Arc::clone(&notifier),
                     cancel: cancel.clone(),
                 },
             );
-            (generation, notifier, previous)
+            (generation, previous)
         };
 
         if let Some(prev) = previous {
@@ -124,7 +114,7 @@ impl WakeupHub {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.active_waiters.remove(session_id)
+            state.waiters.remove(session_id)
         };
         if let Some(waiter) = removed {
             waiter.cancel.cancel();
@@ -141,9 +131,7 @@ impl WakeupHub {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut state.active_waiters)
-                .into_values()
-                .collect()
+            std::mem::take(&mut state.waiters).into_values().collect()
         };
         let count = waiters.len();
         for waiter in waiters {
@@ -152,35 +140,20 @@ impl WakeupHub {
         count
     }
 
-    /// Returns the `Notify` handle for `session_id`, creating one if absent.
-    pub fn notifier(&self, session_id: &SessionId) -> Arc<Notify> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .notifiers
-            .entry(session_id.clone())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
-    }
-
-    /// Wakes all tasks waiting on `session_id`.
+    /// Wakes the active waiter for `session_id`, if one is currently parked.
     pub fn notify(&self, session_id: &SessionId) {
-        let notifier = self.notifier(session_id);
-        notifier.notify_waiters();
-    }
-
-    /// Removes the `Notify` entry for `session_id` if no other clone holds it.
-    pub fn gc_if_unused(&self, session_id: &SessionId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = state.notifiers.get(session_id)
-            && Arc::strong_count(existing) == 1
-        {
-            state.notifiers.remove(session_id);
+        let notifier = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .waiters
+                .get(session_id)
+                .map(|waiter| Arc::clone(&waiter.notify))
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
         }
     }
 }
@@ -196,8 +169,8 @@ mod tests {
     async fn notify_wakes_blocked_listener_immediately() {
         let hub = WakeupHub::new();
         let target = SessionId::parse("agy-waiter").unwrap();
-        let notify = hub.notifier(&target);
-        let notified = notify.notified();
+        let waiter = hub.register_waiter(&target);
+        let notified = waiter.notifier().notified();
 
         let hub_clone = hub.clone();
         let target_clone = target.clone();
@@ -210,8 +183,64 @@ mod tests {
             .await
             .expect("listener should wake up on notify");
 
-        drop(notify);
-        hub.gc_if_unused(&target);
+        drop(waiter);
+        let state = hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.waiters.is_empty());
+    }
+
+    #[test]
+    fn notify_without_active_waiter_does_not_insert_entry() {
+        let hub = WakeupHub::new();
+        let session = SessionId::parse("claude-push-only").unwrap();
+
+        hub.notify(&session);
+
+        let state = hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_notify_and_guard_drop_leaves_waiters_empty() {
+        let hub = WakeupHub::new();
+        let session = SessionId::parse("agy-race").unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let hub_notify = hub.clone();
+            let session_notify = session.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..200 {
+                    hub_notify.notify(&session_notify);
+                    tokio::task::yield_now().await;
+                }
+            }));
+
+            let hub_wait = hub.clone();
+            let session_wait = session.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..200 {
+                    let guard = hub_wait.register_waiter(&session_wait);
+                    tokio::task::yield_now().await;
+                    drop(guard);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let state = hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.waiters.is_empty());
     }
 
     #[test]
@@ -239,19 +268,17 @@ mod tests {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(state.active_waiters.contains_key(&session));
-            assert!(state.notifiers.contains_key(&session));
+            assert!(state.waiters.contains_key(&session));
         }
 
-        // Dropping the active second waiter cleans up both maps.
+        // Dropping the active second waiter cleans up the map.
         drop(second);
         {
             let state = hub
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(!state.active_waiters.contains_key(&session));
-            assert!(!state.notifiers.contains_key(&session));
+            assert!(!state.waiters.contains_key(&session));
         }
     }
 

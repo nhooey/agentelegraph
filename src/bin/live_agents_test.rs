@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agentelegraph::core::Harness;
 use clap::{Parser, ValueEnum};
 use reqwest::Client;
 use rusqlite::Connection;
@@ -22,46 +23,37 @@ use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-enum AgentKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum HarnessArg {
     Claude,
     Agy,
     Codex,
     Opencode,
 }
 
-impl AgentKind {
-    const fn session_id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude-test",
-            Self::Agy => "agy-test",
-            Self::Codex => "codex-test",
-            Self::Opencode => "opencode-test",
-        }
-    }
-
-    const fn vendor_label(self) -> &'static str {
-        match self {
-            Self::Claude => "claude-code",
-            Self::Agy => "antigravity",
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
-        }
-    }
-
-    const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
+impl From<HarnessArg> for Harness {
+    fn from(value: HarnessArg) -> Self {
+        match value {
+            HarnessArg::Claude => Self::ClaudeCode,
+            HarnessArg::Agy => Self::Antigravity,
+            HarnessArg::Codex => Self::Codex,
+            HarnessArg::Opencode => Self::OpenCode,
         }
     }
 }
 
-impl std::fmt::Display for AgentKind {
+impl std::fmt::Display for HarnessArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.binary_name())
+        f.write_str(Harness::from(*self).binary_name())
+    }
+}
+
+const fn test_session_id(harness: Harness) -> &'static str {
+    match harness {
+        Harness::ClaudeCode => "claude-test",
+        Harness::Antigravity => "agy-test",
+        Harness::Codex => "codex-test",
+        Harness::OpenCode => "opencode-test",
     }
 }
 
@@ -91,9 +83,9 @@ struct Cli {
     #[arg(
         long,
         value_delimiter = ',',
-        default_values_t = [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex, AgentKind::Opencode]
+        default_values_t = [HarnessArg::Claude, HarnessArg::Agy, HarnessArg::Codex, HarnessArg::Opencode]
     )]
-    agents: Vec<AgentKind>,
+    agents: Vec<HarnessArg>,
 
     /// Overall timeout in seconds for each phase (peer registration and ring completion).
     #[arg(long, default_value_t = 120)]
@@ -120,7 +112,7 @@ struct SpawnedAgent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentRunOutput {
-    kind: AgentKind,
+    harness: Harness,
     role: AgentRole,
     spawn_epoch_ms: i64,
     exit_epoch_ms: i64,
@@ -284,8 +276,9 @@ async fn run_test_in_dir(
     wait_for_healthz(&base_url, Duration::from_secs(15)).await?;
     let broker_startup_ms = elapsed_ms(broker_start);
 
-    let relay_peers = &cli.agents[1..];
-    let initiator = cli.agents[0];
+    let agents: Vec<Harness> = cli.agents.iter().copied().map(Harness::from).collect();
+    let relay_peers = &agents[1..];
+    let initiator = agents[0];
     let wait_secs = cli.timeout_seconds.saturating_sub(15).max(30);
 
     // 1. Spawn all relay listeners in parallel so they register and block on wait_for_message.
@@ -315,7 +308,7 @@ async fn run_test_in_dir(
     }
 
     // 2. Wait until every relay peer has called `register` on the broker.
-    let required_peers: Vec<&str> = relay_peers.iter().map(|a| a.session_id()).collect();
+    let required_peers: Vec<&str> = relay_peers.iter().copied().map(test_session_id).collect();
     log_info(
         cli.json,
         &format!(
@@ -339,20 +332,14 @@ async fn run_test_in_dir(
 
     // 3. Spawn the initiator to list_sessions, send the nonce into the ring, and await its return.
     let first_target = relay_peers[0];
-    let initiator_prompt = build_initiator_prompt(
-        initiator,
-        first_target,
-        &cli.agents,
-        &nonce,
-        root,
-        wait_secs,
-    );
+    let initiator_prompt =
+        build_initiator_prompt(initiator, first_target, &agents, &nonce, root, wait_secs);
     log_info(
         cli.json,
         &format!(
             "Launching initiator {} -> {} (nonce: {nonce})",
-            initiator.session_id(),
-            first_target.session_id()
+            test_session_id(initiator),
+            test_session_id(first_target)
         ),
     );
     let initiator_spawned = spawn_agent(
@@ -392,7 +379,7 @@ async fn run_test_in_dir(
             cli.json,
             &format!(
                 "  [{:8}] exit={:?} wall={}ms stdout={} stderr={}",
-                res.kind.binary_name(),
+                res.harness.binary_name(),
                 res.exit_code,
                 res.wall_ms,
                 res.stdout_path.display(),
@@ -404,7 +391,7 @@ async fn run_test_in_dir(
     let failed_agents: Vec<&str> = results
         .iter()
         .filter(|r| !r.success)
-        .map(|r| r.kind.binary_name())
+        .map(|r| r.harness.binary_name())
         .collect();
     if !failed_agents.is_empty() {
         return Err(format!(
@@ -417,7 +404,7 @@ async fn run_test_in_dir(
     let (sessions, messages) = read_sqlite_telemetry(&db_path)?;
     let report = build_benchmark_report(
         &nonce,
-        &cli.agents,
+        &agents,
         broker_startup_ms,
         peer_registration_phase_ms,
         total_wall_ms,
@@ -547,19 +534,19 @@ fn build_agy_mcp_config(mcp_url: &str) -> serde_json::Value {
 }
 
 fn spawn_agent(
-    kind: AgentKind,
+    harness: Harness,
     root: &Path,
     logs_dir: &Path,
     mcp_url: &str,
     prompt: &str,
     timeout_seconds: u64,
 ) -> Result<SpawnedAgent, Box<dyn std::error::Error>> {
-    let workdir = root.join(format!("work-{}", kind.binary_name()));
+    let workdir = root.join(format!("work-{}", harness.binary_name()));
     std::fs::create_dir_all(&workdir)?;
     init_git_repo(&workdir)?;
 
-    let mut cmd = match kind {
-        AgentKind::Claude => {
+    let mut cmd = match harness {
+        Harness::ClaudeCode => {
             let mcp_config_path = root.join("claude-mcp.json");
             let mcp_config = json!({
                 "mcpServers": {
@@ -571,21 +558,21 @@ fn spawn_agent(
             });
             std::fs::write(&mcp_config_path, serde_json::to_string_pretty(&mcp_config)?)?;
 
-            let mut c = Command::new("claude");
+            let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
                 .arg("--mcp-config")
                 .arg(&mcp_config_path)
                 .arg("--strict-mcp-config")
                 .arg("--dangerously-skip-permissions")
                 .arg("--name")
-                .arg(kind.session_id())
+                .arg(test_session_id(harness))
                 .arg("--output-format")
                 .arg("text")
                 .arg("-p")
                 .arg(prompt);
             c
         }
-        AgentKind::Agy => {
+        Harness::Antigravity => {
             let plugin_dir = workdir
                 .join(".agents")
                 .join("plugins")
@@ -603,7 +590,7 @@ fn spawn_agent(
                 serde_json::to_string_pretty(&build_agy_mcp_config(mcp_url))?,
             )?;
 
-            let mut c = Command::new("agy");
+            let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
                 .arg("--dangerously-skip-permissions")
                 .arg("--disable-slash-commands")
@@ -613,8 +600,8 @@ fn spawn_agent(
                 .arg(prompt);
             c
         }
-        AgentKind::Codex => {
-            let mut c = Command::new("codex");
+        Harness::Codex => {
+            let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
                 .arg("exec")
                 .arg("--ignore-user-config")
@@ -625,7 +612,7 @@ fn spawn_agent(
                 .arg(prompt);
             c
         }
-        AgentKind::Opencode => {
+        Harness::OpenCode => {
             let oc_config = json!({
                 "mcp": {
                     "agentelegraph": {
@@ -635,7 +622,7 @@ fn spawn_agent(
                     }
                 }
             });
-            let mut c = Command::new("opencode");
+            let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
                 .env(
                     "OPENCODE_CONFIG_CONTENT",
@@ -651,9 +638,9 @@ fn spawn_agent(
     };
 
     let stdout_file =
-        std::fs::File::create(logs_dir.join(format!("{}.stdout.log", kind.binary_name())))?;
+        std::fs::File::create(logs_dir.join(format!("{}.stdout.log", harness.binary_name())))?;
     let stderr_file =
-        std::fs::File::create(logs_dir.join(format!("{}.stderr.log", kind.binary_name())))?;
+        std::fs::File::create(logs_dir.join(format!("{}.stderr.log", harness.binary_name())))?;
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
@@ -686,17 +673,17 @@ fn init_git_repo(dir: &Path) -> Result<(), std::io::Error> {
 }
 
 fn spawn_collector(
-    kind: AgentKind,
+    harness: Harness,
     role: AgentRole,
     mut spawned: SpawnedAgent,
     logs_dir: PathBuf,
 ) -> tokio::task::JoinHandle<AgentRunOutput> {
     tokio::spawn(async move {
-        let stdout_path = logs_dir.join(format!("{}.stdout.log", kind.binary_name()));
-        let stderr_path = logs_dir.join(format!("{}.stderr.log", kind.binary_name()));
+        let stdout_path = logs_dir.join(format!("{}.stdout.log", harness.binary_name()));
+        let stderr_path = logs_dir.join(format!("{}.stderr.log", harness.binary_name()));
         match spawned.child.wait().await {
             Ok(status) => AgentRunOutput {
-                kind,
+                harness,
                 role,
                 spawn_epoch_ms: spawned.spawn_epoch_ms,
                 exit_epoch_ms: current_unix_ms(),
@@ -709,7 +696,7 @@ fn spawn_collector(
             Err(err) => {
                 let _ = std::fs::write(&stderr_path, err.to_string());
                 AgentRunOutput {
-                    kind,
+                    harness,
                     role,
                     spawn_epoch_ms: spawned.spawn_epoch_ms,
                     exit_epoch_ms: current_unix_ms(),
@@ -725,8 +712,8 @@ fn spawn_collector(
 }
 
 fn build_relay_prompt(
-    agent: AgentKind,
-    next_agent: AgentKind,
+    agent: Harness,
+    next_agent: Harness,
     workspace: &Path,
     wait_secs: u64,
 ) -> String {
@@ -738,25 +725,25 @@ fn build_relay_prompt(
          3. Take the `body` of the first message you receive and call `send_message` with \
             from_session={:?}, to_session={:?}, and body set to `<received_body> -> {}`.\n\
          4. Respond with `DONE` and stop immediately.",
-        agent.session_id(),
-        agent.vendor_label(),
+        test_session_id(agent),
+        agent.canonical_vendor_label(),
         workspace.display().to_string(),
-        agent.session_id(),
-        agent.session_id(),
-        next_agent.session_id(),
-        agent.session_id(),
+        test_session_id(agent),
+        test_session_id(agent),
+        test_session_id(next_agent),
+        test_session_id(agent),
     )
 }
 
 fn build_initiator_prompt(
-    initiator: AgentKind,
-    first_target: AgentKind,
-    all_agents: &[AgentKind],
+    initiator: Harness,
+    first_target: Harness,
+    all_agents: &[Harness],
     nonce: &str,
     workspace: &Path,
     wait_secs: u64,
 ) -> String {
-    let expected_peers: Vec<&str> = all_agents.iter().map(|a| a.session_id()).collect();
+    let expected_peers: Vec<&str> = all_agents.iter().copied().map(test_session_id).collect();
     format!(
         "You are running an automated agentelegraph MCP integration test as the ring initiator. \
          Use ONLY the agentelegraph MCP tools and perform these exact steps in order:\n\
@@ -765,14 +752,14 @@ fn build_initiator_prompt(
          3. Call `send_message` with from_session={:?}, to_session={:?}, and body={:?}.\n\
          4. Call `wait_for_message` with session_id={:?} and timeout_seconds={wait_secs} to receive the relayed message back.\n\
          5. Print the final received message body and stop immediately.",
-        initiator.session_id(),
-        initiator.vendor_label(),
+        test_session_id(initiator),
+        initiator.canonical_vendor_label(),
         workspace.display().to_string(),
         expected_peers.join(", "),
-        initiator.session_id(),
-        first_target.session_id(),
-        format!("RELAY {nonce}: {}", initiator.session_id()),
-        initiator.session_id(),
+        test_session_id(initiator),
+        test_session_id(first_target),
+        format!("RELAY {nonce}: {}", test_session_id(initiator)),
+        test_session_id(initiator),
     )
 }
 
@@ -822,7 +809,7 @@ fn read_sqlite_telemetry(
 #[allow(clippy::too_many_arguments)]
 fn build_benchmark_report(
     nonce: &str,
-    agents_order: &[AgentKind],
+    agents_order: &[Harness],
     broker_startup_ms: u64,
     peer_registration_phase_ms: u64,
     total_wall_ms: u64,
@@ -834,22 +821,23 @@ fn build_benchmark_report(
         .iter()
         .map(|row| (row.session_id.as_str(), row))
         .collect();
-    let output_by_kind: BTreeMap<AgentKind, &AgentRunOutput> = run_outputs
+    let output_by_harness: BTreeMap<Harness, &AgentRunOutput> = run_outputs
         .iter()
-        .map(|output| (output.kind, output))
+        .map(|output| (output.harness, output))
         .collect();
 
     let agents = agents_order
         .iter()
-        .map(|&kind| {
+        .map(|&harness| {
+            let session_id = test_session_id(harness);
             let session = session_by_id
-                .get(kind.session_id())
-                .ok_or_else(|| format!("missing registered session {:?}", kind.session_id()))?;
-            let output = output_by_kind
-                .get(&kind)
-                .ok_or_else(|| format!("missing run timing for agent {:?}", kind.binary_name()))?;
+                .get(session_id)
+                .ok_or_else(|| format!("missing registered session {session_id:?}"))?;
+            let output = output_by_harness.get(&harness).ok_or_else(|| {
+                format!("missing run timing for agent {:?}", harness.binary_name())
+            })?;
             Ok(AgentBenchmark {
-                agent: kind.binary_name().to_string(),
+                agent: harness.binary_name().to_string(),
                 session_id: session.session_id.clone(),
                 vendor: session.vendor.clone(),
                 role: output.role,
@@ -870,8 +858,8 @@ fn build_benchmark_report(
         .try_fold(
             (Vec::with_capacity(agents_order.len()), Option::<i64>::None),
             |(mut acc, prev_delivered_at_ms), idx| {
-                let from = agents_order[idx].session_id();
-                let to = agents_order[(idx + 1) % agents_order.len()].session_id();
+                let from = test_session_id(agents_order[idx]);
+                let to = test_session_id(agents_order[(idx + 1) % agents_order.len()]);
                 let matched = messages.iter().find(|msg| {
                     msg.from_session == from
                         && msg.to_session == to
@@ -1042,7 +1030,7 @@ mod tests {
     fn sample_run_outputs() -> Vec<AgentRunOutput> {
         vec![
             AgentRunOutput {
-                kind: AgentKind::Claude,
+                harness: Harness::ClaudeCode,
                 role: AgentRole::Initiator,
                 spawn_epoch_ms: 10_000,
                 exit_epoch_ms: 28_000,
@@ -1053,7 +1041,7 @@ mod tests {
                 stderr_path: PathBuf::from("claude.stderr.log"),
             },
             AgentRunOutput {
-                kind: AgentKind::Agy,
+                harness: Harness::Antigravity,
                 role: AgentRole::Relay,
                 spawn_epoch_ms: 1_000,
                 exit_epoch_ms: 21_500,
@@ -1064,7 +1052,7 @@ mod tests {
                 stderr_path: PathBuf::from("agy.stderr.log"),
             },
             AgentRunOutput {
-                kind: AgentKind::Codex,
+                harness: Harness::Codex,
                 role: AgentRole::Relay,
                 spawn_epoch_ms: 1_010,
                 exit_epoch_ms: 25_010,
@@ -1134,7 +1122,7 @@ mod tests {
 
     #[test]
     fn computes_registration_broker_delivery_and_hop_turn_latencies() {
-        let agents_order = [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex];
+        let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
         let report = build_benchmark_report(
             "relay-abc12345",
             &agents_order,
@@ -1172,7 +1160,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_delivered_hop() {
-        let agents_order = [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex];
+        let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
         let mut messages = sample_messages();
         messages.pop();
 
@@ -1194,7 +1182,7 @@ mod tests {
 
     #[test]
     fn formats_aligned_tables_and_valid_json() {
-        let agents_order = [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex];
+        let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
         let report = build_benchmark_report(
             "relay-abc12345",
             &agents_order,

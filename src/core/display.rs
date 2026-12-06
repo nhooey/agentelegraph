@@ -4,7 +4,7 @@
 //! harness integration (MCP Channels, hooks, TUI plugins, and skill fallback)
 //! shares one canonical formatting contract.
 
-use crate::core::model::{ClientVendor, MessageRecord, PeerSummary};
+use crate::core::model::{ClientVendor, MessageRecord, PeerSummary, RegisterMode};
 
 /// Canonical visual prefix used for registration confirmations.
 pub const REGISTRATION_PREFIX: &str = "📡 ❯";
@@ -46,11 +46,8 @@ impl InboundDisplayCapability {
     /// Resolves the inbound display capability for a parsed [`ClientVendor`].
     pub const fn for_vendor(vendor: &ClientVendor) -> Self {
         match vendor {
-            ClientVendor::ClaudeCode => Self::ProgrammaticChannelAndHook,
-            ClientVendor::OpenCode => Self::ProgrammaticTuiToast,
-            ClientVendor::Antigravity | ClientVendor::Codex | ClientVendor::Other(_) => {
-                Self::SkillEcho
-            }
+            ClientVendor::Known(harness) => harness.inbound_display_capability(),
+            ClientVendor::Other(_) => Self::SkillEcho,
         }
     }
 }
@@ -231,7 +228,7 @@ pub fn format_outbound_markdown_summary(msg: &OutboundMessageSummary<'_>) -> Str
 }
 
 /// Formats a session registration confirmation as Markdown with the canonical `📡 ❯` prefix.
-pub fn format_registration_markdown(session_id: &str, mode: &str) -> String {
+pub fn format_registration_markdown(session_id: &str, mode: RegisterMode) -> String {
     format_registration_with_style(
         session_id,
         mode,
@@ -565,7 +562,7 @@ fn format_body_with_style(body: &str, fmt: &DisplayFormat, target: RenderTarget)
 /// Formats a registration status line using the configured [`DisplayFormat`] and [`RenderTarget`].
 pub fn format_registration_with_style(
     session_id: &str,
-    mode: &str,
+    mode: RegisterMode,
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
@@ -578,10 +575,9 @@ pub fn format_registration_with_style(
         target,
     );
     let status = match mode {
-        "listen" => "listening for inbound messages",
-        "on-demand" => "registered, check inbox on demand",
-        "send-only" => "registered, send-only",
-        other => other,
+        RegisterMode::Listen => "listening for inbound messages",
+        RegisterMode::OnDemand => "registered, check inbox on demand",
+        RegisterMode::SendOnly => "registered, send-only",
     };
     format!("{} {session} {status}", fmt.register_prefix)
 }
@@ -782,9 +778,12 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
         RenderTarget::Terminal { .. } => "\n\n\n",
     };
 
-    let reg_listen = format_registration_with_style("agentelegraph", "listen", fmt, target);
-    let reg_ondemand = format_registration_with_style("agentelegraph", "on-demand", fmt, target);
-    let reg_sendonly = format_registration_with_style("agentelegraph", "send-only", fmt, target);
+    let reg_listen =
+        format_registration_with_style("agentelegraph", RegisterMode::Listen, fmt, target);
+    let reg_ondemand =
+        format_registration_with_style("agentelegraph", RegisterMode::OnDemand, fmt, target);
+    let reg_sendonly =
+        format_registration_with_style("agentelegraph", RegisterMode::SendOnly, fmt, target);
 
     let outbound_threaded = format_message_with_style(
         &fmt.outbound_prefix,
@@ -887,6 +886,7 @@ pub fn render_example_exchange(fmt: &DisplayFormat, target: RenderTarget) -> Str
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::core::harness::Harness;
     use crate::core::model::{DeliveryState, MessageId, SessionId, TimestampMs};
 
     use super::*;
@@ -952,11 +952,11 @@ mod tests {
         assert!(!inbound_display_capability("unknown").is_programmatic());
 
         assert_eq!(
-            ClientVendor::ClaudeCode.inbound_display_capability(),
+            ClientVendor::Known(Harness::ClaudeCode).inbound_display_capability(),
             InboundDisplayCapability::ProgrammaticChannelAndHook
         );
         assert_eq!(
-            ClientVendor::OpenCode.inbound_display_capability(),
+            ClientVendor::Known(Harness::OpenCode).inbound_display_capability(),
             InboundDisplayCapability::ProgrammaticTuiToast
         );
     }
@@ -1004,15 +1004,15 @@ mod tests {
         );
 
         assert_eq!(
-            format_registration_markdown("agy-main", "listen"),
+            format_registration_markdown("agy-main", RegisterMode::Listen),
             "📡 ❯ 🤖·`agy-main` listening for inbound messages"
         );
         assert_eq!(
-            format_registration_markdown("agy-main", "on-demand"),
+            format_registration_markdown("agy-main", RegisterMode::OnDemand),
             "📡 ❯ 🤖·`agy-main` registered, check inbox on demand"
         );
         assert_eq!(
-            format_registration_markdown("agy-main", "send-only"),
+            format_registration_markdown("agy-main", RegisterMode::SendOnly),
             "📡 ❯ 🤖·`agy-main` registered, send-only"
         );
 
@@ -1020,7 +1020,7 @@ mod tests {
 
         let peer = PeerSummary {
             session_id: SessionId::parse("claude-1").unwrap(),
-            vendor: ClientVendor::ClaudeCode,
+            vendor: ClientVendor::Known(Harness::ClaudeCode),
             workspace: "agentelegraph".to_owned(),
             description: Some("reviewer".to_owned()),
             supports_claude_channel: true,

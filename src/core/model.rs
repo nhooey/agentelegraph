@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::harness::Harness;
+
 /// Milliseconds since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -152,13 +154,44 @@ impl fmt::Display for MessageId {
 
 /// Known interactive AI coding agent vendors plus custom labels.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(from = "ClientVendorWire", into = "ClientVendorWire")]
 pub enum ClientVendor {
+    Known(Harness),
+    Other(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ClientVendorWire {
     Antigravity,
     ClaudeCode,
     Codex,
     OpenCode,
     Other(String),
+}
+
+impl From<ClientVendorWire> for ClientVendor {
+    fn from(wire: ClientVendorWire) -> Self {
+        match wire {
+            ClientVendorWire::Antigravity => Self::Known(Harness::Antigravity),
+            ClientVendorWire::ClaudeCode => Self::Known(Harness::ClaudeCode),
+            ClientVendorWire::Codex => Self::Known(Harness::Codex),
+            ClientVendorWire::OpenCode => Self::Known(Harness::OpenCode),
+            ClientVendorWire::Other(label) => Self::Other(label),
+        }
+    }
+}
+
+impl From<ClientVendor> for ClientVendorWire {
+    fn from(vendor: ClientVendor) -> Self {
+        match vendor {
+            ClientVendor::Known(Harness::Antigravity) => Self::Antigravity,
+            ClientVendor::Known(Harness::ClaudeCode) => Self::ClaudeCode,
+            ClientVendor::Known(Harness::Codex) => Self::Codex,
+            ClientVendor::Known(Harness::OpenCode) => Self::OpenCode,
+            ClientVendor::Other(label) => Self::Other(label),
+        }
+    }
 }
 
 impl ClientVendor {
@@ -169,24 +202,47 @@ impl ClientVendor {
                 reason: "client vendor must not be empty".to_owned(),
             });
         }
-        let normalized = trimmed.to_ascii_lowercase();
-        let vendor = match normalized.as_str() {
-            "antigravity" | "antigravity-cli" | "agy" => Self::Antigravity,
-            "claude" | "claude-code" | "claudecode" => Self::ClaudeCode,
-            "codex" | "codex-cli" => Self::Codex,
-            "opencode" | "open-code" => Self::OpenCode,
-            _ => Self::Other(trimmed.to_owned()),
+        let vendor = match Harness::parse(trimmed) {
+            Some(harness) => Self::Known(harness),
+            None => Self::Other(trimmed.to_owned()),
         };
         Ok(vendor)
     }
 
     pub fn as_label(&self) -> &str {
         match self {
-            Self::Antigravity => "antigravity",
-            Self::ClaudeCode => "claude-code",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
+            Self::Known(harness) => harness.canonical_vendor_label(),
             Self::Other(label) => label.as_str(),
+        }
+    }
+
+    /// Default value for `supports_claude_channel` when omitted during `register`.
+    pub const fn default_supports_claude_channel(&self) -> bool {
+        match self {
+            Self::Known(harness) => harness.default_supports_claude_channel(),
+            Self::Other(_) => false,
+        }
+    }
+}
+
+/// Registration mode controlling how a session handles inbound messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RegisterMode {
+    /// Register and stay continuously ready for inbound messages via the harness's best non-blocking mechanism.
+    #[default]
+    Listen,
+    /// Register so peers can discover and message you; check messages explicitly when ready.
+    OnDemand,
+    /// Register to send messages without calling `wait_for_message`.
+    SendOnly,
+}
+
+impl RegisterMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listen => "listen",
+            Self::OnDemand => "on-demand",
+            Self::SendOnly => "send-only",
         }
     }
 }
@@ -334,3 +390,38 @@ impl fmt::Display for DomainError {
 }
 
 impl std::error::Error for DomainError {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_vendor_preserves_wire_serde_format() {
+        let cases = [
+            (ClientVendor::Known(Harness::Antigravity), "\"antigravity\""),
+            (ClientVendor::Known(Harness::ClaudeCode), "\"claude-code\""),
+            (ClientVendor::Known(Harness::Codex), "\"codex\""),
+            (ClientVendor::Known(Harness::OpenCode), "\"open-code\""),
+            (
+                ClientVendor::Other("custom".to_owned()),
+                "{\"other\":\"custom\"}",
+            ),
+        ];
+
+        for (vendor, expected_json) in cases {
+            let encoded = serde_json::to_string(&vendor).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: ClientVendor = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, vendor);
+        }
+    }
+
+    #[test]
+    fn register_mode_defaults_to_listen_and_formats_kebab_case() {
+        assert_eq!(RegisterMode::default(), RegisterMode::Listen);
+        assert_eq!(RegisterMode::Listen.as_str(), "listen");
+        assert_eq!(RegisterMode::OnDemand.as_str(), "on-demand");
+        assert_eq!(RegisterMode::SendOnly.as_str(), "send-only");
+    }
+}
