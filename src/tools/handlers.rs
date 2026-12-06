@@ -326,6 +326,16 @@ impl BrokerService {
         Ok(response)
     }
 
+    /// Cancels the active `wait_for_message` listener for `session_id`, if any.
+    pub fn cancel_waiter(&self, session_id: &SessionId) -> bool {
+        self.hub.cancel_waiter(session_id)
+    }
+
+    /// Cancels all active `wait_for_message` listeners across all sessions.
+    pub fn cancel_all_waiters(&self) -> usize {
+        self.hub.cancel_all_waiters()
+    }
+
     pub fn channel_subscriber_count(&self) -> usize {
         self.channels.subscriber_count()
     }

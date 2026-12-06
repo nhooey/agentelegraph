@@ -678,3 +678,156 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-http-cancel.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+    let http = Client::new();
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut peer = McpHttpClient::connect(&server.base_url, "codex").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-exit",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let agy_secret = agy_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let peer_reg = peer
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-peer",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let peer_secret = peer_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // Invalid session_id returns 400 Bad Request.
+    let bad_resp = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "session_id": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Park a waiter for agy-exit and cancel it by session_id via POST /waiters/cancel.
+    let mut agy_waiter = McpHttpClient::connect(&server.base_url, "agy-bg").await;
+    let secret_for_wait = agy_secret.clone();
+    let wait_task = tokio::spawn(async move {
+        agy_waiter
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-exit",
+                    "session_secret": secret_for_wait,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cancel_one: Value = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "session_id": "agy-exit" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_one["cancelled"], 1);
+
+    let wait_payload = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("POST /waiters/cancel must unblock parked wait_for_message immediately")
+        .unwrap();
+    assert_eq!(wait_payload["cancelled"], true);
+    assert_eq!(wait_payload["timed_out"], false);
+    assert_eq!(wait_payload["messages"].as_array().unwrap().len(), 0);
+
+    // Messages sent after cancellation must remain intact in SQLite for the next drain.
+    peer.call_tool(
+        "send_message",
+        json!({
+            "to_session": "agy-exit",
+            "body": "intact after http cancel"
+        }),
+    )
+    .await;
+
+    let drained = agy
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_ne!(drained["cancelled"], true);
+    assert_eq!(drained["timed_out"], false);
+    assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(drained["messages"][0]["body"], "intact after http cancel");
+
+    // Park two waiters and cancel all with an empty POST body.
+    let mut waiter_a = McpHttpClient::connect(&server.base_url, "agy-bg-a").await;
+    let mut waiter_b = McpHttpClient::connect(&server.base_url, "codex-bg-b").await;
+    let task_a = tokio::spawn(async move {
+        waiter_a
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-exit",
+                    "session_secret": agy_secret,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+    let task_b = tokio::spawn(async move {
+        waiter_b
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "codex-peer",
+                    "session_secret": peer_secret,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cancel_all: Value = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_all["cancelled"], 2);
+
+    let res_a = tokio::time::timeout(Duration::from_secs(3), task_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let res_b = tokio::time::timeout(Duration::from_secs(3), task_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_a["cancelled"], true);
+    assert_eq!(res_b["cancelled"], true);
+
+    server.stop().await;
+}

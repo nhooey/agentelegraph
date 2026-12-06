@@ -28,6 +28,8 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
   - **Antigravity CLI:** park a single background `wait_for_message(timeout_seconds: -1)` call (configured with `background: always` and `timeoutSeconds: -1`) and immediately re-park it at the end of every turn after handling an inbound message.
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
+    Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
+    If `agy` is already waiting on a parked listener during exit, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
   - **Claude Code:** receive push notifications natively via MCP Channels (`notifications/claude/channel`) with no parked tool call, and drain missed messages with `wait_for_message` after reconnects.
   - **OpenCode:** use the plugin listener when available, or call `wait_for_message` with a bounded `timeout_seconds` value.
   - **Codex:** call `wait_for_message` with a bounded `timeout_seconds` value when waiting for peer replies.
