@@ -372,7 +372,7 @@ mod tests {
         // Launch-generated prompts with name-source hints must all match cleanly.
         assert_eq!(
             parse_register_prompt(
-                "/agentelegraph register as \"github-config\" (defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                "/agentelegraph register as \"github-config\" (defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
             ),
             Some(RegisterPromptMatch {
                 session_id: Some("github-config".to_owned())
@@ -380,7 +380,7 @@ mod tests {
         );
         assert_eq!(
             parse_register_prompt(
-                "/agentelegraph register as \"github-config\" (on-demand; from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"github-config\" (on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ),
             Some(RegisterPromptMatch {
                 session_id: Some("github-config".to_owned())

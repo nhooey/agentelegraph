@@ -21,7 +21,7 @@ pub use pty::{
 /// Environment variable carrying the structured registration mode from `agentelegraph launch`.
 pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";
 /// Environment variable carrying the resolved session name from `agentelegraph launch`
-/// (set when an explicit `--name` or non-resume workspace default applies).
+/// (set when an explicit `--session-title`/`--name` or non-resume workspace default applies).
 pub const ENV_LAUNCH_NAME: &str = "AGENTELEGRAPH_LAUNCH_NAME";
 
 /// Concrete command line and environment overrides computed for launching a harness
@@ -54,12 +54,79 @@ impl LaunchSpec {
 /// How the session name in a `launch` prompt was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameSource {
-    /// Explicit `--name "<name>"` was passed.
+    /// Explicit `--session-title "<name>"` / `--name "<name>"` (or Claude's native `--name`) was passed.
     Explicit,
-    /// No `--name` and not resuming: defaulted to `<cwd-basename>`.
+    /// No explicit session title and not resuming: defaulted to `<cwd-basename>`.
     WorkspaceDefault,
-    /// No `--name` and resuming (`--continue`/`--resume`/`-c`/`-r`): preserving existing title.
+    /// No explicit session title and resuming (`--continue`/`--resume`/`-c`/`-r`): preserving existing title.
     ResumedTitle,
+}
+
+fn trim_non_empty(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Intercepts universal `--session-title` (and, for Claude Code, native `--name`)
+/// flags from `extra_args` before they are forwarded to the child harness CLI.
+///
+/// Recognized forms:
+/// - `--session-title <value>` and `--session-title=<value>` for all harnesses
+/// - `--name <value>` and `--name=<value>` for `Harness::ClaudeCode` only
+///
+/// Scanning stops at a literal `--` separator so positional arguments after `--`
+/// are forwarded verbatim. When multiple naming flags appear in `extra_args`,
+/// the last non-empty value wins. Stripped flags are omitted from the returned
+/// argument vector so child CLIs never receive an unknown `--session-title` flag
+/// or duplicate `--name` flags.
+#[must_use]
+pub fn extract_session_title_from_extra_args(
+    harness: Harness,
+    extra_args: &[String],
+) -> (Option<String>, Vec<String>) {
+    let adopt_native_name = harness == Harness::ClaudeCode;
+    let mut extracted: Option<String> = None;
+    let mut filtered = Vec::with_capacity(extra_args.len());
+    let mut iter = extra_args.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            filtered.push(arg.clone());
+            filtered.extend(iter.cloned());
+            break;
+        }
+        if arg == "--session-title" {
+            if let Some(value) = iter.next()
+                && let Some(trimmed) = trim_non_empty(value)
+            {
+                extracted = Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--session-title=") {
+            if let Some(trimmed) = trim_non_empty(value) {
+                extracted = Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        if adopt_native_name && arg == "--name" {
+            if let Some(value) = iter.next()
+                && let Some(trimmed) = trim_non_empty(value)
+            {
+                extracted = Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        if adopt_native_name && let Some(value) = arg.strip_prefix("--name=") {
+            if let Some(trimmed) = trim_non_empty(value) {
+                extracted = Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        filtered.push(arg.clone());
+    }
+
+    (extracted, filtered)
 }
 
 /// Derives a fallback session name from the workspace directory basename.
@@ -90,10 +157,10 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
     };
     match (session_name, name_source) {
         (Some(name), NameSource::WorkspaceDefault) => format!(
-            "/agentelegraph register as {name:?} ({mode_prefix}defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            "/agentelegraph register as {name:?} ({mode_prefix}defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
         ),
         (Some(name), NameSource::Explicit) => format!(
-            "/agentelegraph register as {name:?} ({mode_prefix}from --name; to change later, /rename and re-run /agentelegraph register)"
+            "/agentelegraph register as {name:?} ({mode_prefix}from --session-title; to change later, /rename and re-run /agentelegraph register)"
         ),
         (_, NameSource::ResumedTitle) | (None, _) => match mode {
             RegisterMode::Listen => "/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)".to_owned(),
@@ -105,9 +172,14 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
 
 /// Builds the exact program and argument vector to launch `harness` in the requested mode.
 ///
-/// When `explicit_name` is `None` and `extra_args` resumes an existing conversation
-/// (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
-/// session keeps its existing native title.
+/// Session title precedence:
+/// 1. Explicit `explicit_name` (`--session-title` / `--name` passed before `--`)
+/// 2. `--session-title` (all harnesses) or native `--name` (Claude Code only) intercepted
+///    from `extra_args` (last non-empty wins; stripped from forwarded args)
+/// 3. When neither is given and `extra_args` resumes an existing conversation
+///    (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
+///    session keeps its existing native title
+/// 4. Otherwise, defaults to the workspace directory basename
 ///
 /// When `bin_override` is `Some` and non-empty, `LaunchSpec.program` uses that exact path
 /// instead of resolving `harness.binary_name()` from `PATH`, preventing wrapper recursion.
@@ -119,10 +191,14 @@ pub fn build_launch_spec(
     extra_args: &[String],
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
-    let trimmed_explicit = explicit_name.map(str::trim).filter(|s| !s.is_empty());
+    let (extracted_title, filtered_extra_args) =
+        extract_session_title_from_extra_args(harness, extra_args);
+    let trimmed_explicit = explicit_name
+        .and_then(trim_non_empty)
+        .or(extracted_title.as_deref());
     let (session_name, name_source) = match trimmed_explicit {
         Some(name) => (Some(name.to_owned()), NameSource::Explicit),
-        None if is_resuming_session(extra_args) => (None, NameSource::ResumedTitle),
+        None if is_resuming_session(&filtered_extra_args) => (None, NameSource::ResumedTitle),
         None => (
             Some(default_session_name(workspace)),
             NameSource::WorkspaceDefault,
@@ -135,25 +211,22 @@ pub fn build_launch_spec(
     }
 
     let args = match harness {
-        Harness::Antigravity => extra_args
-            .iter()
-            .cloned()
+        Harness::Antigravity => filtered_extra_args
+            .into_iter()
             .chain(["--prompt-interactive".to_owned(), prompt])
             .collect(),
         Harness::ClaudeCode => session_name
             .into_iter()
             .flat_map(|name| ["--name".to_owned(), name])
-            .chain(extra_args.iter().cloned())
+            .chain(filtered_extra_args)
             .chain(std::iter::once(prompt))
             .collect(),
-        Harness::OpenCode => extra_args
-            .iter()
-            .cloned()
+        Harness::OpenCode => filtered_extra_args
+            .into_iter()
             .chain(["--prompt".to_owned(), prompt])
             .collect(),
-        Harness::Codex => extra_args
-            .iter()
-            .cloned()
+        Harness::Codex => filtered_extra_args
+            .into_iter()
             .chain(std::iter::once(prompt))
             .collect(),
     };
@@ -226,7 +299,7 @@ mod tests {
                 "--model",
                 "fast",
                 "--prompt-interactive",
-                "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-agy\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
 
@@ -234,7 +307,7 @@ mod tests {
         assert_eq!(stripped.args, ["--model", "fast"]);
         assert_eq!(
             prompt,
-            "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+            "/agentelegraph register as \"my-agy\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         );
 
         let claude = build_launch_spec(
@@ -253,7 +326,7 @@ mod tests {
                 "my-claude",
                 "--model",
                 "fast",
-                "/agentelegraph register as \"my-claude\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-claude\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
         assert!(claude.take_agy_interactive_prompt().is_none());
@@ -265,7 +338,7 @@ mod tests {
             opencode.args,
             [
                 "--prompt",
-                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
             ]
         );
 
@@ -281,7 +354,7 @@ mod tests {
         assert_eq!(
             codex.args,
             [
-                "/agentelegraph register as \"my-codex\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-codex\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
     }
@@ -301,7 +374,7 @@ mod tests {
             assert_eq!(
                 spec.args.last().map(String::as_str),
                 Some(
-                    "/agentelegraph register as \"peer-a\" (on-demand; from --name; to change later, /rename and re-run /agentelegraph register)"
+                    "/agentelegraph register as \"peer-a\" (on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)"
                 )
             );
 
@@ -310,7 +383,7 @@ mod tests {
             assert_eq!(
                 ws_default.args.last().map(String::as_str),
                 Some(
-                    "/agentelegraph register as \"my-repo\" (on-demand; defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                    "/agentelegraph register as \"my-repo\" (on-demand; defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
                 )
             );
         }
@@ -331,7 +404,7 @@ mod tests {
             assert_eq!(
                 spec.args.last().map(String::as_str),
                 Some(
-                    "/agentelegraph register as \"sender-a\" (send-only; from --name; to change later, /rename and re-run /agentelegraph register)"
+                    "/agentelegraph register as \"sender-a\" (send-only; from --session-title; to change later, /rename and re-run /agentelegraph register)"
                 )
             );
 
@@ -340,7 +413,7 @@ mod tests {
             assert_eq!(
                 ws_default.args.last().map(String::as_str),
                 Some(
-                    "/agentelegraph register as \"my-repo\" (send-only; defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                    "/agentelegraph register as \"my-repo\" (send-only; defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
                 )
             );
         }
@@ -422,7 +495,7 @@ mod tests {
                 "--name",
                 "renamed-session",
                 "--continue",
-                "/agentelegraph register as \"renamed-session\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"renamed-session\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
         assert_eq!(
@@ -465,7 +538,7 @@ mod tests {
                 "--model",
                 "fast",
                 "--prompt-interactive",
-                "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-agy\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
 
@@ -485,7 +558,7 @@ mod tests {
                 "--name",
                 "my-claude",
                 "--verbose",
-                "/agentelegraph register as \"my-claude\" (on-demand; from --name; to change later, /rename and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-claude\" (on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
 
@@ -503,7 +576,7 @@ mod tests {
             opencode.args,
             [
                 "--prompt",
-                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
             ]
         );
 
@@ -538,5 +611,221 @@ mod tests {
             Some(Path::new("")),
         );
         assert_eq!(empty_override.program, "codex");
+    }
+
+    #[test]
+    fn intercepts_session_title_from_extra_args_for_all_harnesses() {
+        let ws = Path::new("/tmp/my-repo");
+        let expected_prompt = "/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)";
+
+        // Antigravity: space-separated and `=` forms stripped from child argv.
+        for extra in [
+            vec![
+                "--model".to_owned(),
+                "fast".to_owned(),
+                "--session-title".to_owned(),
+                "My Task".to_owned(),
+            ],
+            vec![
+                "--model".to_owned(),
+                "fast".to_owned(),
+                "--session-title=My Task".to_owned(),
+            ],
+        ] {
+            let agy = build_launch_spec(
+                Harness::Antigravity,
+                None,
+                ws,
+                RegisterMode::Listen,
+                &extra,
+                None,
+            );
+            assert_eq!(
+                agy.env,
+                vec![
+                    (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                    (ENV_LAUNCH_NAME.to_owned(), "My Task".to_owned()),
+                ]
+            );
+            assert_eq!(
+                agy.args,
+                ["--model", "fast", "--prompt-interactive", expected_prompt]
+            );
+        }
+
+        // Claude Code: `--session-title` stripped and emitted once as `--name`.
+        let claude = build_launch_spec(
+            Harness::ClaudeCode,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &[
+                "--session-title".to_owned(),
+                "My Task".to_owned(),
+                "--verbose".to_owned(),
+            ],
+            None,
+        );
+        assert_eq!(
+            claude.args,
+            ["--name", "My Task", "--verbose", expected_prompt]
+        );
+        assert_eq!(
+            claude.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "My Task".to_owned()),
+            ]
+        );
+
+        // Codex: `--session-title` stripped from child argv and passed into register prompt.
+        let codex = build_launch_spec(
+            Harness::Codex,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &["--session-title".to_owned(), "My Task".to_owned()],
+            None,
+        );
+        assert_eq!(codex.args, [expected_prompt]);
+        assert_eq!(
+            codex.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "My Task".to_owned()),
+            ]
+        );
+
+        // OpenCode: `--session-title` stripped from child argv and passed into register prompt.
+        let opencode = build_launch_spec(
+            Harness::OpenCode,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &["--session-title=My Task".to_owned()],
+            None,
+        );
+        assert_eq!(opencode.args, ["--prompt", expected_prompt]);
+        assert_eq!(
+            opencode.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "My Task".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_native_name_flag_is_adopted_without_duplication() {
+        let ws = Path::new("/tmp/my-repo");
+        let expected_prompt = "/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)";
+
+        for extra in [
+            vec![
+                "--name".to_owned(),
+                "My Task".to_owned(),
+                "--verbose".to_owned(),
+            ],
+            vec!["--name=My Task".to_owned(), "--verbose".to_owned()],
+        ] {
+            let claude = build_launch_spec(
+                Harness::ClaudeCode,
+                None,
+                ws,
+                RegisterMode::Listen,
+                &extra,
+                None,
+            );
+            assert_eq!(
+                claude.args,
+                ["--name", "My Task", "--verbose", expected_prompt]
+            );
+            assert_eq!(
+                claude.args.iter().filter(|a| *a == "--name").count(),
+                1,
+                "Claude `--name` must be emitted exactly once"
+            );
+            assert_eq!(
+                claude.env,
+                vec![
+                    (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                    (ENV_LAUNCH_NAME.to_owned(), "My Task".to_owned()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn agy_project_flag_is_preserved_untouched() {
+        let ws = Path::new("/tmp/my-repo");
+        let agy = build_launch_spec(
+            Harness::Antigravity,
+            None,
+            ws,
+            RegisterMode::Listen,
+            &["--project".to_owned(), "my-proj".to_owned()],
+            None,
+        );
+        assert_eq!(
+            agy.args,
+            [
+                "--project",
+                "my-proj",
+                "--prompt-interactive",
+                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            ]
+        );
+        assert_eq!(
+            agy.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "my-repo".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_name_takes_precedence_over_extra_args_and_nested_double_dash_stops_scanning() {
+        let ws = Path::new("/tmp/my-repo");
+
+        // Explicit flag before `--` wins over `--session-title` / `--name` in `extra_args`,
+        // while still stripping them from `extra_args`.
+        let claude = build_launch_spec(
+            Harness::ClaudeCode,
+            Some("Before Dash"),
+            ws,
+            RegisterMode::Listen,
+            &[
+                "--name".to_owned(),
+                "After Dash".to_owned(),
+                "--session-title=Ignored".to_owned(),
+            ],
+            None,
+        );
+        assert_eq!(
+            claude.args,
+            [
+                "--name",
+                "Before Dash",
+                "/agentelegraph register as \"Before Dash\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            ]
+        );
+
+        // Nested `--` stops flag scanning so positional args after it pass through verbatim.
+        let (title, filtered) = extract_session_title_from_extra_args(
+            Harness::Antigravity,
+            &[
+                "--model".to_owned(),
+                "fast".to_owned(),
+                "--".to_owned(),
+                "--session-title".to_owned(),
+                "literal-arg".to_owned(),
+            ],
+        );
+        assert_eq!(title, None);
+        assert_eq!(
+            filtered,
+            ["--model", "fast", "--", "--session-title", "literal-arg"]
+        );
     }
 }

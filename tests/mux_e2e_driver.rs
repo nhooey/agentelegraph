@@ -1073,7 +1073,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
     assert_eq!(
         race_lines[prompt_idx],
-        "prompt_received:/agentelegraph register as \"tmux-mcp-ready\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+        "prompt_received:/agentelegraph register as \"tmux-mcp-ready\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
     );
 
     // -------------------------------------------------------------------------
