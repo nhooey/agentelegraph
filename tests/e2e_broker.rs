@@ -1817,3 +1817,155 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listeners_stay_protected()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("reclaim-e2e.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut owner = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut challenger = McpHttpClient::connect(&server.base_url, "codex").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-code").await;
+
+    // 1. Register a live session and verify duplicate registration without secret is rejected.
+    let reg = owner
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "shared-name",
+                "vendor": "antigravity",
+                "workspace": "/repo/old",
+                "description": "original owner",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(reg["created"], true);
+    let old_secret = reg["session_secret"].as_str().unwrap().to_owned();
+
+    let live_dup = challenger
+        .call_tool_raw(
+            "register",
+            json!({
+                "session_id": "shared-name",
+                "vendor": "codex",
+                "workspace": "/repo/new",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        live_dup["isError"], true,
+        "live session must reject duplicate registration without secret"
+    );
+
+    // Register a Claude channel subscriber and enqueue a pending message for shared-name.
+    let claude_reg = claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-channel-peer",
+                "vendor": "claude-code",
+                "workspace": "/repo/claude",
+                "supports_claude_channel": true
+            }),
+        )
+        .await;
+    assert_eq!(claude_reg["created"], true);
+
+    claude
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "shared-name",
+                "body": "queued before expiry"
+            }),
+        )
+        .await;
+
+    // 2. Backdate claude-channel-peer past TTL in SQLite: active ChannelRegistry subscriber must still block reclaim.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET last_seen_at_ms = 1000 WHERE session_id = 'claude-channel-peer'",
+            [],
+        )
+        .unwrap();
+    }
+    let channel_protected = challenger
+        .call_tool_raw(
+            "register",
+            json!({
+                "session_id": "claude-channel-peer",
+                "vendor": "codex",
+                "workspace": "/repo/hijack",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        channel_protected["isError"], true,
+        "session with active Claude channel subscriber must reject duplicate registration even if last_seen_at is old"
+    );
+
+    // 3. Backdate shared-name past TTL with no active waiter/subscriber: challenger cleanly reclaims it.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET last_seen_at_ms = 1000 WHERE session_id = 'shared-name'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let reclaimed = challenger
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "shared-name",
+                "vendor": "codex",
+                "workspace": "/repo/new",
+                "description": "reclaimed owner",
+                "supports_claude_channel": false,
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    assert_eq!(reclaimed["created"], true);
+    let new_secret = reclaimed["session_secret"].as_str().unwrap().to_owned();
+    assert_ne!(new_secret, old_secret);
+    assert_eq!(reclaimed["session"]["vendor"], "codex");
+    assert_eq!(reclaimed["session"]["workspace"], "/repo/new");
+    assert_eq!(reclaimed["session"]["description"], "reclaimed owner");
+    assert_eq!(reclaimed["mode"], "on-demand");
+    assert_eq!(reclaimed["unread_count"], 1);
+
+    // 4. Old secret is rejected from a fresh unbound connection after reclaim.
+    let mut stale_client = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let old_secret_rejected = stale_client
+        .call_tool_raw(
+            "register",
+            json!({
+                "session_id": "shared-name",
+                "vendor": "antigravity",
+                "workspace": "/repo/old",
+                "session_secret": old_secret
+            }),
+        )
+        .await;
+    assert_eq!(
+        old_secret_rejected["isError"], true,
+        "dead session's old secret must be rejected after reclaim"
+    );
+
+    // 5. Historical pending message remains drainable by the reclaimed session.
+    let inbox = challenger
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["messages"][0]["body"], "queued before expiry");
+
+    server.stop().await;
+}

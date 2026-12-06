@@ -26,7 +26,8 @@ pub use filter::{
 pub use harness::{AGENT_CONTEXT_ENV_VARS, Harness};
 pub use model::{
     ClientVendor, DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary,
-    RecipientStatus, RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionRecord,
-    SessionSecret, TimestampMs, Workspace, authorize_registration, normalize_optional_text,
+    RecipientStatus, RegisterInput, RegisterMode, RegistrationResolution, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, authorize_registration,
+    is_session_reclaimable, normalize_optional_text, resolve_registration,
 };
 pub use state::{BrokerState, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome};

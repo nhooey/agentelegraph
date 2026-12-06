@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::core::{
     ClientVendor, DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary,
     RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs, Workspace, authorize_registration, normalize_optional_text,
+    TimestampMs, Workspace, normalize_optional_text, resolve_registration,
 };
 use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
@@ -262,31 +262,35 @@ impl BrokerStore for SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing: Option<(i64, Option<String>)> = tx
+        let existing: Option<(i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT registered_at_ms, session_secret FROM sessions WHERE session_id = ?1",
+                "SELECT registered_at_ms, last_seen_at_ms, session_secret FROM sessions WHERE session_id = ?1",
                 params![input.session_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
 
-        let (created, registered_at, session_secret) = match existing {
-            Some((ms, Some(raw_secret))) => {
-                let stored_secret = SessionSecret::parse(&raw_secret)?;
-                if !authorize_registration(
-                    input.caller_already_bound,
-                    &stored_secret,
-                    input.provided_secret.as_ref(),
-                ) {
-                    return Err(StorageError::Domain(DomainError::UnauthorizedSession {
-                        session_id: input.session_id,
-                    }));
-                }
-                (false, TimestampMs::new(ms)?, stored_secret)
+        let existing_parsed = match existing {
+            Some((reg_ms, last_seen_ms, raw_secret)) => {
+                let secret = raw_secret
+                    .as_deref()
+                    .map(SessionSecret::parse)
+                    .transpose()?;
+                Some((
+                    TimestampMs::new(reg_ms)?,
+                    TimestampMs::new(last_seen_ms)?,
+                    secret,
+                ))
             }
-            Some((ms, None)) => (false, TimestampMs::new(ms)?, input.generated_secret),
-            None => (true, input.now, input.generated_secret),
+            None => None,
         };
+
+        let resolution = resolve_registration(
+            existing_parsed
+                .as_ref()
+                .map(|(reg, last_seen, secret)| (*reg, *last_seen, secret.as_ref())),
+            &input,
+        )?;
 
         tx.execute(
             "INSERT INTO sessions (
@@ -306,8 +310,9 @@ impl BrokerStore for SqliteStore {
                 description = excluded.description,
                 supports_claude_channel = excluded.supports_claude_channel,
                 mode = excluded.mode,
+                registered_at_ms = excluded.registered_at_ms,
                 last_seen_at_ms = excluded.last_seen_at_ms,
-                session_secret = COALESCE(sessions.session_secret, excluded.session_secret)",
+                session_secret = excluded.session_secret",
             params![
                 input.session_id.as_str(),
                 input.vendor.as_label(),
@@ -315,9 +320,9 @@ impl BrokerStore for SqliteStore {
                 description.as_deref(),
                 i64::from(input.supports_claude_channel),
                 input.mode.as_str(),
-                registered_at.as_i64(),
+                resolution.registered_at.as_i64(),
                 input.now.as_i64(),
-                session_secret.as_str(),
+                resolution.session_secret.as_str(),
             ],
         )?;
 
@@ -331,11 +336,11 @@ impl BrokerStore for SqliteStore {
                 description,
                 supports_claude_channel: input.supports_claude_channel,
                 mode: input.mode,
-                registered_at,
+                registered_at: resolution.registered_at,
                 last_seen_at: input.now,
             },
-            session_secret,
-            created,
+            session_secret: resolution.session_secret,
+            created: resolution.created,
         })
     }
 
@@ -675,6 +680,8 @@ mod tests {
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: SessionSecret::parse("sec-agy-1").unwrap(),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3600,
                     now: ts(1_000),
                 })
                 .unwrap();
@@ -689,6 +696,8 @@ mod tests {
                     caller_already_bound: false,
                     provided_secret: None,
                     generated_secret: SessionSecret::parse("sec-claude-1").unwrap(),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3600,
                     now: ts(1_000),
                 })
                 .unwrap();
@@ -764,6 +773,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: SessionSecret::parse("sec-sender").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(1_000),
             })
             .unwrap();
@@ -778,6 +789,8 @@ mod tests {
                 caller_already_bound: false,
                 provided_secret: None,
                 generated_secret: SessionSecret::parse("sec-receiver").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
                 now: ts(1_000),
             })
             .unwrap();
@@ -854,5 +867,150 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplicates() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("reclaim.sqlite3");
+        let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+
+        let first = store
+            .register(RegisterInput {
+                session_id: sid("reclaim-me"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/old".to_owned(),
+                description: Some("original".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-old").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(1_000),
+            })
+            .unwrap();
+        assert!(first.created);
+
+        // Enqueue a pending message to verify reclaim keeps historical messages intact.
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("peer"),
+                to_session: sid("reclaim-me"),
+                thread_id: Some("Audit".to_owned()),
+                body: "pending before expiry".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(2_000),
+            })
+            .unwrap();
+
+        // Live session (within TTL) rejects duplicate registration without matching secret.
+        let live_err = store
+            .register(RegisterInput {
+                session_id: sid("reclaim-me"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/new".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-new").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(61_000),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            live_err,
+            StorageError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Past TTL with an active listener still rejects duplicate registration.
+        let listener_err = store
+            .register(RegisterInput {
+                session_id: sid("reclaim-me"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/new".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-new").unwrap(),
+                has_active_listener: true,
+                session_ttl_seconds: 60,
+                now: ts(120_000),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            listener_err,
+            StorageError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Past TTL with no active listener reclaims the row and rotates session_secret in SQLite.
+        let reclaimed = store
+            .register(RegisterInput {
+                session_id: sid("reclaim-me"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/new".to_owned(),
+                description: Some("fresh owner".to_owned()),
+                supports_claude_channel: true,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-new").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 60,
+                now: ts(61_001),
+            })
+            .unwrap();
+        assert!(reclaimed.created);
+        assert_eq!(reclaimed.session_secret.as_str(), "sec-new");
+        assert_eq!(reclaimed.session.registered_at, ts(61_001));
+        assert_eq!(reclaimed.session.last_seen_at, ts(61_001));
+        assert_eq!(
+            reclaimed.session.vendor,
+            ClientVendor::Known(Harness::Codex)
+        );
+        assert_eq!(reclaimed.session.workspace, "/repo/new");
+        assert_eq!(
+            reclaimed.session.description.as_deref(),
+            Some("fresh owner")
+        );
+        assert!(reclaimed.session.supports_claude_channel);
+        assert_eq!(reclaimed.session.mode, RegisterMode::OnDemand);
+
+        // Persisted secret is rotated: old secret fails, new secret succeeds.
+        assert!(
+            !store
+                .verify_session_secret(
+                    &sid("reclaim-me"),
+                    &SessionSecret::parse("sec-old").unwrap()
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .verify_session_secret(
+                    &sid("reclaim-me"),
+                    &SessionSecret::parse("sec-new").unwrap()
+                )
+                .unwrap()
+        );
+
+        let persisted = store.get_session(&sid("reclaim-me")).unwrap().unwrap();
+        assert_eq!(persisted.registered_at, ts(61_001));
+        assert_eq!(persisted.last_seen_at, ts(61_001));
+        assert_eq!(persisted.vendor, ClientVendor::Known(Harness::Codex));
+
+        // Historical pending message remains intact and drainable.
+        let peers = store.list_sessions(ts(61_002), 60).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].unread_count, 1);
+        let drained = store.drain_unread(&sid("reclaim-me"), ts(61_003)).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].body, "pending before expiry");
     }
 }
