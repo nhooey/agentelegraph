@@ -52,7 +52,7 @@ display:
   underline_headers: true
   # Single character repeated to draw header underlines and card rules.
   underline_char: "─"
-  # Frame message bodies inside a rounded box-drawn card while preserving sender newlines verbatim.
+  # Frame message bodies using Markdown blockquotes (> ) in Markdown output and wrapped rounded box cards in terminal output.
   frame_body: true
   # Maximum width in columns for horizontal rule, border, and underline lines when terminal width is known (>= 20).
   rule_max_width: 120

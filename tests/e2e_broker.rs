@@ -413,16 +413,13 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let send_rendered = send_to_agy["rendered"]
         .as_str()
         .expect("send_message must return rendered Markdown");
-    let fallback_bar = "─".repeat(79);
-    assert!(
-        send_rendered.starts_with(&format!(
-            "📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`  \n╭{fallback_bar}  \n"
-        )),
+    assert_eq!(
+        send_rendered,
+        format!(
+            "📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n\n> Please run nix flake check"
+        ),
         "unexpected send_message rendered: {send_rendered:?}"
     );
-    assert!(send_rendered.contains(&format!(
-        "\n│ Please run nix flake check  \n╰{fallback_bar}"
-    )));
 
     let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
         .await
@@ -437,15 +434,13 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let wait_rendered = wait_result["rendered"]
         .as_str()
         .expect("wait_for_message must return rendered Markdown when messages arrive");
-    assert!(
-        wait_rendered.starts_with(&format!(
-            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  \n╭{fallback_bar}  \n"
-        )),
+    assert_eq!(
+        wait_rendered,
+        format!(
+            "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n\n> Please run nix flake check"
+        ),
         "unexpected wait_for_message rendered: {wait_rendered:?}"
     );
-    assert!(wait_rendered.contains(&format!(
-        "\n│ Please run nix flake check  \n╰{fallback_bar}"
-    )));
     assert_eq!(
         wait_result["rendered_plain"].as_str(),
         Some(
@@ -1316,8 +1311,8 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     );
     let sent_rendered = stale_sent["rendered"].as_str().unwrap();
     assert!(
-        sent_rendered.ends_with(warning),
-        "rendered must append warning directly below card: {sent_rendered:?}"
+        sent_rendered.ends_with(&format!("\n\n{warning}")),
+        "rendered must place warning in a separate paragraph below blockquote: {sent_rendered:?}"
     );
     let stale_msg_id = stale_sent["message"]["id"].as_i64().unwrap();
 
@@ -1442,20 +1437,19 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
             }),
         )
         .await;
-    let expected_bar = "─".repeat(79);
     let sent_rendered = sent["rendered"].as_str().unwrap();
     let sent_lines: Vec<&str> = sent_rendered.lines().collect();
-    assert_eq!(sent_lines[1], format!("╭{expected_bar}  "));
-    assert_eq!(sent_lines[2], format!("│ {long_sentence}  "));
-    assert_eq!(sent_lines[3], "│  ");
+    assert_eq!(sent_lines[1], "");
+    assert_eq!(sent_lines[2], format!("> {long_sentence}"));
+    assert_eq!(sent_lines[3], ">");
     assert_eq!(
         sent_lines[4],
-        "│ - Second paragraph bullet preserved verbatim  "
+        "> - Second paragraph bullet preserved verbatim"
     );
-    assert_eq!(sent_lines[5], format!("╰{expected_bar}"));
+    assert_eq!(sent_lines[5], "");
     assert!(
         sent_lines[6].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
-        "expected idle warning immediately after card bottom without stray blank line, got: {:?}",
+        "expected idle warning on a separate paragraph outside blockquote, got: {:?}",
         sent_lines
     );
 
@@ -1466,17 +1460,16 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
     let recv_lines: Vec<&str> = recv_rendered.lines().collect();
     assert_eq!(
         recv_lines.len(),
-        6,
+        5,
         "must not invent stray trailing lines: {recv_lines:?}"
     );
-    assert_eq!(recv_lines[1], format!("╭{expected_bar}  "));
-    assert_eq!(recv_lines[2], format!("│ {long_sentence}  "));
-    assert_eq!(recv_lines[3], "│  ");
+    assert_eq!(recv_lines[1], "");
+    assert_eq!(recv_lines[2], format!("> {long_sentence}"));
+    assert_eq!(recv_lines[3], ">");
     assert_eq!(
         recv_lines[4],
-        "│ - Second paragraph bullet preserved verbatim  "
+        "> - Second paragraph bullet preserved verbatim"
     );
-    assert_eq!(recv_lines[5], format!("╰{expected_bar}"));
 
     server.stop().await;
 }
@@ -1670,7 +1663,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     );
     let rendered = sent["rendered"].as_str().unwrap();
     assert!(rendered.contains("🤖·`2 recipients`"));
-    assert!(rendered.contains("│ First line  \n│ Second line  "));
+    assert!(rendered.contains("\n\n> First line\n> Second line"));
 
     let claude_inbox = claude
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
