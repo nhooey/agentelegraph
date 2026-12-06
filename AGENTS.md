@@ -22,6 +22,7 @@ There is no hosted CI.
 - `nix fmt`: formats Nix files with `nixfmt` via `treefmt-nix`.
 - `nix flake check`: verifies formatting and flake outputs.
 - `nix run .#mux-integration-test`: runs the declarative multiplexer integration test driver (`tools/agentelegraph-mux-e2e --help`).
+- `nix run .#check-agy-workarounds`: runs upstream `agy` workaround retirement canaries (exit `0` still broken, `1` fixed, `2` inconclusive).
 
 ## Dev shell
 
