@@ -772,6 +772,149 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 }
 
 #[tokio::test]
+async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-delete-mcp.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-delete-mcp",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let agy_secret = agy_reg["session_secret"].as_str().unwrap().to_owned();
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-observer",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+
+    // Park wait_for_message(timeout_seconds: -1) on a dedicated MCP HTTP session.
+    let waiter_client = McpHttpClient::connect(&server.base_url, "agy-delete-bg").await;
+    let waiter_mcp_url = waiter_client.mcp_url.clone();
+    let waiter_mcp_session_id = waiter_client.session_id.clone();
+
+    let wait_task = tokio::spawn(async move {
+        let resp = waiter_client
+            .http
+            .post(&waiter_client.mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &waiter_client.session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_message",
+                    "arguments": {
+                        "session_id": "agy-delete-mcp",
+                        "session_secret": agy_secret,
+                        "timeout_seconds": -1
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        resp.text().await.unwrap_or_default()
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Confirm the waiter is registered in WakeupHub (status == listening).
+    let listening_before = sender
+        .call_tool(
+            "list_sessions",
+            json!({
+                "filter": {
+                    "session_id": "agy-delete-mcp",
+                    "status": ["listening"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        listening_before["sessions"].as_array().unwrap().len(),
+        1,
+        "agy-delete-mcp must be classified as listening while wait_for_message is parked"
+    );
+
+    // Send DELETE /mcp for the parked MCP session.
+    let delete_resp = Client::new()
+        .delete(&waiter_mcp_url)
+        .header("Mcp-Session-Id", &waiter_mcp_session_id)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        delete_resp.status().is_success(),
+        "DELETE /mcp must succeed, got {}",
+        delete_resp.status()
+    );
+
+    // The parked wait_for_message HTTP stream must terminate promptly.
+    let _body = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("DELETE /mcp must cancel and unblock parked wait_for_message")
+        .unwrap();
+
+    // Give WaiterGuard::drop a brief tick and verify WakeupHub no longer lists a waiter.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let listening_after = sender
+        .call_tool(
+            "list_sessions",
+            json!({
+                "filter": {
+                    "session_id": "agy-delete-mcp",
+                    "status": ["listening"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        listening_after["sessions"].as_array().unwrap().len(),
+        0,
+        "DELETE /mcp must remove the cancelled waiter from WakeupHub"
+    );
+
+    // Messages sent after DELETE /mcp must stay queued in SQLite for the next drain.
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-delete-mcp",
+                "body": "intact after delete mcp"
+            }),
+        )
+        .await;
+
+    let drained = agy
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained["timed_out"], false);
+    assert_eq!(drained["messages"][0]["body"], "intact after delete mcp");
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("e2e-http-cancel.sqlite3");
