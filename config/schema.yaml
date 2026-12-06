@@ -1,0 +1,175 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: AppConfig
+description: Validated runtime configuration for `agentelegraph`.
+type: object
+properties:
+  display:
+    description: Message and session list display formatting settings.
+    $ref: '#/$defs/DisplayConfig'
+  logging:
+    description: Broker logging settings.
+    $ref: '#/$defs/LoggingConfig'
+  server:
+    description: Streamable HTTP MCP server listener settings.
+    $ref: '#/$defs/ServerConfig'
+  sessions:
+    description: Session liveness and long-poll wait settings.
+    $ref: '#/$defs/SessionsConfig'
+  storage:
+    description: SQLite persistence settings.
+    $ref: '#/$defs/StorageConfig'
+additionalProperties: false
+required:
+- server
+- storage
+- sessions
+- logging
+- display
+$defs:
+  DisplayConfig:
+    description: Message and session list display formatting configuration.
+    type: object
+    properties:
+      field_connector:
+        description: Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
+        type: string
+      group_separator:
+        description: Separator placed between metadata groups in a message header (e.g. "  " or " · ").
+        type: string
+      inbound_prefix:
+        description: Non-empty prefix rendered before inbound (received) peer messages.
+        type: string
+        minLength: 1
+      outbound_prefix:
+        description: Non-empty prefix rendered before outbound (sent) peer messages.
+        type: string
+        minLength: 1
+      quote_thread:
+        description: Wrap thread subjects in double quotes instead of inline code.
+        type: boolean
+      register_prefix:
+        description: Non-empty prefix rendered before session registration status lines.
+        type: string
+        minLength: 1
+      sequence_emoji:
+        description: Emoji denoter placed before message sequence IDs (empty disables the denoter).
+        type: string
+      session_emoji:
+        description: Emoji denoter placed before session identifiers and session counts (empty disables the denoter).
+        type: string
+      sessions_prefix:
+        description: Non-empty prefix rendered before active session listings.
+        type: string
+        minLength: 1
+      thread_emoji:
+        description: Emoji denoter placed before thread subjects (empty disables the denoter).
+        type: string
+      underline_char:
+        description: Single character repeated to draw header underlines when `display.underline_headers` is true.
+        type: string
+      underline_headers:
+        description: Render a decorative underline beneath message headers.
+        type: boolean
+      use_blockquote:
+        description: Render message bodies as Markdown blockquotes instead of plain paragraphs.
+        type: boolean
+    additionalProperties: false
+    required:
+    - register_prefix
+    - inbound_prefix
+    - outbound_prefix
+    - sessions_prefix
+    - session_emoji
+    - thread_emoji
+    - sequence_emoji
+    - field_connector
+    - group_separator
+    - quote_thread
+    - underline_headers
+    - underline_char
+    - use_blockquote
+  LogLevel:
+    description: Tracing filter level for broker logs written to stderr.
+    oneOf:
+    - description: Log only fatal and unrecoverable errors.
+      type: string
+      const: error
+    - description: Log warnings and errors.
+      type: string
+      const: warn
+    - description: Log informational lifecycle events, warnings, and errors.
+      type: string
+      const: info
+    - description: Log detailed debugging diagnostics.
+      type: string
+      const: debug
+    - description: Log verbose trace-level events.
+      type: string
+      const: trace
+  LoggingConfig:
+    description: Broker logging configuration.
+    type: object
+    properties:
+      level:
+        description: Tracing filter level for broker logs written to stderr.
+        $ref: '#/$defs/LogLevel'
+    additionalProperties: false
+    required:
+    - level
+  ServerConfig:
+    description: Streamable HTTP MCP server listener configuration.
+    type: object
+    properties:
+      host:
+        description: Loopback interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1" or "::1").
+        type: string
+      mcp_path:
+        description: Non-empty HTTP path starting with "/" where the Streamable HTTP MCP endpoint is mounted.
+        type: string
+        minLength: 2
+      port:
+        description: TCP port for the Streamable HTTP MCP server (1..=65535).
+        type: integer
+        format: uint16
+        maximum: 65535
+        minimum: 1
+    additionalProperties: false
+    required:
+    - host
+    - port
+    - mcp_path
+  SessionsConfig:
+    description: Session liveness and `wait_for_message` configuration.
+    type: object
+    properties:
+      max_wait_seconds:
+        description: Upper bound in seconds on `wait_for_message` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
+        type: integer
+        format: uint64
+        minimum: 0
+      ttl_seconds:
+        description: Duration in seconds after a session's last heartbeat before it is considered stale and pruned from active listings (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+    additionalProperties: false
+    required:
+    - ttl_seconds
+    - max_wait_seconds
+  StorageConfig:
+    description: SQLite persistence configuration.
+    type: object
+    properties:
+      busy_timeout_ms:
+        description: SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      db_path:
+        description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
+        type: string
+        minLength: 1
+    additionalProperties: false
+    required:
+    - db_path
+    - busy_timeout_ms

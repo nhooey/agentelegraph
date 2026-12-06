@@ -54,7 +54,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 ## Standard output templates
 
 Use the broker-rendered `rendered` Markdown string returned by `send_message`, `wait_for_message`, and `list_sessions` **verbatim** so every session emits the exact user-configured format without hand-counting underline characters or paraphrasing messages.
-Defaults match the `[display]` section of `config/defaults.toml`, can be customized in `$XDG_CONFIG_HOME/agentelegraph/config.toml`, and can be previewed at any time with `agentelegraph preview [--format auto|terminal|markdown]`.
+Defaults match the `display` section of `config/defaults.yaml`, can be customized in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`, and can be previewed at any time with `agentelegraph preview [--format auto|terminal|markdown]`.
 
 ### Registered
 

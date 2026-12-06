@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=./schema.yaml
+# agentelegraph shipped defaults.
+# User overrides belong in $XDG_CONFIG_HOME/agentelegraph/config.yaml
+# and only need to list keys that differ from these defaults.
+
+server:
+  # Loopback interface address to bind the Streamable HTTP MCP server.
+  host: "127.0.0.1"
+  # TCP port for the Streamable HTTP MCP server.
+  port: 7337
+  # HTTP path where the Streamable HTTP MCP endpoint is mounted.
+  mcp_path: "/mcp"
+
+storage:
+  # Path to the SQLite database file (WAL mode).
+  db_path: "~/.local/share/agentelegraph/broker.sqlite3"
+  # SQLite busy timeout in milliseconds when waiting for a write lock.
+  busy_timeout_ms: 5000
+
+sessions:
+  # Duration in seconds after a session's last heartbeat before it is pruned from active listings.
+  ttl_seconds: 3600
+  # Upper bound in seconds on wait_for_message blocking duration; 0 disables the cap.
+  max_wait_seconds: 0
+
+logging:
+  # Tracing filter level for broker logs written to stderr.
+  level: info
+
+display:
+  # Prefix rendered before session registration status lines.
+  register_prefix: "📡 ❯"
+  # Prefix rendered before inbound (received) peer messages.
+  inbound_prefix: "📩 ❮❮❮"
+  # Prefix rendered before outbound (sent) peer messages.
+  outbound_prefix: "📤 ❯❯❯"
+  # Prefix rendered before active session listings.
+  sessions_prefix: "📋 ❯"
+  # Emoji denoter placed before session identifiers and session counts.
+  session_emoji: "🤖"
+  # Emoji denoter placed before thread subjects.
+  thread_emoji: "🧵"
+  # Emoji denoter placed before message sequence IDs.
+  sequence_emoji: "🔖"
+  # Light connector placed between an emoji denoter and its value.
+  field_connector: "·"
+  # Separator placed between metadata groups in a message header.
+  group_separator: "  "
+  # Wrap thread subjects in double quotes instead of inline code.
+  quote_thread: true
+  # Render a decorative underline beneath message headers.
+  underline_headers: true
+  # Single character repeated to draw header underlines when display.underline_headers is true.
+  underline_char: "─"
+  # Render message bodies as Markdown blockquotes instead of plain paragraphs.
+  use_blockquote: false
