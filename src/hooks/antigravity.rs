@@ -1,10 +1,20 @@
 //! Antigravity `PreToolUse` hook enforcing session-name parity via local `ConversationService`.
 
+use std::time::Duration;
+
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::hooks::{HookDecision, HookError, is_register_tool_name, validate_session_name_parity};
+
+const CONVERSATION_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterHookInput<'a> {
+    NotRegisterTool,
+    Register { session_id: Option<&'a str> },
+}
 
 #[derive(Debug, Deserialize)]
 struct AntigravityToolCall {
@@ -83,14 +93,20 @@ pub async fn evaluate_payload(
     env: Option<&ConversationServiceEnv>,
 ) -> Result<HookDecision, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
-    let Some(requested) = extract_register_session_id(&payload) else {
+    let RegisterHookInput::Register {
+        session_id: requested,
+    } = extract_register_session_id(&payload)
+    else {
         return Ok(HookDecision::Allow);
     };
     let Some(env) = env else {
         return Ok(HookDecision::Allow);
     };
 
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(CONVERSATION_SERVICE_TIMEOUT)
+        .no_proxy()
+        .build()?;
     let current_title = get_conversation_title(&client, env).await?;
 
     if current_title.is_none()
@@ -108,9 +124,7 @@ pub async fn evaluate_payload(
 }
 
 /// Extracts `session_id` if the hook payload targets `agentelegraph`'s `register` tool.
-///
-/// Returns `None` for unrelated tools (including `call_mcp_tool` calls to other servers/tools).
-fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Option<Option<&str>> {
+fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> RegisterHookInput<'_> {
     let (name, args) = match &payload.tool_call {
         Some(tc) => (tc.name.as_str(), &tc.args),
         None => {
@@ -124,10 +138,14 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Option
     };
 
     if name == "call_mcp_tool" {
-        let server = args.get("ServerName").and_then(Value::as_str)?;
-        let tool = args.get("ToolName").and_then(Value::as_str)?;
+        let Some(server) = args.get("ServerName").and_then(Value::as_str) else {
+            return RegisterHookInput::NotRegisterTool;
+        };
+        let Some(tool) = args.get("ToolName").and_then(Value::as_str) else {
+            return RegisterHookInput::NotRegisterTool;
+        };
         if !server.contains("agentelegraph") || tool != "register" {
-            return None;
+            return RegisterHookInput::NotRegisterTool;
         }
         let session_id = args
             .get("Arguments")
@@ -135,11 +153,11 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Option
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        return Some(session_id);
+        return RegisterHookInput::Register { session_id };
     }
 
     if !is_register_tool_name(name) {
-        return None;
+        return RegisterHookInput::NotRegisterTool;
     }
 
     let session_id = args
@@ -148,7 +166,7 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Option
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    Some(session_id)
+    RegisterHookInput::Register { session_id }
 }
 
 /// Pure extraction of a conversation's title from a `GetConversation` JSON response.

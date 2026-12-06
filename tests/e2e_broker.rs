@@ -11,10 +11,10 @@ use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use agentelegraph::broker::BrokerService;
 use agentelegraph::config::{FlagOverrides, load_config};
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 use agentelegraph::storage::sqlite::SqliteStore;
-use agentelegraph::tools::BrokerService;
 
 struct TestServer {
     base_url: String,

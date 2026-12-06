@@ -1,0 +1,78 @@
+use std::io::Read;
+use std::process::ExitCode;
+
+use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
+
+use super::HookCommand;
+
+pub async fn run(action: HookCommand) -> ExitCode {
+    match action {
+        HookCommand::ClaudePreRegister => {
+            let mut input = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut input) {
+                eprintln!("hook error: {err}");
+                return ExitCode::FAILURE;
+            }
+            match claude::evaluate_payload(&input) {
+                Ok(decision) => emit_hook_decision(&decision),
+                Err(err) => {
+                    eprintln!("hook error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        HookCommand::ClaudePostWaitForMessage => {
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_ok() {
+                let display_fmt = load_from_environment(None, &FlagOverrides::default())
+                    .map(|effective| effective.config.display)
+                    .unwrap_or_default();
+                if let Some(json_out) =
+                    claude::evaluate_post_wait_for_message_with_style(&input, &display_fmt)
+                {
+                    println!("{json_out}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        HookCommand::AntigravityPreRegister => {
+            let mut input = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut input) {
+                eprintln!("hook error: {err}");
+                return ExitCode::FAILURE;
+            }
+            let env = antigravity::ConversationServiceEnv::from_env();
+            match antigravity::evaluate_payload(&input, env.as_ref()).await {
+                Ok(decision) => {
+                    println!("{}", decision.to_antigravity_pre_tool_use_json());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("hook error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        HookCommand::CodexCheckSession {
+            rollout,
+            session_id,
+        } => {
+            let decision = codex::check_rollout_file(&rollout, &session_id);
+            match decision {
+                HookDecision::Allow => ExitCode::SUCCESS,
+                HookDecision::Deny { reason } => {
+                    eprintln!("{reason}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+fn emit_hook_decision(decision: &HookDecision) -> ExitCode {
+    if let Some(json_out) = decision.to_pre_tool_use_json() {
+        println!("{json_out}");
+    }
+    ExitCode::SUCCESS
+}

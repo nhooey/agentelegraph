@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use agentelegraph::client::BrokerClient;
 use agentelegraph::core::Harness;
+use agentelegraph::util::now_unix_ms;
 use clap::{Parser, ValueEnum};
-use reqwest::Client;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
@@ -188,12 +189,6 @@ fn log_info(json_mode: bool, msg: &str) {
     }
 }
 
-fn current_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -273,7 +268,10 @@ async fn run_test_in_dir(
     );
     let broker_start = Instant::now();
     let mut broker = spawn_broker(&cli.broker_bin, port, &db_path, &logs_dir)?;
-    wait_for_healthz(&base_url, Duration::from_secs(15)).await?;
+    let broker_client = BrokerClient::from_base_url(&base_url, Duration::from_secs(1))?;
+    broker_client
+        .wait_for_healthz(Duration::from_secs(15))
+        .await?;
     let broker_startup_ms = elapsed_ms(broker_start);
 
     let agents: Vec<Harness> = cli.agents.iter().copied().map(Harness::from).collect();
@@ -443,26 +441,6 @@ fn spawn_broker(
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
         .spawn()
-}
-
-async fn wait_for_healthz(
-    base_url: &str,
-    timeout: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::new();
-    let url = format!("{base_url}/healthz");
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(resp) = client.get(&url).send().await
-            && resp.status().is_success()
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("broker did not become healthy at {url}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn wait_for_sessions(
@@ -647,7 +625,7 @@ fn spawn_agent(
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
 
-    let spawn_epoch_ms = current_unix_ms();
+    let spawn_epoch_ms = now_unix_ms();
     let spawn_instant = Instant::now();
     let child = cmd.spawn()?;
     Ok(SpawnedAgent {
@@ -686,7 +664,7 @@ fn spawn_collector(
                 harness,
                 role,
                 spawn_epoch_ms: spawned.spawn_epoch_ms,
-                exit_epoch_ms: current_unix_ms(),
+                exit_epoch_ms: now_unix_ms(),
                 wall_ms: elapsed_ms(spawned.spawn_instant),
                 success: status.success(),
                 exit_code: status.code(),
@@ -699,7 +677,7 @@ fn spawn_collector(
                     harness,
                     role,
                     spawn_epoch_ms: spawned.spawn_epoch_ms,
-                    exit_epoch_ms: current_unix_ms(),
+                    exit_epoch_ms: now_unix_ms(),
                     wall_ms: elapsed_ms(spawned.spawn_instant),
                     success: false,
                     exit_code: None,

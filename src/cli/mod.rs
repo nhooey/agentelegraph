@@ -1,0 +1,498 @@
+//! Command-line argument definitions and subcommand dispatch.
+
+mod cancel_waiter;
+mod config;
+mod hook;
+mod launch;
+mod preview;
+mod serve;
+mod sessions;
+mod setup;
+mod status;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use agentelegraph::config::FlagOverrides;
+use agentelegraph::core::{Harness, PreviewMode, RegisterMode};
+use agentelegraph::healthz::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
+
+#[derive(Debug, Parser)]
+#[command(name = "agentelegraph", version, about)]
+pub struct Cli {
+    #[command(flatten)]
+    serve: ServeOverrides,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ServeOverrides {
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Loopback host address to bind (overrides server.host).
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// TCP port to bind (overrides server.port).
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// HTTP mount path for the Streamable HTTP MCP endpoint (overrides server.mcp_path).
+    #[arg(long)]
+    pub mcp_path: Option<String>,
+
+    /// SQLite database path or ":memory:" (overrides storage.db_path).
+    #[arg(long)]
+    pub db_path: Option<String>,
+
+    /// Session TTL in seconds (overrides sessions.ttl_seconds).
+    #[arg(long)]
+    pub ttl_seconds: Option<u64>,
+
+    /// Log level filter (overrides logging.level).
+    #[arg(long)]
+    pub log_level: Option<String>,
+}
+
+impl From<&ServeOverrides> for FlagOverrides {
+    fn from(value: &ServeOverrides) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            mcp_path: value.mcp_path.clone(),
+            db_path: value.db_path.clone(),
+            ttl_seconds: value.ttl_seconds,
+            log_level: value.log_level.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Args, Default)]
+pub struct BrokerEndpointArgs {
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Loopback host address of the running broker (overrides server.host).
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// TCP port of the running broker (overrides server.port).
+    #[arg(long)]
+    pub port: Option<u16>,
+}
+
+impl From<&BrokerEndpointArgs> for FlagOverrides {
+    fn from(value: &BrokerEndpointArgs) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Args, Default)]
+pub struct BrokerUrlArgs {
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Loopback host address to embed in generated client configs (overrides server.host).
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// TCP port to embed in generated client configs (overrides server.port).
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Streamable HTTP MCP path to embed in generated client configs (overrides server.mcp_path).
+    #[arg(long)]
+    pub mcp_path: Option<String>,
+}
+
+impl From<&BrokerUrlArgs> for FlagOverrides {
+    fn from(value: &BrokerUrlArgs) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            mcp_path: value.mcp_path.clone(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the local Streamable HTTP MCP broker (default when no subcommand is given).
+    Serve {
+        #[command(flatten)]
+        overrides: ServeOverrides,
+    },
+    /// Check whether the local broker is running and print health metrics.
+    Status {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Output raw JSON from the broker's /healthz endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active registered sessions from the local broker.
+    #[command(visible_alias = "list")]
+    Sessions {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Output raw JSON from the broker's /sessions endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel parked `wait_for_message` listeners on the local broker.
+    CancelWaiter {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Session ID whose parked `wait_for_message` listener should be cancelled.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        session_id: Option<String>,
+        /// Cancel all parked `wait_for_message` listeners across all sessions.
+        #[arg(long, conflicts_with = "session_id")]
+        all: bool,
+        /// Output raw JSON from the broker's /waiters/cancel endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect shipped defaults, YAML schema, or effective merged configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Run a client PreToolUse / session-name parity hook.
+    Hook {
+        #[command(subcommand)]
+        action: HookCommand,
+    },
+    /// Install plugins, shared skill, and optional launchd plist for non-Nix setups.
+    Setup {
+        #[command(flatten)]
+        broker: BrokerUrlArgs,
+        /// Preview planned writes without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Clients to configure (auto-detects installed CLIs on PATH when omitted).
+        #[arg(long, value_delimiter = ',')]
+        clients: Option<Vec<HarnessArg>>,
+        /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
+        #[arg(long)]
+        service: bool,
+    },
+    /// Launch a supported AI CLI pre-named and registered with agentelegraph.
+    Launch {
+        /// AI CLI harness to exec (resolved from PATH unless `--bin` is given).
+        harness: HarnessArg,
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Explicit path to the target executable to exec instead of resolving `<harness>` from PATH.
+        #[arg(long = "bin", value_name = "PATH")]
+        bin: Option<PathBuf>,
+        /// Session name to register under (defaults to `<cwd-basename>`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Registration mode controlling how inbound messages are handled.
+        #[arg(long, value_enum, default_value_t = RegisterModeArg::Listen)]
+        mode: RegisterModeArg,
+        /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
+        #[arg(long = "check-broker", alias = "require-broker")]
+        check_broker: bool,
+        /// Timeout in milliseconds for the `--check-broker` `/healthz` probe.
+        #[arg(
+            long = "healthz-timeout-ms",
+            default_value_t = DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS,
+            value_parser = clap::value_parser!(u64).range(1..),
+            value_name = "MS"
+        )]
+        healthz_timeout_ms: u64,
+        /// Print the resolved command without executing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Extra arguments passed through to the underlying CLI (place after `--`).
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
+    /// Render a sample peer exchange using the effective `display` configuration.
+    Preview {
+        /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output rendering target (`auto` detects Antigravity/agent context vs interactive TTY).
+        #[arg(long, value_enum, default_value_t = PreviewFormatArg::Auto)]
+        format: PreviewFormatArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HarnessArg {
+    Agy,
+    Claude,
+    Codex,
+    Opencode,
+}
+
+impl From<HarnessArg> for Harness {
+    fn from(value: HarnessArg) -> Self {
+        match value {
+            HarnessArg::Agy => Self::Antigravity,
+            HarnessArg::Claude => Self::ClaudeCode,
+            HarnessArg::Codex => Self::Codex,
+            HarnessArg::Opencode => Self::OpenCode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RegisterModeArg {
+    Listen,
+    OnDemand,
+    SendOnly,
+}
+
+impl From<RegisterModeArg> for RegisterMode {
+    fn from(value: RegisterModeArg) -> Self {
+        match value {
+            RegisterModeArg::Listen => Self::Listen,
+            RegisterModeArg::OnDemand => Self::OnDemand,
+            RegisterModeArg::SendOnly => Self::SendOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PreviewFormatArg {
+    Auto,
+    Terminal,
+    Markdown,
+}
+
+impl From<PreviewFormatArg> for PreviewMode {
+    fn from(value: PreviewFormatArg) -> Self {
+        match value {
+            PreviewFormatArg::Auto => Self::Auto,
+            PreviewFormatArg::Terminal => Self::Terminal,
+            PreviewFormatArg::Markdown => Self::Markdown,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print effective configuration with per-key layer provenance, or the shipped defaults.
+    Show {
+        #[command(flatten)]
+        overrides: ServeOverrides,
+        /// Print the complete shipped defaults file verbatim.
+        #[arg(long)]
+        defaults: bool,
+    },
+    /// Print the JSON Schema (serialized as YAML) for editor autocomplete and validation.
+    Schema,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Enforce Claude Code session custom-title parity on `register` (reads PreToolUse JSON from stdin).
+    ClaudePreRegister,
+    /// Display inbound `wait_for_message` results via Claude Code's PostToolUse `systemMessage`.
+    ClaudePostWaitForMessage,
+    /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
+    AntigravityPreRegister,
+    /// Verify a Codex rollout JSONL file's title matches `session_id`.
+    CodexCheckSession {
+        /// Path to the Codex rollout JSONL file.
+        #[arg(long)]
+        rollout: PathBuf,
+        /// Requested `session_id` to verify.
+        #[arg(long)]
+        session_id: String,
+    },
+}
+
+/// Dispatches the parsed CLI invocation and returns the process exit code.
+pub async fn run(cli: Cli) -> ExitCode {
+    match cli.command {
+        Some(Command::Config { action }) => config::run(action),
+        Some(Command::Hook { action }) => hook::run(action).await,
+        Some(Command::Setup {
+            broker,
+            dry_run,
+            clients,
+            service,
+        }) => {
+            let harnesses =
+                clients.map(|items| items.into_iter().map(Harness::from).collect::<Vec<_>>());
+            setup::run(&broker, dry_run, harnesses, service)
+        }
+        Some(Command::Launch {
+            harness,
+            broker,
+            bin,
+            name,
+            mode,
+            check_broker,
+            healthz_timeout_ms,
+            dry_run,
+            extra_args,
+        }) => {
+            launch::run(launch::LaunchRequest {
+                harness: harness.into(),
+                broker: &broker,
+                bin: bin.as_deref(),
+                name: name.as_deref(),
+                mode: mode.into(),
+                check_broker,
+                healthz_timeout_ms,
+                dry_run,
+                extra_args: &extra_args,
+            })
+            .await
+        }
+        Some(Command::Preview { config, format }) => preview::run(config.as_deref(), format),
+        Some(Command::Status { broker, json }) => {
+            let flags = FlagOverrides::from(&broker);
+            status::run(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::Sessions { broker, json }) => {
+            let flags = FlagOverrides::from(&broker);
+            sessions::run(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::CancelWaiter {
+            broker,
+            session_id,
+            all,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            cancel_waiter::run(
+                broker.config.as_deref(),
+                &flags,
+                session_id.as_deref(),
+                all,
+                json,
+            )
+            .await
+        }
+        Some(Command::Serve { overrides }) => serve::run(&overrides).await,
+        None => serve::run(&cli.serve).await,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_scopes_server_overrides_per_subcommand() {
+        assert!(Cli::try_parse_from(["agentelegraph", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "serve", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "status", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "sessions", "--port", "8080", "--json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "list", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "cancel-waiter",
+                "agy-main",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "cancel-waiter", "--all", "--port", "8080"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "cancel-waiter"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "cancel-waiter", "agy-main", "--all"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "setup",
+                "--port",
+                "8080",
+                "--mcp-path",
+                "/custom"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--bin",
+                "/opt/wrappers/agy-env",
+                "--check-broker",
+                "--healthz-timeout-ms",
+                "250",
+                "--port",
+                "8080",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--require-broker"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--healthz-timeout-ms",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--db-path", ":memory:"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "hook",
+                "claude-pre-register",
+                "--port",
+                "8080"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "preview"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "markdown"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "preview",
+                "--format",
+                "terminal",
+                "--config",
+                "/tmp/config.yaml"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "invalid"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "show"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "show", "--defaults"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "schema"]).is_ok());
+    }
+}

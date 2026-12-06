@@ -20,20 +20,7 @@ in
 
     launchd.agents.agentelegraph = {
       enable = true;
-      config = {
-        Label = "io.github.nhooey.agentelegraph";
-        ProgramArguments = common.mkProgramArguments cfg;
-        RunAtLoad = true;
-        KeepAlive = {
-          SuccessfulExit = false;
-        };
-      }
-      // lib.optionalAttrs (cfg.stdoutLogPath != null) {
-        StandardOutPath = cfg.stdoutLogPath;
-      }
-      // lib.optionalAttrs (cfg.stderrLogPath != null) {
-        StandardErrorPath = cfg.stderrLogPath;
-      };
+      config = common.mkLaunchdServiceConfig cfg;
     };
   };
 }

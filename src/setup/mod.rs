@@ -182,7 +182,7 @@ fn render_hooks_config(template: &str, bin_path: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(template) else {
         return template.to_owned();
     };
-    let quoted_bin = shell_quote_path(bin_path);
+    let quoted_bin = crate::util::shell_quote(bin_path);
     rewrite_hook_commands(&mut value, &quoted_bin);
     serde_json::to_string_pretty(&value)
         .map(|s| format!("{s}\n"))
@@ -208,18 +208,6 @@ fn rewrite_hook_commands(value: &mut Value, quoted_bin: &str) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
-}
-
-fn shell_quote_path(path: &str) -> String {
-    if !path.is_empty()
-        && path.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b'@')
-        })
-    {
-        return path.to_owned();
-    }
-    let escaped = path.replace('\'', "'\"'\"'");
-    format!("'{escaped}'")
 }
 
 fn xml_escape(raw: &str) -> String {

@@ -5,20 +5,23 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+use crate::broker::BrokerService;
 use crate::config::AppConfig;
-use crate::core::SessionId;
+use crate::protocol::http::{
+    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
+    SessionSummaryDto, SessionsResponse,
+};
+use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::BrokerMcpHandler;
-use crate::tools::{BrokerService, ListSessionsParams};
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
 /// and long-running `POST /mcp` (`wait_for_message`) streams.
@@ -108,71 +111,46 @@ where
         .await
 }
 
-async fn healthz_handler(State(broker): State<BrokerService>) -> (StatusCode, Json<Value>) {
+async fn healthz_handler(
+    State(broker): State<BrokerService>,
+) -> (StatusCode, Json<HealthResponse>) {
     match broker.health_metrics().await {
         Ok(metrics) => (
             StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "version": crate::VERSION,
-                "active_sessions": metrics.active_sessions,
-                "pending_messages": metrics.pending_messages,
-                "channel_subscribers": metrics.channel_subscribers,
-            })),
+            Json(HealthResponse::ok(
+                crate::VERSION,
+                metrics.active_sessions,
+                metrics.pending_messages,
+                metrics.channel_subscribers,
+            )),
         ),
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "error": err.to_string(),
-            })),
+            Json(HealthResponse::degraded(err.to_string())),
         ),
     }
 }
 
-async fn sessions_handler(State(broker): State<BrokerService>) -> (StatusCode, Json<Value>) {
+async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
     let ttl_seconds = broker.session_ttl_seconds();
     match broker.list_sessions(ListSessionsParams::default()).await {
         Ok(resp) => {
-            let sessions: Vec<Value> = resp
+            let sessions = resp
                 .sessions
                 .into_iter()
-                .map(|s| {
-                    let expires_at = s.last_seen_at.saturating_add_secs(ttl_seconds);
-                    json!({
-                        "session_id": s.session_id,
-                        "vendor": s.vendor.as_label(),
-                        "workspace": s.workspace,
-                        "description": s.description,
-                        "unread_count": s.unread_count,
-                        "last_seen_at": s.last_seen_at,
-                        "expires_at": expires_at,
-                    })
-                })
+                .map(|peer| SessionSummaryDto::from_peer(peer, ttl_seconds))
                 .collect();
-            (StatusCode::OK, Json(json!({ "sessions": sessions })))
+            (StatusCode::OK, Json(SessionsResponse { sessions })).into_response()
         }
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": err.to_string(),
-            })),
-        ),
+            Json(ApiErrorResponse::new(err.to_string())),
+        )
+            .into_response(),
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct CancelWaitersRequest {
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    all: Option<bool>,
-}
-
-async fn cancel_waiters_handler(
-    State(broker): State<BrokerService>,
-    body: Bytes,
-) -> (StatusCode, Json<Value>) {
+async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
     let request = if body.iter().all(u8::is_ascii_whitespace) {
         CancelWaitersRequest::default()
     } else {
@@ -181,48 +159,32 @@ async fn cancel_waiters_handler(
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": format!("invalid request body: {err}"),
-                    })),
-                );
+                    Json(ApiErrorResponse::new(format!(
+                        "invalid request body: {err}"
+                    ))),
+                )
+                    .into_response();
             }
         }
     };
 
-    if request.session_id.is_some() && request.all == Some(true) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "cannot specify both session_id and all: true",
-            })),
-        );
-    }
-
-    if request.session_id.is_none() && request.all == Some(false) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "specify session_id or all: true",
-            })),
-        );
-    }
-
-    let cancelled = match request.session_id {
-        Some(raw_id) => match SessionId::parse(&raw_id) {
-            Ok(session_id) => usize::from(broker.cancel_waiter(&session_id)),
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": err.to_string(),
-                    })),
-                );
-            }
-        },
-        None => broker.cancel_all_waiters(),
+    let target = match request.into_target() {
+        Ok(target) => target,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(message)),
+            )
+                .into_response();
+        }
     };
 
-    (StatusCode::OK, Json(json!({ "cancelled": cancelled })))
+    let cancelled = match target {
+        CancelTarget::Session(session_id) => usize::from(broker.cancel_waiter(&session_id)),
+        CancelTarget::All => broker.cancel_all_waiters(),
+    };
+
+    (StatusCode::OK, Json(CancelWaitersResponse { cancelled })).into_response()
 }
 
 #[cfg(test)]

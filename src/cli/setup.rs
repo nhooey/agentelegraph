@@ -1,0 +1,87 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::core::Harness;
+use agentelegraph::setup::{
+    apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path, plan_setup,
+};
+use agentelegraph::util::shell_quote;
+
+use super::BrokerUrlArgs;
+
+pub fn run(
+    broker: &BrokerUrlArgs,
+    dry_run: bool,
+    clients: Option<Vec<Harness>>,
+    service: bool,
+) -> ExitCode {
+    let flags = FlagOverrides::from(broker);
+    let effective = match load_from_environment(broker.config.as_deref(), &flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let broker_url = format!("http://{bind_addr}{}", effective.config.server.mcp_path);
+
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("setup error: HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let bin_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("setup error: failed to resolve current executable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if is_temporary_build_path(&bin_path) {
+        eprintln!(
+            "warning: current executable ({}) looks like a temporary target/debug/ build path; install a stable binary before running setup",
+            bin_path.display()
+        );
+    }
+    if service && !cfg!(target_os = "macos") {
+        eprintln!(
+            "warning: --service generates a macOS launchd plist, which is not used on this OS"
+        );
+    }
+    let selected =
+        clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
+    let files = plan_setup(&selected, service, &home, &bin_path, &broker_url);
+    if files.is_empty() {
+        println!(
+            "No clients detected or selected; pass --clients claude,agy,codex,opencode or --service."
+        );
+        return ExitCode::SUCCESS;
+    }
+    for file in &files {
+        let verb = if dry_run { "would write" } else { "write" };
+        println!("{verb}: {}", file.path.display());
+    }
+    match apply_plan(&files, dry_run) {
+        Ok(()) => {
+            if service && !dry_run && cfg!(target_os = "macos") {
+                let plist_path = launchd_plist_path(&home);
+                println!(
+                    "Next step: load the launchd agent with:\n  launchctl bootstrap gui/$(id -u) {}",
+                    shell_quote(&plist_path.display().to_string())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("setup error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
