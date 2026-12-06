@@ -357,6 +357,38 @@ mod tests {
     }
 
     #[test]
+    fn agy_mcp_config_preserves_timeout_and_tool_options_with_custom_broker_url() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/opt/local/bin/agentelegraph");
+        let files = plan_setup(
+            &[SetupClient::Agy],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:8444/custom-mcp",
+        );
+
+        let agy_mcp = files
+            .iter()
+            .find(|f| f.path.ends_with("mcp_config.json"))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&agy_mcp.contents).unwrap();
+        let server = &parsed["mcpServers"]["agentelegraph"];
+
+        assert_eq!(server["url"], "http://127.0.0.1:8444/custom-mcp");
+        assert_eq!(server["timeoutSeconds"], -1);
+        for tool in [
+            "register",
+            "list_sessions",
+            "send_message",
+            "wait_for_message",
+        ] {
+            assert_eq!(server["tools"][tool]["eager"], true);
+        }
+        assert_eq!(server["tools"]["wait_for_message"]["background"], "always");
+    }
+
+    #[test]
     fn hooks_json_quotes_and_escapes_special_bin_paths() {
         let home = tempdir().unwrap();
         let bin = Path::new(r#"/opt/my "dir"/bin/agentelegraph"#);

@@ -1,7 +1,23 @@
 {
   "mcpServers": {
     "agentelegraph": {
-      "url": "http://127.0.0.1:7337/mcp"
+      "url": "http://127.0.0.1:7337/mcp",
+      "timeoutSeconds": -1,
+      "tools": {
+        "register": {
+          "eager": true
+        },
+        "list_sessions": {
+          "eager": true
+        },
+        "send_message": {
+          "eager": true
+        },
+        "wait_for_message": {
+          "eager": true,
+          "background": "always"
+        }
+      }
     }
   }
 }
