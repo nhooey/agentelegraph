@@ -258,6 +258,7 @@ impl BrokerService {
         let waiter = self.hub.register_waiter(&session_id);
         let notifier = waiter.notifier();
         let superseded = waiter.token();
+        let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
 
         let response = loop {
             if cancel.is_cancelled() || superseded.is_cancelled() {
@@ -305,6 +306,7 @@ impl BrokerService {
                             };
                         }
                         () = &mut notified => {}
+                        () = tokio::time::sleep(heartbeat_interval) => {}
                     }
                 }
                 None => {
@@ -317,6 +319,7 @@ impl BrokerService {
                             break WaitForMessageResponse::cancelled();
                         }
                         () = &mut notified => {}
+                        () = tokio::time::sleep(heartbeat_interval) => {}
                     }
                 }
             }
@@ -368,6 +371,13 @@ fn resolve_timeout(
         (None, None) => None,
     };
     Ok(effective)
+}
+
+/// Computes how often a parked `wait_for_message` call refreshes `last_seen_at`
+/// so long-lived background listeners stay visible in `list_sessions` past `sessions.ttl_seconds`.
+fn wait_heartbeat_interval(ttl_seconds: u64) -> Duration {
+    let half_ttl_ms = ttl_seconds.saturating_mul(1000) / 2;
+    Duration::from_millis(half_ttl_ms.clamp(250, 300_000))
 }
 
 fn now_ms() -> Result<TimestampMs, DomainError> {
@@ -876,5 +886,82 @@ mod tests {
         assert!(!active_resp.cancelled);
         assert_eq!(active_resp.messages.len(), 1);
         assert_eq!(active_resp.messages[0].body, "active waiter unaffected");
+    }
+
+    #[test]
+    fn wait_heartbeat_interval_scales_with_ttl_and_caps_at_five_minutes() {
+        assert_eq!(wait_heartbeat_interval(3600), Duration::from_secs(300));
+        assert_eq!(wait_heartbeat_interval(120), Duration::from_secs(60));
+        assert_eq!(wait_heartbeat_interval(2), Duration::from_secs(1));
+        assert_eq!(wait_heartbeat_interval(1), Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            SessionsConfig {
+                ttl_seconds: 1,
+                max_wait_seconds: 0,
+            },
+        );
+        let reg = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-parked".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let initial_last_seen = reg.session.last_seen_at;
+
+        let cancel = CancellationToken::new();
+        let waiter_cancel = cancel.clone();
+        let waiter_broker = broker.clone();
+        let waiter_id = reg.session.session_id.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: None,
+                        timeout_seconds: Some(-1),
+                        session_secret: None,
+                    },
+                    Some(&waiter_id),
+                    waiter_cancel,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        let listed = broker
+            .list_sessions(ListSessionsParams::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.sessions.len(),
+            1,
+            "parked waiter must remain listed past ttl_seconds"
+        );
+        assert!(
+            listed.sessions[0].last_seen_at > initial_last_seen,
+            "parked waiter must advance last_seen_at while idle"
+        );
+
+        cancel.cancel();
+        let resp = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp.cancelled);
     }
 }

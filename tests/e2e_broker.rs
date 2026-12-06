@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use agentelegraph::config::{FlagOverrides, load_config};
-use agentelegraph::server::serve;
+use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::tools::BrokerService;
 
@@ -24,6 +24,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start(db_path: &Path) -> Self {
+        Self::start_with_sse_keep_alive(db_path, Some(DEFAULT_SSE_KEEP_ALIVE)).await
+    }
+
+    async fn start_with_sse_keep_alive(db_path: &Path, sse_keep_alive: Option<Duration>) -> Self {
         let flags = FlagOverrides {
             host: Some("127.0.0.1".to_owned()),
             port: Some(7337),
@@ -40,7 +44,7 @@ impl TestServer {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         let handle = tokio::spawn(async move {
-            serve(listener, broker, &config, async {
+            serve_with_sse_keep_alive(listener, broker, &config, sse_keep_alive, async {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -828,6 +832,137 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
         .unwrap();
     assert_eq!(res_a["cancelled"], true);
     assert_eq!(res_b["cancelled"], true);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-keepalive.sqlite3");
+
+    let server =
+        TestServer::start_with_sse_keep_alive(&db_path, Some(Duration::from_millis(50))).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity-idle").await;
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex-idle").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-idle",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let agy_secret = agy_reg["session_secret"].as_str().unwrap().to_owned();
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-idle",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+
+    // 1. Standalone GET /mcp SSE stream receives keep-alive comment frames while idle.
+    let standalone_sse = agy.open_sse_stream().await;
+    let mut standalone_stream = standalone_sse.bytes_stream();
+    let saw_get_keep_alive = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = String::new();
+        while let Some(chunk) = standalone_stream.next().await {
+            let bytes = chunk.unwrap();
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            if buf.lines().any(|line| line.starts_with(':')) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("GET /mcp stream should emit SSE keep-alive comment frames while idle");
+    assert!(saw_get_keep_alive);
+    drop(standalone_stream);
+
+    // 2. Parked POST /mcp wait_for_message stream receives keep-alive comment frames
+    //    and remains open until a message arrives.
+    let waiter = McpHttpClient::connect(&server.base_url, "agy-bg-keepalive").await;
+    let resp = waiter
+        .http
+        .post(&waiter.mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("Mcp-Session-Id", &waiter.session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "wait_for_message",
+                "arguments": {
+                    "session_id": "agy-idle",
+                    "session_secret": agy_secret,
+                    "timeout_seconds": -1
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let mut post_stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let keep_alive_count = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = post_stream.next().await {
+            let bytes = chunk.unwrap();
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            let count = buf.lines().filter(|line| line.starts_with(':')).count();
+            if count >= 2 {
+                return count;
+            }
+        }
+        0
+    })
+    .await
+    .expect("parked POST /mcp wait_for_message stream should receive keep-alive frames");
+    assert!(keep_alive_count >= 2);
+
+    // Now deliver a message and confirm the same parked SSE stream finishes cleanly with it.
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-idle",
+                "body": "arrived after keep-alive frames"
+            }),
+        )
+        .await;
+
+    let full_body = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = post_stream.next().await {
+            let bytes = chunk.unwrap();
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        buf
+    })
+    .await
+    .expect("parked POST /mcp stream should complete once a message arrives");
+
+    let envelope = parse_mcp_response_body(&full_body);
+    let payload_text = envelope["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(payload_text).unwrap();
+    assert_eq!(payload["timed_out"], false);
+    assert!(payload.get("cancelled").is_none());
+    assert_eq!(
+        payload["messages"][0]["body"],
+        "arrived after keep-alive frames"
+    );
 
     server.stop().await;
 }
