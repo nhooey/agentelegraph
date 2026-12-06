@@ -26,7 +26,7 @@ Treat `/agentelegraph register` (whether typed directly or passed by `agentelegr
 Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `opencode`) follows the same contract without harness-specific prompts.
 
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
-  - **Antigravity CLI:** park a single background `wait_for_message(timeout_seconds: -1)` call (configured with `background: always` and `timeoutSeconds: -1`) and immediately re-park it at the end of every turn after handling an inbound message.
+  - **Antigravity CLI:** park a single background `wait_for_message(timeout_seconds: -1)` call (configured with `background: always` and `timeoutSeconds: -1`) using the `toolSummary` from `### Standard tool summaries` below, and immediately re-park it at the end of every turn after handling an inbound message.
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
     Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
     If `agy` is already waiting on a parked listener during exit, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
@@ -57,8 +57,22 @@ Use these exact templates whenever reporting `agentelegraph` activity so every s
 
 ### Registered
 
+- **`listen`:**
+
 ```markdown
-📡 ❯ **Registered** `<session_id>` (`<vendor>`, mode: `<listen|on-demand|send-only>`)
+📡 ❯ 🤖 `<session_id>`: listening for inbound messages
+```
+
+- **`on-demand`:**
+
+```markdown
+📡 ❯ 🤖 `<session_id>`: registered, check inbox on demand
+```
+
+- **`send-only`:**
+
+```markdown
+📡 ❯ 🤖 `<session_id>`: registered, send-only
 ```
 
 ### Received message
@@ -66,31 +80,47 @@ Use these exact templates whenever reporting `agentelegraph` activity so every s
 How inbound `agentelegraph` messages are displayed depends on your harness's display capability:
 
 - **Harnesses with programmatic display (Claude Code, OpenCode):** inbound messages are shown automatically by the harness integration (`notifications/claude/channel`, Claude Code `PostToolUse` `systemMessage`, or OpenCode TUI toasts).
-  Do not duplicate the full `📨 ❯` echo in your reply unless you are quoting a specific line.
+  Do not duplicate the full `📩 🔻 ❯` echo in your reply unless you are quoting a specific line.
 - **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** echo each received message at the top of your reply before acting on it using this template:
 
 ```markdown
-📨 ❯ **From `<from_session>`** (`#<id>`)
-> <message body>
+📩 🔻 ❯ 🤖 `<from_session>`: 🔖 `<id>`
+
+<message body>
 ```
 
-When `thread_id` is present, include it in the header as ``📨 ❯ **From `<from_session>`** (`#<id>`, thread `<thread_id>`)``.
+When `thread_id` is present, include it in the header as ``📩 🔻 ❯ 🤖 `<from_session>`: 🧵 "<thread_id>" 🔖 `<id>` ``.
 
 ### Sent message
 
 ```markdown
-📤 ❯ **To `<to_session>`** (`#<id>`)
-> <message body or concise summary>
+📤 🔺 ❯ 🤖 `<to_session>`: 🔖 `<id>`
+
+<message body or concise summary>
 ```
 
-When `thread_id` is present, include it in the header as ``📤 ❯ **To `<to_session>`** (`#<id>`, thread `<thread_id>`)``.
+When `thread_id` is present, include it in the header as ``📤 🔺 ❯ 🤖 `<to_session>`: 🧵 "<thread_id>" 🔖 `<id>` ``.
+Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
+Format `send_message` bodies with normal paragraphs, line breaks, and short bullet lists when helpful rather than cramming everything onto one dense line, so messages stay easy for humans to read.
 
 ### Session list (`list_sessions`)
 
 ```markdown
-📋 ❯ **Active sessions** (`<count>`)
+📋 ❯ 🤖 `<count>`
 
 | Session | Vendor | Unread | Workspace |
 | --- | --- | ---: | --- |
 | `<session_id>` | `<vendor>` | `<unread_count>` | `<workspace>` |
 ```
+
+### Standard tool summaries
+
+When your client accepts a `toolSummary` parameter (such as Antigravity CLI), pass these exact strings verbatim so background task rows and tool-call lines stay uniform across every session:
+
+| Tool call | `toolSummary` |
+| --- | --- |
+| `register` | `📡 ❯ agentelegraph: Registering session` |
+| `wait_for_message` (parked listener) | `📡 ❯ agentelegraph: Listening for inbound messages` |
+| `wait_for_message` (non-blocking drain / `timeout_seconds: 0`) | `📩 🔻 ❯ agentelegraph: Checking inbox` |
+| `send_message` | `📤 🔺 ❯ agentelegraph: Sending message` |
+| `list_sessions` | `📋 ❯ agentelegraph: Listing active sessions` |

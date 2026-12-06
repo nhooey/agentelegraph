@@ -423,7 +423,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let expected_msg_id = send_to_claude["message"]["id"].as_i64().unwrap();
     assert_eq!(
         channel_event["params"]["content"],
-        format!("📨 ❯ From agy-main (#{expected_msg_id}, thread pr-1): All checks are green")
+        format!("📩 🔻 ❯ 🤖 agy-main: 🧵 \"pr-1\" 🔖 {expected_msg_id}\nAll checks are green")
     );
     assert_eq!(channel_event["params"]["meta"]["from_session"], "agy-main");
     assert_eq!(channel_event["params"]["meta"]["status"], "passed");

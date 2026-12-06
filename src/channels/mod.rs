@@ -138,7 +138,7 @@ mod tests {
         let params = notif.params.unwrap();
         assert_eq!(
             params["content"],
-            "📨 ❯ From agy-1 (#7, thread review-1): Ready for review"
+            "📩 🔻 ❯ 🤖 agy-1: 🧵 \"review-1\" 🔖 7\nReady for review"
         );
         assert_eq!(params["meta"]["from_session"], "agy-1");
         assert_eq!(params["meta"]["thread_id"], "review-1");

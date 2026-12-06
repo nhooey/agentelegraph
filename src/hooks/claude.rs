@@ -270,7 +270,7 @@ mod tests {
         let out = evaluate_post_wait_for_message(&payload).unwrap();
         assert_eq!(
             out["systemMessage"],
-            "📨 ❯ From agy-main (#3, thread pr-42): Checks passed\n📨 ❯ From codex-1 (#4): Second note"
+            "📩 🔻 ❯ 🤖 agy-main: 🧵 \"pr-42\" 🔖 3\nChecks passed\n📩 🔻 ❯ 🤖 codex-1: 🔖 4\nSecond note"
         );
     }
 
@@ -299,7 +299,7 @@ mod tests {
         .to_string();
         assert_eq!(
             evaluate_post_wait_for_message(&wrapped_object).unwrap()["systemMessage"],
-            "📨 ❯ From opencode-1 (#11): Hello via MCP content block"
+            "📩 🔻 ❯ 🤖 opencode-1: 🔖 11\nHello via MCP content block"
         );
 
         let wrapped_array = serde_json::json!({
@@ -311,7 +311,7 @@ mod tests {
         .to_string();
         assert_eq!(
             evaluate_post_wait_for_message(&wrapped_array).unwrap()["systemMessage"],
-            "📨 ❯ From opencode-1 (#11): Hello via MCP content block"
+            "📩 🔻 ❯ 🤖 opencode-1: 🔖 11\nHello via MCP content block"
         );
     }
 

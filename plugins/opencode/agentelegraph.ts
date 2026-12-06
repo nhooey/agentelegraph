@@ -149,9 +149,9 @@ function formatInboundPlain(msg: InboundMessage): string {
   const thread =
     typeof msg.thread_id === "string" ? msg.thread_id.trim() : "";
   if (thread) {
-    return `📨 ❯ From ${msg.from_session} (#${msg.id}, thread ${thread}): ${msg.body}`;
+    return `📩 🔻 ❯ 🤖 ${msg.from_session}: 🧵 "${thread}" 🔖 ${msg.id}\n${msg.body}`;
   }
-  return `📨 ❯ From ${msg.from_session} (#${msg.id}): ${msg.body}`;
+  return `📩 🔻 ❯ 🤖 ${msg.from_session}: 🔖 ${msg.id}\n${msg.body}`;
 }
 
 export const AgentelegraphPlugin = async ({ client }: PluginContext) => {

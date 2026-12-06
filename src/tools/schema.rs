@@ -51,7 +51,7 @@ pub struct SendMessageParams {
     pub to_session: String,
     /// Message text payload.
     pub body: String,
-    /// Optional thread or correlation identifier.
+    /// Optional short, human-readable email-style subject (for example "Round-trip check" or "Release switch") rather than snake_case or kebab-case.
     pub thread_id: Option<String>,
     /// Optional string key-value metadata attached to the message.
     #[serde(default)]
