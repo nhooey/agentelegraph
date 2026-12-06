@@ -1,0 +1,8 @@
+# Project plans
+
+This directory holds version-controlled declarative plan graphs under `plans/<plan>/`.
+Each plan organizes work by domain rather than by task kind, keeping observed reality, timeless desired invariants, and concrete transition steps inside each node.
+
+## Active plans
+
+- [Storage plugins](storage-plugins/readme.md): pluggable storage backend protocol, configuration, supervised runtime, shared conformance suite, and Nix packaging.
