@@ -316,8 +316,12 @@ pub enum ConfigCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
-    /// Enforce Claude Code session custom-title parity on `register` (reads PreToolUse JSON from stdin).
+    /// Emit resolved session context on Claude Code SessionStart (reads SessionStart JSON from stdin).
+    ClaudeSessionStart,
+    /// Enforce Claude Code session custom-title parity and auto-populate missing `register` inputs (reads PreToolUse JSON from stdin).
     ClaudePreRegister,
+    /// Cache `session_secret` and surface reconnect unread counts after Claude Code `register` (reads PostToolUse JSON from stdin).
+    ClaudePostRegister,
     /// Display inbound `wait_for_message` results via Claude Code's PostToolUse `systemMessage`.
     ClaudePostWaitForMessage,
     /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
@@ -483,6 +487,8 @@ mod tests {
             Cli::try_parse_from(["agentelegraph", "launch", "agy", "--db-path", ":memory:"])
                 .is_err()
         );
+        assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-session-start"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-post-register"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",

@@ -37,6 +37,7 @@ pub struct RegisterResponse {
     pub mode: RegisterMode,
     pub rendered: String,
     pub echo_inbound_rendered: bool,
+    pub unread_count: usize,
     pub active_peers: Vec<PeerSummary>,
 }
 

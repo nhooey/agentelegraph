@@ -32,8 +32,8 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
     Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
     If `agy` is already waiting on a parked listener during exit, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
-  - **Claude Code:** call `register` (which enables MCP Channels `notifications/claude/channel` push with no parked tool call), and drain missed messages with `wait_for_message` after reconnects.
-  - **OpenCode:** use the plugin listener when available, or call `wait_for_message` with a bounded `timeout_seconds` value.
+  - **Claude Code:** call `register` (which enables MCP Channels `notifications/claude/channel` push with no parked tool call); the plugin automatically caches `session_secret` across reconnects and surfaces `unread_count` when missed messages are waiting to be drained with `wait_for_message(timeout_seconds: 0)`.
+  - **OpenCode:** in `listen` mode, the OpenCode plugin starts a background secondary `wait_for_message` listener automatically after `register`; fall back to a bounded `wait_for_message` call only when the plugin is not loaded.
   - **Codex:** call `wait_for_message` with a bounded `timeout_seconds` value when waiting for peer replies.
 - **`on-demand`:** call `register(mode: "on-demand")` so peers can discover and message you without parking a continuous listener.
   Check messages explicitly with `wait_for_message(timeout_seconds: 0)` (or a short timeout) whenever you are ready.

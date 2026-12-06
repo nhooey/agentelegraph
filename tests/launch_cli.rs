@@ -52,7 +52,7 @@ fn launch_dry_run_with_bin_override_prints_exact_path_and_harness_flags() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout.trim(),
-        "/opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\"'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\"'"
     );
 }
 

@@ -1,8 +1,19 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook claude-session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
-        "matcher": "mcp__agentelegraph__register",
+        "matcher": "mcp__.*agentelegraph.*register",
         "hooks": [
           {
             "type": "command",
@@ -13,6 +24,16 @@
       }
     ],
     "PostToolUse": [
+      {
+        "matcher": "mcp__.*agentelegraph.*register",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook claude-post-register",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "mcp__.*agentelegraph.*wait_for_message",
         "hooks": [
