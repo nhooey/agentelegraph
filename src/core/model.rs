@@ -162,10 +162,14 @@ impl Workspace {
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            Err(DomainError::EmptyWorkspace)
-        } else {
-            Ok(Self(trimmed.to_owned()))
+            return Err(DomainError::EmptyWorkspace);
         }
+        if trimmed == "/nix/store" || trimmed.starts_with("/nix/store/") {
+            return Err(DomainError::NixStoreWorkspace {
+                workspace: trimmed.to_owned(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -602,6 +606,9 @@ pub enum DomainError {
         value: String,
     },
     EmptyWorkspace,
+    NixStoreWorkspace {
+        workspace: String,
+    },
     EmptyMessageBody,
     MissingRecipientTarget,
     AmbiguousRecipientTarget,
@@ -647,6 +654,10 @@ impl fmt::Display for DomainError {
                 write!(f, "invalid register mode: \"{value}\"")
             }
             Self::EmptyWorkspace => f.write_str("workspace must not be empty"),
+            Self::NixStoreWorkspace { workspace } => write!(
+                f,
+                "workspace must be the repository checkout root directory, not a /nix/store path (got \"{workspace}\")"
+            ),
             Self::EmptyMessageBody => f.write_str("message body must not be empty"),
             Self::MissingRecipientTarget => {
                 f.write_str("must supply either `to_session` or `to_filter`")
@@ -809,5 +820,51 @@ mod tests {
             TimestampMs::new(10_000_000).unwrap(),
             60,
         ));
+    }
+
+    #[test]
+    fn workspace_parse_rejects_nix_store_paths_and_allows_normal_paths() {
+        let rejected = [
+            ("/nix/store", "/nix/store"),
+            ("/nix/store/", "/nix/store/"),
+            (
+                "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+                "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+            ),
+            (
+                "  /nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills \t\n",
+                "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+            ),
+            ("  /nix/store  ", "/nix/store"),
+        ];
+
+        for (raw, expected) in rejected {
+            let err = Workspace::parse(raw).unwrap_err();
+            assert_eq!(
+                err,
+                DomainError::NixStoreWorkspace {
+                    workspace: expected.to_owned(),
+                }
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("repository checkout root directory")
+                    && msg.contains("/nix/store")
+                    && msg.contains(expected),
+                "unexpected error message for {raw:?}: {msg}"
+            );
+        }
+
+        let allowed = [
+            ("/repo/app", "/repo/app"),
+            ("  /repo/nix-skills  ", "/repo/nix-skills"),
+            ("/nix/storefront", "/nix/storefront"),
+            ("/tmp/nix/store", "/tmp/nix/store"),
+            ("agentelegraph", "agentelegraph"),
+        ];
+
+        for (raw, expected) in allowed {
+            assert_eq!(Workspace::parse(raw).unwrap().as_str(), expected);
+        }
     }
 }
