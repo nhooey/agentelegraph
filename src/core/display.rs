@@ -384,6 +384,36 @@ fn repeat_rule_chars(ch: char, columns: usize) -> String {
     std::iter::repeat_n(ch, count).collect()
 }
 
+const HEADER_TOP_RULE_CHAR: char = '▁';
+
+fn header_top_rule_width(header: &str, fmt: &DisplayFormat, terminal_width: Option<u16>) -> usize {
+    let max_width = usize::from(fmt.rule_max_width).max(1);
+    let cap = match terminal_width.filter(|&w| w > 0) {
+        Some(detected) => usize::from(detected).min(max_width),
+        None => max_width,
+    };
+    strip_ansi_and_backticks_width(header).min(cap).max(1)
+}
+
+fn format_header_with_top_rule(
+    header: &str,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    if matches!(target, RenderTarget::Plain) {
+        return header.to_owned();
+    }
+    let width = header_top_rule_width(header, fmt, terminal_width);
+    let rule = repeat_rule_chars(HEADER_TOP_RULE_CHAR, width);
+    match target {
+        RenderTarget::Plain => header.to_owned(),
+        RenderTarget::Markdown => format!("{rule}  \n{header}"),
+        RenderTarget::Terminal { color: true } => format!("\x1b[2m{rule}\x1b[0m\n{header}"),
+        RenderTarget::Terminal { color: false } => format!("{rule}\n{header}"),
+    }
+}
+
 fn format_optional_underline(
     header: &str,
     fmt: &DisplayFormat,
@@ -419,10 +449,10 @@ fn strip_ansi_and_backticks_width(s: &str) -> usize {
             }
             continue;
         }
-        if c == '`' || c == '\u{fe0f}' {
+        if c == '`' {
             continue;
         }
-        width += char_display_width(c);
+        width += display_width_char(c);
     }
     width
 }
@@ -883,17 +913,18 @@ pub fn format_message_with_style_and_age(
     let meta = meta_parts.join(&fmt.group_separator);
 
     let header_line = format!("{prefix} {meta}");
+    let headed_line = format_header_with_top_rule(&header_line, fmt, target, terminal_width);
     let body_lines = normalized_body_lines(body);
     if body_lines.is_empty() {
-        return format_optional_underline(&header_line, fmt, target, terminal_width);
+        return format_optional_underline(&headed_line, fmt, target, terminal_width);
     }
 
     match (fmt.frame_body, target) {
         (true, RenderTarget::Markdown) => {
             let quoted_body = format_markdown_blockquote(&body_lines);
-            format!("{header_line}\n\n{quoted_body}")
+            format!("{headed_line}\n\n{quoted_body}")
         }
-        (true, RenderTarget::Terminal { color }) => std::iter::once(header_line)
+        (true, RenderTarget::Terminal { color }) => std::iter::once(headed_line)
             .chain(format_terminal_box_lines(
                 &body_lines,
                 fmt,
@@ -909,7 +940,7 @@ pub fn format_message_with_style_and_age(
                 .map(|line| if line.trim().is_empty() { "" } else { *line })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let header = format_optional_underline(&header_line, fmt, target, terminal_width);
+            let header = format_optional_underline(&headed_line, fmt, target, terminal_width);
             if matches!(target, RenderTarget::Plain) || fmt.underline_headers {
                 format!("{header}\n{normalized_body}")
             } else {
@@ -1012,6 +1043,7 @@ pub fn format_multi_message_with_style_and_width(
     } else {
         format!("{prefix} {meta}")
     };
+    let headed_line = format_header_with_top_rule(&header_line, fmt, target, terminal_width);
 
     let recipients_label = if dry_run { "Matched" } else { "Recipients" };
     let recipients_summary = if recipients.is_empty() {
@@ -1037,9 +1069,9 @@ pub fn format_multi_message_with_style_and_width(
     let body_lines = normalized_body_lines(body);
     if body_lines.is_empty() {
         return match target {
-            RenderTarget::Markdown => format!("{header_line}  \n{recipients_line}"),
+            RenderTarget::Markdown => format!("{headed_line}  \n{recipients_line}"),
             RenderTarget::Plain | RenderTarget::Terminal { .. } => {
-                format!("{header_line}\n{recipients_line}")
+                format!("{headed_line}\n{recipients_line}")
             }
         };
     }
@@ -1047,9 +1079,9 @@ pub fn format_multi_message_with_style_and_width(
     match (fmt.frame_body, target) {
         (true, RenderTarget::Markdown) => {
             let quoted_body = format_markdown_blockquote(&body_lines);
-            format!("{header_line}  \n{recipients_line}\n\n{quoted_body}")
+            format!("{headed_line}  \n{recipients_line}\n\n{quoted_body}")
         }
-        (true, RenderTarget::Terminal { color }) => std::iter::once(header_line)
+        (true, RenderTarget::Terminal { color }) => std::iter::once(headed_line)
             .chain(std::iter::once(recipients_line))
             .chain(format_terminal_box_lines(
                 &body_lines,
@@ -1066,7 +1098,7 @@ pub fn format_multi_message_with_style_and_width(
                 .map(|line| if line.trim().is_empty() { "" } else { *line })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let header = format_optional_underline(&header_line, fmt, target, terminal_width);
+            let header = format_optional_underline(&headed_line, fmt, target, terminal_width);
             format!("{header}\n{recipients_line}\n{normalized_body}")
         }
     }
@@ -1439,6 +1471,7 @@ mod tests {
         let fmt = DisplayFormat::default();
         let single = sample_message(4, "agy-1", None, "Ready for review");
         let single_expected_header = "📩 ❮❮❮ 🤖·`agy-1`  🔖·`4`";
+        let single_top_rule = "▁".repeat(strip_ansi_and_backticks_width(single_expected_header));
         assert_eq!(
             format_message_with_style(
                 &fmt.inbound_prefix,
@@ -1449,7 +1482,7 @@ mod tests {
                 &fmt,
                 RenderTarget::Markdown,
             ),
-            format!("{single_expected_header}\n\n> Ready for review")
+            format!("{single_top_rule}  \n{single_expected_header}\n\n> Ready for review")
         );
 
         let threaded_multiline = sample_message(
@@ -1459,6 +1492,7 @@ mod tests {
             "Line one\n\nLine three",
         );
         let threaded_header = "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"PR review\"`  🔖·`12`";
+        let threaded_top_rule = "▁".repeat(strip_ansi_and_backticks_width(threaded_header));
         assert_eq!(
             format_message_with_style(
                 &fmt.inbound_prefix,
@@ -1469,7 +1503,7 @@ mod tests {
                 &fmt,
                 RenderTarget::Markdown,
             ),
-            format!("{threaded_header}\n\n> Line one\n>\n> Line three")
+            format!("{threaded_top_rule}  \n{threaded_header}\n\n> Line one\n>\n> Line three")
         );
     }
 
@@ -1493,23 +1527,26 @@ mod tests {
             RenderTarget::Markdown,
         );
         let lines: Vec<&str> = rendered_markdown.lines().collect();
+        let expected_md_header = "📩 ❮❮❮ 🤖·`ops`  🔖·`7`";
+        let expected_ops_rule = "▁".repeat(strip_ansi_and_backticks_width(expected_md_header));
         assert_eq!(
             lines.len(),
-            9,
+            10,
             "must not invent stray trailing lines: {lines:?}"
         );
-        assert_eq!(lines[0], "📩 ❮❮❮ 🤖·`ops`  🔖·`7`");
-        assert_eq!(lines[1], "");
-        assert_eq!(lines[2], format!("> {long_line}"));
-        assert_eq!(lines[3], ">");
-        assert_eq!(lines[4], ">   indented line");
+        assert_eq!(lines[0], format!("{expected_ops_rule}  "));
+        assert_eq!(lines[1], expected_md_header);
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], format!("> {long_line}"));
+        assert_eq!(lines[4], ">");
+        assert_eq!(lines[5], ">   indented line");
         assert_eq!(
-            lines[5],
+            lines[6],
             "> - Bullet item staying on one line even past sixty columns"
         );
-        assert_eq!(lines[6], "> ```rust");
-        assert_eq!(lines[7], "> let x = 1;");
-        assert_eq!(lines[8], "> ```");
+        assert_eq!(lines[7], "> ```rust");
+        assert_eq!(lines[8], "> let x = 1;");
+        assert_eq!(lines[9], "> ```");
         assert!(!rendered_markdown.contains('╭'));
         assert!(!rendered_markdown.contains('╰'));
 
@@ -1525,16 +1562,18 @@ mod tests {
             Some(160),
         );
         let wide_lines: Vec<&str> = rendered_wide.lines().collect();
-        assert_eq!(wide_lines[1], format!("╭{}╮", "─".repeat(118)));
+        assert_eq!(wide_lines[0], expected_ops_rule);
+        assert_eq!(wide_lines[1], "📩 ❮❮❮ 🤖·ops  🔖·7");
+        assert_eq!(wide_lines[2], format!("╭{}╮", "─".repeat(118)));
         assert_eq!(
             wide_lines.last().copied(),
             Some(format!("╰{}╯", "─".repeat(118))).as_deref()
         );
         assert!(
-            wide_lines.len() >= 5,
+            wide_lines.len() >= 6,
             "long line must wrap inside 120-col box: {wide_lines:?}"
         );
-        for box_line in &wide_lines[1..] {
+        for box_line in &wide_lines[2..] {
             assert_eq!(
                 display_width_str(box_line),
                 120,
@@ -1554,12 +1593,13 @@ mod tests {
             Some(95),
         );
         let medium_lines: Vec<&str> = rendered_medium.lines().collect();
-        assert_eq!(medium_lines[1], format!("╭{}╮", "─".repeat(93)));
+        assert_eq!(medium_lines[0], expected_ops_rule);
+        assert_eq!(medium_lines[2], format!("╭{}╮", "─".repeat(93)));
         assert_eq!(
             medium_lines.last().copied(),
             Some(format!("╰{}╯", "─".repeat(93))).as_deref()
         );
-        for box_line in &medium_lines[1..] {
+        for box_line in &medium_lines[2..] {
             assert_eq!(
                 display_width_str(box_line),
                 95,
@@ -1579,12 +1619,13 @@ mod tests {
             Some(46),
         );
         let narrow_lines: Vec<&str> = rendered_narrow.lines().collect();
-        assert_eq!(narrow_lines[1], format!("╭{}╮", "─".repeat(44)));
+        assert_eq!(narrow_lines[0], expected_ops_rule);
+        assert_eq!(narrow_lines[2], format!("╭{}╮", "─".repeat(44)));
         assert_eq!(
             narrow_lines.last().copied(),
             Some(format!("╰{}╯", "─".repeat(44))).as_deref()
         );
-        for box_line in &narrow_lines[1..] {
+        for box_line in &narrow_lines[2..] {
             assert_eq!(
                 display_width_str(box_line),
                 46,
@@ -1610,7 +1651,10 @@ mod tests {
         );
         assert_eq!(
             unframed_unknown,
-            format!("📩 ❮❮❮ 🤖·ops  🔖·7\n{}\nBody", "─".repeat(80))
+            format!(
+                "{expected_ops_rule}\n📩 ❮❮❮ 🤖·ops  🔖·7\n{}\nBody",
+                "─".repeat(80)
+            )
         );
         let unframed_wide = format_message_with_style_and_width(
             &unframed.inbound_prefix,
@@ -1624,7 +1668,10 @@ mod tests {
         );
         assert_eq!(
             unframed_wide,
-            format!("📩 ❮❮❮ 🤖·ops  🔖·7\n{}\nBody", "─".repeat(120))
+            format!(
+                "{expected_ops_rule}\n📩 ❮❮❮ 🤖·ops  🔖·7\n{}\nBody",
+                "─".repeat(120)
+            )
         );
         let unframed_narrow = format_message_with_style_and_width(
             &unframed.inbound_prefix,
@@ -1638,7 +1685,10 @@ mod tests {
         );
         assert_eq!(
             unframed_narrow,
-            format!("📩 ❮❮❮ 🤖·`ops`  🔖·`7`  \n{}  \nBody", "─".repeat(52))
+            format!(
+                "{expected_ops_rule}  \n📩 ❮❮❮ 🤖·`ops`  🔖·`7`  \n{}  \nBody",
+                "─".repeat(52)
+            )
         );
 
         // Empty or whitespace-only bodies produce header/underline only without inventing card frames.
@@ -1652,7 +1702,10 @@ mod tests {
                 &fmt,
                 RenderTarget::Terminal { color: false },
             ),
-            format!("📩 ❮❮❮ 🤖·ops  🔖·7\n{}", "─".repeat(80))
+            format!(
+                "{expected_ops_rule}\n📩 ❮❮❮ 🤖·ops  🔖·7\n{}",
+                "─".repeat(80)
+            )
         );
         assert_eq!(
             format_message_with_style(
@@ -1689,13 +1742,16 @@ mod tests {
             );
             let lines: Vec<&str> = rendered.lines().collect();
             let expected_width = usize::from(width);
-            assert_eq!(lines[1], format!("╭{}╮", "─".repeat(expected_width - 2)));
+            let expected_top_rule_width =
+                strip_ansi_and_backticks_width(lines[1]).min(expected_width);
+            assert_eq!(lines[0], "▁".repeat(expected_top_rule_width));
+            assert_eq!(lines[2], format!("╭{}╮", "─".repeat(expected_width - 2)));
             assert_eq!(
                 lines.last().copied(),
                 Some(format!("╰{}╯", "─".repeat(expected_width - 2))).as_deref()
             );
 
-            let body_rows = &lines[2..lines.len() - 1];
+            let body_rows = &lines[3..lines.len() - 1];
             for row in body_rows {
                 assert!(row.starts_with("│ "), "missing left border: {row:?}");
                 assert!(row.ends_with(" │"), "missing right border: {row:?}");
@@ -1742,7 +1798,12 @@ mod tests {
             Some(40),
         );
         let colored_lines: Vec<&str> = colored.lines().collect();
-        for box_line in &colored_lines[1..] {
+        let expected_colored_rule_width = strip_ansi_and_backticks_width(colored_lines[1]).min(40);
+        assert_eq!(
+            colored_lines[0],
+            format!("\x1b[2m{}\x1b[0m", "▁".repeat(expected_colored_rule_width))
+        );
+        for box_line in &colored_lines[2..] {
             assert_eq!(
                 strip_ansi_and_backticks_width(box_line),
                 40,
@@ -1783,6 +1844,7 @@ mod tests {
         let fmt = DisplayFormat::default();
         let single = sample_message(4, "agy-1", None, "Ready for review");
         let single_header = "📤 ❯❯❯ 🤖·`receiver`  🔖·`4`";
+        let single_rule = "▁".repeat(strip_ansi_and_backticks_width(single_header));
         assert_eq!(
             format_message_with_style(
                 &fmt.outbound_prefix,
@@ -1793,11 +1855,12 @@ mod tests {
                 &fmt,
                 RenderTarget::Markdown,
             ),
-            format!("{single_header}\n\n> Ready for review")
+            format!("{single_rule}  \n{single_header}\n\n> Ready for review")
         );
 
         let threaded = sample_message(12, "agy-1", Some("PR review"), "Line one\nLine two");
         let threaded_header = "📤 ❯❯❯ 🤖·`receiver`  🧵·`\"PR review\"`  🔖·`12`";
+        let threaded_rule = "▁".repeat(strip_ansi_and_backticks_width(threaded_header));
         assert_eq!(
             format_message_with_style(
                 &fmt.outbound_prefix,
@@ -1808,7 +1871,7 @@ mod tests {
                 &fmt,
                 RenderTarget::Markdown,
             ),
-            format!("{threaded_header}\n\n> Line one\n> Line two")
+            format!("{threaded_rule}  \n{threaded_header}\n\n> Line one\n> Line two")
         );
 
         assert_eq!(
@@ -1985,6 +2048,8 @@ mod tests {
             quote_thread: false,
             ..fmt.clone()
         };
+        let unframed_header = "📩 ❮❮❮ 🤖·`agy-1`  🧵·`PR review`  🔖·`7`";
+        let unframed_rule = "▁".repeat(strip_ansi_and_backticks_width(unframed_header));
         assert_eq!(
             format_message_with_style(
                 &unframed.inbound_prefix,
@@ -1995,7 +2060,7 @@ mod tests {
                 &unframed,
                 RenderTarget::Markdown,
             ),
-            "📩 ❮❮❮ 🤖·`agy-1`  🧵·`PR review`  🔖·`7`\n\nLine one\nLine two"
+            format!("{unframed_rule}  \n{unframed_header}\n\nLine one\nLine two")
         );
 
         let md_preview = render_example_exchange(&fmt, RenderTarget::Markdown);
@@ -2063,6 +2128,10 @@ mod tests {
             msg.created_at = created;
             msg.delivered_at = Some(delivered);
 
+            let expected_md_header = format!(
+                "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"PR review\"`  🔖·`57`  🕒·`{expected_age}`"
+            );
+            let expected_md_rule = "▁".repeat(strip_ansi_and_backticks_width(&expected_md_header));
             assert_eq!(
                 format_inbound_message_with_style(
                     &msg,
@@ -2071,9 +2140,7 @@ mod tests {
                     RenderTarget::Markdown,
                     None,
                 ),
-                format!(
-                    "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"PR review\"`  🔖·`57`  🕒·`{expected_age}`\n\n> Looks good."
-                )
+                format!("{expected_md_rule}  \n{expected_md_header}\n\n> Looks good.")
             );
 
             let terminal = format_inbound_message_with_style(
@@ -2085,7 +2152,8 @@ mod tests {
             );
             assert!(
                 terminal.starts_with(&format!(
-                    "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"PR review\"  🔖·57  🕒·{expected_age}\n╭"
+                    "{}\n📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"PR review\"  🔖·57  🕒·{expected_age}\n╭",
+                    "▁".repeat(40)
                 )),
                 "unexpected terminal header: {terminal:?}"
             );
@@ -2103,9 +2171,11 @@ mod tests {
         pending.created_at = created;
         pending.delivered_at = None;
         let now = TimestampMs::new(created.as_i64() + 12_000).unwrap();
+        let pending_header = "📩 ❮❮❮ 🤖·`ops-agent`  🔖·`58`  🕒·`12s ago`";
+        let pending_rule = "▁".repeat(strip_ansi_and_backticks_width(pending_header));
         assert_eq!(
             format_inbound_message_with_style(&pending, now, &fmt, RenderTarget::Markdown, None),
-            "📩 ❮❮❮ 🤖·`ops-agent`  🔖·`58`  🕒·`12s ago`\n\n> Pending delivery"
+            format!("{pending_rule}  \n{pending_header}\n\n> Pending delivery")
         );
     }
 
@@ -2213,15 +2283,15 @@ mod tests {
             RenderTarget::Markdown,
         );
         let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(
-            lines[0],
-            "📤 ❯❯❯ 🤖·`2 recipients`  🧵·`\"Deploy sync\"`  🔖·`10, 11`  "
-        );
-        assert_eq!(lines[1], "Recipients: `worker-1` (#10), `worker-2` (#11)");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], format!("> {long_line}"));
-        assert_eq!(lines[4], ">");
-        assert_eq!(lines[5], "> - second line");
+        let multi_header = "📤 ❯❯❯ 🤖·`2 recipients`  🧵·`\"Deploy sync\"`  🔖·`10, 11`";
+        let multi_rule = "▁".repeat(strip_ansi_and_backticks_width(multi_header));
+        assert_eq!(lines[0], format!("{multi_rule}  "));
+        assert_eq!(lines[1], format!("{multi_header}  "));
+        assert_eq!(lines[2], "Recipients: `worker-1` (#10), `worker-2` (#11)");
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], format!("> {long_line}"));
+        assert_eq!(lines[5], ">");
+        assert_eq!(lines[6], "> - second line");
 
         let term_multi = format_multi_message_with_style_and_width(
             &fmt.outbound_prefix,
@@ -2234,12 +2304,13 @@ mod tests {
             Some(50),
         );
         let term_lines: Vec<&str> = term_multi.lines().collect();
-        assert_eq!(term_lines[2], format!("╭{}╮", "─".repeat(48)));
+        assert_eq!(term_lines[0], "▁".repeat(50));
+        assert_eq!(term_lines[3], format!("╭{}╮", "─".repeat(48)));
         assert_eq!(
             term_lines.last().copied(),
             Some(format!("╰{}╯", "─".repeat(48))).as_deref()
         );
-        for box_line in &term_lines[2..] {
+        for box_line in &term_lines[3..] {
             assert_eq!(display_width_str(box_line), 50);
         }
 
@@ -2262,10 +2333,137 @@ mod tests {
             &fmt,
             RenderTarget::Markdown,
         );
+        let dry_header = "📤 ❯❯❯ [dry-run] 🤖·`2 recipients`";
+        let dry_rule = "▁".repeat(strip_ansi_and_backticks_width(dry_header));
         assert_eq!(
             dry_rendered,
-            "📤 ❯❯❯ [dry-run] 🤖·`2 recipients`  \nMatched: `worker-1`, `worker-2`\n\n> Preview only"
+            format!(
+                "{dry_rule}  \n{dry_header}  \nMatched: `worker-1`, `worker-2`\n\n> Preview only"
+            )
         );
+    }
+
+    #[test]
+    fn header_top_rule_matches_visible_width_and_respects_caps() {
+        let fmt = DisplayFormat::default();
+
+        // Markdown, Terminal (no color), and Terminal (color) produce identical rule widths
+        // matching the visible header width with backticks and ANSI escapes stripped.
+        let md = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some("PR #42"),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Markdown,
+        );
+        let term_plain = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some("PR #42"),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Terminal { color: false },
+        );
+        let term_color = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some("PR #42"),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Terminal { color: true },
+        );
+        let plain = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some("PR #42"),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Plain,
+        );
+
+        let md_lines: Vec<&str> = md.lines().collect();
+        let term_plain_lines: Vec<&str> = term_plain.lines().collect();
+        let term_color_lines: Vec<&str> = term_color.lines().collect();
+        let expected_width = strip_ansi_and_backticks_width(term_plain_lines[1]);
+
+        assert_eq!(strip_ansi_and_backticks_width(md_lines[1]), expected_width);
+        assert_eq!(
+            strip_ansi_and_backticks_width(term_color_lines[1]),
+            expected_width
+        );
+        assert_eq!(md_lines[0], format!("{}  ", "▁".repeat(expected_width)));
+        assert_eq!(term_plain_lines[0], "▁".repeat(expected_width));
+        assert_eq!(
+            term_color_lines[0],
+            format!("\x1b[2m{}\x1b[0m", "▁".repeat(expected_width))
+        );
+        assert!(!plain.contains('▁'));
+
+        // Narrow terminal width caps the top rule to the detected terminal width.
+        let narrow = format_message_with_style_and_width(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some("PR #42"),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Terminal { color: false },
+            Some(24),
+        );
+        assert_eq!(narrow.lines().next(), Some("▁".repeat(24).as_str()));
+
+        // Header wider than rule_fallback_width (80) but narrower than rule_max_width (120)
+        // matches its full visible width when terminal_width is unknown, and caps at rule_max_width.
+        let medium_thread = "a".repeat(70);
+        let medium_md = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some(&medium_thread),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Markdown,
+        );
+        let medium_lines: Vec<&str> = medium_md.lines().collect();
+        let medium_width = strip_ansi_and_backticks_width(medium_lines[1]);
+        assert!(medium_width > 80 && medium_width < 120);
+        assert_eq!(medium_lines[0], format!("{}  ", "▁".repeat(medium_width)));
+
+        let huge_thread = "b".repeat(140);
+        let capped_md = format_message_with_style(
+            &fmt.outbound_prefix,
+            "reviewer-agy",
+            Some(&huge_thread),
+            19,
+            "Ready",
+            &fmt,
+            RenderTarget::Markdown,
+        );
+        assert_eq!(
+            capped_md.lines().next(),
+            Some(format!("{}  ", "▁".repeat(120)).as_str())
+        );
+
+        let tight = DisplayFormat {
+            rule_max_width: 45,
+            ..DisplayFormat::default()
+        };
+        let tight_term = format_message_with_style_and_width(
+            &tight.outbound_prefix,
+            "reviewer-agy",
+            Some(&huge_thread),
+            19,
+            "Ready",
+            &tight,
+            RenderTarget::Terminal { color: false },
+            Some(100),
+        );
+        assert_eq!(tight_term.lines().next(), Some("▁".repeat(45).as_str()));
     }
 
     #[test]

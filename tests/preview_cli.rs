@@ -85,12 +85,32 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
         "expected Markdown blockquote in preview:\n{md}"
     );
     assert!(
-        md.contains("📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`"),
-        "expected inbound send-age humantime in Markdown preview:\n{md}"
+        md.contains(&format!(
+            "{}  \n📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`",
+            "▁".repeat(41)
+        )),
+        "expected low-line rule and inbound send-age humantime in Markdown preview:\n{md}"
     );
     assert!(
-        unknown.contains("📩 ❮❮❮ 🤖·ops-agent  🔖·14  🕒·2m 15s ago"),
-        "expected inbound send-age humantime in terminal preview:\n{unknown}"
+        unknown.contains(&format!(
+            "{}\n📩 ❮❮❮ 🤖·ops-agent  🔖·14  🕒·2m 15s ago",
+            "▁".repeat(41)
+        )),
+        "expected low-line rule and inbound send-age humantime in terminal preview:\n{unknown}"
+    );
+    assert!(
+        narrow.contains(&format!(
+            "{}\n📩 ❮❮❮ 🤖·reviewer-agy  🧵·\"Round-trip check\"  🔖·13  🕒·just now",
+            "▁".repeat(58)
+        )),
+        "expected low-line header rule capped at COLUMNS=58 in narrow preview:\n{narrow}"
+    );
+    assert!(
+        wide.contains(&format!(
+            "{}\n📩 ❮❮❮ 🤖·reviewer-agy  🧵·\"Round-trip check\"  🔖·13  🕒·just now",
+            "▁".repeat(65)
+        )),
+        "expected low-line header rule sized to visible header width (65) in wide preview:\n{wide}"
     );
     assert!(
         !md.contains("╭─") && !md.contains("╰─"),
