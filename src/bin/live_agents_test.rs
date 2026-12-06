@@ -491,19 +491,20 @@ async fn wait_for_sessions(
 }
 
 fn build_agy_mcp_config(mcp_url: &str) -> serde_json::Value {
-    // Align with `plugins/antigravity/mcp_config.json` (`timeoutSeconds: -1` and
-    // eager tool loading) while keeping `wait_for_message` synchronous (no
-    // `background: "always"`) so headless `--print` mode blocks until delivery
-    // and exits cleanly.
+    // Align with `plugins/antigravity/mcp_config.json` (`"broker"` server key,
+    // `timeoutSeconds: -1`, and all 5 eager tools) while keeping
+    // `wait_for_message` synchronous (no `background: "always"`) so headless
+    // `--print` mode blocks until delivery and exits cleanly.
     json!({
         "mcpServers": {
-            "agentelegraph": {
+            "broker": {
                 "url": mcp_url,
                 "timeoutSeconds": -1,
                 "tools": {
                     "register": { "eager": true },
                     "list_sessions": { "eager": true },
                     "send_message": { "eager": true },
+                    "revoke_message": { "eager": true },
                     "wait_for_message": { "eager": true }
                 }
             }
@@ -1192,13 +1193,15 @@ mod tests {
     #[test]
     fn agy_mcp_config_sets_no_timeout_and_eager_tools_without_background() {
         let config = build_agy_mcp_config("http://127.0.0.1:7337/mcp");
-        let server = &config["mcpServers"]["agentelegraph"];
+        assert!(config["mcpServers"].get("agentelegraph").is_none());
+        let server = &config["mcpServers"]["broker"];
         assert_eq!(server["url"], "http://127.0.0.1:7337/mcp");
         assert_eq!(server["timeoutSeconds"], -1);
         for tool in [
             "register",
             "list_sessions",
             "send_message",
+            "revoke_message",
             "wait_for_message",
         ] {
             assert_eq!(server["tools"][tool]["eager"], true);

@@ -68,7 +68,7 @@ impl ServerHandler for BrokerMcpHandler {
         let mut info = ServerInfo::new(capabilities);
         info.server_info = Implementation::new("agentelegraph", crate::VERSION);
         info.instructions = Some(
-            "Local peer-to-peer MCP messaging broker. Call register first, list_sessions to discover peers, send_message to message a peer, revoke_message to cancel a pending outbound message, and wait_for_message (or Claude Channels notifications) to receive messages."
+            "Local peer MCP broker: register, list_sessions, send_message, revoke_message, wait_for_message (or Claude Channels)."
                 .to_owned(),
         );
         info

@@ -147,3 +147,12 @@ nix run .#integration-test
 ```
 
 Pass `-- --agents claude,codex --keep-temp` to run a subset or preserve per-agent logs and the SQLite database for inspection.
+
+## Declarative multiplexer integration test driver
+
+Run the declarative `plan` -> `apply` -> `verify` -> `teardown` integration suite in an isolated `tmux` server or run-scoped `cmux` workspace (`tools/agentelegraph-mux-e2e --help`):
+
+```bash
+nix run .#mux-integration-test -- --help
+nix run .#mux-integration-test -- run --backend tmux --scenario mock
+```

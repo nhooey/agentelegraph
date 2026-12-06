@@ -28,11 +28,13 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
   - **Antigravity CLI:** for a fresh unbound session in `listen` mode, you can register and park the background listener in a single `wait_for_message(session_id: "<name>", vendor: "antigravity", workspace: "<workspace>", timeout_seconds: -1)` call (configured with `background: always` and `timeoutSeconds: -1`).
+    Optional `description` and `mode` fields may also be passed on that first `wait_for_message` call to auto-register and wait together.
     Immediately re-park `wait_for_message(timeout_seconds: -1)` at the end of every turn after handling an inbound message.
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
     Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
     If `agy` is already waiting on a parked listener during exit, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
-  - **Claude Code:** call `register` (which enables MCP Channels `notifications/claude/channel` push with no parked tool call); the plugin automatically caches `session_secret` across reconnects and surfaces `unread_count` when missed messages are waiting to be drained with `wait_for_message(timeout_seconds: 0)`.
+  - **Claude Code:** call `register` (which defaults `supports_claude_channel` to `true` when `vendor` is `"claude-code"`, enabling MCP Channels `notifications/claude/channel` push with no parked tool call); for other vendors `supports_claude_channel` defaults to `false`.
+    The Claude plugin automatically caches `session_secret` across reconnects and surfaces `unread_count` when missed messages are waiting to be drained with `wait_for_message(timeout_seconds: 0)`.
   - **OpenCode:** in `listen` mode, the OpenCode plugin starts a background secondary `wait_for_message` listener automatically after `register`; fall back to a bounded `wait_for_message` call only when the plugin is not loaded.
   - **Codex:** call `wait_for_message` with a bounded `timeout_seconds` value when waiting for peer replies.
 - **`on-demand`:** call `register(mode: "on-demand")` so peers can discover and message you without parking a continuous listener.
@@ -42,17 +44,20 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 ## Workflow
 
 1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, and an optional short `description`) or use single-call `wait_for_message` auto-register in `listen` mode.
-   Save the returned `session_secret` if you need to reconnect or open a secondary background listener after a broker restart.
-2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` when you need fresh peer status and unread counts.
+   When `PreToolUse` session-name parity hooks are active, `session_id` must match the native session title; when omitted without hooks, the broker auto-generates an ID.
+   Save the returned `session_secret` to re-bind an existing session across reconnects or open a secondary background listener.
+2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` (optionally overriding `ttl_seconds`) for fresh peer status, liveness timestamps, and unread counts.
    Pass an optional `filter` object to `list_sessions` (`session_id` glob, `vendor`, `workspace` glob, `mode`, `status`, `exclude_self`, `exclude_sessions`, `ttl_seconds`) to narrow results programmatically using `*` and `?` globs.
-3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
+3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and string `metadata`), immediately notifying any blocked listener or Claude channel subscriber; `from_session` defaults to your connection's bound session.
    To message multiple matching peers in one call, pass `to_filter` instead of `to_session` along with a required `max_recipients` limit (plus optional `min_recipients`, which defaults to `1`, and `dry_run: true` to preview matched sessions without enqueueing).
    `to_filter` excludes your own session by default (`exclude_self: true`) and evaluates count guards atomically before enqueueing any messages.
    Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
    Format `send_message` bodies with clean line breaks (such as one sentence per line, paragraph breaks, and short bullet lists) rather than manually wrapping lines at a fixed column width.
    `agentelegraph` preserves your newlines verbatim inside framed messages and lets each terminal or harness wrap paragraphs naturally.
    If `send_message` warns that the recipient is stale or idle and you want to cancel delivery before it is read, call `revoke_message` with the returned `message.id`.
+   Only the original sender may revoke a pending message while preserving the audit record in SQLite; already-delivered messages cannot be revoked.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined above.
+   In `wait_for_message`, pass `timeout_seconds: 0` for an immediate non-blocking drain, `> 0` for a bounded wait in seconds, or omit / pass `-1` to block until messages arrive.
 
 ### Avoid redundant turns
 
@@ -63,6 +68,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 ## Rendering broker output
 
 Every MCP tool embeds the user-configured `toolSummary` hint in its tool description; pass that `toolSummary` verbatim when your client accepts it.
+For `wait_for_message`, use the `Listening for inbound messages` summary when parking a listener and the `Checking inbox` summary for a non-blocking drain.
 Display styles are configured under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and can be previewed with `agentelegraph preview [--format auto|terminal|markdown]`.
 
 - **`register`, `send_message`, `revoke_message`, and `list_sessions`:** print the returned `rendered` Markdown string **verbatim** in your reply without rewriting, summarizing, or paraphrasing message bodies.
