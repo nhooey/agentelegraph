@@ -8,7 +8,9 @@ use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
 use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
-use agentelegraph::launch::{ENV_LAUNCH_NAME, build_launch_spec, exec_launch};
+use agentelegraph::launch::{
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, build_launch_spec_with_inherited, exec_launch,
+};
 #[cfg(unix)]
 use agentelegraph::launch::{
     PtyCancelContext, PtyPromptInjection, resolve_mcp_ready_fallback_timeout, run_pty_launch,
@@ -23,7 +25,7 @@ pub struct LaunchRequest<'a> {
     pub broker: &'a BrokerEndpointArgs,
     pub bin: Option<&'a Path>,
     pub name: Option<&'a str>,
-    pub mode: RegisterMode,
+    pub mode: Option<RegisterMode>,
     pub check_broker: bool,
     pub healthz_timeout_ms: u64,
     pub dry_run: bool,
@@ -72,11 +74,19 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let spec = build_launch_spec(
+    let inherited_name = std::env::var(ENV_LAUNCH_NAME).ok();
+    let effective_mode = req.mode.unwrap_or_else(|| {
+        std::env::var(ENV_LAUNCH_MODE)
+            .ok()
+            .and_then(|raw| RegisterMode::parse(raw.trim()).ok())
+            .unwrap_or(RegisterMode::Listen)
+    });
+    let spec = build_launch_spec_with_inherited(
         req.harness,
         req.name,
+        inherited_name.as_deref(),
         &workspace,
-        req.mode,
+        effective_mode,
         req.extra_args,
         req.bin,
     );
@@ -167,6 +177,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use agentelegraph::launch::build_launch_spec;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -220,7 +231,7 @@ mod tests {
             broker: &broker,
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
-            mode: RegisterMode::Listen,
+            mode: Some(RegisterMode::Listen),
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -244,7 +255,7 @@ mod tests {
             broker: &closed_broker,
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
-            mode: RegisterMode::Listen,
+            mode: Some(RegisterMode::Listen),
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -259,7 +270,7 @@ mod tests {
             broker: &closed_broker,
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
-            mode: RegisterMode::Listen,
+            mode: Some(RegisterMode::Listen),
             check_broker: false,
             healthz_timeout_ms: 300,
             dry_run: true,
