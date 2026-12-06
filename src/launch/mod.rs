@@ -1,9 +1,16 @@
 //! Thin launcher (`agentelegraph launch`) that boots a user's existing AI CLI
 //! from `PATH` directly into a pre-named, ready-to-receive `agentelegraph` session.
 
+pub mod exit_banner;
+#[cfg(unix)]
+pub mod pty;
+
 use std::path::Path;
 
 pub use crate::core::{Harness, RegisterMode};
+pub use exit_banner::{AGY_EXIT_BANNER, ExitBannerWatcher};
+#[cfg(unix)]
+pub use pty::{PtyCancelContext, cancel_agy_session_waiters, run_pty_launch, should_use_pty_proxy};
 
 /// Environment variable carrying the structured registration mode from `agentelegraph launch`.
 pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";

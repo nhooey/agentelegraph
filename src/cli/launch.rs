@@ -9,6 +9,8 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{ENV_LAUNCH_NAME, build_launch_spec, exec_launch};
+#[cfg(unix)]
+use agentelegraph::launch::{PtyCancelContext, run_pty_launch, should_use_pty_proxy};
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use super::BrokerEndpointArgs;
@@ -26,7 +28,13 @@ pub struct LaunchRequest<'a> {
 }
 
 pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
-    if req.check_broker {
+    #[cfg(unix)]
+    let use_pty_proxy =
+        req.harness == Harness::Antigravity && !req.dry_run && should_use_pty_proxy();
+    #[cfg(not(unix))]
+    let use_pty_proxy = false;
+
+    let broker_addr = if req.check_broker || use_pty_proxy {
         let flags = FlagOverrides::from(req.broker);
         let effective = match load_from_environment(req.broker.config.as_deref(), &flags) {
             Ok(effective) => effective,
@@ -42,13 +50,17 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Err(err) =
-            probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
+        if req.check_broker
+            && let Err(err) =
+                probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
         {
             eprintln!("launch error: {err}");
             return ExitCode::from(EXIT_BROKER_UNAVAILABLE);
         }
-    }
+        Some(bind_addr)
+    } else {
+        None
+    };
 
     let workspace = match std::env::current_dir() {
         Ok(dir) => dir,
@@ -74,21 +86,50 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let launch_session_name = spec
+        .env
+        .iter()
+        .find(|(k, _)| k == ENV_LAUNCH_NAME)
+        .map(|(_, v)| v.clone());
+
     if let Some(timing_dir) = default_register_timing_dir() {
-        let session_id = spec
-            .env
-            .iter()
-            .find(|(k, _)| k == ENV_LAUNCH_NAME)
-            .map(|(_, v)| v.clone());
         let record = RegisterTimingRecord {
             started_at_ms: now_unix_ms(),
             workspace: workspace.to_string_lossy().into_owned(),
-            session_id,
+            session_id: launch_session_name.clone(),
             conversation_id: None,
         };
         let _ = record_register_timing(&timing_dir, &record, false);
     }
 
+    #[cfg(unix)]
+    if use_pty_proxy && let Some(bind_addr) = broker_addr {
+        let cancel_ctx = PtyCancelContext {
+            broker_addr: bind_addr,
+            workspace,
+            session_name: launch_session_name,
+        };
+        return match run_pty_launch(&spec, cancel_ctx).await {
+            Ok(code) => code,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if req.bin.is_some_and(|p| !p.as_os_str().is_empty()) {
+                    eprintln!("launch error: executable {:?} not found", spec.program);
+                } else {
+                    eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+                }
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                eprintln!(
+                    "launch error: failed to spawn {:?} in PTY: {err}",
+                    spec.program
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let _ = broker_addr;
     match exec_launch(&spec) {
         Ok(code) => code,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

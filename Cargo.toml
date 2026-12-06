@@ -48,6 +48,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+portable-pty = "0.9"
+rustix = { version = "1", features = ["process", "termios"] }
+
 [dev-dependencies]
 futures-util = "0.3"
 proptest = "1"

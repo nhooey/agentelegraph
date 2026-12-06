@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,7 +22,7 @@ use crate::protocol::http::{
     SessionSummaryDto, SessionsResponse,
 };
 use crate::protocol::mcp::ListSessionsParams;
-use crate::server::mcp::BrokerMcpHandler;
+use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
 /// and long-running `POST /mcp` (`wait_for_message`) streams.
@@ -60,18 +61,48 @@ pub fn build_router_with_sse_keep_alive(
     sse_keep_alive: Option<Duration>,
 ) -> Router {
     let mcp_broker = broker.clone();
+    let session_cancellations = McpSessionCancellations::new();
+    let handler_cancellations = session_cancellations.clone();
     let mcp_service = StreamableHttpService::new(
-        move || Ok(BrokerMcpHandler::new(mcp_broker.clone())),
+        move || {
+            Ok(BrokerMcpHandler::with_session_cancellations(
+                mcp_broker.clone(),
+                handler_cancellations.clone(),
+            ))
+        },
         Arc::new(build_session_manager()),
         build_mcp_server_config(sse_keep_alive),
     );
+    let mcp_router =
+        Router::new()
+            .fallback_service(mcp_service)
+            .layer(middleware::from_fn_with_state(
+                session_cancellations,
+                cancel_waiters_on_mcp_delete,
+            ));
 
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/sessions", get(sessions_handler))
         .route("/waiters/cancel", post(cancel_waiters_handler))
         .with_state(broker)
-        .nest_service(&config.server.mcp_path, mcp_service)
+        .nest(&config.server.mcp_path, mcp_router)
+}
+
+async fn cancel_waiters_on_mcp_delete(
+    State(cancellations): State<McpSessionCancellations>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::DELETE
+        && let Some(mcp_session_id) = request
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|val| val.to_str().ok())
+    {
+        cancellations.cancel_session(mcp_session_id);
+    }
+    next.run(request).await
 }
 
 /// Runs the HTTP server on `listener` until `shutdown` completes.

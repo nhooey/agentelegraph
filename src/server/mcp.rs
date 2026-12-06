@@ -8,6 +8,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService};
 use crate::core::SessionId;
@@ -15,6 +16,91 @@ use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
     WaitForMessageParams, tool_definitions,
 };
+
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Tracks per-`Mcp-Session-Id` cancellation tokens for in-flight `wait_for_message` calls
+/// so `DELETE /mcp` immediately cancels and drops parked listeners instead of leaving
+/// orphaned tasks in `WakeupHub`.
+#[derive(Clone, Default)]
+pub struct McpSessionCancellations {
+    tokens: Arc<Mutex<BTreeMap<String, Vec<CancellationToken>>>>,
+}
+
+impl McpSessionCancellations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a fresh cancellation token for `mcp_session_id`, returning an RAII guard
+    /// that removes the token when the in-flight `wait_for_message` completes or drops.
+    pub fn register(&self, mcp_session_id: String) -> McpSessionCancelGuard {
+        let token = CancellationToken::new();
+        {
+            let mut map = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(mcp_session_id.clone())
+                .or_default()
+                .push(token.clone());
+        }
+        McpSessionCancelGuard {
+            registry: self.clone(),
+            mcp_session_id,
+            token,
+        }
+    }
+
+    /// Cancels and removes all in-flight tokens registered under `mcp_session_id`.
+    pub fn cancel_session(&self, mcp_session_id: &str) -> usize {
+        let removed = {
+            let mut map = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(mcp_session_id).unwrap_or_default()
+        };
+        let count = removed.len();
+        for token in removed {
+            token.cancel();
+        }
+        count
+    }
+
+    fn remove_cancelled(&self, mcp_session_id: &str) {
+        let mut map = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = map.get_mut(mcp_session_id) {
+            list.retain(|entry| !entry.is_cancelled());
+            if list.is_empty() {
+                map.remove(mcp_session_id);
+            }
+        }
+    }
+}
+
+/// RAII registration for a single in-flight `wait_for_message` call under an HTTP `Mcp-Session-Id`.
+pub struct McpSessionCancelGuard {
+    registry: McpSessionCancellations,
+    mcp_session_id: String,
+    token: CancellationToken,
+}
+
+impl McpSessionCancelGuard {
+    pub const fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for McpSessionCancelGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.registry.remove_cancelled(&self.mcp_session_id);
+    }
+}
 
 /// `rmcp::ServerHandler` exposing `agentelegraph`'s five peer-messaging tools
 /// and advertising experimental `claude/channel` support.
@@ -26,15 +112,24 @@ pub struct BrokerMcpHandler {
     broker: BrokerService,
     tools: Vec<Tool>,
     bound_session: Arc<Mutex<Option<SessionId>>>,
+    session_cancellations: McpSessionCancellations,
 }
 
 impl BrokerMcpHandler {
     pub fn new(broker: BrokerService) -> Self {
+        Self::with_session_cancellations(broker, McpSessionCancellations::new())
+    }
+
+    pub fn with_session_cancellations(
+        broker: BrokerService,
+        session_cancellations: McpSessionCancellations,
+    ) -> Self {
         let tools = tool_definitions(broker.display_format());
         Self {
             broker,
             tools,
             bound_session: Arc::new(Mutex::new(None)),
+            session_cancellations,
         }
     }
 
@@ -178,10 +273,32 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    match broker
-                        .wait_for_message(params, bound.as_ref(), Some(context.peer), context.ct)
-                        .await
-                    {
+                    let mcp_session_guard = context
+                        .extensions
+                        .get::<axum::http::request::Parts>()
+                        .and_then(|parts| parts.headers.get(MCP_SESSION_ID_HEADER))
+                        .and_then(|val| val.to_str().ok())
+                        .map(|id| handler.session_cancellations.register(id.to_owned()));
+
+                    let wait_fut = broker.wait_for_message(
+                        params,
+                        bound.as_ref(),
+                        Some(context.peer),
+                        context.ct,
+                    );
+                    let wait_result = match mcp_session_guard {
+                        Some(ref guard) => {
+                            tokio::select! {
+                                biased;
+                                () = guard.token().cancelled() => {
+                                    return Ok(tool_error_result("MCP session closed"));
+                                }
+                                res = wait_fut => res,
+                            }
+                        }
+                        None => wait_fut.await,
+                    };
+                    match wait_result {
                         Ok((session_id, resp)) => {
                             if bound.is_none() {
                                 handler.set_bound_session(session_id);
