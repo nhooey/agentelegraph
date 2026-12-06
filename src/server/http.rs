@@ -153,6 +153,7 @@ async fn healthz_handler(
                 metrics.active_sessions,
                 metrics.pending_messages,
                 metrics.channel_subscribers,
+                metrics.mcp_tools_listed_count,
             )),
         ),
         Err(err) => (

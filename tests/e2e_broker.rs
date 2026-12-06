@@ -2112,3 +2112,63 @@ async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listen
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("broker.db");
+    let server = TestServer::start(&db_path).await;
+    let http = Client::new();
+
+    let health_0: Value = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_0["status"], "ok");
+    assert_eq!(health_0["mcp_tools_listed_count"], 0);
+
+    // Connecting (initialize + notifications/initialized) alone does not increment tools/list.
+    let mut client_a = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let health_after_init: Value = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_after_init["mcp_tools_listed_count"], 0);
+
+    // Calling tools/list increments the counter monotonically across clients.
+    let tools_a = client_a.list_tools().await;
+    assert_eq!(tools_a["tools"].as_array().unwrap().len(), 5);
+
+    let health_1: Value = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_1["mcp_tools_listed_count"], 1);
+
+    let mut client_b = McpHttpClient::connect(&server.base_url, "claude-code").await;
+    let _ = client_b.list_tools().await;
+
+    let health_2: Value = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_2["mcp_tools_listed_count"], 2);
+
+    server.stop().await;
+}

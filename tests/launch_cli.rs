@@ -52,7 +52,70 @@ fn launch_dry_run_with_bin_override_prints_exact_path_and_harness_flags() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout.trim(),
-        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\"'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+    );
+}
+
+#[test]
+fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
+    // 1. `--session-title` before `--` works identically to `--name`.
+    let before_dash = Command::new(bin_path())
+        .args([
+            "launch",
+            "agy",
+            "--bin",
+            "/opt/wrappers/agy-env",
+            "--session-title",
+            "My Task",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        before_dash.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&before_dash.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&before_dash.stdout).trim(),
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+    );
+
+    // 2. `--session-title` after `--` is intercepted and stripped from `agy`'s argv.
+    let agy_after_dash = Command::new(bin_path())
+        .args([
+            "launch",
+            "--dry-run",
+            "agy",
+            "--",
+            "--session-title",
+            "My Task",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agy_after_dash.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&agy_after_dash.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&agy_after_dash.stdout).trim(),
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' agy --prompt-interactive '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+    );
+
+    // 3. Claude native `--name` after `--` is adopted and emitted once.
+    let claude_native_name = Command::new(bin_path())
+        .args(["launch", "--dry-run", "claude", "--", "--name", "My Task"])
+        .output()
+        .unwrap();
+    assert!(
+        claude_native_name.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&claude_native_name.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&claude_native_name.stdout).trim(),
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' claude --name 'My Task' '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
     );
 }
 
@@ -103,7 +166,7 @@ fn launch_bin_override_bypasses_path_and_prevents_wrapper_recursion() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(
-            "TARGET_OK:--resume --prompt-interactive /agentelegraph register as \"no-recursion\""
+            "TARGET_OK:--resume --prompt-interactive /agentelegraph register as \"no-recursion\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         ),
         "unexpected stdout: {stdout:?}"
     );
@@ -254,7 +317,7 @@ async fn launch_check_broker_execs_bin_when_broker_is_healthy() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(
-            "HEALTHY_LAUNCH:--prompt-interactive /agentelegraph register as \"healthy-peer\""
+            "HEALTHY_LAUNCH:--prompt-interactive /agentelegraph register as \"healthy-peer\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         ),
         "unexpected stdout: {stdout:?}"
     );
@@ -496,6 +559,256 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             .await
             .unwrap()
             .unwrap()
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agy_mcp_ready.sh");
+    assert!(
+        fixture.exists(),
+        "missing mock agy mcp-ready fixture at {}",
+        fixture.display()
+    );
+
+    let ws = tempfile::tempdir().unwrap();
+    let argv_file = ws.path().join("argv.txt");
+    let event_log = ws.path().join("events.log");
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_path = ws.path().to_path_buf();
+    let argv_file_clone = argv_file.clone();
+    let event_log_clone = event_log.clone();
+    let broker_url = format!("http://{addr}");
+    let fixture_str = fixture.to_string_lossy().into_owned();
+    let port_str = addr.port().to_string();
+
+    let (exit_code, pty_output) = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = CommandBuilder::new(bin_path());
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_str,
+                "--name",
+                "mcp-ready-peer",
+                "--port",
+                &port_str,
+                "--",
+                "--model",
+                "fast",
+            ]);
+            cmd.cwd(ws_path);
+            cmd.env("MOCK_AGY_ARGV_FILE", argv_file_clone);
+            cmd.env("MOCK_AGY_EVENT_LOG", event_log_clone);
+            cmd.env("MOCK_AGY_BROKER_URL", broker_url);
+            cmd.env("MOCK_AGY_DO_MCP_DISCOVERY", "1");
+            cmd.env("MOCK_AGY_MCP_DELAY_SECS", "0.35");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            let status = child.wait().unwrap();
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("PTY launch with MCP discovery must complete promptly")
+    .unwrap();
+
+    assert_eq!(exit_code, 0, "unexpected exit; pty_output={pty_output:?}");
+
+    // 1. `--prompt-interactive` must NOT be passed on argv; user extra_args must be preserved.
+    let argv_contents = std::fs::read_to_string(&argv_file).unwrap();
+    let argv_lines: Vec<&str> = argv_contents.lines().collect();
+    assert_eq!(
+        argv_lines,
+        vec!["--model", "fast"],
+        "expected only user extra_args without --prompt-interactive"
+    );
+
+    // 2. Broker observed tools/list increment.
+    assert!(
+        broker.mcp_tools_listed_count() >= 1,
+        "expected broker mcp_tools_listed_count >= 1"
+    );
+
+    // 3. Injected prompt arrived ONLY AFTER `before_tools_list` was logged.
+    let events_raw = std::fs::read_to_string(&event_log).unwrap();
+    let events: Vec<&str> = events_raw.lines().collect();
+    let before_idx = events
+        .iter()
+        .position(|line| *line == "before_tools_list")
+        .expect("missing before_tools_list event");
+    let prompt_idx = events
+        .iter()
+        .position(|line| line.starts_with("prompt_received:"))
+        .expect("missing prompt_received event");
+    assert!(
+        prompt_idx > before_idx,
+        "prompt was injected before tools/list! events={events:?}"
+    );
+    assert_eq!(
+        events[prompt_idx],
+        "prompt_received:/agentelegraph register as \"mcp-ready-peer\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::launch::ENV_MCP_READY_FALLBACK_MS;
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agy_mcp_ready.sh");
+    assert!(fixture.exists());
+
+    let ws = tempfile::tempdir().unwrap();
+    let argv_file = ws.path().join("argv.txt");
+    let event_log = ws.path().join("events.log");
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_path = ws.path().to_path_buf();
+    let argv_file_clone = argv_file.clone();
+    let event_log_clone = event_log.clone();
+    let fixture_str = fixture.to_string_lossy().into_owned();
+    let port_str = addr.port().to_string();
+
+    let started = Instant::now();
+    let (exit_code, pty_output) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = CommandBuilder::new(bin_path());
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_str,
+                "--port",
+                &port_str,
+                "--",
+                "--continue",
+            ]);
+            cmd.cwd(ws_path);
+            cmd.env(ENV_MCP_READY_FALLBACK_MS, "250");
+            cmd.env("MOCK_AGY_ARGV_FILE", argv_file_clone);
+            cmd.env("MOCK_AGY_EVENT_LOG", event_log_clone);
+            cmd.env("MOCK_AGY_DO_MCP_DISCOVERY", "0");
+            cmd.env("MOCK_AGY_PROMPT_MARKER", "Auto mode: off");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            let status = child.wait().unwrap();
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("PTY launch fallback timeout must inject prompt without stalling")
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(exit_code, 0, "unexpected exit; pty_output={pty_output:?}");
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "expected injection to wait for fallback timeout, took {elapsed:?}"
+    );
+    assert_eq!(broker.mcp_tools_listed_count(), 0);
+
+    let argv_contents = std::fs::read_to_string(&argv_file).unwrap();
+    let argv_lines: Vec<&str> = argv_contents.lines().collect();
+    assert_eq!(argv_lines, vec!["--continue"]);
+
+    let events_raw = std::fs::read_to_string(&event_log).unwrap();
+    let events: Vec<&str> = events_raw.lines().collect();
+    assert_eq!(
+        events,
+        vec![
+            "prompt_received:/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+        ]
     );
 
     server.abort();

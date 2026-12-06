@@ -335,7 +335,7 @@
                   nativeBuildInputs = [ pkgs.shellcheck ];
                 }
                 ''
-                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh}
+                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh} ${./tests/fixtures/mock_agy_mcp_ready.sh} ${./tests/fixtures/mock_agy_tmux_exit_hang.sh}
                   touch "$out"
                 '';
 
