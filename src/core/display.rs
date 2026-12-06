@@ -10,10 +10,10 @@ use crate::core::model::{ClientVendor, MessageRecord, PeerSummary};
 pub const REGISTRATION_PREFIX: &str = "📡 ❯";
 
 /// Canonical visual prefix used for all displayed inbound `agentelegraph` messages.
-pub const INBOUND_PREFIX: &str = "📨 ❯";
+pub const INBOUND_PREFIX: &str = "📩 🔻 ❯";
 
 /// Canonical visual prefix used for all displayed outbound `agentelegraph` messages.
-pub const OUTBOUND_PREFIX: &str = "📤 ❯";
+pub const OUTBOUND_PREFIX: &str = "📤 🔺 ❯";
 
 /// Canonical visual prefix used for displayed `list_sessions` tables.
 pub const SESSIONS_PREFIX: &str = "📋 ❯";
@@ -184,59 +184,67 @@ impl<'a> From<&'a MessageRecord> for OutboundMessageSummary<'a> {
     }
 }
 
-/// Formats an inbound message as Markdown with the canonical `📨 ❯` header and blockquote body.
+/// Formats an inbound message as Markdown with the canonical `📩 🔻 ❯` header and plain paragraph body.
 pub fn format_inbound_markdown(msg: &MessageRecord) -> String {
     format_inbound_markdown_summary(&InboundMessageSummary::from(msg))
 }
 
-/// Formats an [`InboundMessageSummary`] as Markdown with a blockquoted body.
+/// Formats an [`InboundMessageSummary`] as Markdown with a plain paragraph body below the header.
 pub fn format_inbound_markdown_summary(msg: &InboundMessageSummary<'_>) -> String {
     let header = match normalized_thread_id(msg.thread_id) {
         Some(thread) => format!(
-            "{INBOUND_PREFIX} **From `{}`** (`#{}`, thread `{thread}`)",
+            "{INBOUND_PREFIX} 🤖 `{}`: 🧵 \"{thread}\" 🔖 `{}`",
             msg.from_session, msg.id
         ),
         None => format!(
-            "{INBOUND_PREFIX} **From `{}`** (`#{}`)",
+            "{INBOUND_PREFIX} 🤖 `{}`: 🔖 `{}`",
             msg.from_session, msg.id
         ),
     };
 
-    format!("{header}\n{}", format_blockquote(msg.body))
+    if msg.body.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{}", msg.body)
+    }
 }
 
-/// Formats an outbound message as Markdown with the canonical `📤 ❯` header and blockquote body.
+/// Formats an outbound message as Markdown with the canonical `📤 🔺 ❯` header and plain paragraph body.
 pub fn format_outbound_markdown(msg: &MessageRecord) -> String {
     format_outbound_markdown_summary(&OutboundMessageSummary::from(msg))
 }
 
-/// Formats an [`OutboundMessageSummary`] as Markdown with a blockquoted body.
+/// Formats an [`OutboundMessageSummary`] as Markdown with a plain paragraph body below the header.
 pub fn format_outbound_markdown_summary(msg: &OutboundMessageSummary<'_>) -> String {
     let header = match normalized_thread_id(msg.thread_id) {
         Some(thread) => format!(
-            "{OUTBOUND_PREFIX} **To `{}`** (`#{}`, thread `{thread}`)",
+            "{OUTBOUND_PREFIX} 🤖 `{}`: 🧵 \"{thread}\" 🔖 `{}`",
             msg.to_session, msg.id
         ),
-        None => format!(
-            "{OUTBOUND_PREFIX} **To `{}`** (`#{}`)",
-            msg.to_session, msg.id
-        ),
+        None => format!("{OUTBOUND_PREFIX} 🤖 `{}`: 🔖 `{}`", msg.to_session, msg.id),
     };
 
-    format!("{header}\n{}", format_blockquote(msg.body))
+    if msg.body.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{}", msg.body)
+    }
 }
 
 /// Formats a session registration confirmation as Markdown with the canonical `📡 ❯` prefix.
-pub fn format_registration_markdown(session_id: &str, vendor: &str, mode: &str) -> String {
-    format!("{REGISTRATION_PREFIX} **Registered** `{session_id}` (`{vendor}`, mode: `{mode}`)")
+pub fn format_registration_markdown(session_id: &str, mode: &str) -> String {
+    let status = match mode.trim() {
+        "listen" => "listening for inbound messages",
+        "on-demand" => "registered, check inbox on demand",
+        "send-only" => "registered, send-only",
+        other => other,
+    };
+    format!("{REGISTRATION_PREFIX} 🤖 `{session_id}`: {status}")
 }
 
 /// Formats active peer sessions as a Markdown table with the canonical `📋 ❯` header.
 pub fn format_sessions_markdown(sessions: &[PeerSummary]) -> String {
-    let header = format!(
-        "{SESSIONS_PREFIX} **Active sessions** (`{}`)",
-        sessions.len()
-    );
+    let header = format!("{SESSIONS_PREFIX} 🤖 `{}`", sessions.len());
     if sessions.is_empty() {
         return header;
     }
@@ -260,38 +268,21 @@ pub fn format_sessions_markdown(sessions: &[PeerSummary]) -> String {
     )
 }
 
-fn format_blockquote(body: &str) -> String {
-    if body.is_empty() {
-        ">".to_owned()
-    } else {
-        body.lines()
-            .map(|line| {
-                if line.is_empty() {
-                    ">".to_owned()
-                } else {
-                    format!("> {line}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
 /// Formats an inbound message as plain text for terminal `systemMessage`, TUI toasts,
 /// and MCP channel notifications.
 pub fn format_inbound_plain(msg: &MessageRecord) -> String {
     format_inbound_plain_summary(&InboundMessageSummary::from(msg))
 }
 
-/// Formats an [`InboundMessageSummary`] as plain text with the canonical `📨 ❯` prefix.
+/// Formats an [`InboundMessageSummary`] as plain text with the canonical `📩 🔻 ❯` prefix.
 pub fn format_inbound_plain_summary(msg: &InboundMessageSummary<'_>) -> String {
     match normalized_thread_id(msg.thread_id) {
         Some(thread) => format!(
-            "{INBOUND_PREFIX} From {} (#{}, thread {thread}): {}",
+            "{INBOUND_PREFIX} 🤖 {}: 🧵 \"{thread}\" 🔖 {}\n{}",
             msg.from_session, msg.id, msg.body
         ),
         None => format!(
-            "{INBOUND_PREFIX} From {} (#{}): {}",
+            "{INBOUND_PREFIX} 🤖 {}: 🔖 {}\n{}",
             msg.from_session, msg.id, msg.body
         ),
     }
@@ -415,18 +406,18 @@ mod tests {
         let single = sample_message(4, "agy-1", None, "Ready for review");
         assert_eq!(
             format_inbound_markdown(&single),
-            "📨 ❯ **From `agy-1`** (`#4`)\n> Ready for review"
+            "📩 🔻 ❯ 🤖 `agy-1`: 🔖 `4`\n\nReady for review"
         );
 
         let threaded_multiline = sample_message(
             12,
             "claude-reviewer",
-            Some("pr-42"),
+            Some("PR review"),
             "Line one\n\nLine three",
         );
         assert_eq!(
             format_inbound_markdown(&threaded_multiline),
-            "📨 ❯ **From `claude-reviewer`** (`#12`, thread `pr-42`)\n> Line one\n>\n> Line three"
+            "📩 🔻 ❯ 🤖 `claude-reviewer`: 🧵 \"PR review\" 🔖 `12`\n\nLine one\n\nLine three"
         );
     }
 
@@ -435,24 +426,29 @@ mod tests {
         let single = sample_message(4, "agy-1", None, "Ready for review");
         assert_eq!(
             format_outbound_markdown(&single),
-            "📤 ❯ **To `receiver`** (`#4`)\n> Ready for review"
+            "📤 🔺 ❯ 🤖 `receiver`: 🔖 `4`\n\nReady for review"
         );
 
-        let threaded = sample_message(12, "agy-1", Some("pr-42"), "Line one\nLine two");
+        let threaded = sample_message(12, "agy-1", Some("PR review"), "Line one\nLine two");
         assert_eq!(
             format_outbound_markdown(&threaded),
-            "📤 ❯ **To `receiver`** (`#12`, thread `pr-42`)\n> Line one\n> Line two"
+            "📤 🔺 ❯ 🤖 `receiver`: 🧵 \"PR review\" 🔖 `12`\n\nLine one\nLine two"
         );
 
         assert_eq!(
-            format_registration_markdown("agy-main", "antigravity", "listen"),
-            "📡 ❯ **Registered** `agy-main` (`antigravity`, mode: `listen`)"
+            format_registration_markdown("agy-main", "listen"),
+            "📡 ❯ 🤖 `agy-main`: listening for inbound messages"
+        );
+        assert_eq!(
+            format_registration_markdown("agy-main", "on-demand"),
+            "📡 ❯ 🤖 `agy-main`: registered, check inbox on demand"
+        );
+        assert_eq!(
+            format_registration_markdown("agy-main", "send-only"),
+            "📡 ❯ 🤖 `agy-main`: registered, send-only"
         );
 
-        assert_eq!(
-            format_sessions_markdown(&[]),
-            "📋 ❯ **Active sessions** (`0`)"
-        );
+        assert_eq!(format_sessions_markdown(&[]), "📋 ❯ 🤖 `0`");
 
         let peer = PeerSummary {
             session_id: SessionId::parse("claude-1").unwrap(),
@@ -466,7 +462,7 @@ mod tests {
         };
         assert_eq!(
             format_sessions_markdown(&[peer]),
-            "📋 ❯ **Active sessions** (`1`)\n\n| Session | Vendor | Unread | Workspace |\n| --- | --- | ---: | --- |\n| `claude-1` | `claude-code` | `2` | `agentelegraph` |"
+            "📋 ❯ 🤖 `1`\n\n| Session | Vendor | Unread | Workspace |\n| --- | --- | ---: | --- |\n| `claude-1` | `claude-code` | `2` | `agentelegraph` |"
         );
     }
 
@@ -475,19 +471,19 @@ mod tests {
         let simple = sample_message(5, "codex-1", None, "Build succeeded");
         assert_eq!(
             format_inbound_plain(&simple),
-            "📨 ❯ From codex-1 (#5): Build succeeded"
+            "📩 🔻 ❯ 🤖 codex-1: 🔖 5\nBuild succeeded"
         );
 
-        let threaded = sample_message(9, "agy-main", Some("ci-run"), "Checks green\nAll 42 passed");
+        let threaded = sample_message(9, "agy-main", Some("CI run"), "Checks green\nAll 42 passed");
         assert_eq!(
             format_inbound_plain(&threaded),
-            "📨 ❯ From agy-main (#9, thread ci-run): Checks green\nAll 42 passed"
+            "📩 🔻 ❯ 🤖 agy-main: 🧵 \"CI run\" 🔖 9\nChecks green\nAll 42 passed"
         );
 
         let blank_thread = sample_message(10, "agy-main", Some("   "), "Blank thread ignored");
         assert_eq!(
             format_inbound_plain(&blank_thread),
-            "📨 ❯ From agy-main (#10): Blank thread ignored"
+            "📩 🔻 ❯ 🤖 agy-main: 🔖 10\nBlank thread ignored"
         );
     }
 
@@ -496,11 +492,12 @@ mod tests {
         assert_eq!(format_inbound_batch_plain(&[]), None);
 
         let m1 = sample_message(1, "agy-1", None, "First");
-        let m2 = sample_message(2, "codex-1", Some("t1"), "Second");
+        let m2 = sample_message(2, "codex-1", Some("Round-trip check"), "Second");
         assert_eq!(
             format_inbound_batch_plain(&[m1.clone(), m2.clone()]),
             Some(
-                "📨 ❯ From agy-1 (#1): First\n📨 ❯ From codex-1 (#2, thread t1): Second".to_owned()
+                "📩 🔻 ❯ 🤖 agy-1: 🔖 1\nFirst\n📩 🔻 ❯ 🤖 codex-1: 🧵 \"Round-trip check\" 🔖 2\nSecond"
+                    .to_owned()
             )
         );
 
@@ -521,7 +518,7 @@ mod tests {
         assert_eq!(
             md_display.render_batch(&[m1, m2]),
             Some(
-                "📨 ❯ **From `agy-1`** (`#1`)\n> First\n\n📨 ❯ **From `codex-1`** (`#2`, thread `t1`)\n> Second"
+                "📩 🔻 ❯ 🤖 `agy-1`: 🔖 `1`\n\nFirst\n\n📩 🔻 ❯ 🤖 `codex-1`: 🧵 \"Round-trip check\" 🔖 `2`\n\nSecond"
                     .to_owned()
             )
         );
