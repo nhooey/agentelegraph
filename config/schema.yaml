@@ -30,17 +30,11 @@ $defs:
     description: Message and session list display formatting configuration.
     type: object
     properties:
-      body_wrap_width:
-        description: Maximum visible width in characters when word-wrapping framed message body lines (>= 20).
-        type: integer
-        format: uint16
-        maximum: 65535
-        minimum: 20
       field_connector:
         description: Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
         type: string
       frame_body:
-        description: Frame message bodies inside a rounded box-drawn card (`╭─`, `│`, `╰─`) with word-wrapped lines.
+        description: Frame message bodies inside a rounded box-drawn card (`╭─`, `│`, `╰─`) while preserving sender newlines verbatim.
         type: boolean
       group_separator:
         description: Separator placed between metadata groups in a message header (e.g. "  " or " · ").
@@ -60,6 +54,18 @@ $defs:
         description: Non-empty prefix rendered before session registration status lines.
         type: string
         minLength: 1
+      rule_fallback_width:
+        description: Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to `rule_max_width`).
+        type: integer
+        format: uint16
+        maximum: 65535
+        minimum: 20
+      rule_max_width:
+        description: Maximum visible width in columns for horizontal rule, border, and underline lines when terminal width is known (>= 20).
+        type: integer
+        format: uint16
+        maximum: 65535
+        minimum: 20
       sequence_emoji:
         description: Emoji denoter placed before message sequence IDs (empty disables the denoter).
         type: string
@@ -77,7 +83,7 @@ $defs:
         description: Single character repeated to draw header underlines and card rules.
         type: string
       underline_headers:
-        description: Render a decorative underline beneath message headers when `display.frame_body` is false.
+        description: Render a decorative underline beneath message headers when `display.frame_body` is false or the body is empty.
         type: boolean
     additionalProperties: false
     required:
@@ -94,7 +100,8 @@ $defs:
     - underline_headers
     - underline_char
     - frame_body
-    - body_wrap_width
+    - rule_max_width
+    - rule_fallback_width
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
     oneOf:

@@ -3,7 +3,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::core::{AGENT_CONTEXT_ENV_VARS, detect_render_target, render_example_exchange};
+use agentelegraph::core::{
+    AGENT_CONTEXT_ENV_VARS, detect_render_target, render_example_exchange_with_width,
+};
+use agentelegraph::util::detect_terminal_width;
 
 use super::PreviewFormatArg;
 
@@ -23,9 +26,10 @@ pub fn run(config_path: Option<&Path>, format: PreviewFormatArg) -> ExitCode {
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
 
     let target = detect_render_target(format.into(), is_tty, in_agent_context, no_color);
+    let terminal_width = detect_terminal_width(!in_agent_context);
     println!(
         "{}",
-        render_example_exchange(&effective.config.display, target)
+        render_example_exchange_with_width(&effective.config.display, target, terminal_width)
     );
     ExitCode::SUCCESS
 }

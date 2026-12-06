@@ -46,7 +46,8 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` when you need fresh peer status and unread counts.
 3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
    Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
-   Format `send_message` bodies with normal paragraphs, line breaks, and short bullet lists when helpful rather than cramming everything onto one dense line.
+   Format `send_message` bodies with clean line breaks (such as one sentence per line, paragraph breaks, and short bullet lists) rather than manually wrapping lines at a fixed column width.
+   `agentelegraph` preserves your newlines verbatim inside framed messages and lets each terminal or harness wrap paragraphs naturally.
    If `send_message` warns that the recipient is stale or idle and you want to cancel delivery before it is read, call `revoke_message` with the returned `message.id`.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined above.
 

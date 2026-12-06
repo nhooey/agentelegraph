@@ -48,11 +48,13 @@ display:
   group_separator: "  "
   # Wrap thread subjects in double quotes (styled as inline code in Markdown).
   quote_thread: true
-  # Render a decorative underline beneath message headers when display.frame_body is false.
+  # Render a decorative underline beneath message headers when display.frame_body is false or the body is empty.
   underline_headers: true
   # Single character repeated to draw header underlines and card rules.
   underline_char: "─"
-  # Frame message bodies inside a rounded box-drawn card with word-wrapped lines.
+  # Frame message bodies inside a rounded box-drawn card while preserving sender newlines verbatim.
   frame_body: true
-  # Maximum visible width in characters when word-wrapping framed message body lines.
-  body_wrap_width: 76
+  # Maximum width in columns for horizontal rule, border, and underline lines when terminal width is known (>= 20).
+  rule_max_width: 120
+  # Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to rule_max_width).
+  rule_fallback_width: 80
