@@ -993,3 +993,100 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_sparse_yaml_config_applies_custom_display_format() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-yaml-config.sqlite3");
+    let config_path = dir.path().join("config.yaml");
+    let user_yaml = r#"
+display:
+  outbound_prefix: "OUT >>"
+  inbound_prefix: "IN <<"
+"#;
+    std::fs::write(&config_path, user_yaml).unwrap();
+
+    let flags = FlagOverrides {
+        host: Some("127.0.0.1".to_owned()),
+        port: Some(7337),
+        db_path: Some(db_path.display().to_string()),
+        ..FlagOverrides::default()
+    };
+    let effective = load_config(Some((&config_path, user_yaml)), &BTreeMap::new(), &flags).unwrap();
+    let config = effective.config;
+    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        config.sessions.clone(),
+        config.display.to_display_format(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        serve_with_sse_keep_alive(
+            listener,
+            broker,
+            &config,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut sender = McpHttpClient::connect(&base_url, "codex-sender").await;
+    let mut receiver = McpHttpClient::connect(&base_url, "agy-receiver").await;
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-yaml",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    receiver
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-yaml",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+
+    let sent = sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-yaml",
+                "body": "yaml display override"
+            }),
+        )
+        .await;
+    let sent_rendered = sent["rendered"].as_str().unwrap();
+    assert!(
+        sent_rendered.starts_with("OUT >> "),
+        "expected custom YAML outbound_prefix, got: {sent_rendered:?}"
+    );
+
+    let received = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    let recv_rendered = received["rendered"].as_str().unwrap();
+    assert!(
+        recv_rendered.starts_with("IN << "),
+        "expected custom YAML inbound_prefix, got: {recv_rendered:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

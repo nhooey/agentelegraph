@@ -382,7 +382,7 @@ fn normalized_thread_id(thread_id: Option<&str>) -> Option<&str> {
     thread_id.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// User-configurable formatting options loaded from `[display]` in `config/defaults.toml`.
+/// User-configurable formatting options loaded from `display` in `config/defaults.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayFormat {
     pub register_prefix: String,

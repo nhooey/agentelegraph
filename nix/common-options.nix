@@ -64,7 +64,7 @@ in
     configFile = mkOption {
       type = types.nullOr types.path;
       default = null;
-      description = "Optional path to a sparse user TOML configuration file (--config).";
+      description = "Optional path to a sparse user YAML configuration file (--config).";
     };
 
     extraArgs = mkOption {

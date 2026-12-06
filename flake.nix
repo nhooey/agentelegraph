@@ -101,7 +101,8 @@
           extraAssetFilter =
             path: type:
             (pkgs.lib.hasSuffix ".sql" path)
-            || (pkgs.lib.hasSuffix "defaults.toml" path)
+            || (pkgs.lib.hasSuffix "defaults.yaml" path)
+            || (pkgs.lib.hasSuffix "schema.yaml" path)
             || (pkgs.lib.hasSuffix "launchd-agent.plist.in" path)
             || (pkgs.lib.hasSuffix "SKILL.md" path)
             || (pkgs.lib.hasInfix "/plugins/" path)
@@ -133,7 +134,8 @@
               doCheck = false;
               meta.mainProgram = "agentelegraph";
               postInstall = ''
-                install -D -m u=rw,go=r config/defaults.toml "$out/share/agentelegraph/defaults.toml"
+                install -D -m u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
+                install -D -m u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
                 install -D -m u=rw,go=r nix/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
               '';
             }

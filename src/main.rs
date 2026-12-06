@@ -9,7 +9,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
+use agentelegraph::config::{
+    FlagOverrides, SHIPPED_DEFAULTS, SHIPPED_SCHEMA, load_from_environment,
+};
 use agentelegraph::core::{
     AGENT_CONTEXT_ENV_VARS, Harness, PreviewMode, RegisterMode, detect_render_target,
     render_example_exchange,
@@ -39,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Args, Default)]
 struct ServeOverrides {
-    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -83,7 +85,7 @@ impl From<&ServeOverrides> for FlagOverrides {
 
 #[derive(Debug, Args, Default)]
 struct BrokerEndpointArgs {
-    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -108,7 +110,7 @@ impl From<&BrokerEndpointArgs> for FlagOverrides {
 
 #[derive(Debug, Args, Default)]
 struct BrokerUrlArgs {
-    /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+    /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -174,7 +176,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect shipped defaults or effective merged configuration.
+    /// Inspect shipped defaults, YAML schema, or effective merged configuration.
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -231,9 +233,9 @@ enum Command {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
-    /// Render a sample peer exchange using the effective [display] configuration.
+    /// Render a sample peer exchange using the effective `display` configuration.
     Preview {
-        /// Path to a sparse user TOML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.toml).
+        /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
         #[arg(long)]
         config: Option<PathBuf>,
         /// Output rendering target (`auto` detects Antigravity/agent context vs interactive TTY).
@@ -305,6 +307,8 @@ enum ConfigCommand {
         #[arg(long)]
         defaults: bool,
     },
+    /// Print the JSON Schema (serialized as YAML) for editor autocomplete and validation.
+    Schema,
 }
 
 #[derive(Debug, Subcommand)]
@@ -331,6 +335,12 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Some(Command::Config {
+            action: ConfigCommand::Schema,
+        }) => {
+            print!("{SHIPPED_SCHEMA}");
+            ExitCode::SUCCESS
+        }
         Some(Command::Config {
             action: ConfigCommand::Show { defaults: true, .. },
         }) => {
@@ -1019,8 +1029,8 @@ async fn run_server(
     let effective = load_from_environment(config_path, flags)?;
     let config = effective.config;
 
-    let filter =
-        EnvFilter::try_new(&config.logging.level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_new(config.logging.level.as_str())
+        .unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -1220,11 +1230,14 @@ mod tests {
                 "--format",
                 "terminal",
                 "--config",
-                "/tmp/config.toml"
+                "/tmp/config.yaml"
             ])
             .is_ok()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "invalid"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "show"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "show", "--defaults"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "schema"]).is_ok());
     }
 
     #[test]

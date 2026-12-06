@@ -29,14 +29,15 @@ agentelegraph cancel-waiter --all
 agentelegraph cancel-waiter --all --json
 ```
 
-Inspect the complete shipped defaults or the effective merged configuration with per-key layer provenance:
+Inspect the complete shipped defaults, the YAML configuration schema, or the effective merged configuration with per-key layer provenance:
 
 ```bash
 agentelegraph config show --defaults
+agentelegraph config schema
 agentelegraph config show
 ```
 
-Preview a realistic peer exchange rendered with your effective `[display]` settings (auto-detecting terminal ANSI vs GFM Markdown, or overriding with `--format terminal` / `--format markdown`):
+Preview a realistic peer exchange rendered with your effective `display` settings (auto-detecting terminal ANSI vs GFM Markdown, or overriding with `--format terminal` / `--format markdown`):
 
 ```bash
 agentelegraph preview
@@ -44,8 +45,9 @@ agentelegraph preview --format terminal
 agentelegraph preview --format markdown
 ```
 
-Configuration layers merge in order: shipped defaults (`config/defaults.toml`), sparse user file (`$XDG_CONFIG_HOME/agentelegraph/config.toml`), environment variables (`AGENTELEGRAPH_<SECTION>_<KEY>`), and CLI flags (`--host`, `--port`, `--mcp-path`, `--db-path`, `--ttl-seconds`, `--log-level`).
-Message prefixes, emoji denoters, separators, header underlines, and blockquote style are configurable under `[display]` in `$XDG_CONFIG_HOME/agentelegraph/config.toml` and take effect programmatically in `notifications/claude/channel`, Claude Code's `PostToolUse` hook, and `agentelegraph preview`.
+Configuration layers merge in order: shipped defaults (`config/defaults.yaml`), sparse user file (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`, falling back to `config.yml`), environment variables (`AGENTELEGRAPH_<SECTION>_<KEY>`), and CLI flags (`--host`, `--port`, `--mcp-path`, `--db-path`, `--ttl-seconds`, `--log-level`).
+The auto-generated JSON Schema serialized in YAML (`config/schema.yaml`, also printed by `agentelegraph config schema`) enables live editor autocomplete, hover docs, and validation via `yaml-language-server`.
+Message prefixes, emoji denoters, separators, header underlines, and blockquote style are configurable under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and take effect programmatically in `notifications/claude/channel`, Claude Code's `PostToolUse` hook, and `agentelegraph preview`.
 
 ## MCP tools
 
