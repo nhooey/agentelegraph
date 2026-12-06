@@ -1,5 +1,9 @@
+//! Broker service coordinating durable storage, in-process waiter wakeups, and Claude channel push.
+
+pub mod hub;
+
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rmcp::service::{Peer, RoleServer};
 use tokio::sync::Mutex;
@@ -13,16 +17,18 @@ use crate::core::{
     SendMessageInput, SessionId, SessionRow, SessionSecret, TimestampMs, format_message_with_style,
     format_sessions_with_style,
 };
-use crate::server::hub::WakeupHub;
-use crate::storage::{BrokerStore, StorageError};
-use crate::tools::schema::{
+use crate::protocol::mcp::{
     ListSessionsParams, ListSessionsResponse, RegisterParams, RegisterResponse, SendMessageParams,
     SendMessageResponse, WaitForMessageParams, WaitForMessageResponse,
 };
+use crate::storage::{BrokerStore, StorageError};
+use crate::util::now_unix_ms;
 
-/// Typed errors produced by MCP tool handlers.
+pub use hub::{WaiterGuard, WakeupHub};
+
+/// Typed errors produced by broker operations.
 #[derive(Debug, thiserror::Error)]
-pub enum ToolError {
+pub enum BrokerError {
     #[error(transparent)]
     Domain(#[from] DomainError),
     #[error(transparent)]
@@ -123,13 +129,8 @@ impl BrokerService {
         }
     }
 
-    pub async fn health_check(&self) -> Result<(), StorageError> {
-        let store = self.store.lock().await;
-        store.health_check()
-    }
-
     /// Checks storage readiness and returns live session, pending message, and channel counts.
-    pub async fn health_metrics(&self) -> Result<HealthMetrics, ToolError> {
+    pub async fn health_metrics(&self) -> Result<HealthMetrics, BrokerError> {
         let now = now_ms()?;
         let ttl = self.sessions_config.ttl_seconds;
         let sessions = {
@@ -151,7 +152,7 @@ impl BrokerService {
         params: RegisterParams,
         bound_session: Option<&SessionId>,
         peer: Option<Peer<RoleServer>>,
-    ) -> Result<RegisterResponse, ToolError> {
+    ) -> Result<RegisterResponse, BrokerError> {
         let raw_id = params
             .session_id
             .filter(|s| !s.trim().is_empty())
@@ -206,7 +207,7 @@ impl BrokerService {
         bound_session: Option<&SessionId>,
         requested: Option<&str>,
         provided_secret: Option<&str>,
-    ) -> Result<SessionId, ToolError> {
+    ) -> Result<SessionId, BrokerError> {
         match bound_session {
             Some(bound) => match requested.filter(|s| !s.trim().is_empty()) {
                 None => Ok(bound.clone()),
@@ -215,7 +216,7 @@ impl BrokerService {
                     if parsed == *bound {
                         Ok(parsed)
                     } else {
-                        Err(ToolError::Domain(DomainError::UnauthorizedSession {
+                        Err(BrokerError::Domain(DomainError::UnauthorizedSession {
                             session_id: parsed,
                         }))
                     }
@@ -223,11 +224,11 @@ impl BrokerService {
             },
             None => {
                 let Some(raw_id) = requested.filter(|s| !s.trim().is_empty()) else {
-                    return Err(ToolError::Domain(DomainError::SessionNotBound));
+                    return Err(BrokerError::Domain(DomainError::SessionNotBound));
                 };
                 let parsed = SessionId::parse(raw_id)?;
                 let Some(raw_secret) = provided_secret.filter(|s| !s.trim().is_empty()) else {
-                    return Err(ToolError::Domain(DomainError::SessionNotBound));
+                    return Err(BrokerError::Domain(DomainError::SessionNotBound));
                 };
                 let secret = SessionSecret::parse(raw_secret)?;
                 let valid = {
@@ -237,7 +238,7 @@ impl BrokerService {
                 if valid {
                     Ok(parsed)
                 } else {
-                    Err(ToolError::Domain(DomainError::UnauthorizedSession {
+                    Err(BrokerError::Domain(DomainError::UnauthorizedSession {
                         session_id: parsed,
                     }))
                 }
@@ -248,7 +249,7 @@ impl BrokerService {
     pub async fn list_sessions(
         &self,
         params: ListSessionsParams,
-    ) -> Result<ListSessionsResponse, ToolError> {
+    ) -> Result<ListSessionsResponse, BrokerError> {
         let now = now_ms()?;
         let ttl = params
             .ttl_seconds
@@ -266,7 +267,7 @@ impl BrokerService {
         &self,
         params: SendMessageParams,
         bound_session: Option<&SessionId>,
-    ) -> Result<SendMessageResponse, ToolError> {
+    ) -> Result<SendMessageResponse, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -310,12 +311,15 @@ impl BrokerService {
         })
     }
 
+    /// Waits for unread messages for the authorized session, returning the resolved
+    /// [`SessionId`] alongside the wire response so callers can bind unbound connections
+    /// without re-parsing parameters.
     pub async fn wait_for_message(
         &self,
         params: WaitForMessageParams,
         bound_session: Option<&SessionId>,
         cancel: CancellationToken,
-    ) -> Result<WaitForMessageResponse, ToolError> {
+    ) -> Result<(SessionId, WaitForMessageResponse), BrokerError> {
         let session_id = self
             .resolve_authorized_session(
                 bound_session,
@@ -330,7 +334,10 @@ impl BrokerService {
         let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
 
         if cancel.is_cancelled() {
-            return Ok(WaitOutcome::Cancelled.into_response(&self.display));
+            return Ok((
+                session_id,
+                WaitOutcome::Cancelled.into_response(&self.display),
+            ));
         }
 
         let waiter = self.hub.register_waiter(&session_id);
@@ -396,7 +403,7 @@ impl BrokerService {
         };
 
         drop(waiter);
-        Ok(outcome.into_response(&self.display))
+        Ok((session_id, outcome.into_response(&self.display)))
     }
 
     /// Cancels the active `wait_for_message` listener for `session_id`, if any.
@@ -409,10 +416,6 @@ impl BrokerService {
         self.hub.cancel_all_waiters()
     }
 
-    pub fn channel_subscriber_count(&self) -> usize {
-        self.channels.subscriber_count()
-    }
-
     pub const fn session_ttl_seconds(&self) -> u64 {
         self.sessions_config.ttl_seconds
     }
@@ -421,10 +424,10 @@ impl BrokerService {
 fn resolve_timeout(
     requested_seconds: Option<i64>,
     max_wait_seconds: u64,
-) -> Result<Option<Duration>, ToolError> {
+) -> Result<Option<Duration>, BrokerError> {
     let requested = match requested_seconds {
         None | Some(-1) => None,
-        Some(secs) if secs < -1 => return Err(ToolError::InvalidTimeout { value: secs }),
+        Some(secs) if secs < -1 => return Err(BrokerError::InvalidTimeout { value: secs }),
         Some(secs) => Some(Duration::from_secs(u64::try_from(secs).unwrap_or(0))),
     };
 
@@ -451,10 +454,7 @@ fn wait_heartbeat_interval(ttl_seconds: u64) -> Duration {
 }
 
 fn now_ms() -> Result<TimestampMs, DomainError> {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    TimestampMs::new(ms)
+    TimestampMs::new(now_unix_ms())
 }
 
 #[cfg(test)]
@@ -543,10 +543,11 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = tokio::time::timeout(Duration::from_secs(1), waiter)
+        let (resolved_id, resp) = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(resolved_id, agy_reg.session.session_id);
         assert!(!resp.timed_out);
         assert_eq!(resp.messages.len(), 1);
         assert_eq!(resp.messages[0].body, "ping from codex");
@@ -571,7 +572,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = broker
+        let (_, resp) = broker
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: Some("opencode".to_owned()),
@@ -638,7 +639,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            ToolError::Domain(DomainError::UnauthorizedSession { .. })
+            BrokerError::Domain(DomainError::UnauthorizedSession { .. })
         ));
 
         let drain_err = broker
@@ -655,7 +656,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             drain_err,
-            ToolError::Domain(DomainError::UnauthorizedSession { .. })
+            BrokerError::Domain(DomainError::UnauthorizedSession { .. })
         ));
     }
 
@@ -715,7 +716,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         cancel.cancel();
 
-        let cancelled_resp = tokio::time::timeout(Duration::from_secs(1), cancelled_waiter)
+        let (_, cancelled_resp) = tokio::time::timeout(Duration::from_secs(1), cancelled_waiter)
             .await
             .expect("cancelled waiter must exit immediately")
             .unwrap();
@@ -739,7 +740,7 @@ mod tests {
             .await
             .unwrap();
 
-        let next_resp = broker
+        let (_, next_resp) = broker
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: None,
@@ -829,7 +830,7 @@ mod tests {
                 .unwrap()
         });
 
-        let first_resp = tokio::time::timeout(Duration::from_secs(1), first_waiter)
+        let (_, first_resp) = tokio::time::timeout(Duration::from_secs(1), first_waiter)
             .await
             .expect("superseded waiter must exit immediately")
             .unwrap();
@@ -853,7 +854,7 @@ mod tests {
             .await
             .unwrap();
 
-        let second_resp = tokio::time::timeout(Duration::from_secs(1), second_waiter)
+        let (_, second_resp) = tokio::time::timeout(Duration::from_secs(1), second_waiter)
             .await
             .expect("live waiter should receive the message")
             .unwrap();
@@ -918,7 +919,7 @@ mod tests {
 
         let pre_cancelled = CancellationToken::new();
         pre_cancelled.cancel();
-        let cancelled_resp = broker
+        let (_, cancelled_resp) = broker
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: None,
@@ -949,7 +950,7 @@ mod tests {
             .await
             .unwrap();
 
-        let active_resp = tokio::time::timeout(Duration::from_secs(1), active_waiter)
+        let (_, active_resp) = tokio::time::timeout(Duration::from_secs(1), active_waiter)
             .await
             .expect("active waiter should remain active and receive message")
             .unwrap();
@@ -1028,7 +1029,7 @@ mod tests {
         );
 
         cancel.cancel();
-        let resp = tokio::time::timeout(Duration::from_secs(1), waiter)
+        let (_, resp) = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .unwrap()
             .unwrap();
@@ -1119,7 +1120,7 @@ mod tests {
             )
         );
 
-        let received = broker
+        let (_, received) = broker
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: None,
@@ -1142,7 +1143,7 @@ mod tests {
             )
         );
 
-        let empty = broker
+        let (_, empty) = broker
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: None,

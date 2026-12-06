@@ -1,0 +1,229 @@
+//! Typed HTTP DTOs shared between the broker server and local HTTP clients.
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::{PeerSummary, SessionId, TimestampMs};
+
+/// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_messages: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_subscribers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl HealthResponse {
+    /// Builds a healthy `/healthz` payload.
+    pub fn ok(
+        version: impl Into<String>,
+        active_sessions: usize,
+        pending_messages: usize,
+        channel_subscribers: usize,
+    ) -> Self {
+        Self {
+            status: "ok".to_owned(),
+            version: Some(version.into()),
+            active_sessions: Some(active_sessions),
+            pending_messages: Some(pending_messages),
+            channel_subscribers: Some(channel_subscribers),
+            error: None,
+        }
+    }
+
+    /// Builds a degraded `/healthz` payload.
+    pub fn degraded(error: impl Into<String>) -> Self {
+        Self {
+            status: "degraded".to_owned(),
+            version: None,
+            active_sessions: None,
+            pending_messages: None,
+            channel_subscribers: None,
+            error: Some(error.into()),
+        }
+    }
+
+    /// Returns `true` when the broker reports `"status": "ok"`.
+    pub fn is_ok(&self) -> bool {
+        self.status == "ok"
+    }
+}
+
+/// Wire representation of a single active session returned by `GET /sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummaryDto {
+    pub session_id: SessionId,
+    pub vendor: String,
+    pub workspace: String,
+    pub description: Option<String>,
+    pub unread_count: usize,
+    pub last_seen_at: TimestampMs,
+    pub expires_at: TimestampMs,
+}
+
+impl SessionSummaryDto {
+    /// Converts a domain [`PeerSummary`] into its HTTP wire DTO using `ttl_seconds`.
+    pub fn from_peer(peer: PeerSummary, ttl_seconds: u64) -> Self {
+        let expires_at = peer.last_seen_at.saturating_add_secs(ttl_seconds);
+        Self {
+            session_id: peer.session_id,
+            vendor: peer.vendor.as_label().to_owned(),
+            workspace: peer.workspace,
+            description: peer.description,
+            unread_count: peer.unread_count,
+            last_seen_at: peer.last_seen_at,
+            expires_at,
+        }
+    }
+}
+
+/// Response payload for `GET /sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsResponse {
+    pub sessions: Vec<SessionSummaryDto>,
+}
+
+/// Validated target for `POST /waiters/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelTarget {
+    Session(SessionId),
+    All,
+}
+
+/// Request payload for `POST /waiters/cancel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelWaitersRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+}
+
+impl From<&CancelTarget> for CancelWaitersRequest {
+    fn from(target: &CancelTarget) -> Self {
+        match target {
+            CancelTarget::Session(id) => Self {
+                session_id: Some(id.as_str().to_owned()),
+                all: None,
+            },
+            CancelTarget::All => Self {
+                session_id: None,
+                all: Some(true),
+            },
+        }
+    }
+}
+
+impl From<CancelTarget> for CancelWaitersRequest {
+    fn from(target: CancelTarget) -> Self {
+        Self::from(&target)
+    }
+}
+
+impl CancelWaitersRequest {
+    /// Validates the wire request into a mutually exclusive [`CancelTarget`].
+    pub fn into_target(self) -> Result<CancelTarget, String> {
+        if self.session_id.is_some() && self.all == Some(true) {
+            return Err("cannot specify both session_id and all: true".to_owned());
+        }
+        if self.session_id.is_none() && self.all == Some(false) {
+            return Err("specify session_id or all: true".to_owned());
+        }
+        match self.session_id {
+            Some(raw_id) => SessionId::parse(&raw_id)
+                .map(CancelTarget::Session)
+                .map_err(|err| err.to_string()),
+            None => Ok(CancelTarget::All),
+        }
+    }
+}
+
+/// Response payload for `POST /waiters/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelWaitersResponse {
+    pub cancelled: usize,
+}
+
+/// Generic JSON error envelope returned by HTTP management endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub error: String,
+}
+
+impl ApiErrorResponse {
+    pub fn new(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_waiters_request_validates_target_exclusivity() {
+        let all_default = CancelWaitersRequest::default().into_target().unwrap();
+        assert_eq!(all_default, CancelTarget::All);
+
+        let explicit_all = CancelWaitersRequest::from(&CancelTarget::All)
+            .into_target()
+            .unwrap();
+        assert_eq!(explicit_all, CancelTarget::All);
+
+        let one = CancelWaitersRequest::from(&CancelTarget::Session(
+            SessionId::parse("agy-main").unwrap(),
+        ))
+        .into_target()
+        .unwrap();
+        assert_eq!(
+            one,
+            CancelTarget::Session(SessionId::parse("agy-main").unwrap())
+        );
+
+        let conflict = CancelWaitersRequest {
+            session_id: Some("agy-main".to_owned()),
+            all: Some(true),
+        }
+        .into_target();
+        assert!(conflict.is_err());
+
+        let neither = CancelWaitersRequest {
+            session_id: None,
+            all: Some(false),
+        }
+        .into_target();
+        assert!(neither.is_err());
+    }
+
+    #[test]
+    fn health_response_round_trips_ok_and_degraded() {
+        let ok = HealthResponse::ok("0.1.0", 2, 3, 1);
+        let ok_json = serde_json::to_value(&ok).unwrap();
+        assert_eq!(ok_json["status"], "ok");
+        assert!(ok_json.get("error").is_none());
+        assert_eq!(
+            serde_json::from_value::<HealthResponse>(ok_json).unwrap(),
+            ok
+        );
+
+        let degraded = HealthResponse::degraded("sqlite busy");
+        let degraded_json = serde_json::to_value(&degraded).unwrap();
+        assert_eq!(degraded_json["status"], "degraded");
+        assert_eq!(degraded_json["error"], "sqlite busy");
+        assert!(degraded_json.get("version").is_none());
+        assert_eq!(
+            serde_json::from_value::<HealthResponse>(degraded_json).unwrap(),
+            degraded
+        );
+    }
+}

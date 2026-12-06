@@ -43,8 +43,6 @@ impl HookDecision {
 /// Typed errors returned by hook subcommands.
 #[derive(Debug, thiserror::Error)]
 pub enum HookError {
-    #[error("failed to read hook payload from stdin: {0}")]
-    Stdin(#[from] std::io::Error),
     #[error("failed to parse hook JSON payload: {0}")]
     Json(#[from] serde_json::Error),
     #[error("failed to query local Antigravity ConversationService: {0}")]
@@ -87,22 +85,23 @@ pub fn validate_session_name_parity(
     HookDecision::Allow
 }
 
+/// Returns true when `tool_name` matches `canonical` either directly or with a
+/// namespaced MCP separator (`_`, `__`, `:`, or `/`).
+pub fn matches_mcp_tool_name(tool_name: &str, canonical: &str) -> bool {
+    tool_name == canonical
+        || tool_name
+            .strip_suffix(canonical)
+            .is_some_and(|prefix| prefix.ends_with(['_', ':', '/']))
+}
+
 /// Returns true when a hook's `tool_name` targets `agentelegraph`'s `register` tool.
 pub fn is_register_tool_name(tool_name: &str) -> bool {
-    tool_name == "register"
-        || tool_name.ends_with("__register")
-        || tool_name.ends_with("_register")
-        || tool_name.ends_with(":register")
-        || tool_name.ends_with("/register")
+    matches_mcp_tool_name(tool_name, "register")
 }
 
 /// Returns true when a hook's `tool_name` targets `agentelegraph`'s `wait_for_message` tool.
 pub fn is_wait_for_message_tool_name(tool_name: &str) -> bool {
-    tool_name == "wait_for_message"
-        || tool_name.ends_with("__wait_for_message")
-        || tool_name.ends_with("_wait_for_message")
-        || tool_name.ends_with(":wait_for_message")
-        || tool_name.ends_with("/wait_for_message")
+    matches_mcp_tool_name(tool_name, "wait_for_message")
 }
 
 #[cfg(test)]

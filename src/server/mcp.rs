@@ -9,11 +9,11 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde::Serialize;
 
+use crate::broker::{BrokerError, BrokerService};
 use crate::core::SessionId;
-use crate::tools::schema::{
+use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, SendMessageParams, WaitForMessageParams, tool_definitions,
 };
-use crate::tools::{BrokerService, ToolError};
 
 /// `rmcp::ServerHandler` exposing `agentelegraph`'s four peer-messaging tools
 /// and advertising experimental `claude/channel` support.
@@ -113,7 +113,7 @@ impl ServerHandler for BrokerMcpHandler {
                             handler.set_bound_session(resp.session.session_id.clone());
                             ok_json_result(&resp)
                         }
-                        Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
                 }
                 "list_sessions" => {
@@ -125,7 +125,7 @@ impl ServerHandler for BrokerMcpHandler {
                     };
                     match broker.list_sessions(params).await {
                         Ok(resp) => ok_json_result(&resp),
-                        Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
                 }
                 "send_message" => {
@@ -142,7 +142,7 @@ impl ServerHandler for BrokerMcpHandler {
                             }
                             ok_json_result(&resp)
                         }
-                        Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
                 }
                 "wait_for_message" => {
@@ -152,21 +152,17 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    let requested_id = params.session_id.clone();
                     match broker
                         .wait_for_message(params, bound.as_ref(), context.ct)
                         .await
                     {
-                        Ok(resp) => {
-                            if bound.is_none()
-                                && let Some(raw_id) = requested_id
-                                && let Ok(parsed) = SessionId::parse(&raw_id)
-                            {
-                                handler.set_bound_session(parsed);
+                        Ok((session_id, resp)) => {
+                            if bound.is_none() {
+                                handler.set_bound_session(session_id);
                             }
                             ok_json_result(&resp)
                         }
-                        Err(err) => Ok(tool_error_result(&format_tool_error(&err))),
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
                 }
                 other => Err(McpError::new(
@@ -192,6 +188,6 @@ fn tool_error_result(message: &str) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.to_owned())])
 }
 
-fn format_tool_error(err: &ToolError) -> String {
+fn format_broker_error(err: &BrokerError) -> String {
     err.to_string()
 }

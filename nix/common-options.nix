@@ -4,10 +4,52 @@ let
     mkEnableOption
     mkOption
     optional
+    optionalAttrs
     types
     ;
+
+  mkProgramArguments =
+    cfg:
+    [
+      (lib.getExe cfg.package)
+      "serve"
+    ]
+    ++ optional (cfg.configFile != null) "--config"
+    ++ optional (cfg.configFile != null) (toString cfg.configFile)
+    ++ optional (cfg.host != null) "--host"
+    ++ optional (cfg.host != null) cfg.host
+    ++ optional (cfg.port != null) "--port"
+    ++ optional (cfg.port != null) (toString cfg.port)
+    ++ optional (cfg.mcpPath != null) "--mcp-path"
+    ++ optional (cfg.mcpPath != null) cfg.mcpPath
+    ++ optional (cfg.dbPath != null) "--db-path"
+    ++ optional (cfg.dbPath != null) cfg.dbPath
+    ++ optional (cfg.ttlSeconds != null) "--ttl-seconds"
+    ++ optional (cfg.ttlSeconds != null) (toString cfg.ttlSeconds)
+    ++ optional (cfg.logLevel != null) "--log-level"
+    ++ optional (cfg.logLevel != null) cfg.logLevel
+    ++ cfg.extraArgs;
 in
 {
+  inherit mkProgramArguments;
+
+  mkLaunchdServiceConfig =
+    cfg:
+    {
+      Label = "io.github.nhooey.agentelegraph";
+      ProgramArguments = mkProgramArguments cfg;
+      RunAtLoad = true;
+      KeepAlive = {
+        SuccessfulExit = false;
+      };
+    }
+    // optionalAttrs (cfg.stdoutLogPath != null) {
+      StandardOutPath = cfg.stdoutLogPath;
+    }
+    // optionalAttrs (cfg.stderrLogPath != null) {
+      StandardErrorPath = cfg.stderrLogPath;
+    };
+
   mkOptions = {
     enable = mkEnableOption "agentelegraph local Streamable HTTP MCP broker";
 
@@ -85,26 +127,4 @@ in
       description = "Optional stderr log file path for the launchd agent.";
     };
   };
-
-  mkProgramArguments =
-    cfg:
-    [
-      (lib.getExe cfg.package)
-      "serve"
-    ]
-    ++ optional (cfg.configFile != null) "--config"
-    ++ optional (cfg.configFile != null) (toString cfg.configFile)
-    ++ optional (cfg.host != null) "--host"
-    ++ optional (cfg.host != null) cfg.host
-    ++ optional (cfg.port != null) "--port"
-    ++ optional (cfg.port != null) (toString cfg.port)
-    ++ optional (cfg.mcpPath != null) "--mcp-path"
-    ++ optional (cfg.mcpPath != null) cfg.mcpPath
-    ++ optional (cfg.dbPath != null) "--db-path"
-    ++ optional (cfg.dbPath != null) cfg.dbPath
-    ++ optional (cfg.ttlSeconds != null) "--ttl-seconds"
-    ++ optional (cfg.ttlSeconds != null) (toString cfg.ttlSeconds)
-    ++ optional (cfg.logLevel != null) "--log-level"
-    ++ optional (cfg.logLevel != null) cfg.logLevel
-    ++ cfg.extraArgs;
 }

@@ -1,3 +1,5 @@
+//! MCP tool parameter/response schemas and `Tool` definitions.
+
 use std::collections::BTreeMap;
 
 use rmcp::model::{JsonObject, Tool};
