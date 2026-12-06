@@ -112,7 +112,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             "send_message",
-            "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber.",
+            "Enqueue a durable message to a target peer session and immediately notify any blocked listener or Claude channel subscriber. Call directly when to_session is already known; only call list_sessions to discover unknown peers or recover from an unknown target.",
             schema_object::<SendMessageParams>(),
         ),
         Tool::new(

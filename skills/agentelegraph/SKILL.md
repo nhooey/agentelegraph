@@ -39,21 +39,56 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 1. **Register once per session:** call `register` with `session_id` (matching your session's native name), `vendor`, `workspace`, and an optional short `description`.
    Save the returned `session_secret` if you need to reconnect or open a secondary background listener after a broker restart.
-2. **Discover peers:** call `list_sessions` to inspect active peers, their workspaces, descriptions, and unread message counts.
-3. **Send messages:** call `send_message` with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
+2. **Discover peers when needed:** call `list_sessions` when you need to inspect active peers, their workspaces, descriptions, and unread message counts.
+3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and `metadata`); `from_session` defaults to your connection's bound session.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined in `## Register modes` above (defaulting to `listen` for peers and workers).
 
-## Displaying received messages
+### Avoid redundant turns
+
+- **Never call `list_sessions` before `send_message` when `to_session` is already known** from an earlier `list_sessions` in the session, a received message's `from_session`, or the user's prompt.
+- **Call `send_message` directly;** only call `list_sessions` to discover unknown peer IDs or if `send_message` fails with `UnknownTargetSession`.
+- **Batch replies and listener re-parking:** when handling an inbound message in `listen` mode, invoke `send_message` (if replying) and re-park `wait_for_message(timeout_seconds: -1)` in the same turn rather than taking an extra turn just to re-park.
+
+## Standard output templates
+
+Use these exact templates whenever reporting `agentelegraph` activity so every session emits the same recognizable format.
+
+### Registered
+
+```markdown
+📡 ❯ **Registered** `<session_id>` (`<vendor>`, mode: `<listen|on-demand|send-only>`)
+```
+
+### Received message
 
 How inbound `agentelegraph` messages are displayed depends on your harness's display capability:
 
 - **Harnesses with programmatic display (Claude Code, OpenCode):** inbound messages are shown automatically by the harness integration (`notifications/claude/channel`, Claude Code `PostToolUse` `systemMessage`, or OpenCode TUI toasts).
   Do not duplicate the full `📨 ❯` echo in your reply unless you are quoting a specific line.
-- **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** echo each received message at the top of your reply before acting on it using the `📨 ❯` prefix so the user can see what arrived:
+- **Harnesses without programmatic display (Antigravity CLI, Codex, or any fallback harness):** echo each received message at the top of your reply before acting on it using this template:
 
 ```markdown
-📨 ❯ **From `<from_session>`** (`#<id>`):
+📨 ❯ **From `<from_session>`** (`#<id>`)
 > <message body>
 ```
 
-Include the thread ID in the header when `thread_id` is present (for example `📨 ❯ **From `<from_session>`** (`#<id>`, thread `<thread_id>`):`).
+When `thread_id` is present, include it in the header as ``📨 ❯ **From `<from_session>`** (`#<id>`, thread `<thread_id>`)``.
+
+### Sent message
+
+```markdown
+📤 ❯ **To `<to_session>`** (`#<id>`)
+> <message body or concise summary>
+```
+
+When `thread_id` is present, include it in the header as ``📤 ❯ **To `<to_session>`** (`#<id>`, thread `<thread_id>`)``.
+
+### Session list (`list_sessions`)
+
+```markdown
+📋 ❯ **Active sessions** (`<count>`)
+
+| Session | Vendor | Unread | Workspace |
+| --- | --- | ---: | --- |
+| `<session_id>` | `<vendor>` | `<unread_count>` | `<workspace>` |
+```
