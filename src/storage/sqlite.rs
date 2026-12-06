@@ -154,18 +154,6 @@ impl BrokerStore for SqliteStore {
         .collect()
     }
 
-    fn session_exists(&self, session_id: &SessionId) -> Result<bool, StorageError> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sessions WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
-    }
-
     fn verify_session_secret(
         &self,
         session_id: &SessionId,
@@ -493,6 +481,8 @@ fn restrict_db_file_permissions(_db_path: &Path) -> Result<(), StorageError> {
 mod tests {
     use tempfile::tempdir;
 
+    use crate::core::Harness;
+
     use super::*;
 
     fn sid(s: &str) -> SessionId {
@@ -514,7 +504,7 @@ mod tests {
             store
                 .register(RegisterInput {
                     session_id: sid("agy-1"),
-                    vendor: ClientVendor::Antigravity,
+                    vendor: ClientVendor::Known(Harness::Antigravity),
                     workspace: "/repo/app".to_owned(),
                     description: Some("main session".to_owned()),
                     supports_claude_channel: false,
@@ -527,7 +517,7 @@ mod tests {
             store
                 .register(RegisterInput {
                     session_id: sid("claude-1"),
-                    vendor: ClientVendor::ClaudeCode,
+                    vendor: ClientVendor::Known(Harness::ClaudeCode),
                     workspace: "/repo/app".to_owned(),
                     description: None,
                     supports_claude_channel: true,

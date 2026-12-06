@@ -104,7 +104,7 @@ impl BrokerService {
         let vendor = ClientVendor::parse(&params.vendor)?;
         let supports_claude_channel = params
             .supports_claude_channel
-            .unwrap_or_else(|| vendor == ClientVendor::ClaudeCode);
+            .unwrap_or_else(|| vendor.default_supports_claude_channel());
         let provided_secret = params
             .session_secret
             .as_deref()

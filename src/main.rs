@@ -10,17 +10,19 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use agentelegraph::config::{FlagOverrides, SHIPPED_DEFAULTS, load_from_environment};
-use agentelegraph::core::{PreviewMode, detect_render_target, render_example_exchange};
+use agentelegraph::core::{
+    AGENT_CONTEXT_ENV_VARS, Harness, PreviewMode, RegisterMode, detect_render_target,
+    render_example_exchange,
+};
 use agentelegraph::healthz::{
     DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS, DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS, EXIT_BROKER_UNAVAILABLE,
     HealthzError, fetch_healthz, probe_healthz,
 };
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex};
-use agentelegraph::launch::{LaunchHarness, RegisterMode, build_launch_spec, exec_launch};
+use agentelegraph::launch::{build_launch_spec, exec_launch};
 use agentelegraph::server::serve;
 use agentelegraph::setup::{
-    SetupClient, apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path,
-    plan_setup,
+    apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path, plan_setup,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::tools::BrokerService;
@@ -191,7 +193,7 @@ enum Command {
         dry_run: bool,
         /// Clients to configure (auto-detects installed CLIs on PATH when omitted).
         #[arg(long, value_delimiter = ',')]
-        clients: Option<Vec<SetupClient>>,
+        clients: Option<Vec<HarnessArg>>,
         /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
         #[arg(long)]
         service: bool,
@@ -199,7 +201,7 @@ enum Command {
     /// Launch a supported AI CLI pre-named and registered with agentelegraph.
     Launch {
         /// AI CLI harness to exec (resolved from PATH unless `--bin` is given).
-        harness: LaunchHarness,
+        harness: HarnessArg,
         #[command(flatten)]
         broker: BrokerEndpointArgs,
         /// Explicit path to the target executable to exec instead of resolving `<harness>` from PATH.
@@ -209,8 +211,8 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
         /// Registration mode controlling how inbound messages are handled.
-        #[arg(long, value_enum, default_value_t = RegisterMode::Listen)]
-        mode: RegisterMode,
+        #[arg(long, value_enum, default_value_t = RegisterModeArg::Listen)]
+        mode: RegisterModeArg,
         /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
         #[arg(long = "check-broker", alias = "require-broker")]
         check_broker: bool,
@@ -238,6 +240,42 @@ enum Command {
         #[arg(long, value_enum, default_value_t = PreviewFormatArg::Auto)]
         format: PreviewFormatArg,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum HarnessArg {
+    Agy,
+    Claude,
+    Codex,
+    Opencode,
+}
+
+impl From<HarnessArg> for Harness {
+    fn from(value: HarnessArg) -> Self {
+        match value {
+            HarnessArg::Agy => Self::Antigravity,
+            HarnessArg::Claude => Self::ClaudeCode,
+            HarnessArg::Codex => Self::Codex,
+            HarnessArg::Opencode => Self::OpenCode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RegisterModeArg {
+    Listen,
+    OnDemand,
+    SendOnly,
+}
+
+impl From<RegisterModeArg> for RegisterMode {
+    fn from(value: RegisterModeArg) -> Self {
+        match value {
+            RegisterModeArg::Listen => Self::Listen,
+            RegisterModeArg::OnDemand => Self::OnDemand,
+            RegisterModeArg::SendOnly => Self::SendOnly,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -324,7 +362,11 @@ async fn main() -> ExitCode {
             dry_run,
             clients,
             service,
-        }) => run_setup(&broker, dry_run, clients, service),
+        }) => {
+            let harnesses =
+                clients.map(|items| items.into_iter().map(Harness::from).collect::<Vec<_>>());
+            run_setup(&broker, dry_run, harnesses, service)
+        }
         Some(Command::Launch {
             harness,
             broker,
@@ -337,11 +379,11 @@ async fn main() -> ExitCode {
             extra_args,
         }) => {
             run_launch(LaunchRequest {
-                harness,
+                harness: harness.into(),
                 broker: &broker,
                 bin: bin.as_deref(),
                 name: name.as_deref(),
-                mode,
+                mode: mode.into(),
                 check_broker,
                 healthz_timeout_ms,
                 dry_run,
@@ -471,7 +513,7 @@ fn emit_hook_decision(decision: &HookDecision) -> ExitCode {
 fn run_setup(
     broker: &BrokerUrlArgs,
     dry_run: bool,
-    clients: Option<Vec<SetupClient>>,
+    clients: Option<Vec<Harness>>,
     service: bool,
 ) -> ExitCode {
     let flags = FlagOverrides::from(broker);
@@ -545,7 +587,7 @@ fn run_setup(
 }
 
 struct LaunchRequest<'a> {
-    harness: LaunchHarness,
+    harness: Harness,
     broker: &'a BrokerEndpointArgs,
     bin: Option<&'a std::path::Path>,
     name: Option<&'a str>,
@@ -1029,15 +1071,9 @@ fn run_preview(config_path: Option<&std::path::Path>, format: PreviewFormatArg) 
     };
 
     let is_tty = std::io::stdout().is_terminal();
-    let in_agent_context = [
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "ANTIGRAVITY_LS_ADDRESS",
-        "CLAUDECODE",
-        "CODEX_CI",
-        "OPENCODE",
-    ]
-    .iter()
-    .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
+    let in_agent_context = AGENT_CONTEXT_ENV_VARS
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
 
     let target = detect_render_target(format.into(), is_tty, in_agent_context, no_color);
@@ -1222,7 +1258,7 @@ mod tests {
     fn format_shell_command_quotes_bin_override_paths_with_spaces() {
         let ws = std::path::Path::new("/tmp/my-repo");
         let spec = build_launch_spec(
-            LaunchHarness::Agy,
+            Harness::Antigravity,
             Some("my-agy"),
             ws,
             RegisterMode::Listen,
@@ -1263,7 +1299,7 @@ mod tests {
             port: Some(addr.port()),
         };
         let ok_code = run_launch(LaunchRequest {
-            harness: LaunchHarness::Agy,
+            harness: Harness::Antigravity,
             broker: &broker,
             bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
@@ -1287,7 +1323,7 @@ mod tests {
             port: Some(closed_addr.port()),
         };
         let closed_code = run_launch(LaunchRequest {
-            harness: LaunchHarness::Agy,
+            harness: Harness::Antigravity,
             broker: &closed_broker,
             bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
@@ -1302,7 +1338,7 @@ mod tests {
 
         // 3. Without --check-broker, --dry-run succeeds even on a closed port
         let unchecked_code = run_launch(LaunchRequest {
-            harness: LaunchHarness::Agy,
+            harness: Harness::Antigravity,
             broker: &closed_broker,
             bin: Some(std::path::Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),

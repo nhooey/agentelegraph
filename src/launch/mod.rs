@@ -3,58 +3,7 @@
 
 use std::path::Path;
 
-use clap::ValueEnum;
-
-/// Supported AI CLI harnesses for `agentelegraph launch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum LaunchHarness {
-    Agy,
-    Claude,
-    Codex,
-    Opencode,
-}
-
-impl LaunchHarness {
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Agy => "agy",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
-        }
-    }
-
-    pub const fn vendor_label(self) -> &'static str {
-        match self {
-            Self::Agy => "antigravity",
-            Self::Claude => "claude-code",
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
-        }
-    }
-}
-
-/// Registration mode controlling how a launched session handles inbound messages.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum RegisterMode {
-    /// Register and stay continuously ready for inbound messages via the harness's best non-blocking mechanism.
-    #[default]
-    Listen,
-    /// Register so peers can discover and message you; check messages explicitly when ready.
-    OnDemand,
-    /// Register to send messages without calling `wait_for_message`.
-    SendOnly,
-}
-
-impl RegisterMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Listen => "listen",
-            Self::OnDemand => "on-demand",
-            Self::SendOnly => "send-only",
-        }
-    }
-}
+pub use crate::core::{Harness, RegisterMode};
 
 /// Concrete command line computed for launching a harness (either from `PATH` or an explicit `--bin` path).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +56,7 @@ fn build_prompt(session_name: Option<&str>, mode: RegisterMode) -> String {
 /// When `bin_override` is `Some` and non-empty, `LaunchSpec.program` uses that exact path
 /// instead of resolving `harness.binary_name()` from `PATH`, preventing wrapper recursion.
 pub fn build_launch_spec(
-    harness: LaunchHarness,
+    harness: Harness,
     explicit_name: Option<&str>,
     workspace: &Path,
     mode: RegisterMode,
@@ -123,23 +72,23 @@ pub fn build_launch_spec(
     let prompt = build_prompt(session_name.as_deref(), mode);
 
     let args = match harness {
-        LaunchHarness::Agy => extra_args
+        Harness::Antigravity => extra_args
             .iter()
             .cloned()
             .chain(["--prompt-interactive".to_owned(), prompt])
             .collect(),
-        LaunchHarness::Claude => session_name
+        Harness::ClaudeCode => session_name
             .into_iter()
             .flat_map(|name| ["--name".to_owned(), name])
             .chain(extra_args.iter().cloned())
             .chain(std::iter::once(prompt))
             .collect(),
-        LaunchHarness::Opencode => extra_args
+        Harness::OpenCode => extra_args
             .iter()
             .cloned()
             .chain(["--prompt".to_owned(), prompt])
             .collect(),
-        LaunchHarness::Codex => extra_args
+        Harness::Codex => extra_args
             .iter()
             .cloned()
             .chain(std::iter::once(prompt))
@@ -184,28 +133,13 @@ pub fn exec_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io:
 mod tests {
     use super::*;
 
-    const ALL_HARNESSES: [LaunchHarness; 4] = [
-        LaunchHarness::Agy,
-        LaunchHarness::Claude,
-        LaunchHarness::Opencode,
-        LaunchHarness::Codex,
-    ];
-
-    #[test]
-    fn register_mode_defaults_to_listen_and_formats_kebab_case() {
-        assert_eq!(RegisterMode::default(), RegisterMode::Listen);
-        assert_eq!(RegisterMode::Listen.as_str(), "listen");
-        assert_eq!(RegisterMode::OnDemand.as_str(), "on-demand");
-        assert_eq!(RegisterMode::SendOnly.as_str(), "send-only");
-    }
-
     #[test]
     fn builds_expected_commands_for_all_four_harnesses_in_listen_mode() {
         let ws = Path::new("/tmp/my-repo");
         let extra = vec!["--model".to_owned(), "fast".to_owned()];
 
         let agy = build_launch_spec(
-            LaunchHarness::Agy,
+            Harness::Antigravity,
             Some("my-agy"),
             ws,
             RegisterMode::Listen,
@@ -224,7 +158,7 @@ mod tests {
         );
 
         let claude = build_launch_spec(
-            LaunchHarness::Claude,
+            Harness::ClaudeCode,
             Some("my-claude"),
             ws,
             RegisterMode::Listen,
@@ -243,14 +177,8 @@ mod tests {
             ]
         );
 
-        let opencode = build_launch_spec(
-            LaunchHarness::Opencode,
-            None,
-            ws,
-            RegisterMode::Listen,
-            &[],
-            None,
-        );
+        let opencode =
+            build_launch_spec(Harness::OpenCode, None, ws, RegisterMode::Listen, &[], None);
         assert_eq!(opencode.program, "opencode");
         assert_eq!(
             opencode.args,
@@ -258,7 +186,7 @@ mod tests {
         );
 
         let codex = build_launch_spec(
-            LaunchHarness::Codex,
+            Harness::Codex,
             Some("my-codex"),
             ws,
             RegisterMode::Listen,
@@ -272,7 +200,7 @@ mod tests {
     #[test]
     fn builds_on_demand_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
-        for harness in ALL_HARNESSES {
+        for harness in Harness::ALL {
             let spec = build_launch_spec(
                 harness,
                 Some("peer-a"),
@@ -291,7 +219,7 @@ mod tests {
     #[test]
     fn builds_send_only_prompts_for_all_harnesses() {
         let ws = Path::new("/tmp/my-repo");
-        for harness in ALL_HARNESSES {
+        for harness in Harness::ALL {
             let spec = build_launch_spec(
                 harness,
                 Some("sender-a"),
@@ -314,7 +242,7 @@ mod tests {
             let extra = vec![flag.to_owned()];
 
             let claude_listen = build_launch_spec(
-                LaunchHarness::Claude,
+                Harness::ClaudeCode,
                 None,
                 ws,
                 RegisterMode::Listen,
@@ -324,7 +252,7 @@ mod tests {
             assert_eq!(claude_listen.args, [flag, "/agentelegraph register"]);
 
             let agy_on_demand = build_launch_spec(
-                LaunchHarness::Agy,
+                Harness::Antigravity,
                 None,
                 ws,
                 RegisterMode::OnDemand,
@@ -341,7 +269,7 @@ mod tests {
             );
 
             let codex_send_only = build_launch_spec(
-                LaunchHarness::Codex,
+                Harness::Codex,
                 None,
                 ws,
                 RegisterMode::SendOnly,
@@ -357,7 +285,7 @@ mod tests {
         // Explicit --name still overrides when resuming.
         let extra = vec!["--continue".to_owned()];
         let claude_explicit = build_launch_spec(
-            LaunchHarness::Claude,
+            Harness::ClaudeCode,
             Some("renamed-session"),
             ws,
             RegisterMode::Listen,
@@ -389,7 +317,7 @@ mod tests {
         let ws = Path::new("/tmp/my-repo");
         let agy_bin = Path::new("/nix/store/00000000000000000000000000000000-agy-env/bin/agy-env");
         let agy = build_launch_spec(
-            LaunchHarness::Agy,
+            Harness::Antigravity,
             Some("my-agy"),
             ws,
             RegisterMode::Listen,
@@ -412,7 +340,7 @@ mod tests {
 
         let claude_bin = Path::new("/opt/wrappers/claude-env");
         let claude = build_launch_spec(
-            LaunchHarness::Claude,
+            Harness::ClaudeCode,
             Some("my-claude"),
             ws,
             RegisterMode::OnDemand,
@@ -432,7 +360,7 @@ mod tests {
 
         let opencode_bin = Path::new("/opt/wrappers/opencode-env");
         let opencode = build_launch_spec(
-            LaunchHarness::Opencode,
+            Harness::OpenCode,
             None,
             ws,
             RegisterMode::Listen,
@@ -448,7 +376,7 @@ mod tests {
         // Resume flags still omit the forced session name when --bin is set.
         for flag in ["--continue", "--resume", "-c", "-r"] {
             let resumed = build_launch_spec(
-                LaunchHarness::Agy,
+                Harness::Antigravity,
                 None,
                 ws,
                 RegisterMode::Listen,
@@ -464,7 +392,7 @@ mod tests {
 
         // Empty --bin falls back to the harness's bare binary name.
         let empty_override = build_launch_spec(
-            LaunchHarness::Codex,
+            Harness::Codex,
             Some("my-codex"),
             ws,
             RegisterMode::Listen,

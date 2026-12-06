@@ -40,8 +40,6 @@ pub trait BrokerStore: Send {
         ttl_seconds: u64,
     ) -> Result<Vec<PeerSummary>, StorageError>;
 
-    fn session_exists(&self, session_id: &SessionId) -> Result<bool, StorageError>;
-
     fn verify_session_secret(
         &self,
         session_id: &SessionId,
@@ -86,10 +84,6 @@ impl BrokerStore for InMemoryStore {
         ttl_seconds: u64,
     ) -> Result<Vec<PeerSummary>, StorageError> {
         Ok(self.state.list_sessions(now, ttl_seconds))
-    }
-
-    fn session_exists(&self, session_id: &SessionId) -> Result<bool, StorageError> {
-        Ok(self.state.sessions.contains_key(session_id))
     }
 
     fn verify_session_secret(

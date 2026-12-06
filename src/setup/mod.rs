@@ -2,8 +2,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use clap::ValueEnum;
 use serde_json::Value;
+
+use crate::core::Harness;
 
 const SKILL_MD: &str = include_str!("../../skills/agentelegraph/SKILL.md");
 const CLAUDE_PLUGIN_JSON: &str = include_str!("../../plugins/claude/.claude-plugin/plugin.json");
@@ -16,26 +17,6 @@ const CODEX_PLUGIN_JSON: &str = include_str!("../../plugins/codex/.codex-plugin/
 const CODEX_MCP_JSON: &str = include_str!("../../plugins/codex/.mcp.json");
 const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/opencode/agentelegraph.ts");
 const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/launchd-agent.plist.in");
-
-/// Supported client targets for `agentelegraph setup`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-pub enum SetupClient {
-    Claude,
-    Agy,
-    Codex,
-    Opencode,
-}
-
-impl SetupClient {
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-            Self::Codex => "codex",
-            Self::Opencode => "opencode",
-        }
-    }
-}
 
 /// A single file planned for installation by `agentelegraph setup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +36,7 @@ pub enum SetupError {
 
 /// Computes the deterministic list of files `agentelegraph setup` will write.
 pub fn plan_setup(
-    clients: &[SetupClient],
+    clients: &[Harness],
     install_service: bool,
     home_dir: &Path,
     bin_path: &Path,
@@ -66,7 +47,7 @@ pub fn plan_setup(
 
     for &client in clients {
         match client {
-            SetupClient::Claude => {
+            Harness::ClaudeCode => {
                 let root = home_dir
                     .join(".claude")
                     .join("plugins")
@@ -88,7 +69,7 @@ pub fn plan_setup(
                     contents: SKILL_MD.to_owned(),
                 });
             }
-            SetupClient::Agy => {
+            Harness::Antigravity => {
                 let root = home_dir
                     .join(".gemini")
                     .join("config")
@@ -111,7 +92,7 @@ pub fn plan_setup(
                     contents: SKILL_MD.to_owned(),
                 });
             }
-            SetupClient::Codex => {
+            Harness::Codex => {
                 let root = home_dir
                     .join(".codex")
                     .join("plugins")
@@ -129,7 +110,7 @@ pub fn plan_setup(
                     contents: SKILL_MD.to_owned(),
                 });
             }
-            SetupClient::Opencode => {
+            Harness::OpenCode => {
                 let config_dir = home_dir.join(".config").join("opencode");
                 files.push(PlannedFile {
                     path: config_dir.join("plugins").join("agentelegraph.ts"),
@@ -294,16 +275,16 @@ fn check_not_nix_managed(path: &Path) -> Result<(), SetupError> {
 }
 
 /// Detects which of the four supported CLIs are currently present on `PATH`.
-pub fn detect_installed_clients(path_env: Option<&std::ffi::OsStr>) -> Vec<SetupClient> {
+pub fn detect_installed_clients(path_env: Option<&std::ffi::OsStr>) -> Vec<Harness> {
     let Some(raw) = path_env else {
         return Vec::new();
     };
     let dirs: Vec<PathBuf> = std::env::split_paths(raw).collect();
     [
-        SetupClient::Claude,
-        SetupClient::Agy,
-        SetupClient::Codex,
-        SetupClient::Opencode,
+        Harness::ClaudeCode,
+        Harness::Antigravity,
+        Harness::Codex,
+        Harness::OpenCode,
     ]
     .into_iter()
     .filter(|client| {
@@ -325,7 +306,7 @@ mod tests {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
         let files = plan_setup(
-            &[SetupClient::Claude, SetupClient::Opencode],
+            &[Harness::ClaudeCode, Harness::OpenCode],
             true,
             home.path(),
             bin,
@@ -361,7 +342,7 @@ mod tests {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
         let files = plan_setup(
-            &[SetupClient::Agy],
+            &[Harness::Antigravity],
             false,
             home.path(),
             bin,
@@ -393,7 +374,7 @@ mod tests {
         let home = tempdir().unwrap();
         let bin = Path::new(r#"/opt/my "dir"/bin/agentelegraph"#);
         let files = plan_setup(
-            &[SetupClient::Claude, SetupClient::Agy],
+            &[Harness::ClaudeCode, Harness::Antigravity],
             false,
             home.path(),
             bin,
@@ -445,7 +426,7 @@ mod tests {
         .unwrap();
 
         let files = plan_setup(
-            &[SetupClient::Opencode],
+            &[Harness::OpenCode],
             false,
             home.path(),
             Path::new("/usr/local/bin/agentelegraph"),
