@@ -1616,11 +1616,12 @@ mod tests {
             warning.starts_with("ℹ️ 🤖·receiver-1 is not currently listening (last seen "),
             "unexpected warning: {warning}"
         );
+        let sent_id = sent_msg.id.as_i64();
+        let sent_top_rule = "▁".repeat(37 + sent_id.to_string().len());
         assert_eq!(
             sent.rendered,
             format!(
-                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{}`\n\nPlease run tests\n\n{warning}",
-                sent_msg.id.as_i64()
+                "{sent_top_rule}  \nOUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\nPlease run tests\n\n{warning}"
             )
         );
 
@@ -1638,12 +1639,12 @@ mod tests {
             .await
             .unwrap();
         assert!(received.echo_rendered);
+        let recv_top_rule = "▁".repeat(47 + sent_id.to_string().len());
         assert_eq!(
             received.rendered.as_deref(),
             Some(
                 format!(
-                    "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{}`  🕒·`just now`\n\nPlease run tests",
-                    sent_msg.id.as_i64()
+                    "{recv_top_rule}  \nIN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{sent_id}`  🕒·`just now`\n\nPlease run tests"
                 )
                 .as_str()
             )
@@ -2233,6 +2234,16 @@ mod tests {
         assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
         assert_eq!(deliveries[1].message.to_session.as_str(), "worker-2");
         assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
+        assert!(
+            sent.rendered.starts_with('▁')
+                && sent
+                    .rendered
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.ends_with("  ")),
+            "multi-recipient rendered must start with low-line header rule: {:?}",
+            sent.rendered
+        );
         assert!(
             sent.rendered.contains(
                 "\n\n> Line one\n> Line two\n\nℹ️ 🤖·worker-2 is not currently listening"
