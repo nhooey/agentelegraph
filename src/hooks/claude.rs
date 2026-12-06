@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::core::{
-    DisplayFormat, InboundMessageSummary, format_inbound_batch_plain_summaries_with_style,
+    DisplayFormat, InboundMessageSummary, TimestampMs,
+    format_inbound_batch_plain_summaries_with_style,
 };
 use crate::hooks::timing::{RegisterTimingRecord, parse_register_prompt, record_register_timing};
 use crate::hooks::{
@@ -514,6 +515,10 @@ struct InboundMessageWire {
     #[serde(default)]
     thread_id: Option<String>,
     body: String,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    delivered_at: Option<i64>,
 }
 
 /// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using `fmt`.
@@ -538,6 +543,8 @@ pub fn evaluate_post_wait_for_message_with_style(
             from_session: msg.from_session.as_str(),
             thread_id: msg.thread_id.as_deref(),
             body: msg.body.as_str(),
+            created_at: msg.created_at.and_then(|ts| TimestampMs::new(ts).ok()),
+            delivered_at: msg.delivered_at.and_then(|ts| TimestampMs::new(ts).ok()),
         })
         .collect();
 
