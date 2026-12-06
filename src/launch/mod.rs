@@ -8,9 +8,15 @@ pub mod pty;
 use std::path::Path;
 
 pub use crate::core::{Harness, RegisterMode};
-pub use exit_banner::{AGY_EXIT_BANNER, ExitBannerWatcher};
+pub use exit_banner::{
+    AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, ExitBannerWatcher, PromptReadyWatcher,
+};
 #[cfg(unix)]
-pub use pty::{PtyCancelContext, cancel_agy_session_waiters, run_pty_launch, should_use_pty_proxy};
+pub use pty::{
+    DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PtyCancelContext,
+    PtyPromptInjection, cancel_agy_session_waiters, resolve_mcp_ready_fallback_timeout,
+    run_pty_launch, should_use_pty_proxy, snapshot_mcp_tools_listed_count,
+};
 
 /// Environment variable carrying the structured registration mode from `agentelegraph launch`.
 pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";
@@ -25,6 +31,35 @@ pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+impl LaunchSpec {
+    /// For `Harness::Antigravity` launches, removes the trailing
+    /// `["--prompt-interactive", prompt]` pair and returns `(spec_without_prompt, prompt)`
+    /// so the PTY proxy can inject `prompt` deterministically after MCP `tools/list`.
+    #[must_use]
+    pub fn take_agy_interactive_prompt(&self) -> Option<(Self, String)> {
+        let len = self.args.len();
+        if len >= 2 && self.args[len - 2] == "--prompt-interactive" {
+            let prompt = self.args[len - 1].clone();
+            let mut stripped = self.clone();
+            stripped.args.truncate(len - 2);
+            Some((stripped, prompt))
+        } else {
+            None
+        }
+    }
+}
+
+/// How the session name in a `launch` prompt was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// Explicit `--name "<name>"` was passed.
+    Explicit,
+    /// No `--name` and not resuming: defaulted to `<cwd-basename>`.
+    WorkspaceDefault,
+    /// No `--name` and resuming (`--continue`/`--resume`/`-c`/`-r`): preserving existing title.
+    ResumedTitle,
 }
 
 /// Derives a fallback session name from the workspace directory basename.
@@ -47,18 +82,24 @@ pub fn is_resuming_session(extra_args: &[String]) -> bool {
     })
 }
 
-fn build_prompt(session_name: Option<&str>, mode: RegisterMode) -> String {
-    match (session_name, mode) {
-        (None, RegisterMode::Listen) => "/agentelegraph register".to_owned(),
-        (None, RegisterMode::OnDemand) => "/agentelegraph register on-demand".to_owned(),
-        (None, RegisterMode::SendOnly) => "/agentelegraph register send-only".to_owned(),
-        (Some(name), RegisterMode::Listen) => format!("/agentelegraph register as {name:?}"),
-        (Some(name), RegisterMode::OnDemand) => {
-            format!("/agentelegraph register as {name:?} (on-demand)")
-        }
-        (Some(name), RegisterMode::SendOnly) => {
-            format!("/agentelegraph register as {name:?} (send-only)")
-        }
+fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: RegisterMode) -> String {
+    let mode_prefix = match mode {
+        RegisterMode::Listen => "",
+        RegisterMode::OnDemand => "on-demand; ",
+        RegisterMode::SendOnly => "send-only; ",
+    };
+    match (session_name, name_source) {
+        (Some(name), NameSource::WorkspaceDefault) => format!(
+            "/agentelegraph register as {name:?} ({mode_prefix}defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+        ),
+        (Some(name), NameSource::Explicit) => format!(
+            "/agentelegraph register as {name:?} ({mode_prefix}from --name; to change later, /rename and re-run /agentelegraph register)"
+        ),
+        (_, NameSource::ResumedTitle) | (None, _) => match mode {
+            RegisterMode::Listen => "/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)".to_owned(),
+            RegisterMode::OnDemand => "/agentelegraph register on-demand (preserving resumed session title; to change, /rename and re-run /agentelegraph register)".to_owned(),
+            RegisterMode::SendOnly => "/agentelegraph register send-only (preserving resumed session title; to change, /rename and re-run /agentelegraph register)".to_owned(),
+        },
     }
 }
 
@@ -79,12 +120,15 @@ pub fn build_launch_spec(
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
     let trimmed_explicit = explicit_name.map(str::trim).filter(|s| !s.is_empty());
-    let session_name = match trimmed_explicit {
-        Some(name) => Some(name.to_owned()),
-        None if is_resuming_session(extra_args) => None,
-        None => Some(default_session_name(workspace)),
+    let (session_name, name_source) = match trimmed_explicit {
+        Some(name) => (Some(name.to_owned()), NameSource::Explicit),
+        None if is_resuming_session(extra_args) => (None, NameSource::ResumedTitle),
+        None => (
+            Some(default_session_name(workspace)),
+            NameSource::WorkspaceDefault,
+        ),
     };
-    let prompt = build_prompt(session_name.as_deref(), mode);
+    let prompt = build_prompt(session_name.as_deref(), name_source, mode);
     let mut env = vec![(ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned())];
     if let Some(ref name) = session_name {
         env.push((ENV_LAUNCH_NAME.to_owned(), name.clone()));
@@ -182,8 +226,15 @@ mod tests {
                 "--model",
                 "fast",
                 "--prompt-interactive",
-                "/agentelegraph register as \"my-agy\""
+                "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
             ]
+        );
+
+        let (stripped, prompt) = agy.take_agy_interactive_prompt().unwrap();
+        assert_eq!(stripped.args, ["--model", "fast"]);
+        assert_eq!(
+            prompt,
+            "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
         );
 
         let claude = build_launch_spec(
@@ -202,16 +253,20 @@ mod tests {
                 "my-claude",
                 "--model",
                 "fast",
-                "/agentelegraph register as \"my-claude\""
+                "/agentelegraph register as \"my-claude\" (from --name; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
+        assert!(claude.take_agy_interactive_prompt().is_none());
 
         let opencode =
             build_launch_spec(Harness::OpenCode, None, ws, RegisterMode::Listen, &[], None);
         assert_eq!(opencode.program, "opencode");
         assert_eq!(
             opencode.args,
-            ["--prompt", "/agentelegraph register as \"my-repo\""]
+            [
+                "--prompt",
+                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            ]
         );
 
         let codex = build_launch_spec(
@@ -223,7 +278,12 @@ mod tests {
             None,
         );
         assert_eq!(codex.program, "codex");
-        assert_eq!(codex.args, ["/agentelegraph register as \"my-codex\""]);
+        assert_eq!(
+            codex.args,
+            [
+                "/agentelegraph register as \"my-codex\" (from --name; to change later, /rename and re-run /agentelegraph register)"
+            ]
+        );
     }
 
     #[test]
@@ -240,7 +300,18 @@ mod tests {
             );
             assert_eq!(
                 spec.args.last().map(String::as_str),
-                Some("/agentelegraph register as \"peer-a\" (on-demand)")
+                Some(
+                    "/agentelegraph register as \"peer-a\" (on-demand; from --name; to change later, /rename and re-run /agentelegraph register)"
+                )
+            );
+
+            let ws_default =
+                build_launch_spec(harness, None, ws, RegisterMode::OnDemand, &[], None);
+            assert_eq!(
+                ws_default.args.last().map(String::as_str),
+                Some(
+                    "/agentelegraph register as \"my-repo\" (on-demand; defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                )
             );
         }
     }
@@ -259,7 +330,18 @@ mod tests {
             );
             assert_eq!(
                 spec.args.last().map(String::as_str),
-                Some("/agentelegraph register as \"sender-a\" (send-only)")
+                Some(
+                    "/agentelegraph register as \"sender-a\" (send-only; from --name; to change later, /rename and re-run /agentelegraph register)"
+                )
+            );
+
+            let ws_default =
+                build_launch_spec(harness, None, ws, RegisterMode::SendOnly, &[], None);
+            assert_eq!(
+                ws_default.args.last().map(String::as_str),
+                Some(
+                    "/agentelegraph register as \"my-repo\" (send-only; defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+                )
             );
         }
     }
@@ -278,7 +360,13 @@ mod tests {
                 &extra,
                 None,
             );
-            assert_eq!(claude_listen.args, [flag, "/agentelegraph register"]);
+            assert_eq!(
+                claude_listen.args,
+                [
+                    flag,
+                    "/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+                ]
+            );
             assert_eq!(
                 claude_listen.env,
                 vec![(ENV_LAUNCH_MODE.to_owned(), "listen".to_owned())]
@@ -297,7 +385,7 @@ mod tests {
                 [
                     flag,
                     "--prompt-interactive",
-                    "/agentelegraph register on-demand"
+                    "/agentelegraph register on-demand (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
                 ]
             );
 
@@ -311,7 +399,10 @@ mod tests {
             );
             assert_eq!(
                 codex_send_only.args,
-                [flag, "/agentelegraph register send-only"]
+                [
+                    flag,
+                    "/agentelegraph register send-only (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+                ]
             );
         }
 
@@ -331,7 +422,7 @@ mod tests {
                 "--name",
                 "renamed-session",
                 "--continue",
-                "/agentelegraph register as \"renamed-session\""
+                "/agentelegraph register as \"renamed-session\" (from --name; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
         assert_eq!(
@@ -374,7 +465,7 @@ mod tests {
                 "--model",
                 "fast",
                 "--prompt-interactive",
-                "/agentelegraph register as \"my-agy\""
+                "/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
 
@@ -394,7 +485,7 @@ mod tests {
                 "--name",
                 "my-claude",
                 "--verbose",
-                "/agentelegraph register as \"my-claude\" (on-demand)"
+                "/agentelegraph register as \"my-claude\" (on-demand; from --name; to change later, /rename and re-run /agentelegraph register)"
             ]
         );
 
@@ -410,7 +501,10 @@ mod tests {
         assert_eq!(opencode.program, "/opt/wrappers/opencode-env");
         assert_eq!(
             opencode.args,
-            ["--prompt", "/agentelegraph register as \"my-repo\""]
+            [
+                "--prompt",
+                "/agentelegraph register as \"my-repo\" (defaulted from workspace directory; pass --name \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            ]
         );
 
         // Resume flags still omit the forced session name when --bin is set.
@@ -426,7 +520,11 @@ mod tests {
             assert_eq!(resumed.program, agy_bin.to_string_lossy());
             assert_eq!(
                 resumed.args,
-                [flag, "--prompt-interactive", "/agentelegraph register"]
+                [
+                    flag,
+                    "--prompt-interactive",
+                    "/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+                ]
             );
         }
 

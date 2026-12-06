@@ -10,7 +10,10 @@ use agentelegraph::hooks::timing::{
 };
 use agentelegraph::launch::{ENV_LAUNCH_NAME, build_launch_spec, exec_launch};
 #[cfg(unix)]
-use agentelegraph::launch::{PtyCancelContext, run_pty_launch, should_use_pty_proxy};
+use agentelegraph::launch::{
+    PtyCancelContext, PtyPromptInjection, resolve_mcp_ready_fallback_timeout, run_pty_launch,
+    should_use_pty_proxy, snapshot_mcp_tools_listed_count,
+};
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use super::BrokerEndpointArgs;
@@ -109,20 +112,34 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             workspace,
             session_name: launch_session_name,
         };
-        return match run_pty_launch(&spec, cancel_ctx).await {
+        let (pty_spec, prompt_injection) = match snapshot_mcp_tools_listed_count(bind_addr).await {
+            Some(baseline) => match spec.take_agy_interactive_prompt() {
+                Some((stripped, prompt)) => (
+                    stripped,
+                    Some(PtyPromptInjection {
+                        prompt,
+                        baseline_tools_listed: baseline,
+                        fallback_timeout: resolve_mcp_ready_fallback_timeout(),
+                    }),
+                ),
+                None => (spec.clone(), None),
+            },
+            None => (spec.clone(), None),
+        };
+        return match run_pty_launch(&pty_spec, cancel_ctx, prompt_injection).await {
             Ok(code) => code,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if req.bin.is_some_and(|p| !p.as_os_str().is_empty()) {
-                    eprintln!("launch error: executable {:?} not found", spec.program);
+                    eprintln!("launch error: executable {:?} not found", pty_spec.program);
                 } else {
-                    eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+                    eprintln!("launch error: \"{}\" not found on PATH", pty_spec.program);
                 }
                 ExitCode::FAILURE
             }
             Err(err) => {
                 eprintln!(
                     "launch error: failed to spawn {:?} in PTY: {err}",
-                    spec.program
+                    pty_spec.program
                 );
                 ExitCode::FAILURE
             }
@@ -167,7 +184,7 @@ mod tests {
         );
         assert_eq!(
             format_shell_command_with_env(&spec.env, &spec.program, &spec.args),
-            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"'"
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\" (from --name; to change later, /rename and re-run /agentelegraph register)'"
         );
     }
 

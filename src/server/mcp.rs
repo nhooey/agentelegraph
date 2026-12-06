@@ -174,6 +174,7 @@ impl ServerHandler for BrokerMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        self.broker.record_mcp_tools_listed();
         std::future::ready(Ok(ListToolsResult::with_all_items(self.tools.clone())))
     }
 

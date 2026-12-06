@@ -4,6 +4,7 @@ pub mod hub;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rmcp::service::{Peer, RoleServer};
@@ -68,6 +69,7 @@ pub struct HealthMetrics {
     pub active_sessions: usize,
     pub pending_messages: usize,
     pub channel_subscribers: usize,
+    pub mcp_tools_listed_count: u64,
 }
 
 /// Mutually exclusive outcome of a `wait_for_message` call.
@@ -148,6 +150,7 @@ pub struct BrokerService {
     sessions_config: SessionsConfig,
     display: DisplayFormat,
     timing_dir: Option<PathBuf>,
+    mcp_tools_listed_count: Arc<AtomicU64>,
 }
 
 impl BrokerService {
@@ -167,7 +170,21 @@ impl BrokerService {
             sessions_config,
             display: display_format,
             timing_dir: default_register_timing_dir(),
+            mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Increments and returns the monotonic count of completed MCP `tools/list` requests.
+    pub fn record_mcp_tools_listed(&self) -> u64 {
+        self.mcp_tools_listed_count
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Returns the monotonic count of completed MCP `tools/list` requests.
+    #[must_use]
+    pub fn mcp_tools_listed_count(&self) -> u64 {
+        self.mcp_tools_listed_count.load(Ordering::Acquire)
     }
 
     /// Overrides the directory used to look up and consume prompt-submit registration timestamps.
@@ -197,6 +214,7 @@ impl BrokerService {
             active_sessions,
             pending_messages,
             channel_subscribers: self.channels.subscriber_count(),
+            mcp_tools_listed_count: self.mcp_tools_listed_count(),
         })
     }
 

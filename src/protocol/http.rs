@@ -17,6 +17,8 @@ pub struct HealthResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_subscribers: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools_listed_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -27,6 +29,7 @@ impl HealthResponse {
         active_sessions: usize,
         pending_messages: usize,
         channel_subscribers: usize,
+        mcp_tools_listed_count: u64,
     ) -> Self {
         Self {
             status: "ok".to_owned(),
@@ -34,6 +37,7 @@ impl HealthResponse {
             active_sessions: Some(active_sessions),
             pending_messages: Some(pending_messages),
             channel_subscribers: Some(channel_subscribers),
+            mcp_tools_listed_count: Some(mcp_tools_listed_count),
             error: None,
         }
     }
@@ -46,6 +50,7 @@ impl HealthResponse {
             active_sessions: None,
             pending_messages: None,
             channel_subscribers: None,
+            mcp_tools_listed_count: None,
             error: Some(error.into()),
         }
     }
@@ -207,20 +212,34 @@ mod tests {
 
     #[test]
     fn health_response_round_trips_ok_and_degraded() {
-        let ok = HealthResponse::ok("0.1.0", 2, 3, 1);
+        let ok = HealthResponse::ok("0.1.0", 2, 3, 1, 7);
         let ok_json = serde_json::to_value(&ok).unwrap();
         assert_eq!(ok_json["status"], "ok");
+        assert_eq!(ok_json["mcp_tools_listed_count"], 7);
         assert!(ok_json.get("error").is_none());
         assert_eq!(
             serde_json::from_value::<HealthResponse>(ok_json).unwrap(),
             ok
         );
 
+        // Backwards compatibility: payloads without `mcp_tools_listed_count` deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "status": "ok",
+            "version": "0.1.0",
+            "active_sessions": 0,
+            "pending_messages": 0,
+            "channel_subscribers": 0
+        });
+        let legacy: HealthResponse = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.is_ok());
+        assert_eq!(legacy.mcp_tools_listed_count, None);
+
         let degraded = HealthResponse::degraded("sqlite busy");
         let degraded_json = serde_json::to_value(&degraded).unwrap();
         assert_eq!(degraded_json["status"], "degraded");
         assert_eq!(degraded_json["error"], "sqlite busy");
         assert!(degraded_json.get("version").is_none());
+        assert!(degraded_json.get("mcp_tools_listed_count").is_none());
         assert_eq!(
             serde_json::from_value::<HealthResponse>(degraded_json).unwrap(),
             degraded

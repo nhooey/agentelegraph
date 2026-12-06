@@ -11,9 +11,10 @@
 use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -25,13 +26,23 @@ use tokio::sync::oneshot;
 use crate::client::BrokerClient;
 use crate::core::SessionId;
 use crate::launch::LaunchSpec;
-use crate::launch::exit_banner::ExitBannerWatcher;
+use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
 use crate::protocol::http::CancelTarget;
 
 const CANCEL_HTTP_TIMEOUT: Duration = Duration::from_millis(750);
+const HEALTHZ_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(500);
+const MCP_READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PROMPT_ENTER_DELAY: Duration = Duration::from_millis(50);
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const DEFAULT_PTY_COLS: u16 = 80;
 const DEFAULT_PTY_ROWS: u16 = 24;
+
+/// Default maximum time to wait after `agy`'s TUI prompt is ready before injecting
+/// the registration prompt even if `mcp_tools_listed_count` has not incremented.
+pub const DEFAULT_MCP_READY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional environment variable overriding [`DEFAULT_MCP_READY_FALLBACK_TIMEOUT`] in milliseconds.
+pub const ENV_MCP_READY_FALLBACK_MS: &str = "AGENTELEGRAPH_MCP_READY_FALLBACK_MS";
 
 /// Context needed by the PTY proxy to cancel the launched `agy` session's
 /// parked `wait_for_message` listener on exit.
@@ -40,6 +51,39 @@ pub struct PtyCancelContext {
     pub broker_addr: SocketAddr,
     pub workspace: PathBuf,
     pub session_name: Option<String>,
+}
+
+/// Configuration for deterministic post-`tools/list` prompt injection into `agy`'s PTY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyPromptInjection {
+    pub prompt: String,
+    pub baseline_tools_listed: u64,
+    pub fallback_timeout: Duration,
+}
+
+/// Resolves the fallback timeout for MCP-ready prompt injection, honoring
+/// [`ENV_MCP_READY_FALLBACK_MS`] when set to a positive integer.
+#[must_use]
+pub fn resolve_mcp_ready_fallback_timeout() -> Duration {
+    std::env::var(ENV_MCP_READY_FALLBACK_MS)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(DEFAULT_MCP_READY_FALLBACK_TIMEOUT, Duration::from_millis)
+}
+
+/// Snapshots the broker's current `mcp_tools_listed_count` from `GET /healthz`.
+///
+/// Returns `None` if the broker is unreachable, degraded, or does not report
+/// `mcp_tools_listed_count` (allowing the caller to fall back cleanly).
+pub async fn snapshot_mcp_tools_listed_count(broker_addr: SocketAddr) -> Option<u64> {
+    let client = BrokerClient::from_socket_addr(broker_addr, HEALTHZ_SNAPSHOT_TIMEOUT).ok()?;
+    let reply = client.healthz().await.ok()?;
+    if reply.is_healthy() {
+        reply.body.mcp_tools_listed_count
+    } else {
+        None
+    }
 }
 
 /// Returns `true` when both stdin and stdout are connected to interactive TTYs
@@ -192,12 +236,70 @@ fn exit_status_to_code(status: &portable_pty::ExitStatus) -> ExitCode {
     }
 }
 
+fn inject_prompt_into_pty(writer: Arc<Mutex<Box<dyn Write + Send>>>, prompt: String) {
+    tokio::spawn(async move {
+        let writer_for_text = Arc::clone(&writer);
+        let text_ok = tokio::task::spawn_blocking(move || {
+            let mut guard = writer_for_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.write_all(prompt.as_bytes()).is_ok() && guard.flush().is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if !text_ok {
+            return;
+        }
+        // Separate the prompt text from CR so Ink TUI treats Enter as submit rather than paste.
+        tokio::time::sleep(PROMPT_ENTER_DELAY).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.write_all(b"\r");
+            let _ = guard.flush();
+        })
+        .await;
+    });
+}
+
+fn spawn_mcp_ready_poller(
+    broker_addr: SocketAddr,
+    baseline: u64,
+    ready_tx: oneshot::Sender<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(client) = BrokerClient::from_socket_addr(broker_addr, HEALTHZ_SNAPSHOT_TIMEOUT)
+        else {
+            return;
+        };
+        let mut interval = tokio::time::interval(MCP_READY_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Ok(reply) = client.healthz().await
+                && reply.is_healthy()
+                && reply
+                    .body
+                    .mcp_tools_listed_count
+                    .is_some_and(|count| count > baseline)
+            {
+                let _ = ready_tx.send(());
+                return;
+            }
+        }
+    })
+}
+
 /// Spawns `spec` inside a PTY, forwards interactive terminal I/O and `SIGWINCH`,
+/// optionally injects the registration prompt once `agy`'s TUI is ready and
+/// MCP `tools/list` has incremented past baseline (or after the fallback timeout),
 /// watches for `agy`'s exit banner or `SIGTERM`/`SIGHUP` to cancel the session's
 /// parked waiter, restores outer `termios`, and returns `agy`'s exit code.
 pub async fn run_pty_launch(
     spec: &LaunchSpec,
     cancel_ctx: PtyCancelContext,
+    prompt_injection: Option<PtyPromptInjection>,
 ) -> std::io::Result<ExitCode> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -217,7 +319,9 @@ pub async fn run_pty_launch(
 
     let child_pid = child.process_id();
     let mut reader = pair.master.try_clone_reader().map_err(map_pty_io_error)?;
-    let mut writer = pair.master.take_writer().map_err(map_pty_io_error)?;
+    let writer = Arc::new(Mutex::new(
+        pair.master.take_writer().map_err(map_pty_io_error)?,
+    ));
 
     let _raw_mode_guard = if std::io::stdin().is_terminal() {
         Some(RawModeGuard::enter()?)
@@ -226,12 +330,18 @@ pub async fn run_pty_launch(
     };
 
     let (banner_tx, mut banner_rx) = oneshot::channel::<()>();
+    let (prompt_ready_tx, mut prompt_ready_rx) = oneshot::channel::<()>();
+    let (mcp_ready_tx, mut mcp_ready_rx) = oneshot::channel::<()>();
     let (reader_done_tx, reader_done_rx) = oneshot::channel::<()>();
+
+    let watch_prompt = prompt_injection.is_some();
     std::thread::Builder::new()
         .name("agy-pty-reader".to_owned())
         .spawn(move || {
-            let mut watcher = ExitBannerWatcher::default();
+            let mut exit_watcher = ExitBannerWatcher::default();
+            let mut prompt_watcher = watch_prompt.then(PromptReadyWatcher::default);
             let mut banner_tx = Some(banner_tx);
+            let mut prompt_ready_tx = watch_prompt.then_some(prompt_ready_tx);
             let mut buf = [0u8; 4096];
             let stdout = std::io::stdout();
             loop {
@@ -244,7 +354,13 @@ pub async fn run_pty_launch(
                             let _ = out.write_all(chunk);
                             let _ = out.flush();
                         }
-                        if watcher.feed(chunk)
+                        if let Some(ref mut pw) = prompt_watcher
+                            && pw.feed(chunk)
+                            && let Some(tx) = prompt_ready_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        if exit_watcher.feed(chunk)
                             && let Some(tx) = banner_tx.take()
                         {
                             let _ = tx.send(());
@@ -257,6 +373,7 @@ pub async fn run_pty_launch(
             let _ = reader_done_tx.send(());
         })?;
 
+    let stdin_writer = Arc::clone(&writer);
     std::thread::Builder::new()
         .name("agy-pty-stdin".to_owned())
         .spawn(move || {
@@ -266,10 +383,15 @@ pub async fn run_pty_launch(
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if writer.write_all(&buf[..n]).is_err() {
+                        let write_ok = {
+                            let mut guard = stdin_writer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.write_all(&buf[..n]).is_ok() && guard.flush().is_ok()
+                        };
+                        if !write_ok {
                             break;
                         }
-                        let _ = writer.flush();
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -289,28 +411,115 @@ pub async fn run_pty_launch(
     let cancel_fired = Arc::new(AtomicBool::new(false));
     let mut banner_pending = true;
 
+    let (mut pending_prompt, fallback_timeout, mut mcp_poll_handle) = match prompt_injection {
+        Some(cfg) => {
+            let handle = spawn_mcp_ready_poller(
+                cancel_ctx.broker_addr,
+                cfg.baseline_tools_listed,
+                mcp_ready_tx,
+            );
+            (Some(cfg.prompt), cfg.fallback_timeout, Some(handle))
+        }
+        None => {
+            drop(mcp_ready_tx);
+            (None, DEFAULT_MCP_READY_FALLBACK_TIMEOUT, None)
+        }
+    };
+    let mut prompt_ready_pending = pending_prompt.is_some();
+    let mut mcp_ready_pending = pending_prompt.is_some();
+    let mut tui_ready = false;
+    let mut mcp_ready = false;
+    let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
     let exit_result = loop {
         tokio::select! {
             res = &mut exit_rx => {
                 break res.unwrap_or_else(|_| Err(std::io::Error::other("child wait task dropped")));
             }
+            _ = &mut prompt_ready_rx, if prompt_ready_pending => {
+                prompt_ready_pending = false;
+                tui_ready = true;
+                if mcp_ready {
+                    fallback_sleep = None;
+                    if !cancel_fired.load(Ordering::Acquire)
+                        && let Some(prompt) = pending_prompt.take()
+                    {
+                        if let Some(handle) = mcp_poll_handle.take() {
+                            handle.abort();
+                        }
+                        inject_prompt_into_pty(Arc::clone(&writer), prompt);
+                    }
+                } else if pending_prompt.is_some() {
+                    fallback_sleep = Some(Box::pin(tokio::time::sleep(fallback_timeout)));
+                }
+            }
+            _ = &mut mcp_ready_rx, if mcp_ready_pending => {
+                mcp_ready_pending = false;
+                mcp_ready = true;
+                if let Some(handle) = mcp_poll_handle.take() {
+                    handle.abort();
+                }
+                if tui_ready {
+                    fallback_sleep = None;
+                    if !cancel_fired.load(Ordering::Acquire)
+                        && let Some(prompt) = pending_prompt.take()
+                    {
+                        inject_prompt_into_pty(Arc::clone(&writer), prompt);
+                    }
+                }
+            }
+            () = async {
+                if let Some(sleep) = fallback_sleep.as_mut() {
+                    sleep.as_mut().await;
+                }
+            }, if fallback_sleep.is_some() => {
+                fallback_sleep = None;
+                mcp_ready_pending = false;
+                if let Some(handle) = mcp_poll_handle.take() {
+                    handle.abort();
+                }
+                if !cancel_fired.load(Ordering::Acquire)
+                    && let Some(prompt) = pending_prompt.take()
+                {
+                    inject_prompt_into_pty(Arc::clone(&writer), prompt);
+                }
+            }
             _ = &mut banner_rx, if banner_pending => {
                 banner_pending = false;
+                pending_prompt = None;
+                fallback_sleep = None;
+                if let Some(handle) = mcp_poll_handle.take() {
+                    handle.abort();
+                }
                 trigger_cancel_once(&cancel_fired, &cancel_ctx);
             }
             Some(()) = sigwinch.recv() => {
                 let _ = pair.master.resize(current_pty_size());
             }
             Some(()) = sigterm.recv() => {
+                pending_prompt = None;
+                fallback_sleep = None;
+                if let Some(handle) = mcp_poll_handle.take() {
+                    handle.abort();
+                }
                 trigger_cancel_once(&cancel_fired, &cancel_ctx);
                 forward_signal(child_pid, Signal::TERM);
             }
             Some(()) = sighup.recv() => {
+                pending_prompt = None;
+                fallback_sleep = None;
+                if let Some(handle) = mcp_poll_handle.take() {
+                    handle.abort();
+                }
                 trigger_cancel_once(&cancel_fired, &cancel_ctx);
                 forward_signal(child_pid, Signal::HUP);
             }
         }
     };
+
+    if let Some(handle) = mcp_poll_handle.take() {
+        handle.abort();
+    }
 
     // Give the reader thread a brief window to flush final output (e.g. exit banner).
     let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;
