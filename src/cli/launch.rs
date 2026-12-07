@@ -195,7 +195,7 @@ mod tests {
         );
         assert_eq!(
             format_shell_command_with_env(&spec.env, &spec.program, &spec.args),
-            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
         );
     }
 

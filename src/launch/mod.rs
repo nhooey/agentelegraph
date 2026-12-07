@@ -139,8 +139,8 @@ pub fn is_resuming_session(extra_args: &[String]) -> bool {
     })
 }
 
-/// 15-space indent aligning the parenthetical hint directly under `register` after `/agentelegraph `.
-const PROMPT_HINT_INDENT: &str = "               ";
+/// Markdown blockquote prefix so dynamically wrapped hint lines stay indented in `agy`.
+const PROMPT_HINT_PREFIX: &str = "> ";
 const REGISTER_CMD: &str = "/agentelegraph register";
 const RENAME_AND_RERUN: &str = "/rename and re-run /agentelegraph register";
 
@@ -173,7 +173,7 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
             )
         }
     };
-    format!("{cmd}\n{PROMPT_HINT_INDENT}({hint})")
+    format!("{cmd}\n{PROMPT_HINT_PREFIX}({hint})")
 }
 
 /// Returns true when `extra_args` already carries a prompt flag for `harness`
@@ -371,18 +371,18 @@ mod tests {
     }
 
     #[test]
-    fn prompt_formatting_aligns_hint_under_register() {
+    fn prompt_formatting_uses_blockquote_hint() {
         assert_eq!(
             explicit_prompt("my-agy", RegisterMode::Listen),
-            "/agentelegraph register as \"my-agy\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            "/agentelegraph register as \"my-agy\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         );
         assert_eq!(
             workspace_prompt("my-repo", RegisterMode::OnDemand),
-            "/agentelegraph register as \"my-repo\"\n               (on-demand; defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            "/agentelegraph register as \"my-repo\"\n> (on-demand; defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
         );
         assert_eq!(
             resumed_prompt(RegisterMode::SendOnly),
-            "/agentelegraph register send-only\n               (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+            "/agentelegraph register send-only\n> (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
         );
     }
 
