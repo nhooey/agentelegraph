@@ -1063,17 +1063,29 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         .iter()
         .position(|l| *l == "before_tools_list")
         .expect("missing before_tools_list in tmux mcp-race");
+    let paste_idx = race_lines
+        .iter()
+        .position(|l| *l == "bracketed_paste:1")
+        .expect("missing bracketed_paste:1 in tmux mcp-race");
     let prompt_idx = race_lines
         .iter()
         .position(|l| l.starts_with("prompt_received:"))
         .expect("missing prompt_received in tmux mcp-race");
+    let cont_idx = race_lines
+        .iter()
+        .position(|l| l.starts_with("prompt_received_cont:"))
+        .expect("missing prompt_received_cont in tmux mcp-race");
     assert!(
-        prompt_idx > before_idx,
-        "tmux mcp-race injected prompt before tools/list! events={race_lines:?}"
+        paste_idx > before_idx && prompt_idx > paste_idx && cont_idx > prompt_idx,
+        "tmux mcp-race injected prompt before tools/list or out of order! events={race_lines:?}"
     );
     assert_eq!(
         race_lines[prompt_idx],
-        "prompt_received:/agentelegraph register as \"tmux-mcp-ready\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+        "prompt_received:/agentelegraph register as \"tmux-mcp-ready\""
+    );
+    assert_eq!(
+        race_lines[cont_idx],
+        "prompt_received_cont:               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
     );
 
     // -------------------------------------------------------------------------
@@ -1100,9 +1112,14 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         "fallback should wait for bounded timeout before injecting"
     );
     let fb_events_raw = std::fs::read_to_string(&fb_events).unwrap();
+    let fb_lines: Vec<&str> = fb_events_raw.lines().collect();
     assert_eq!(
-        fb_events_raw.trim(),
-        "prompt_received:/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+        fb_lines,
+        vec![
+            "bracketed_paste:1",
+            "prompt_received:/agentelegraph register",
+            "prompt_received_cont:               (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
+        ]
     );
 
     // -------------------------------------------------------------------------

@@ -281,11 +281,18 @@ impl ServerHandler for BrokerMcpHandler {
                         .and_then(|val| val.to_str().ok())
                         .map(|id| handler.session_cancellations.register(id.to_owned()));
 
-                    let wait_fut = broker.wait_for_message(
+                    let was_unbound = bound.is_none();
+                    let handler_for_bind = handler.clone();
+                    let wait_fut = broker.wait_for_message_with_on_bind(
                         params,
                         bound.as_ref(),
                         Some(context.peer),
                         context.ct,
+                        move |session_id| {
+                            if was_unbound {
+                                handler_for_bind.set_bound_session(session_id.clone());
+                            }
+                        },
                     );
                     let wait_result = match mcp_session_guard {
                         Some(ref guard) => {
@@ -301,7 +308,7 @@ impl ServerHandler for BrokerMcpHandler {
                     };
                     match wait_result {
                         Ok((session_id, resp)) => {
-                            if bound.is_none() {
+                            if was_unbound {
                                 handler.set_bound_session(session_id);
                             }
                             ok_json_result(&resp)
