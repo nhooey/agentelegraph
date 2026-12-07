@@ -14,6 +14,7 @@ use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 use crate::broker::BrokerService;
 use crate::config::AppConfig;
@@ -42,6 +43,10 @@ pub fn build_session_manager() -> LocalSessionManager {
     manager
 }
 
+/// Maximum time graceful shutdown waits for drained `wait_for_message` responses to flush
+/// before cancelling remaining MCP SSE streams.
+const SHUTDOWN_WAITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Builds the `rmcp` Streamable HTTP server configuration with explicit SSE keep-alive.
 pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default().with_sse_keep_alive(sse_keep_alive)
@@ -60,6 +65,15 @@ pub fn build_router_with_sse_keep_alive(
     config: &AppConfig,
     sse_keep_alive: Option<Duration>,
 ) -> Router {
+    build_router_with_shutdown(broker, config, sse_keep_alive, CancellationToken::new())
+}
+
+fn build_router_with_shutdown(
+    broker: BrokerService,
+    config: &AppConfig,
+    sse_keep_alive: Option<Duration>,
+    mcp_cancellation_token: CancellationToken,
+) -> Router {
     let mcp_broker = broker.clone();
     let session_cancellations = McpSessionCancellations::new();
     let handler_cancellations = session_cancellations.clone();
@@ -71,7 +85,7 @@ pub fn build_router_with_sse_keep_alive(
             ))
         },
         Arc::new(build_session_manager()),
-        build_mcp_server_config(sse_keep_alive),
+        build_mcp_server_config(sse_keep_alive).with_cancellation_token(mcp_cancellation_token),
     );
     let mcp_router =
         Router::new()
@@ -126,6 +140,10 @@ where
 }
 
 /// Runs the HTTP server on `listener` with a custom SSE keep-alive interval until `shutdown` completes.
+///
+/// When `shutdown` fires, parked `wait_for_message` listeners are immediately drained with
+/// `broker_restarting: true` and given a short grace window to flush their JSON-RPC responses
+/// before lingering MCP SSE streams are closed.
 pub async fn serve_with_sse_keep_alive<F>(
     listener: TcpListener,
     broker: BrokerService,
@@ -136,9 +154,32 @@ pub async fn serve_with_sse_keep_alive<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let router = build_router_with_sse_keep_alive(broker, config, sse_keep_alive);
+    let mcp_cancellation = CancellationToken::new();
+    let router = build_router_with_shutdown(
+        broker.clone(),
+        config,
+        sse_keep_alive,
+        mcp_cancellation.clone(),
+    );
+    let graceful_shutdown = async move {
+        shutdown.await;
+        let drained = broker.begin_shutdown();
+        tracing::info!(
+            drained_waiters = drained,
+            "broker shutdown requested; draining parked listeners"
+        );
+        if drained > 0 {
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_WAITER_DRAIN_TIMEOUT;
+            while broker.active_waiter_count() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Allow flushed JSON-RPC responses to finish writing before tearing down MCP streams.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        mcp_cancellation.cancel();
+    };
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(graceful_shutdown)
         .await
 }
 

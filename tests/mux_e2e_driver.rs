@@ -1095,7 +1095,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     let fb_events = temp.path().join("fb.events");
     let fb_exit = temp.path().join("fb.exit");
     let fb_cmd = format!(
-        "cd {ws} && {fb_env}=250 MOCK_AGY_ARGV_FILE={argv} MOCK_AGY_EVENT_LOG={events} MOCK_AGY_DO_MCP_DISCOVERY=0 MOCK_AGY_PROMPT_MARKER='Auto mode: off' {bin} launch agy --bin {fixture} --port {port} -- --continue",
+        "cd {ws} && env -u AGENTELEGRAPH_LAUNCH_NAME -u AGENTELEGRAPH_LAUNCH_MODE {fb_env}=250 MOCK_AGY_ARGV_FILE={argv} MOCK_AGY_EVENT_LOG={events} MOCK_AGY_DO_MCP_DISCOVERY=0 MOCK_AGY_PROMPT_MARKER='Auto mode: off' {bin} launch agy --bin {fixture} --port {port} -- --continue",
         ws = temp.path().display(),
         fb_env = ENV_MCP_READY_FALLBACK_MS,
         argv = fb_argv.display(),

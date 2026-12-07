@@ -161,6 +161,8 @@ pub struct WaitForMessageResponse {
     pub timed_out: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broker_restarting: bool,
     pub echo_rendered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,

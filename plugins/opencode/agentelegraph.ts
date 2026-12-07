@@ -98,11 +98,15 @@ interface WaitEnvelope {
   rendered?: string;
   timed_out?: boolean;
   cancelled?: boolean;
+  broker_restarting?: boolean;
+  session_secret?: string;
 }
 
 const DEFAULT_BROKER_URL = "http://127.0.0.1:7337/mcp";
 const LISTENER_POLL_TIMEOUT_SECONDS = 60;
-const LISTENER_RETRY_DELAY_MS = 2000;
+const LISTENER_INITIAL_RETRY_DELAY_MS = 500;
+const LISTENER_MAX_RETRY_DELAY_MS = 15_000;
+const LISTENER_MAX_CONSECUTIVE_FAILURES = 20;
 
 function readEnv(key: string): string | undefined {
   try {
@@ -241,12 +245,18 @@ function extractWaitEnvelope(rawOutput: unknown): WaitEnvelope | undefined {
     typeof envelope.rendered === "string" && envelope.rendered.trim().length > 0
       ? envelope.rendered
       : undefined;
+  const session_secret =
+    typeof envelope.session_secret === "string" && envelope.session_secret.trim().length > 0
+      ? envelope.session_secret.trim()
+      : undefined;
   return {
     messages,
     rendered_plain,
     rendered,
     timed_out: envelope.timed_out === true,
     cancelled: envelope.cancelled === true,
+    broker_restarting: envelope.broker_restarting === true,
+    session_secret,
   };
 }
 
@@ -417,18 +427,43 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
     void (async () => {
       let mcpSessionId: string | undefined;
       let nextRpcId = 2;
+      let retryDelayMs = LISTENER_INITIAL_RETRY_DELAY_MS;
+      let consecutiveFailures = 0;
+
+      const waitBeforeRetry = async (): Promise<boolean> => {
+        consecutiveFailures += 1;
+        if (consecutiveFailures > LISTENER_MAX_CONSECUTIVE_FAILURES) {
+          return false;
+        }
+        await sleepWithAbort(retryDelayMs, signal);
+        retryDelayMs = Math.min(retryDelayMs * 2, LISTENER_MAX_RETRY_DELAY_MS);
+        return !signal.aborted;
+      };
 
       while (!signal.aborted) {
         try {
           if (!mcpSessionId) {
             mcpSessionId = await openMcpListenerSession(brokerUrl, signal);
             if (!mcpSessionId) {
-              await sleepWithAbort(LISTENER_RETRY_DELAY_MS, signal);
+              if (!(await waitBeforeRetry())) {
+                break;
+              }
               continue;
             }
           }
 
           const rpcId = nextRpcId++;
+          const waitArgs: Record<string, unknown> = {
+            session_id: reg.session_id,
+            session_secret: reg.session_secret,
+            timeout_seconds: LISTENER_POLL_TIMEOUT_SECONDS,
+            vendor: "opencode",
+            mode: reg.mode,
+          };
+          if (directory && directory.trim().length > 0) {
+            waitArgs.workspace = directory.trim();
+          }
+
           const res = await fetch(brokerUrl, {
             method: "POST",
             headers: {
@@ -442,11 +477,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
               method: "tools/call",
               params: {
                 name: "wait_for_message",
-                arguments: {
-                  session_id: reg.session_id,
-                  session_secret: reg.session_secret,
-                  timeout_seconds: LISTENER_POLL_TIMEOUT_SECONDS,
-                },
+                arguments: waitArgs,
               },
             }),
             signal,
@@ -454,15 +485,36 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
 
           if (!res.ok) {
             mcpSessionId = undefined;
-            await sleepWithAbort(LISTENER_RETRY_DELAY_MS, signal);
+            if (!(await waitBeforeRetry())) {
+              break;
+            }
             continue;
           }
 
           const body = await parseMcpResponseBody(res);
           const envelope = extractWaitEnvelope(body);
           if (!envelope) {
+            mcpSessionId = undefined;
+            if (!(await waitBeforeRetry())) {
+              break;
+            }
             continue;
           }
+
+          if (envelope.session_secret && envelope.session_secret !== reg.session_secret) {
+            reg.session_secret = envelope.session_secret;
+          }
+
+          if (envelope.broker_restarting) {
+            mcpSessionId = undefined;
+            if (!(await waitBeforeRetry())) {
+              break;
+            }
+            continue;
+          }
+
+          retryDelayMs = LISTENER_INITIAL_RETRY_DELAY_MS;
+          consecutiveFailures = 0;
 
           if (envelope.cancelled) {
             break;
@@ -492,7 +544,9 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
             break;
           }
           mcpSessionId = undefined;
-          await sleepWithAbort(LISTENER_RETRY_DELAY_MS, signal);
+          if (!(await waitBeforeRetry())) {
+            break;
+          }
         }
       }
 

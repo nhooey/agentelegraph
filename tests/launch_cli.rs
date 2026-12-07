@@ -668,6 +668,8 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
                 })
                 .unwrap();
             let mut cmd = CommandBuilder::new(bin_path());
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
             cmd.args([
                 "launch",
                 "agy",
@@ -813,6 +815,8 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
                 })
                 .unwrap();
             let mut cmd = CommandBuilder::new(bin_path());
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
             cmd.args([
                 "launch",
                 "agy",
