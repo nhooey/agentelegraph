@@ -1085,7 +1085,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
     assert_eq!(
         race_lines[cont_idx],
-        "prompt_received_cont:               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+        "prompt_received_cont:> (from --session-title; to change later, /rename and re-run /agentelegraph register)"
     );
 
     // -------------------------------------------------------------------------
@@ -1118,7 +1118,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         vec![
             "bracketed_paste:1",
             "prompt_received:/agentelegraph register",
-            "prompt_received_cont:               (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
+            "prompt_received_cont:> (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
         ]
     );
 

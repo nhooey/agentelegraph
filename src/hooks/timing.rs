@@ -402,7 +402,7 @@ mod tests {
             ("/agentelegraph register on-demand", resumed_hint, None),
             ("/agentelegraph register send-only", resumed_hint, None),
         ];
-        for sep in [" ", "\n               "] {
+        for sep in [" ", "\n> ", "\n               "] {
             for (cmd, hint, expected) in launch_cases {
                 let prompt = format!("{cmd}{sep}{hint}");
                 assert_eq!(
