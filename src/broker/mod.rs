@@ -1618,11 +1618,10 @@ mod tests {
             "unexpected warning: {warning}"
         );
         let sent_id = sent_msg.id.as_i64();
-        let sent_top_rule = "▁".repeat(37 + sent_id.to_string().len());
         assert_eq!(
             sent.rendered,
             format!(
-                "{sent_top_rule}  \nOUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\nPlease run tests\n\n{warning}"
+                "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\nPlease run tests\n\n{warning}"
             )
         );
 
@@ -1640,12 +1639,11 @@ mod tests {
             .await
             .unwrap();
         assert!(received.echo_rendered);
-        let recv_top_rule = "▁".repeat(47 + sent_id.to_string().len());
         assert_eq!(
             received.rendered.as_deref(),
             Some(
                 format!(
-                    "{recv_top_rule}  \nIN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{sent_id}`  🕒·`just now`\n\nPlease run tests"
+                    "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{sent_id}`  🕒·`just now`\n\nPlease run tests"
                 )
                 .as_str()
             )
@@ -2235,20 +2233,25 @@ mod tests {
         assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
         assert_eq!(deliveries[1].message.to_session.as_str(), "worker-2");
         assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
+        let sent_lines: Vec<&str> = sent.rendered.lines().collect();
         assert!(
-            sent.rendered.starts_with('▁')
-                && sent
-                    .rendered
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.ends_with("  ")),
-            "multi-recipient rendered must start with low-line header rule: {:?}",
+            sent_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`2 recipients`"),
+            "multi-recipient header must sit inside blockquote: {:?}",
             sent.rendered
         );
         assert!(
-            sent.rendered.contains(
-                "\n\n> Line one\n> Line two\n\nℹ️ 🤖·worker-2 is not currently listening"
-            ),
+            sent_lines[1].starts_with("> Recipients: `worker-1`"),
+            "multi-recipient recipients line must sit inside blockquote: {:?}",
+            sent.rendered
+        );
+        assert!(
+            sent_lines[2].starts_with("> ┄"),
+            "multi-recipient divider must sit inside blockquote: {:?}",
+            sent.rendered
+        );
+        assert!(
+            sent.rendered
+                .contains("\n> Line one\n> Line two\n\nℹ️ 🤖·worker-2 is not currently listening"),
             "unexpected multi-recipient rendered: {:?}",
             sent.rendered
         );
