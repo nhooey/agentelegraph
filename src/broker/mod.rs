@@ -81,6 +81,7 @@ pub enum WaitOutcome {
     Delivered(Vec<MessageRecord>),
     TimedOut,
     Cancelled,
+    BrokerRestarting,
 }
 
 impl WaitOutcome {
@@ -113,6 +114,7 @@ impl WaitOutcome {
                     messages,
                     timed_out: false,
                     cancelled: false,
+                    broker_restarting: false,
                     echo_rendered,
                     rendered: Some(rendered),
                     rendered_plain,
@@ -123,6 +125,7 @@ impl WaitOutcome {
                 messages: Vec::new(),
                 timed_out: true,
                 cancelled: false,
+                broker_restarting: false,
                 echo_rendered,
                 rendered: None,
                 rendered_plain: None,
@@ -132,6 +135,17 @@ impl WaitOutcome {
                 messages: Vec::new(),
                 timed_out: false,
                 cancelled: true,
+                broker_restarting: false,
+                echo_rendered,
+                rendered: None,
+                rendered_plain: None,
+                session_secret,
+            },
+            Self::BrokerRestarting => WaitForMessageResponse {
+                messages: Vec::new(),
+                timed_out: false,
+                cancelled: true,
+                broker_restarting: true,
                 echo_rendered,
                 rendered: None,
                 rendered_plain: None,
@@ -151,6 +165,7 @@ pub struct BrokerService {
     display: DisplayFormat,
     timing_dir: Option<PathBuf>,
     mcp_tools_listed_count: Arc<AtomicU64>,
+    shutdown_token: CancellationToken,
 }
 
 impl BrokerService {
@@ -171,6 +186,7 @@ impl BrokerService {
             display: display_format,
             timing_dir: default_register_timing_dir(),
             mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
+            shutdown_token: CancellationToken::new(),
         }
     }
 
@@ -738,6 +754,10 @@ impl BrokerService {
     ///
     /// When the connection is unbound and `session_secret` is omitted, supplying
     /// `session_id`, `vendor`, and `workspace` auto-registers the session before waiting.
+    /// When the connection is unbound and `session_secret` is supplied alongside `vendor`
+    /// and `workspace`, a missing session row (for example after a database reset) is
+    /// re-registered seamlessly while an existing session with a mismatched secret is still
+    /// rejected as unauthorized.
     pub async fn wait_for_message(
         &self,
         params: WaitForMessageParams,
@@ -763,15 +783,10 @@ impl BrokerService {
     where
         F: FnOnce(&SessionId),
     {
-        let should_auto_register = bound_session.is_none()
-            && params
-                .session_secret
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            && params
-                .session_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        let has_registration_metadata = params
+            .session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
             && params
                 .vendor
                 .as_deref()
@@ -780,6 +795,14 @@ impl BrokerService {
                 .workspace
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
+
+        let has_secret = params
+            .session_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let should_auto_register =
+            bound_session.is_none() && !has_secret && has_registration_metadata;
 
         let (session_id, echo_rendered, auto_secret) = if should_auto_register {
             let vendor = params.vendor.unwrap_or_default();
@@ -805,20 +828,60 @@ impl BrokerService {
                 Some(reg.session_secret),
             )
         } else {
-            let session_id = self
+            match self
                 .resolve_authorized_session(
                     bound_session,
                     params.session_id.as_deref(),
                     params.session_secret.as_deref(),
                 )
-                .await?;
-            let echo_rendered = {
-                let store = self.store.lock().await;
-                store
-                    .get_session(&session_id)?
-                    .is_none_or(|s| !s.vendor.inbound_display_capability().is_programmatic())
-            };
-            (session_id, echo_rendered, None)
+                .await
+            {
+                Ok(session_id) => {
+                    let echo_rendered = {
+                        let store = self.store.lock().await;
+                        store.get_session(&session_id)?.is_none_or(|s| {
+                            !s.vendor.inbound_display_capability().is_programmatic()
+                        })
+                    };
+                    (session_id, echo_rendered, None)
+                }
+                Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                    session_id: missing,
+                })) if bound_session.is_none() && has_registration_metadata => {
+                    let session_exists = {
+                        let store = self.store.lock().await;
+                        store.get_session(&missing)?.is_some()
+                    };
+                    if session_exists {
+                        return Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                            session_id: missing,
+                        }));
+                    }
+                    let vendor = params.vendor.unwrap_or_default();
+                    let workspace = params.workspace.unwrap_or_default();
+                    let reg = self
+                        .register(
+                            RegisterParams {
+                                session_id: Some(missing.as_str().to_owned()),
+                                vendor,
+                                workspace,
+                                description: params.description,
+                                supports_claude_channel: None,
+                                session_secret: None,
+                                mode: params.mode,
+                            },
+                            None,
+                            peer,
+                        )
+                        .await?;
+                    (
+                        reg.session.session_id,
+                        reg.echo_inbound_rendered,
+                        Some(reg.session_secret),
+                    )
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         on_bind(&session_id);
@@ -828,6 +891,18 @@ impl BrokerService {
             self.sessions_config.max_wait_seconds,
         )?;
         let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
+
+        if self.shutdown_token.is_cancelled() {
+            return Ok((
+                session_id,
+                WaitOutcome::BrokerRestarting.into_response(
+                    &self.display,
+                    echo_rendered,
+                    auto_secret,
+                    now_ms()?,
+                ),
+            ));
+        }
 
         if cancel.is_cancelled() {
             return Ok((
@@ -847,6 +922,9 @@ impl BrokerService {
         let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
 
         let outcome = loop {
+            if self.shutdown_token.is_cancelled() {
+                break WaitOutcome::BrokerRestarting;
+            }
             if cancel.is_cancelled() || superseded.is_cancelled() {
                 break WaitOutcome::Cancelled;
             }
@@ -860,6 +938,9 @@ impl BrokerService {
             let now = now_ms()?;
             let drained = {
                 let mut store = self.store.lock().await;
+                if self.shutdown_token.is_cancelled() {
+                    break WaitOutcome::BrokerRestarting;
+                }
                 if cancel.is_cancelled() || superseded.is_cancelled() {
                     break WaitOutcome::Cancelled;
                 }
@@ -874,6 +955,9 @@ impl BrokerService {
                 Some(until) => {
                     tokio::select! {
                         biased;
+                        () = self.shutdown_token.cancelled() => {
+                            break WaitOutcome::BrokerRestarting;
+                        }
                         () = cancel.cancelled() => {
                             break WaitOutcome::Cancelled;
                         }
@@ -890,6 +974,9 @@ impl BrokerService {
                 None => {
                     tokio::select! {
                         biased;
+                        () = self.shutdown_token.cancelled() => {
+                            break WaitOutcome::BrokerRestarting;
+                        }
                         () = cancel.cancelled() => {
                             break WaitOutcome::Cancelled;
                         }
@@ -908,6 +995,20 @@ impl BrokerService {
             session_id,
             outcome.into_response(&self.display, echo_rendered, auto_secret, now_ms()?),
         ))
+    }
+
+    /// Signals graceful broker shutdown/restart, immediately unblocking all parked
+    /// `wait_for_message` listeners with `broker_restarting: true` so callers can
+    /// reconnect and re-bind cleanly instead of hanging until `SIGKILL`.
+    pub fn begin_shutdown(&self) -> usize {
+        self.shutdown_token.cancel();
+        self.hub.cancel_all_waiters()
+    }
+
+    /// Returns the number of currently parked `wait_for_message` listeners.
+    #[must_use]
+    pub fn active_waiter_count(&self) -> usize {
+        self.hub.active_waiter_count()
     }
 
     /// Cancels the active `wait_for_message` listener for `session_id`, if any.
@@ -2519,5 +2620,152 @@ mod tests {
                 DomainError::UnauthorizedSession { .. }
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
+        let broker = test_broker();
+        let reg = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-shutdown".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo/agentelegraph".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let waiter_broker = broker.clone();
+        let secret = reg.session_secret.clone();
+        let wait_task = tokio::spawn(async move {
+            waiter_broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: Some("agy-shutdown".to_owned()),
+                        session_secret: Some(secret),
+                        timeout_seconds: Some(-1),
+                        ..WaitForMessageParams::default()
+                    },
+                    None,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(broker.active_waiter_count(), 1);
+
+        let drained = broker.begin_shutdown();
+        assert_eq!(drained, 1);
+
+        let (resolved_id, resp) = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .expect("parked waiter must unblock immediately on begin_shutdown")
+            .unwrap();
+        assert_eq!(resolved_id.as_str(), "agy-shutdown");
+        assert!(resp.cancelled);
+        assert!(resp.broker_restarting);
+        assert!(!resp.timed_out);
+        assert!(resp.messages.is_empty());
+
+        // Subsequent wait calls after shutdown return broker_restarting immediately without parking.
+        let (_, after) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy-shutdown".to_owned()),
+                    session_secret: Some(reg.session_secret),
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(after.cancelled);
+        assert!(after.broker_restarting);
+        assert_eq!(broker.active_waiter_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_message_recovers_missing_session_on_restart_without_weakening_auth() {
+        let broker = test_broker();
+
+        // 1. Fresh DB / missing session with stale secret + vendor/workspace re-registers cleanly.
+        let (resolved, recovered) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy-recover".to_owned()),
+                    session_secret: Some("stale-secret-from-before-wipe".to_owned()),
+                    timeout_seconds: Some(0),
+                    vendor: Some("antigravity".to_owned()),
+                    workspace: Some("/repo/agentelegraph".to_owned()),
+                    mode: Some(RegisterMode::Listen),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.as_str(), "agy-recover");
+        assert!(recovered.timed_out);
+        let fresh_secret = recovered
+            .session_secret
+            .expect("re-registering a missing session must return a fresh session_secret");
+        assert_ne!(fresh_secret, "stale-secret-from-before-wipe");
+
+        // 2. Existing session with a wrong secret is STILL rejected even when vendor/workspace are supplied.
+        let err = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy-recover".to_owned()),
+                    session_secret: Some("wrong-secret".to_owned()),
+                    timeout_seconds: Some(0),
+                    vendor: Some("antigravity".to_owned()),
+                    workspace: Some("/repo/agentelegraph".to_owned()),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BrokerError::Domain(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // 3. Existing session with the valid secret re-binds cleanly on an unbound connection.
+        let (_, rebound) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("agy-recover".to_owned()),
+                    session_secret: Some(fresh_secret),
+                    timeout_seconds: Some(0),
+                    vendor: Some("antigravity".to_owned()),
+                    workspace: Some("/repo/agentelegraph".to_owned()),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rebound.timed_out);
+        assert!(rebound.session_secret.is_none());
     }
 }

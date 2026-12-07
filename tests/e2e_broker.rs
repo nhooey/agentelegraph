@@ -2422,3 +2422,109 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graceful-restart.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "sender-peer").await;
+    let sender_reg = sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "sender-peer",
+                "vendor": "claude-code",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+    let sender_secret = sender_reg["session_secret"].as_str().unwrap().to_owned();
+    let _claude_sse = sender.open_sse_stream().await;
+
+    let mut listener = McpHttpClient::connect(&server.base_url, "agy-listener").await;
+    let listener_reg = listener
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-listener",
+                "vendor": "antigravity",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+    let listener_secret = listener_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // Park `agy-listener` on an indefinite wait_for_message (-1).
+    let wait_task = tokio::spawn(async move {
+        listener
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Trigger graceful broker shutdown while both a parked wait_for_message and an open GET SSE stream exist.
+    let started = std::time::Instant::now();
+    server.stop().await;
+
+    let drained_resp = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("parked wait_for_message must unblock cleanly during graceful shutdown")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "graceful shutdown must not hang on parked waiters or SSE streams; took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(drained_resp["cancelled"], true);
+    assert_eq!(drained_resp["broker_restarting"], true);
+    assert_eq!(drained_resp["timed_out"], false);
+    assert!(drained_resp["messages"].as_array().unwrap().is_empty());
+
+    // Restart the broker on the same SQLite DB and verify persisted-secret re-bind + message delivery.
+    let restarted = TestServer::start(&db_path).await;
+    let mut sender_reconnected = McpHttpClient::connect(&restarted.base_url, "sender-peer").await;
+    sender_reconnected
+        .call_tool(
+            "send_message",
+            json!({
+                "from_session": "sender-peer",
+                "session_secret": sender_secret,
+                "to_session": "agy-listener",
+                "thread_id": "After restart",
+                "body": "Message queued after graceful restart"
+            }),
+        )
+        .await;
+
+    let mut listener_reconnected =
+        McpHttpClient::connect(&restarted.base_url, "agy-listener").await;
+    let rebind_resp = listener_reconnected
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "agy-listener",
+                "session_secret": listener_secret,
+                "vendor": "antigravity",
+                "workspace": "/repo/agentelegraph",
+                "timeout_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(rebind_resp["timed_out"], false);
+    assert!(rebind_resp.get("cancelled").is_none());
+    assert!(rebind_resp.get("broker_restarting").is_none());
+    assert_eq!(
+        rebind_resp["messages"][0]["body"],
+        "Message queued after graceful restart"
+    );
+
+    restarted.stop().await;
+}
