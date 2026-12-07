@@ -431,11 +431,11 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let send_rendered = send_to_agy["rendered"]
         .as_str()
         .expect("send_message must return rendered Markdown");
-    let send_top_rule = "▁".repeat(34 + send_id.to_string().len());
+    let send_divider = "┄".repeat(34 + send_id.to_string().len());
     assert_eq!(
         send_rendered,
         format!(
-            "{send_top_rule}  \n📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n\n> Please run nix flake check"
+            "> 📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n> {send_divider}\n> Please run nix flake check"
         ),
         "unexpected send_message rendered: {send_rendered:?}"
     );
@@ -453,11 +453,11 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let wait_rendered = wait_result["rendered"]
         .as_str()
         .expect("wait_for_message must return rendered Markdown when messages arrive");
-    let wait_top_rule = "▁".repeat(54 + send_id.to_string().len());
+    let wait_divider = "┄".repeat(54 + send_id.to_string().len());
     assert_eq!(
         wait_rendered,
         format!(
-            "{wait_top_rule}  \n📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  🕒·`just now`\n\n> Please run nix flake check"
+            "> 📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  🕒·`just now`\n> {wait_divider}\n> Please run nix flake check"
         ),
         "unexpected wait_for_message rendered: {wait_rendered:?}"
     );
@@ -1296,12 +1296,12 @@ display:
     let sent_rendered = sent["rendered"].as_str().unwrap();
     let sent_lines: Vec<&str> = sent_rendered.lines().collect();
     assert!(
-        sent_lines[0].starts_with('▁') && sent_lines[0].ends_with("  "),
-        "expected low-line header rule on first line, got: {sent_rendered:?}"
+        sent_lines[0].starts_with("> OUT >> "),
+        "expected custom YAML outbound_prefix inside blockquote, got: {sent_rendered:?}"
     );
     assert!(
-        sent_lines[1].starts_with("OUT >> "),
-        "expected custom YAML outbound_prefix, got: {sent_rendered:?}"
+        sent_lines[1].starts_with("> ┄"),
+        "expected inner divider inside blockquote, got: {sent_rendered:?}"
     );
 
     let received = receiver
@@ -1310,12 +1310,12 @@ display:
     let recv_rendered = received["rendered"].as_str().unwrap();
     let recv_lines: Vec<&str> = recv_rendered.lines().collect();
     assert!(
-        recv_lines[0].starts_with('▁') && recv_lines[0].ends_with("  "),
-        "expected low-line header rule on first line, got: {recv_rendered:?}"
+        recv_lines[0].starts_with("> IN << "),
+        "expected custom YAML inbound_prefix inside blockquote, got: {recv_rendered:?}"
     );
     assert!(
-        recv_lines[1].starts_with("IN << "),
-        "expected custom YAML inbound_prefix, got: {recv_rendered:?}"
+        recv_lines[1].starts_with("> ┄"),
+        "expected inner divider inside blockquote, got: {recv_rendered:?}"
     );
 
     let _ = shutdown_tx.send(());
@@ -1613,25 +1613,24 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
     let sent_rendered = sent["rendered"].as_str().unwrap();
     let sent_lines: Vec<&str> = sent_rendered.lines().collect();
     assert!(
-        sent_lines[0].starts_with('▁') && sent_lines[0].ends_with("  "),
-        "expected low-line header rule, got: {:?}",
+        sent_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`codex-receiver`"),
+        "expected outbound header inside blockquote on line 1, got: {:?}",
         sent_lines
     );
     assert!(
-        sent_lines[1].starts_with("📤 ❯❯❯ 🤖·`codex-receiver`"),
-        "expected outbound header on line 2, got: {:?}",
+        sent_lines[1].starts_with("> ┄"),
+        "expected inner divider inside blockquote on line 2, got: {:?}",
         sent_lines
     );
-    assert_eq!(sent_lines[2], "");
-    assert_eq!(sent_lines[3], format!("> {long_sentence}"));
-    assert_eq!(sent_lines[4], ">");
+    assert_eq!(sent_lines[2], format!("> {long_sentence}"));
+    assert_eq!(sent_lines[3], ">");
     assert_eq!(
-        sent_lines[5],
+        sent_lines[4],
         "> - Second paragraph bullet preserved verbatim"
     );
-    assert_eq!(sent_lines[6], "");
+    assert_eq!(sent_lines[5], "");
     assert!(
-        sent_lines[7].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
+        sent_lines[6].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
         "expected idle warning on a separate paragraph outside blockquote, got: {:?}",
         sent_lines
     );
@@ -1643,22 +1642,21 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
     let recv_lines: Vec<&str> = recv_rendered.lines().collect();
     assert_eq!(
         recv_lines.len(),
-        6,
+        5,
         "must not invent stray trailing lines: {recv_lines:?}"
     );
     assert!(
-        recv_lines[0].starts_with('▁') && recv_lines[0].ends_with("  "),
-        "expected low-line header rule, got: {recv_lines:?}"
+        recv_lines[0].starts_with("> 📩 ❮❮❮ 🤖·`agy-sender`"),
+        "expected inbound header inside blockquote on line 1, got: {recv_lines:?}"
     );
     assert!(
-        recv_lines[1].starts_with("📩 ❮❮❮ 🤖·`agy-sender`"),
-        "expected inbound header on line 2, got: {recv_lines:?}"
+        recv_lines[1].starts_with("> ┄"),
+        "expected inner divider inside blockquote on line 2, got: {recv_lines:?}"
     );
-    assert_eq!(recv_lines[2], "");
-    assert_eq!(recv_lines[3], format!("> {long_sentence}"));
-    assert_eq!(recv_lines[4], ">");
+    assert_eq!(recv_lines[2], format!("> {long_sentence}"));
+    assert_eq!(recv_lines[3], ">");
     assert_eq!(
-        recv_lines[5],
+        recv_lines[4],
         "> - Second paragraph bullet preserved verbatim"
     );
 
@@ -1853,16 +1851,16 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
         json!(["worker-claude", "worker-codex"])
     );
     let rendered = sent["rendered"].as_str().unwrap();
+    let multi_lines: Vec<&str> = rendered.lines().collect();
     assert!(
-        rendered.starts_with('▁')
-            && rendered
-                .lines()
-                .next()
-                .is_some_and(|line| line.ends_with("  ")),
-        "expected low-line header rule on multi-recipient message: {rendered:?}"
+        multi_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`2 recipients`"),
+        "expected multi-recipient header inside blockquote: {rendered:?}"
     );
-    assert!(rendered.contains("🤖·`2 recipients`"));
-    assert!(rendered.contains("\n\n> First line\n> Second line"));
+    assert!(
+        multi_lines[2].starts_with("> ┄"),
+        "expected inner divider inside blockquote on multi-recipient message: {rendered:?}"
+    );
+    assert!(rendered.contains("\n> First line\n> Second line"));
 
     let claude_inbox = claude
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))

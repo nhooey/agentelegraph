@@ -42,6 +42,10 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
         "expected 80-col fallback closed box top in:\n{unknown}"
     );
     assert!(
+        unknown.contains(&format!("\n├{}┤\n", "─".repeat(78))),
+        "expected 80-col fallback closed box divider in:\n{unknown}"
+    );
+    assert!(
         unknown.contains(&format!("\n╰{}╯\n", "─".repeat(78))),
         "expected 80-col fallback closed box bottom in:\n{unknown}"
     );
@@ -58,6 +62,10 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
         "expected 58-col closed box for COLUMNS=58 in:\n{narrow}"
     );
     assert!(
+        narrow.contains(&format!("\n├{}┤\n", "─".repeat(56))),
+        "expected 58-col closed box divider for COLUMNS=58 in:\n{narrow}"
+    );
+    assert!(
         narrow.contains(&format!("\n╰{}╯\n", "─".repeat(56))),
         "expected 58-col closed box bottom for COLUMNS=58 in:\n{narrow}"
     );
@@ -66,6 +74,10 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
     assert!(
         wide.contains(&format!("\n╭{}╮\n", "─".repeat(118))),
         "expected 120-col max cap closed box for COLUMNS=150 in:\n{wide}"
+    );
+    assert!(
+        wide.contains(&format!("\n├{}┤\n", "─".repeat(118))),
+        "expected 120-col max cap closed box divider for COLUMNS=150 in:\n{wide}"
     );
 
     let md_output = Command::new(bin_path())
@@ -81,39 +93,26 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
     assert!(md_output.status.success());
     let md = String::from_utf8(md_output.stdout).unwrap();
     assert!(
-        md.contains("\n\n> Hey reviewer — live round-trip check"),
+        md.contains("\n> Hey reviewer — live round-trip check"),
         "expected Markdown blockquote in preview:\n{md}"
     );
     assert!(
         md.contains(&format!(
-            "{}  \n📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`",
-            "▁".repeat(41)
+            "> 📩 ❮❮❮ 🤖·`ops-agent`  🔖·`14`  🕒·`2m 15s ago`\n> {}\n> Switch complete",
+            "┄".repeat(41),
         )),
-        "expected low-line rule and inbound send-age humantime in Markdown preview:\n{md}"
+        "expected unified blockquote card with send-age humantime in Markdown preview:\n{md}"
     );
     assert!(
-        unknown.contains(&format!(
-            "{}\n📩 ❮❮❮ 🤖·ops-agent  🔖·14  🕒·2m 15s ago",
-            "▁".repeat(41)
-        )),
-        "expected low-line rule and inbound send-age humantime in terminal preview:\n{unknown}"
+        unknown.contains("│ 📩 ❮❮❮ 🤖·ops-agent  🔖·14  🕒·2m 15s ago"),
+        "expected header inside closed box in terminal preview:\n{unknown}"
     );
     assert!(
-        narrow.contains(&format!(
-            "{}\n📩 ❮❮❮ 🤖·reviewer-agy  🧵·\"Round-trip check\"  🔖·13  🕒·just now",
-            "▁".repeat(58)
-        )),
-        "expected low-line header rule capped at COLUMNS=58 in narrow preview:\n{narrow}"
+        wide.contains("│ 📩 ❮❮❮ 🤖·reviewer-agy  🧵·\"Round-trip check\"  🔖·13  🕒·just now"),
+        "expected full header inside wide closed box in terminal preview:\n{wide}"
     );
     assert!(
-        wide.contains(&format!(
-            "{}\n📩 ❮❮❮ 🤖·reviewer-agy  🧵·\"Round-trip check\"  🔖·13  🕒·just now",
-            "▁".repeat(65)
-        )),
-        "expected low-line header rule sized to visible header width (65) in wide preview:\n{wide}"
-    );
-    assert!(
-        !md.contains("╭─") && !md.contains("╰─"),
-        "Markdown preview must not draw literal box borders:\n{md}"
+        !md.contains("╭─") && !md.contains("├─") && !md.contains("╰─") && !md.contains('▁'),
+        "Markdown preview must not draw literal box borders or low-line rules:\n{md}"
     );
 }
