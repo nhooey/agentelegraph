@@ -369,41 +369,51 @@ mod tests {
                 session_id: Some("ns-peer".to_owned())
             })
         );
-        // Launch-generated prompts with name-source hints must all match cleanly.
-        assert_eq!(
-            parse_register_prompt(
-                "/agentelegraph register as \"github-config\" (defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+        // Launch-generated prompts with name-source hints must match in both
+        // single-line and two-line aligned (15-space indent under `register`) forms.
+        let workspace_hint = "(defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)";
+        let explicit_hint =
+            "(from --session-title; to change later, /rename and re-run /agentelegraph register)";
+        let on_demand_hint = "(on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)";
+        let resumed_hint = "(preserving resumed session title; to change, /rename and re-run /agentelegraph register)";
+
+        let launch_cases = [
+            (
+                "/agentelegraph register as \"github-config\"",
+                workspace_hint,
+                Some("github-config"),
             ),
-            Some(RegisterPromptMatch {
-                session_id: Some("github-config".to_owned())
-            })
-        );
-        assert_eq!(
-            parse_register_prompt(
-                "/agentelegraph register as \"github-config\" (on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            (
+                "/agentelegraph register as \"github-config: cleanup\"",
+                explicit_hint,
+                Some("github-config: cleanup"),
             ),
-            Some(RegisterPromptMatch {
-                session_id: Some("github-config".to_owned())
-            })
-        );
-        assert_eq!(
-            parse_register_prompt(
-                "/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+            (
+                "/agentelegraph register as \"github-config\"",
+                on_demand_hint,
+                Some("github-config"),
             ),
-            Some(RegisterPromptMatch { session_id: None })
-        );
-        assert_eq!(
-            parse_register_prompt(
-                "/agentelegraph register on-demand (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+            (
+                "/agentelegraph register as \"github-config: cleanup\"",
+                on_demand_hint,
+                Some("github-config: cleanup"),
             ),
-            Some(RegisterPromptMatch { session_id: None })
-        );
-        assert_eq!(
-            parse_register_prompt(
-                "/agentelegraph register send-only (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
-            ),
-            Some(RegisterPromptMatch { session_id: None })
-        );
+            ("/agentelegraph register", resumed_hint, None),
+            ("/agentelegraph register on-demand", resumed_hint, None),
+            ("/agentelegraph register send-only", resumed_hint, None),
+        ];
+        for sep in [" ", "\n               "] {
+            for (cmd, hint, expected) in launch_cases {
+                let prompt = format!("{cmd}{sep}{hint}");
+                assert_eq!(
+                    parse_register_prompt(&prompt),
+                    Some(RegisterPromptMatch {
+                        session_id: expected.map(str::to_owned),
+                    }),
+                    "failed for prompt: {prompt:?}"
+                );
+            }
+        }
 
         // Non-matching prompts must be ignored.
         assert_eq!(parse_register_prompt(""), None);

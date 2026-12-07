@@ -59,7 +59,29 @@ fi
 if IFS= read -r -t 5 injected_line; then
 	# Strip any trailing CR in case raw PTY mode delivered CRLF.
 	injected_line="${injected_line%$'\r'}"
-	printf 'prompt_received:%s\n' "$injected_line" >>"$event_log"
+	bp_start=$'\033[200~'
+	bp_end=$'\033[201~'
+	if [[ "$injected_line" == "${bp_start}"* ]]; then
+		printf 'bracketed_paste:1\n' >>"$event_log"
+		injected_line="${injected_line#"$bp_start"}"
+		if [[ "$injected_line" == *"${bp_end}" ]]; then
+			injected_line="${injected_line%"$bp_end"}"
+			printf 'prompt_received:%s\n' "$injected_line" >>"$event_log"
+		else
+			printf 'prompt_received:%s\n' "$injected_line" >>"$event_log"
+			while IFS= read -r -t 5 cont_line; do
+				cont_line="${cont_line%$'\r'}"
+				if [[ "$cont_line" == *"${bp_end}" ]]; then
+					cont_line="${cont_line%"$bp_end"}"
+					printf 'prompt_received_cont:%s\n' "$cont_line" >>"$event_log"
+					break
+				fi
+				printf 'prompt_received_cont:%s\n' "$cont_line" >>"$event_log"
+			done
+		fi
+	else
+		printf 'prompt_received:%s\n' "$injected_line" >>"$event_log"
+	fi
 else
 	printf 'prompt_timeout\n' >>"$event_log"
 	if [ -n "$mcp_pid" ]; then

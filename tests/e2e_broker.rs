@@ -2288,3 +2288,137 @@ async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_r
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_parked() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("autoregister-bind-while-parked.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    // 1. Register a recipient peer on a separate MCP connection.
+    let mut recipient = McpHttpClient::connect(&server.base_url, "codex").await;
+    recipient
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "recipient-peer",
+                "vendor": "codex",
+                "workspace": "/repo/recipient",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+
+    // 2. Open a fresh UNBOUND MCP connection and park `wait_for_message(timeout_seconds: -1)`
+    //    with auto-register fields (`session_id`, `vendor`, `workspace`).
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let wait_http = agy.http.clone();
+    let wait_url = agy.mcp_url.clone();
+    let wait_mcp_sid = agy.session_id.clone();
+    let wait_req_id = agy.next_id;
+    agy.next_id += 1;
+
+    let parked_wait = tokio::spawn(async move {
+        let resp = wait_http
+            .post(&wait_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &wait_mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": wait_req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_message",
+                    "arguments": {
+                        "session_id": "agy-parked-auto",
+                        "vendor": "antigravity",
+                        "workspace": "/repo/agy-parked",
+                        "timeout_seconds": -1
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        parse_mcp_response_body(&body)
+    });
+
+    // Wait briefly until `agy-parked-auto` appears in `list_sessions` (proving auto-register
+    // completed and the waiter is now parked).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let listed = recipient.call_tool("list_sessions", json!({})).await;
+        let found = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == "agy-parked-auto");
+        if found {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for agy-parked-auto to auto-register"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !parked_wait.is_finished(),
+        "wait_for_message(timeout_seconds: -1) must still be parked"
+    );
+
+    // 3. While `wait_for_message` is STILL parked, send a message on the SAME MCP connection
+    //    without passing `from_session` or `session_secret`. This must succeed immediately
+    //    (previously failed with `MCP connection is not bound to a session`).
+    let sent = agy
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "recipient-peer",
+                "thread_id": "Bound while parked",
+                "body": "Hello from a parked auto-registered connection."
+            }),
+        )
+        .await;
+    assert_eq!(sent["message"]["from_session"], "agy-parked-auto");
+    assert_eq!(sent["message"]["to_session"], "recipient-peer");
+
+    // 4. Recipient receives the message and replies, waking the parked `wait_for_message`.
+    let drained = recipient
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(drained["messages"][0]["from_session"], "agy-parked-auto");
+
+    recipient
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-parked-auto",
+                "body": "Ack!"
+            }),
+        )
+        .await;
+
+    let wait_envelope = tokio::time::timeout(Duration::from_secs(3), parked_wait)
+        .await
+        .expect("parked wait_for_message must wake on reply")
+        .unwrap();
+    let wait_text = wait_envelope["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let wait_payload: Value = serde_json::from_str(wait_text).unwrap();
+    assert_eq!(wait_payload["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(wait_payload["messages"][0]["body"], "Ack!");
+    assert!(
+        wait_payload["session_secret"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "auto-register wait_for_message must still return session_secret"
+    );
+
+    server.stop().await;
+}

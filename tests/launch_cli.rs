@@ -53,7 +53,7 @@ fn launch_dry_run_with_bin_override_prints_exact_path_and_harness_flags() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout.trim(),
-        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
     );
 }
 
@@ -79,7 +79,7 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     );
     assert_eq!(
         String::from_utf8_lossy(&before_dash.stdout).trim(),
-        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"My Task\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
     );
 
     // 2. `--session-title` after `--` is intercepted and stripped from `agy`'s argv.
@@ -101,7 +101,7 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     );
     assert_eq!(
         String::from_utf8_lossy(&agy_after_dash.stdout).trim(),
-        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' agy --prompt-interactive '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' agy --prompt-interactive '/agentelegraph register as \"My Task\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
     );
 
     // 3. Claude native `--name` after `--` is adopted and emitted once.
@@ -118,7 +118,7 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     );
     assert_eq!(
         String::from_utf8_lossy(&claude_native_name.stdout).trim(),
-        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' claude --name 'My Task' '/agentelegraph register as \"My Task\" (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' claude --name 'My Task' '/agentelegraph register as \"My Task\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
     );
 }
 
@@ -213,7 +213,7 @@ fn launch_bin_override_bypasses_path_and_prevents_wrapper_recursion() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(
-            "TARGET_OK:--resume --prompt-interactive /agentelegraph register as \"no-recursion\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            "TARGET_OK:--resume --prompt-interactive /agentelegraph register as \"no-recursion\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         ),
         "unexpected stdout: {stdout:?}"
     );
@@ -364,7 +364,7 @@ async fn launch_check_broker_execs_bin_when_broker_is_healthy() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(
-            "HEALTHY_LAUNCH:--prompt-interactive /agentelegraph register as \"healthy-peer\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            "HEALTHY_LAUNCH:--prompt-interactive /agentelegraph register as \"healthy-peer\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
         ),
         "unexpected stdout: {stdout:?}"
     );
@@ -731,17 +731,29 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
         .iter()
         .position(|line| *line == "before_tools_list")
         .expect("missing before_tools_list event");
+    let paste_idx = events
+        .iter()
+        .position(|line| *line == "bracketed_paste:1")
+        .expect("missing bracketed_paste:1 event for multi-line prompt");
     let prompt_idx = events
         .iter()
         .position(|line| line.starts_with("prompt_received:"))
         .expect("missing prompt_received event");
+    let cont_idx = events
+        .iter()
+        .position(|line| line.starts_with("prompt_received_cont:"))
+        .expect("missing prompt_received_cont event");
     assert!(
-        prompt_idx > before_idx,
-        "prompt was injected before tools/list! events={events:?}"
+        paste_idx > before_idx && prompt_idx > paste_idx && cont_idx > prompt_idx,
+        "prompt was injected before tools/list or out of order! events={events:?}"
     );
     assert_eq!(
         events[prompt_idx],
-        "prompt_received:/agentelegraph register as \"mcp-ready-peer\" (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+        "prompt_received:/agentelegraph register as \"mcp-ready-peer\""
+    );
+    assert_eq!(
+        events[cont_idx],
+        "prompt_received_cont:               (from --session-title; to change later, /rename and re-run /agentelegraph register)"
     );
 
     server.abort();
@@ -854,7 +866,9 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     assert_eq!(
         events,
         vec![
-            "prompt_received:/agentelegraph register (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+            "bracketed_paste:1",
+            "prompt_received:/agentelegraph register",
+            "prompt_received_cont:               (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
         ]
     );
 

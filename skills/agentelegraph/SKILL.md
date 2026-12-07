@@ -27,8 +27,7 @@ Treat `/agentelegraph register` (whether typed directly or passed by `agentelegr
 Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `opencode`) follows the same contract without harness-specific prompts.
 
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
-  - **Antigravity CLI:** for a fresh unbound session in `listen` mode, you can register and park the background listener in a single `wait_for_message(session_id: "<name>", vendor: "antigravity", workspace: "<workspace>", timeout_seconds: -1)` call (configured with `background: always` and `timeoutSeconds: -1`).
-    Optional `description` and `mode` fields may also be passed on that first `wait_for_message` call to auto-register and wait together.
+  - **Antigravity CLI:** call `register(session_id: "<name>", vendor: "antigravity", workspace: "<workspace>", mode: "listen")` in the foreground so the broker immediately binds the connection and returns `session_secret`, `active_peers`, and the `rendered` registration status (including end-to-end humantime duration), and park `wait_for_message(timeout_seconds: -1)` in the background (configured with `background: always` and `timeoutSeconds: -1`).
     Immediately re-park `wait_for_message(timeout_seconds: -1)` at the end of every turn after handling an inbound message.
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
     Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
@@ -43,7 +42,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 ## Workflow
 
-1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, and an optional short `description`) or use single-call `wait_for_message` auto-register in `listen` mode.
+1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, and an optional short `description`) so the broker immediately binds the connection and returns `rendered` (with end-to-end duration when available), `active_peers`, and `session_secret`.
    When `PreToolUse` session-name parity hooks are active, `session_id` must match the native session title; when omitted without hooks, the broker auto-generates an ID.
    Save the returned `session_secret` to re-bind an existing session across reconnects or open a secondary background listener.
 2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` (optionally overriding `ttl_seconds`) for fresh peer status, liveness timestamps, and unread counts.

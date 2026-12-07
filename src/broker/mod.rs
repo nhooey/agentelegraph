@@ -745,6 +745,24 @@ impl BrokerService {
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<(SessionId, WaitForMessageResponse), BrokerError> {
+        self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_| {})
+            .await
+    }
+
+    /// Variant of [`Self::wait_for_message`] that invokes `on_bind` as soon as the acting
+    /// [`SessionId`] is registered or authorized — before blocking in the wait loop —
+    /// so concurrent tool calls on the same MCP connection observe the bound session immediately.
+    pub async fn wait_for_message_with_on_bind<F>(
+        &self,
+        params: WaitForMessageParams,
+        bound_session: Option<&SessionId>,
+        peer: Option<Peer<RoleServer>>,
+        cancel: CancellationToken,
+        on_bind: F,
+    ) -> Result<(SessionId, WaitForMessageResponse), BrokerError>
+    where
+        F: FnOnce(&SessionId),
+    {
         let should_auto_register = bound_session.is_none()
             && params
                 .session_secret
@@ -802,6 +820,8 @@ impl BrokerService {
             };
             (session_id, echo_rendered, None)
         };
+
+        on_bind(&session_id);
 
         let effective_timeout = resolve_timeout(
             params.timeout_seconds,

@@ -236,14 +236,38 @@ fn exit_status_to_code(status: &portable_pty::ExitStatus) -> ExitCode {
     }
 }
 
+const BRACKETED_PASTE_START: &str = "\x1b[200~";
+const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+/// Encodes a prompt for PTY injection.
+///
+/// Multi-line prompts are wrapped in ANSI bracketed paste (`ESC[200~ ... ESC[201~`)
+/// so terminal UIs (such as `agy`'s Ink input box) insert embedded newlines as
+/// literal line breaks rather than submitting after line 1.
+#[must_use]
+pub fn format_pty_prompt_payload(prompt: &str) -> Vec<u8> {
+    if prompt.contains('\n') {
+        let mut payload = Vec::with_capacity(
+            BRACKETED_PASTE_START.len() + prompt.len() + BRACKETED_PASTE_END.len(),
+        );
+        payload.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
+        payload.extend_from_slice(prompt.as_bytes());
+        payload.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
+        payload
+    } else {
+        prompt.as_bytes().to_vec()
+    }
+}
+
 fn inject_prompt_into_pty(writer: Arc<Mutex<Box<dyn Write + Send>>>, prompt: String) {
     tokio::spawn(async move {
+        let payload = format_pty_prompt_payload(&prompt);
         let writer_for_text = Arc::clone(&writer);
         let text_ok = tokio::task::spawn_blocking(move || {
             let mut guard = writer_for_text
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.write_all(prompt.as_bytes()).is_ok() && guard.flush().is_ok()
+            guard.write_all(&payload).is_ok() && guard.flush().is_ok()
         })
         .await
         .unwrap_or(false);
@@ -591,6 +615,18 @@ mod tests {
                 .unwrap();
             resp.cancelled
         })
+    }
+
+    #[test]
+    fn format_pty_prompt_payload_wraps_multiline_prompts_in_bracketed_paste() {
+        let single = "/agentelegraph register as \"peer\"";
+        assert_eq!(format_pty_prompt_payload(single), single.as_bytes());
+
+        let multiline = "/agentelegraph register as \"peer\"\n               (from --session-title; to change later, /rename and re-run /agentelegraph register)";
+        assert_eq!(
+            format_pty_prompt_payload(multiline),
+            format!("\x1b[200~{multiline}\x1b[201~").into_bytes()
+        );
     }
 
     #[tokio::test]
