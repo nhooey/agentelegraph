@@ -35,7 +35,7 @@ The single Rust binary serves both the long-lived daemon and hot-path hooks (`sr
 - In-process Rust `cdylib` FFI loading (`dlopen`) and Wasm/Extism sandboxes are excluded because `agentelegraph` enforces `#![forbid(unsafe_code)]`, avoids Rust ABI coupling, requires multi-language plugins (Rust, Clojure, Babashka, TypeScript, shell), and needs local CLI, Unix-socket, and LMDB filesystem access for `cmux`, `tmux`, and Datalevin (see [_1-decisions.md](_1-decisions.md)).
 - Requiring external plugins to implement custom CLI flags for plugin settings is excluded in favor of passing an opaque `options` object in the `initialize` handshake.
 - Replacing the `tmux` test harness inside `src/bin/check_agy_workarounds/` or `tools/agentelegraph-mux-e2e` is out of scope because those developer test drivers intentionally orchestrate isolated multiplexer servers.
-- Reorganizing repository directories under `plugins/` (`plugins/harnesses/`, `plugins/storage/`, `plugins/multiplexers/`) is coordinated with [Repository and module layout](../Repository%20and%20module%20layout/README.md).
+- Existing harness plugins already live under `plugins/harnesses/`; this plan adds `plugins/storage/` and `plugins/multiplexers/` alongside them rather than reorganizing existing harness directories.
 
 ## Rabbit holes
 
