@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - src/bin/mux_e2e/

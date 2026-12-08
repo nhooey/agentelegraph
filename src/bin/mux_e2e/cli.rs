@@ -1,0 +1,690 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_FAIL: u8 = 1;
+pub(crate) const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_TIMEOUT: u8 = 3;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DriverError {
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    Runtime(String),
+    #[error("{0}")]
+    Timeout(String),
+}
+
+impl DriverError {
+    pub(crate) const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => EXIT_USAGE,
+            Self::Runtime(_) => EXIT_FAIL,
+            Self::Timeout(_) => EXIT_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    Tmux,
+    Cmux,
+}
+
+impl Backend {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tmux => "tmux",
+            Self::Cmux => "cmux",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Scenario {
+    Mock,
+    Live,
+}
+
+impl Scenario {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Live => "live",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandKind {
+    Run,
+    Plan,
+    Observe,
+    Apply,
+    Verify,
+    Teardown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CheckpointSpec {
+    pub(crate) label: String,
+    pub(crate) seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerInput {
+    pub(crate) role: String,
+    pub(crate) harness: String,
+    pub(crate) vendor: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct CommonOpts {
+    /// Multiplexer backend adapter (default: tmux)
+    #[arg(long = "backend", value_enum, default_value_t = Backend::Tmux)]
+    pub(crate) backend: Backend,
+
+    /// Test peer scenario: offline deterministic mock or real AI CLIs (default: mock)
+    #[arg(long = "scenario", value_enum, default_value_t = Scenario::Mock)]
+    pub(crate) scenario: Scenario,
+
+    /// Comma-separated peer list (mock default: peer-alpha,peer-beta; live default: agy,claude,codex,opencode)
+    #[arg(long = "agents")]
+    pub(crate) agents: Option<String>,
+
+    /// Unique descriptive run identifier (default: run-YYYYMMDD-HHMMSS-pid<pid>)
+    #[arg(long = "run-id")]
+    pub(crate) run_id: Option<String>,
+
+    /// Bounded wait timeout in seconds (mock default: 45; live default: 120)
+    #[arg(long = "timeout-seconds")]
+    pub(crate) timeout_seconds: Option<String>,
+
+    /// Strictly increasing soak durations with s/m/h suffixes (e.g. 10s,1m,5m,30m)
+    #[arg(long = "checkpoints")]
+    pub(crate) checkpoints: Option<String>,
+
+    /// Path to agentelegraph binary (default: resolve agentelegraph on PATH)
+    #[arg(long = "broker-bin")]
+    pub(crate) broker_bin: Option<String>,
+
+    /// Parent directory for agentelegraph-e2e-<run-id> workspace (default: $TMPDIR or /tmp)
+    #[arg(long = "state-dir")]
+    pub(crate) state_dir: Option<PathBuf>,
+
+    /// Preserve run workspace, SQLite database, and logs on teardown
+    #[arg(long = "keep-temp")]
+    pub(crate) keep_temp: bool,
+
+    /// Preview planned operations without mutating state
+    #[arg(long = "dry-run")]
+    pub(crate) dry_run: bool,
+
+    /// Emit machine-readable JSON on stdout (diagnostics go to stderr)
+    #[arg(long = "json")]
+    pub(crate) json: bool,
+
+    /// Show help information
+    #[arg(long = "help", action = ArgAction::Help)]
+    pub(crate) help: Option<bool>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct RoleLaunchArgs {
+    #[arg(long = "pid-file")]
+    pub(crate) pid_file: PathBuf,
+
+    #[arg(long = "work-dir")]
+    pub(crate) work_dir: PathBuf,
+
+    #[arg(long = "env")]
+    pub(crate) envs: Vec<String>,
+
+    #[arg(last = true, required = true)]
+    pub(crate) command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct MockPeerArgs {
+    #[arg(long = "run-id")]
+    pub(crate) run_id: String,
+
+    #[arg(long = "role")]
+    pub(crate) role: String,
+
+    #[arg(long = "session-id")]
+    pub(crate) session_id: String,
+
+    #[arg(long = "vendor", default_value = "mock")]
+    pub(crate) vendor: String,
+
+    #[arg(long = "workspace")]
+    pub(crate) workspace: String,
+
+    #[arg(long = "mcp-url")]
+    pub(crate) mcp_url: String,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agentelegraph-mux-e2e",
+    about = "Declarative multiplexer integration test driver for agentelegraph",
+    disable_help_flag = true,
+    disable_help_subcommand = true,
+    disable_version_flag = true,
+    after_help = "EXIT CODES:\n  0  Pass / converged / help printed\n  1  Assertion or runtime failure\n  2  CLI usage or argument validation error\n  3  Bounded wait timeout exceeded"
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Option<CliSubcommand>,
+
+    #[command(flatten)]
+    pub(crate) opts: CommonOpts,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CliSubcommand {
+    /// Execute plan -> apply -> verify with automatic teardown
+    #[command(
+        name = "run",
+        about = "agentelegraph-mux-e2e run - Execute plan -> apply -> verify with automatic teardown",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Run(CommonOpts),
+
+    /// Print declarative reconciliation plan without mutating state
+    #[command(
+        name = "plan",
+        about = "agentelegraph-mux-e2e plan - Print declarative reconciliation plan without mutating state",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Plan(CommonOpts),
+
+    /// Read fresh observed state without mutating state
+    #[command(
+        name = "observe",
+        about = "agentelegraph-mux-e2e observe - Read fresh observed state without mutating state",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Observe(CommonOpts),
+
+    /// Idempotently converge workspace, mux panes, broker, and peers
+    #[command(
+        name = "apply",
+        about = "agentelegraph-mux-e2e apply - Idempotently converge workspace, mux panes, broker, and peers",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Apply(CommonOpts),
+
+    /// Verify MCP tools, sessions, round-trip delivery, and PTY output
+    #[command(
+        name = "verify",
+        about = "agentelegraph-mux-e2e verify - Verify MCP tools, sessions, round-trip delivery, and PTY output",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Verify(CommonOpts),
+
+    /// Stop run-owned processes, mux target, and temp workspace
+    #[command(
+        name = "teardown",
+        about = "agentelegraph-mux-e2e teardown - Stop run-owned processes, mux target, and temp workspace",
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    Teardown(CommonOpts),
+
+    /// Internal role-isolated launcher used inside mux panes.
+    #[command(name = "_role-launch", hide = true, disable_help_flag = true)]
+    RoleLaunch(RoleLaunchArgs),
+
+    /// Internal interactive PTY mock MCP peer used in --scenario mock.
+    #[command(name = "_mock-peer", hide = true, disable_help_flag = true)]
+    MockPeer(MockPeerArgs),
+}
+
+/// Validated runtime configuration for any public subcommand.
+#[derive(Debug, Clone)]
+pub(crate) struct RunConfig {
+    pub(crate) command: CommandKind,
+    pub(crate) backend: Backend,
+    pub(crate) scenario: Scenario,
+    pub(crate) run_id: String,
+    pub(crate) timeout_seconds: u64,
+    pub(crate) checkpoints: Vec<CheckpointSpec>,
+    pub(crate) checkpoints_raw: String,
+    pub(crate) peers: Vec<PeerInput>,
+    pub(crate) broker_bin_opt: Option<String>,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) keep_temp: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) json: bool,
+}
+
+impl RunConfig {
+    pub(crate) fn prefix(&self) -> String {
+        format!("agentelegraph-e2e-{}", self.run_id)
+    }
+
+    pub(crate) fn log_info(&self, msg: &str) {
+        if self.json {
+            eprintln!("[{}] {msg}", self.run_id);
+        } else {
+            println!("{msg}");
+        }
+    }
+}
+
+pub(crate) enum ParsedAction {
+    Run(RunConfig),
+    RoleLaunch(RoleLaunchArgs),
+    MockPeer(MockPeerArgs),
+}
+
+pub(crate) fn resolve_cli(cli: Cli) -> Result<ParsedAction, DriverError> {
+    let (command, opts) = match cli.command {
+        None => (CommandKind::Run, cli.opts),
+        Some(CliSubcommand::Run(o)) => (CommandKind::Run, o),
+        Some(CliSubcommand::Plan(o)) => (CommandKind::Plan, o),
+        Some(CliSubcommand::Observe(o)) => (CommandKind::Observe, o),
+        Some(CliSubcommand::Apply(o)) => (CommandKind::Apply, o),
+        Some(CliSubcommand::Verify(o)) => (CommandKind::Verify, o),
+        Some(CliSubcommand::Teardown(o)) => (CommandKind::Teardown, o),
+        Some(CliSubcommand::RoleLaunch(args)) => return Ok(ParsedAction::RoleLaunch(args)),
+        Some(CliSubcommand::MockPeer(args)) => return Ok(ParsedAction::MockPeer(args)),
+    };
+
+    let agents_raw = opts.agents.unwrap_or_else(|| match opts.scenario {
+        Scenario::Mock => "peer-alpha,peer-beta".to_owned(),
+        Scenario::Live => "agy,claude,codex,opencode".to_owned(),
+    });
+    let peers = parse_peers_spec(&agents_raw, opts.scenario)?;
+
+    let timeout_seconds = match opts.timeout_seconds {
+        Some(raw) => parse_positive_timeout(&raw)?,
+        None => match opts.scenario {
+            Scenario::Mock => 45,
+            Scenario::Live => 120,
+        },
+    };
+
+    let run_id = match opts.run_id {
+        Some(raw) => {
+            validate_run_id(&raw)?;
+            raw
+        }
+        None => generate_default_run_id(),
+    };
+
+    let checkpoints_raw = opts.checkpoints.unwrap_or_default();
+    let checkpoints = parse_checkpoints(&checkpoints_raw)?;
+
+    let state_dir_raw = opts.state_dir.unwrap_or_else(default_state_dir);
+    let state_dir_real = canonicalize_missing(&state_dir_raw);
+    let run_dir = state_dir_real.join(format!("agentelegraph-e2e-{run_id}"));
+
+    Ok(ParsedAction::Run(RunConfig {
+        command,
+        backend: opts.backend,
+        scenario: opts.scenario,
+        run_id,
+        timeout_seconds,
+        checkpoints,
+        checkpoints_raw,
+        peers,
+        broker_bin_opt: opts.broker_bin,
+        run_dir,
+        keep_temp: opts.keep_temp,
+        dry_run: opts.dry_run,
+        json: opts.json,
+    }))
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg);
+    }
+    if let Ok(tmp) = std::env::var("TMPDIR")
+        && !tmp.trim().is_empty()
+    {
+        return PathBuf::from(tmp);
+    }
+    PathBuf::from("/tmp")
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and re-appends missing
+/// trailing components (portable equivalent of `realpath --canonicalize-missing`).
+pub(crate) fn canonicalize_missing(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut missing = Vec::new();
+    let mut cursor = abs.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            let mut result = real_parent;
+            if let Some(name) = cursor.file_name() {
+                result.push(name);
+            }
+            for comp in missing.into_iter().rev() {
+                result.push(comp);
+            }
+            return result;
+        }
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        cursor = parent;
+    }
+    abs
+}
+
+pub(crate) fn validate_run_id(raw: &str) -> Result<(), DriverError> {
+    let bytes = raw.as_bytes();
+    let valid_len = !bytes.is_empty() && bytes.len() <= 64;
+    let first_ok = bytes.first().is_some_and(|b| b.is_ascii_alphanumeric());
+    let rest_ok = bytes
+        .iter()
+        .skip(1)
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'));
+    if valid_len && first_ok && rest_ok {
+        Ok(())
+    } else {
+        Err(DriverError::Usage(format!(
+            "--run-id must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ (got: {raw})"
+        )))
+    }
+}
+
+pub(crate) fn parse_positive_timeout(raw: &str) -> Result<u64, DriverError> {
+    let bytes = raw.as_bytes();
+    let first_ok = bytes.first().is_some_and(|b| matches!(*b, b'1'..=b'9'));
+    let rest_ok = bytes.iter().skip(1).all(u8::is_ascii_digit);
+    if first_ok
+        && rest_ok
+        && let Ok(val) = raw.parse::<u64>()
+        && val > 0
+    {
+        return Ok(val);
+    }
+    Err(DriverError::Usage(format!(
+        "--timeout-seconds must be a positive integer (got: {raw})"
+    )))
+}
+
+pub(crate) fn canonical_live_harness(raw: &str) -> Option<(&'static str, &'static str)> {
+    match raw.to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" | "antigravity-cli" => Some(("agy", "antigravity")),
+        "claude" | "claude-code" | "claudecode" => Some(("claude", "claude-code")),
+        "codex" | "codex-cli" => Some(("codex", "codex")),
+        "opencode" | "open-code" => Some(("opencode", "opencode")),
+        _ => None,
+    }
+}
+
+pub(crate) fn role_slot_name(index: usize) -> String {
+    match index {
+        0 => "peer-alpha".to_owned(),
+        1 => "peer-beta".to_owned(),
+        2 => "peer-gamma".to_owned(),
+        3 => "peer-delta".to_owned(),
+        other => format!("peer-{}", other + 1),
+    }
+}
+
+fn is_valid_mock_peer_name(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let valid_len = !bytes.is_empty() && bytes.len() <= 32;
+    let first_ok = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest_ok = bytes
+        .iter()
+        .skip(1)
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    valid_len && first_ok && rest_ok
+}
+
+pub(crate) fn parse_peers_spec(
+    raw_agents: &str,
+    scenario: Scenario,
+) -> Result<Vec<PeerInput>, DriverError> {
+    let items: Vec<&str> = raw_agents.split(',').collect();
+    if items.len() < 2 {
+        return Err(DriverError::Usage(format!(
+            "--agents must specify at least 2 peers (got: {raw_agents})"
+        )));
+    }
+
+    let mut seen_roles = BTreeSet::new();
+    let mut peers = Vec::with_capacity(items.len());
+
+    for (idx, raw_item) in items.into_iter().enumerate() {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return Err(DriverError::Usage(format!(
+                "--agents contains an empty entry: {raw_agents}"
+            )));
+        }
+
+        let (role, harness, vendor) = match scenario {
+            Scenario::Mock => {
+                let lower = item.to_ascii_lowercase();
+                if !is_valid_mock_peer_name(&lower) {
+                    return Err(DriverError::Usage(format!(
+                        "invalid mock peer name '{item}' (allowed: [a-z0-9-])"
+                    )));
+                }
+                let role = if lower.starts_with("peer-") {
+                    lower
+                } else {
+                    format!("peer-{lower}")
+                };
+                (role, "mock".to_owned(), "mock".to_owned())
+            }
+            Scenario::Live => {
+                let Some((harness, vendor)) = canonical_live_harness(item) else {
+                    return Err(DriverError::Usage(format!(
+                        "unsupported live agent '{item}' (expected: agy, claude, codex, opencode)"
+                    )));
+                };
+                (role_slot_name(idx), harness.to_owned(), vendor.to_owned())
+            }
+        };
+
+        if !seen_roles.insert(role.clone()) {
+            return Err(DriverError::Usage(format!(
+                "duplicate peer role '{role}' derived from --agents={raw_agents}"
+            )));
+        }
+
+        peers.push(PeerInput {
+            role,
+            harness,
+            vendor,
+        });
+    }
+
+    Ok(peers)
+}
+
+pub(crate) fn parse_checkpoints(raw_checkpoints: &str) -> Result<Vec<CheckpointSpec>, DriverError> {
+    if raw_checkpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw_checkpoints.starts_with(',')
+        || raw_checkpoints.ends_with(',')
+        || raw_checkpoints.contains(",,")
+    {
+        return Err(DriverError::Usage(format!(
+            "--checkpoints contains an empty entry: {raw_checkpoints}"
+        )));
+    }
+
+    let mut specs = Vec::new();
+    let mut prev_secs: u64 = 0;
+
+    for raw_item in raw_checkpoints.split(',') {
+        let item = raw_item.trim();
+        let bytes = item.as_bytes();
+        if bytes.len() < 2 {
+            return Err(DriverError::Usage(format!(
+                "invalid --checkpoints duration '{item}' (expected positive integer with s, m, or h suffix, e.g. 10s,1m,5m)"
+            )));
+        }
+        let unit = bytes[bytes.len() - 1];
+        let num_str = &item[..item.len() - 1];
+        let num_bytes = num_str.as_bytes();
+        let first_ok = num_bytes.first().is_some_and(|b| matches!(*b, b'1'..=b'9'));
+        let rest_ok = num_bytes.iter().skip(1).all(u8::is_ascii_digit);
+        let multiplier = match unit {
+            b's' => 1u64,
+            b'm' => 60u64,
+            b'h' => 3600u64,
+            _ => {
+                return Err(DriverError::Usage(format!(
+                    "invalid --checkpoints duration '{item}' (expected positive integer with s, m, or h suffix, e.g. 10s,1m,5m)"
+                )));
+            }
+        };
+        if !first_ok || !rest_ok {
+            return Err(DriverError::Usage(format!(
+                "invalid --checkpoints duration '{item}' (expected positive integer with s, m, or h suffix, e.g. 10s,1m,5m)"
+            )));
+        }
+        let num = num_str.parse::<u64>().map_err(|_| {
+            DriverError::Usage(format!(
+                "invalid --checkpoints duration '{item}' (overflow)"
+            ))
+        })?;
+        let secs = num.checked_mul(multiplier).ok_or_else(|| {
+            DriverError::Usage(format!(
+                "invalid --checkpoints duration '{item}' (overflow)"
+            ))
+        })?;
+        if secs <= prev_secs {
+            return Err(DriverError::Usage(format!(
+                "--checkpoints durations must be strictly increasing (got '{item}' after {prev_secs}s)"
+            )));
+        }
+        prev_secs = secs;
+        specs.push(CheckpointSpec {
+            label: item.to_owned(),
+            seconds: secs,
+        });
+    }
+
+    Ok(specs)
+}
+
+fn generate_default_run_id() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, second) = unix_secs_to_utc_ymd_hms(secs);
+    let pid = std::process::id();
+    format!("run-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}-pid{pid}")
+}
+
+/// Howard Hinnant's civil-from-days conversion for UTC timestamps.
+fn unix_secs_to_utc_ymd_hms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3_600) as u32;
+    let minute = ((rem % 3_600) / 60) as u32;
+    let second = (rem % 60) as u32;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d, hour, minute, second)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_checkpoints_accepts_strictly_increasing_and_rejects_bad() {
+        let ok = parse_checkpoints("10s,1m,5m").unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                CheckpointSpec {
+                    label: "10s".to_owned(),
+                    seconds: 10
+                },
+                CheckpointSpec {
+                    label: "1m".to_owned(),
+                    seconds: 60
+                },
+                CheckpointSpec {
+                    label: "5m".to_owned(),
+                    seconds: 300
+                },
+            ]
+        );
+        assert!(parse_checkpoints("").unwrap().is_empty());
+
+        for bad in [
+            "5m,1m", "0s", "abc", "1s,1s", "60s,1m", "1s,", ",1s", "-5s", "10",
+        ] {
+            assert!(
+                parse_checkpoints(bad).is_err(),
+                "expected error for checkpoint {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_peers_spec_validates_mock_and_live() {
+        let mock = parse_peers_spec("peer-alpha,beta", Scenario::Mock).unwrap();
+        assert_eq!(mock[0].role, "peer-alpha");
+        assert_eq!(mock[1].role, "peer-beta");
+        assert!(parse_peers_spec("peer-alpha", Scenario::Mock).is_err());
+
+        let live = parse_peers_spec("agy,claude,codex,opencode", Scenario::Live).unwrap();
+        assert_eq!(live.len(), 4);
+        assert_eq!(live[0].role, "peer-alpha");
+        assert_eq!(live[0].vendor, "antigravity");
+        assert_eq!(live[3].role, "peer-delta");
+        assert_eq!(live[3].vendor, "opencode");
+        assert!(parse_peers_spec("agy,unknown-cli", Scenario::Live).is_err());
+    }
+
+    #[test]
+    fn validate_run_id_rejects_traversal() {
+        assert!(validate_run_id("plan-tmux-01").is_ok());
+        assert!(validate_run_id("../escape").is_err());
+        assert!(validate_run_id("").is_err());
+    }
+}

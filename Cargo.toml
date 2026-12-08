@@ -21,6 +21,10 @@ path = "src/bin/live_agents_test.rs"
 name = "check-agy-workarounds"
 path = "src/bin/check_agy_workarounds/main.rs"
 
+[[bin]]
+name = "agentelegraph-mux-e2e"
+path = "src/bin/mux_e2e/main.rs"
+
 [features]
 default = ["bundled-sqlite"]
 bundled-sqlite = ["rusqlite/bundled"]
