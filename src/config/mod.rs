@@ -9,6 +9,14 @@
 //! `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (with `.yml` fallback).
 //! External harness manifests, hook stdin/stdout envelopes, and machine-written
 //! state or cache files remain JSON by protocol boundary.
+//!
+//! # Library boundary
+//!
+//! - YAML layering (shipped defaults + sparse user overrides + env/CLI precedence) and
+//!   Levenshtein unknown-key suggestions are intentionally kept as small `std`-only
+//!   helpers rather than pulling in a layered-config or string-distance crate.
+//! - Watch item: track `serde-saphyr` as a potential pure-Rust successor to
+//!   `serde_yaml_ng` once mature.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

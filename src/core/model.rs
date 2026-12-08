@@ -1,3 +1,10 @@
+//! Core domain types, validated newtypes, and message/session models.
+//!
+//! # Library boundary
+//!
+//! Constant-time secret comparison (`SessionSecret::ct_eq`) is intentionally kept as a
+//! tiny `std`-only helper rather than adding a cryptography utility crate.
+
 use std::collections::BTreeMap;
 use std::fmt;
 

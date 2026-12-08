@@ -1,3 +1,10 @@
+//! Pure recipient filtering and glob matching.
+//!
+//! # Library boundary
+//!
+//! The `*`/`?` glob matcher (`glob_match`) is intentionally kept as a tiny `std`-only
+//! helper rather than adding a globbing crate.
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

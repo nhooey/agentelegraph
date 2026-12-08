@@ -1,5 +1,12 @@
-//! Shared low-level utilities (wall-clock timestamps, POSIX shell quoting, and XDG paths).
+//! Shared low-level utilities (ANSI stripping, wall-clock timestamps, POSIX shell quoting,
+//! and XDG paths).
+//!
+//! # Library boundary
+//!
+//! POSIX shell quoting (`shell_quote`) is intentionally kept as a tiny `std`-only helper
+//! rather than adding an external shell-escaping crate.
 
+pub mod ansi;
 pub mod xdg;
 
 use std::time::{SystemTime, UNIX_EPOCH};

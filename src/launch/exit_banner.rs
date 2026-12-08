@@ -1,5 +1,7 @@
 //! Chunk-boundary-safe, ANSI-tolerant PTY output watchers for Antigravity CLI (`agy`).
 
+use crate::util::ansi::AnsiStripper;
+
 /// Exact banner line printed by `agy` immediately on `/exit` or `Ctrl+D Ctrl+D`
 /// before it blocks waiting on in-flight background MCP tool calls.
 pub const AGY_EXIT_BANNER: &str = "Resume with -c (or command below):";
@@ -7,82 +9,6 @@ pub const AGY_EXIT_BANNER: &str = "Resume with -c (or command below):";
 /// Substrings emitted by `agy`'s Ink TUI once its interactive input prompt is mounted
 /// and ready to receive keystrokes.
 pub const AGY_PROMPT_READY_MARKERS: &[&str] = &["? for shortcuts", "Auto mode:", "Type a message"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnsiState {
-    Normal,
-    Escape,
-    Csi,
-    Osc,
-    OscEscape,
-    Charset,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AnsiStripper {
-    state: AnsiState,
-}
-
-impl Default for AnsiStripper {
-    fn default() -> Self {
-        Self {
-            state: AnsiState::Normal,
-        }
-    }
-}
-
-impl AnsiStripper {
-    fn step(&mut self, byte: u8) -> Option<u8> {
-        match self.state {
-            AnsiState::Normal => {
-                if byte == 0x1b {
-                    self.state = AnsiState::Escape;
-                    None
-                } else {
-                    Some(byte)
-                }
-            }
-            AnsiState::Escape => {
-                self.state = match byte {
-                    b'[' => AnsiState::Csi,
-                    b']' => AnsiState::Osc,
-                    b'(' | b')' | b'*' | b'+' => AnsiState::Charset,
-                    _ => AnsiState::Normal,
-                };
-                None
-            }
-            AnsiState::Csi => {
-                match byte {
-                    0x20..=0x3f => {}
-                    0x40..=0x7e => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::Escape,
-                    _ => self.state = AnsiState::Normal,
-                }
-                None
-            }
-            AnsiState::Osc => {
-                match byte {
-                    0x07 => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::OscEscape,
-                    _ => {}
-                }
-                None
-            }
-            AnsiState::OscEscape => {
-                match byte {
-                    b'\\' => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::OscEscape,
-                    _ => self.state = AnsiState::Osc,
-                }
-                None
-            }
-            AnsiState::Charset => {
-                self.state = AnsiState::Normal;
-                None
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 enum MatcherState {
