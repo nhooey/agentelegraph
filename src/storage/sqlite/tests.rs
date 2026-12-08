@@ -1,0 +1,455 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params};
+use tempfile::tempdir;
+
+use crate::core::{
+    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, RegisterInput, RegisterMode,
+    SendMessageInput, SessionId, SessionSecret, TimestampMs,
+};
+use crate::storage::{BrokerStore, StorageError};
+
+use super::SqliteStore;
+use super::migrations::MIGRATIONS;
+
+fn sid(s: &str) -> SessionId {
+    SessionId::parse(s).unwrap()
+}
+
+fn ts(ms: i64) -> TimestampMs {
+    TimestampMs::new(ms).unwrap()
+}
+
+#[test]
+fn sqlite_persists_sessions_and_messages_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("broker.sqlite3");
+
+    {
+        let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+        store.health_check().unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("agy-1"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/app".to_owned(),
+                description: Some("main session".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-agy-1").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("claude-1"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo/app".to_owned(),
+                description: None,
+                supports_claude_channel: true,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-claude-1").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3600,
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("claude-1"),
+                to_session: sid("agy-1"),
+                thread_id: Some("thread-42".to_owned()),
+                body: "hello across restart".to_owned(),
+                metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
+                now: ts(1_500),
+            })
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "SQLite DB file must be u=rw,go=");
+        let dir_mode = std::fs::metadata(db_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "created DB directory must be u=rwx,go=");
+    }
+
+    let mut reopened = SqliteStore::open(&db_path, 5000).unwrap();
+    assert!(
+        reopened
+            .verify_session_secret(&sid("agy-1"), &SessionSecret::parse("sec-agy-1").unwrap())
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .verify_session_secret(&sid("agy-1"), &SessionSecret::parse("wrong").unwrap())
+            .unwrap()
+    );
+    let peers = reopened.list_sessions(ts(2_000), 3600).unwrap();
+    assert_eq!(peers.len(), 2);
+    let agy = peers.iter().find(|p| p.session_id == sid("agy-1")).unwrap();
+    assert_eq!(agy.unread_count, 1);
+    assert_eq!(agy.mode, RegisterMode::OnDemand);
+
+    let delivered = reopened.drain_unread(&sid("agy-1"), ts(2_500)).unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].body, "hello across restart");
+    assert_eq!(delivered[0].thread_id.as_deref(), Some("thread-42"));
+    assert_eq!(
+        delivered[0].metadata.get("priority").map(String::as_str),
+        Some("high")
+    );
+
+    let second_drain = reopened.drain_unread(&sid("agy-1"), ts(2_600)).unwrap();
+    assert!(second_drain.is_empty());
+}
+
+#[test]
+fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("revoke.sqlite3");
+    let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+
+    store
+        .register(RegisterInput {
+            session_id: sid("sender"),
+            vendor: ClientVendor::Known(Harness::Antigravity),
+            workspace: "/repo".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-sender").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 3600,
+            now: ts(1_000),
+        })
+        .unwrap();
+    store
+        .register(RegisterInput {
+            session_id: sid("receiver"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-receiver").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 3600,
+            now: ts(1_000),
+        })
+        .unwrap();
+
+    let pending = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("Cancel me".to_owned()),
+            body: "oops wrong peer".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_100),
+        })
+        .unwrap();
+    let kept = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: None,
+            body: "keep this".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_200),
+        })
+        .unwrap();
+
+    // Unauthorized revocation by recipient fails.
+    let unauth = store
+        .revoke_message(&sid("receiver"), pending.id, ts(1_250))
+        .unwrap_err();
+    assert!(matches!(
+        unauth,
+        StorageError::Domain(DomainError::UnauthorizedSession { .. })
+    ));
+
+    // Authorized revocation succeeds.
+    let revoked = store
+        .revoke_message(&sid("sender"), pending.id, ts(1_300))
+        .unwrap();
+    assert_eq!(revoked.status, DeliveryStatus::Revoked { at: ts(1_300) });
+
+    // Audit row remains in SQLite with delivery_state = 'revoked' and revoked_at_ms set.
+    let (state_str, revoked_at_ms): (String, Option<i64>) = store
+        .conn
+        .query_row(
+            "SELECT delivery_state, revoked_at_ms FROM messages WHERE id = ?1",
+            params![pending.id.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state_str, "revoked");
+    assert_eq!(revoked_at_ms, Some(1_300));
+
+    // Only the non-revoked message is counted as unread and delivered.
+    let peers = store.list_sessions(ts(1_400), 3600).unwrap();
+    let receiver = peers
+        .iter()
+        .find(|p| p.session_id == sid("receiver"))
+        .unwrap();
+    assert_eq!(receiver.unread_count, 1);
+
+    let delivered = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, kept.id);
+
+    // Already-delivered message cannot be revoked.
+    let delivered_err = store
+        .revoke_message(&sid("sender"), kept.id, ts(1_600))
+        .unwrap_err();
+    assert!(matches!(
+        delivered_err,
+        StorageError::Domain(DomainError::MessageNotRevocable {
+            state: DeliveryState::Delivered,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplicates() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("reclaim.sqlite3");
+    let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+
+    let first = store
+        .register(RegisterInput {
+            session_id: sid("reclaim-me"),
+            vendor: ClientVendor::Known(Harness::Antigravity),
+            workspace: "/repo/old".to_owned(),
+            description: Some("original".to_owned()),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-old").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
+            now: ts(1_000),
+        })
+        .unwrap();
+    assert!(first.created);
+
+    // Enqueue a pending message to verify reclaim keeps historical messages intact.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("peer"),
+            to_session: sid("reclaim-me"),
+            thread_id: Some("Audit".to_owned()),
+            body: "pending before expiry".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(2_000),
+        })
+        .unwrap();
+
+    // Live session (within TTL) rejects duplicate registration without matching secret.
+    let live_err = store
+        .register(RegisterInput {
+            session_id: sid("reclaim-me"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/new".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-new").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
+            now: ts(61_000),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        live_err,
+        StorageError::Domain(DomainError::UnauthorizedSession { .. })
+    ));
+
+    // Past TTL with an active listener still rejects duplicate registration.
+    let listener_err = store
+        .register(RegisterInput {
+            session_id: sid("reclaim-me"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/new".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-new").unwrap(),
+            has_active_listener: true,
+            session_ttl_seconds: 60,
+            now: ts(120_000),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        listener_err,
+        StorageError::Domain(DomainError::UnauthorizedSession { .. })
+    ));
+
+    // Past TTL with no active listener reclaims the row and rotates session_secret in SQLite.
+    let reclaimed = store
+        .register(RegisterInput {
+            session_id: sid("reclaim-me"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/new".to_owned(),
+            description: Some("fresh owner".to_owned()),
+            supports_claude_channel: true,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-new").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 60,
+            now: ts(61_001),
+        })
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session_secret.as_str(), "sec-new");
+    assert_eq!(reclaimed.session.registered_at, ts(61_001));
+    assert_eq!(reclaimed.session.last_seen_at, ts(61_001));
+    assert_eq!(
+        reclaimed.session.vendor,
+        ClientVendor::Known(Harness::Codex)
+    );
+    assert_eq!(reclaimed.session.workspace, "/repo/new");
+    assert_eq!(
+        reclaimed.session.description.as_deref(),
+        Some("fresh owner")
+    );
+    assert!(reclaimed.session.supports_claude_channel);
+    assert_eq!(reclaimed.session.mode, RegisterMode::OnDemand);
+
+    // Persisted secret is rotated: old secret fails, new secret succeeds.
+    assert!(
+        !store
+            .verify_session_secret(
+                &sid("reclaim-me"),
+                &SessionSecret::parse("sec-old").unwrap()
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .verify_session_secret(
+                &sid("reclaim-me"),
+                &SessionSecret::parse("sec-new").unwrap()
+            )
+            .unwrap()
+    );
+
+    let persisted = store.get_session(&sid("reclaim-me")).unwrap().unwrap();
+    assert_eq!(persisted.registered_at, ts(61_001));
+    assert_eq!(persisted.last_seen_at, ts(61_001));
+    assert_eq!(persisted.vendor, ClientVendor::Known(Harness::Codex));
+
+    // Historical pending message remains intact and drainable.
+    let peers = store.list_sessions(ts(61_002), 60).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].unread_count, 1);
+    let drained = store.drain_unread(&sid("reclaim-me"), ts(61_003)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "pending before expiry");
+}
+
+#[test]
+fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
+    let expected_versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+    let read_versions = |conn: &Connection| -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<i64>, _>>()
+            .unwrap()
+    };
+
+    // 1. Fresh database applies every migration in order and reopening is idempotent.
+    let dir = tempdir().unwrap();
+    let fresh_path = dir.path().join("fresh.sqlite3");
+    {
+        let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+        assert_eq!(read_versions(&store.conn), expected_versions);
+    }
+    {
+        let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+        assert_eq!(read_versions(&store.conn), expected_versions);
+    }
+
+    // 2. Legacy v1 database (with existing session + message) upgrades cleanly to latest.
+    let v1_path = dir.path().join("legacy_v1.sqlite3");
+    {
+        let conn = Connection::open(&v1_path).unwrap();
+        conn.execute_batch(MIGRATIONS[0].1).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, registered_at_ms, last_seen_at_ms)
+             VALUES ('legacy-peer', 'codex', '/repo/legacy', NULL, 0, 500, 500)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (from_session, to_session, thread_id, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms)
+             VALUES ('sender', 'legacy-peer', NULL, 'survives upgrade', '{}', 'pending', 600, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut upgraded = SqliteStore::open(&v1_path, 5000).unwrap();
+    assert_eq!(read_versions(&upgraded.conn), expected_versions);
+    let legacy_session = upgraded
+        .get_session(&sid("legacy-peer"))
+        .unwrap()
+        .expect("legacy v1 session must survive upgrade");
+    assert_eq!(legacy_session.mode, RegisterMode::Listen);
+    let drained = upgraded.drain_unread(&sid("legacy-peer"), ts(900)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "survives upgrade");
+    assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
+
+    // 3. Legacy v2 and v3 databases upgrade cleanly without re-running earlier DDL.
+    for stop_at in [2_usize, 3_usize] {
+        let path = dir.path().join(format!("legacy_v{stop_at}.sqlite3"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for &(version, sql) in &MIGRATIONS[..stop_at] {
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                    params![version],
+                )
+                .unwrap();
+            }
+        }
+        let store = SqliteStore::open(&path, 5000).unwrap();
+        assert_eq!(read_versions(&store.conn), expected_versions);
+    }
+}

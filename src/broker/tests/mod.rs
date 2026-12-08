@@ -1,0 +1,29 @@
+//! Focused broker unit tests split by concern.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod auth;
+mod register;
+mod send;
+mod wait;
+
+use crate::config::{SessionsConfig, load_shipped_defaults};
+use crate::core::DisplayFormat;
+use crate::storage::InMemoryStore;
+
+use super::BrokerService;
+
+pub(super) fn shipped_display_format() -> DisplayFormat {
+    load_shipped_defaults().unwrap().config.display
+}
+
+pub(super) fn test_broker() -> BrokerService {
+    BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        SessionsConfig {
+            ttl_seconds: 3600,
+            max_wait_seconds: 0,
+        },
+        shipped_display_format(),
+    )
+}

@@ -1,0 +1,226 @@
+//! `BrokerService` struct definition, constructors, health metrics, session listing, and shared helpers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::channels::ChannelRegistry;
+use crate::config::SessionsConfig;
+use crate::core::{
+    DisplayFormat, DomainError, RecipientStatus, RenderTarget, SessionFilter, SessionId,
+    SessionRow, TimestampMs, format_sessions_with_style,
+};
+use crate::hooks::timing::default_register_timing_dir;
+use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
+use crate::storage::{BrokerStore, StorageError};
+use crate::util::now_unix_ms;
+
+use super::hub::WakeupHub;
+
+/// Typed errors produced by broker operations.
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerError {
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("invalid timeout_seconds ({value}): must be -1 or >= 0")]
+    InvalidTimeout { value: i64 },
+    #[error("{}", format_unknown_target_with_peers(target, active_sessions))]
+    UnknownTargetSession {
+        target: SessionId,
+        active_sessions: Vec<SessionId>,
+    },
+}
+
+fn format_unknown_target_with_peers(target: &SessionId, active_sessions: &[SessionId]) -> String {
+    if active_sessions.is_empty() {
+        format!("target session \"{target}\" is not registered; no active sessions are registered")
+    } else {
+        let peers = active_sessions
+            .iter()
+            .map(|id| format!("\"{id}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("target session \"{target}\" is not registered; active sessions: {peers}")
+    }
+}
+
+/// Snapshot of live broker health counters reported by `/healthz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthMetrics {
+    pub active_sessions: usize,
+    pub pending_messages: usize,
+    pub channel_subscribers: usize,
+    pub mcp_tools_listed_count: u64,
+}
+
+/// Shared broker service coordinating storage, in-process wakeups, and Claude channel push.
+///
+/// # Storage locking invariants (Design It Twice)
+///
+/// `store` wraps `Box<dyn BrokerStore>` in a `tokio::sync::Mutex` and executes synchronous
+/// `rusqlite` calls inside strictly scoped non-awaiting blocks:
+///
+/// - **Never `.await` while holding `self.store.lock()`:** every critical section computes its
+///   storage read/write and drops the guard before any channel push, timer, or wakeup `.await`.
+/// - **Why documented loopback acceptance over `spawn_blocking` or a dedicated SQLite actor:**
+///   `agentelegraph` is a single-host loopback daemon serving a small number of local interactive
+///   AI coding agent sessions over WAL-mode SQLite (`journal_mode = WAL`, `synchronous = NORMAL`)
+///   with indexed sub-millisecond queries. Wrapping each call in `tokio::task::spawn_blocking`
+///   would require `'static` cloning of inputs and `WakeupHub`/`ChannelRegistry`/`CancellationToken`
+///   state or splitting atomic check-and-act sequences (`register` + `list_sessions`,
+///   `send_filtered_message` guard + enqueue, `wait_for_message` cancellation + `drain_unread`).
+///   A dedicated SQLite actor thread would add a command enum, oneshot allocations, and thread
+///   shutdown lifecycle to every `BrokerService::new` and `InMemoryStore` test without improving
+///   tail latency at local-loopback concurrency. `tokio::sync::Mutex` yields contending tasks to
+///   the runtime without lock poisoning while preserving atomic composite store operations.
+/// - **Revisit trigger:** if the broker is ever deployed for high-concurrency multi-host traffic
+///   or multi-millisecond analytical queries, move `Box<dyn BrokerStore>` behind a dedicated
+///   SQLite actor thread with a bounded command channel.
+#[derive(Clone)]
+pub struct BrokerService {
+    pub(super) store: Arc<Mutex<Box<dyn BrokerStore>>>,
+    pub(super) hub: WakeupHub,
+    pub(super) channels: ChannelRegistry,
+    pub(super) sessions_config: SessionsConfig,
+    pub(super) display: DisplayFormat,
+    pub(super) timing_dir: Option<PathBuf>,
+    pub(super) mcp_tools_listed_count: Arc<AtomicU64>,
+    pub(super) shutdown_token: CancellationToken,
+}
+
+impl BrokerService {
+    pub fn new(
+        store: Box<dyn BrokerStore>,
+        sessions_config: SessionsConfig,
+        display_format: DisplayFormat,
+    ) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            hub: WakeupHub::new(),
+            channels: ChannelRegistry::with_display_format(display_format.clone()),
+            sessions_config,
+            display: display_format,
+            timing_dir: default_register_timing_dir(),
+            mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
+            shutdown_token: CancellationToken::new(),
+        }
+    }
+
+    pub fn with_display_format(
+        store: Box<dyn BrokerStore>,
+        sessions_config: SessionsConfig,
+        display_format: DisplayFormat,
+    ) -> Self {
+        Self::new(store, sessions_config, display_format)
+    }
+
+    /// Increments and returns the monotonic count of completed MCP `tools/list` requests.
+    pub fn record_mcp_tools_listed(&self) -> u64 {
+        self.mcp_tools_listed_count
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Returns the monotonic count of completed MCP `tools/list` requests.
+    #[must_use]
+    pub fn mcp_tools_listed_count(&self) -> u64 {
+        self.mcp_tools_listed_count.load(Ordering::Acquire)
+    }
+
+    /// Overrides the directory used to look up and consume prompt-submit registration timestamps.
+    #[must_use]
+    pub fn with_timing_dir(mut self, timing_dir: Option<PathBuf>) -> Self {
+        self.timing_dir = timing_dir;
+        self
+    }
+
+    /// Returns the effective [`DisplayFormat`] configured on this broker.
+    pub const fn display_format(&self) -> &DisplayFormat {
+        &self.display
+    }
+
+    /// Checks storage readiness and returns live session, pending message, and channel counts.
+    pub async fn health_metrics(&self) -> Result<HealthMetrics, BrokerError> {
+        let now = now_ms()?;
+        let ttl = self.sessions_config.ttl_seconds;
+        let sessions = {
+            let store = self.store.lock().await;
+            store.health_check()?;
+            store.list_sessions(now, ttl)?
+        };
+        let active_sessions = sessions.len();
+        let pending_messages = sessions.iter().map(|s| s.unread_count).sum();
+        Ok(HealthMetrics {
+            active_sessions,
+            pending_messages,
+            channel_subscribers: self.channels.subscriber_count(),
+            mcp_tools_listed_count: self.mcp_tools_listed_count(),
+        })
+    }
+
+    pub(super) fn has_active_listener(&self, session_id: &SessionId) -> bool {
+        self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
+    }
+
+    pub(super) async fn echo_inbound_rendered_for(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, BrokerError> {
+        let store = self.store.lock().await;
+        Ok(store
+            .get_session(session_id)?
+            .is_none_or(|s| !s.vendor.inbound_display_capability().is_programmatic()))
+    }
+
+    pub async fn list_sessions(
+        &self,
+        params: ListSessionsParams,
+        bound_session: Option<&SessionId>,
+    ) -> Result<ListSessionsResponse, BrokerError> {
+        let now = now_ms()?;
+        let effective_ttl = params
+            .ttl_seconds
+            .or_else(|| params.filter.as_ref().and_then(|f| f.ttl_seconds))
+            .unwrap_or(self.sessions_config.ttl_seconds);
+        let fetch_ttl = if params
+            .filter
+            .as_ref()
+            .is_some_and(SessionFilter::includes_stale)
+        {
+            u64::MAX
+        } else {
+            effective_ttl
+        };
+        let mut sessions = {
+            let store = self.store.lock().await;
+            store.list_sessions(now, fetch_ttl)?
+        };
+        if let Some(filter) = params.filter.as_ref() {
+            sessions.retain(|peer| {
+                let status = RecipientStatus::classify(
+                    self.has_active_listener(&peer.session_id),
+                    peer.last_seen_at,
+                    now,
+                    effective_ttl,
+                );
+                filter.matches(peer, status, bound_session, false)
+            });
+        }
+        let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
+        let rendered = format_sessions_with_style(&rows, &self.display, RenderTarget::Markdown);
+        Ok(ListSessionsResponse { sessions, rendered })
+    }
+
+    pub const fn session_ttl_seconds(&self) -> u64 {
+        self.sessions_config.ttl_seconds
+    }
+}
+
+pub(super) fn now_ms() -> Result<TimestampMs, DomainError> {
+    TimestampMs::new(now_unix_ms())
+}
