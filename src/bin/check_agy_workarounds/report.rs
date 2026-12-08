@@ -62,6 +62,18 @@ pub(crate) struct HookConversationServiceEnvObservation {
     pub(crate) auth_or_network_error: Option<&'static str>,
 }
 
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `pre-tool-use-updated-input` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PreToolUseUpdatedInputObservation {
+    pub(crate) pre_tool_use_fired: bool,
+    pub(crate) tool_called: bool,
+    pub(crate) observed_token: Option<String>,
+    pub(crate) updated_input_applied: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ProbeResult {
     pub(crate) check: &'static str,

@@ -441,6 +441,10 @@ mod tests {
                 if file.path.to_string_lossy().contains(".gemini") {
                     assert_eq!(
                         parsed["hooks"]["PreToolUse"][0]["matcher"],
+                        "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)"
+                    );
+                    assert_eq!(
+                        parsed["hooks"]["PostToolUse"][0]["matcher"],
                         "(.*(agentelegraph|broker).*register|call_mcp_tool)"
                     );
                 }
