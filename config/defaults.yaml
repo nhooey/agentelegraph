@@ -58,3 +58,13 @@ display:
   rule_max_width: 120
   # Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to rule_max_width).
   rule_fallback_width: 80
+
+launch:
+  # Controls when `agentelegraph launch` prompts on /dev/tty for a session name (`on-collision`, `always`, or `never`).
+  prompt_name: on-collision
+  # Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.
+  name_shorthand: true
+  # Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+  sync_mux_title: true
+  # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
+  sync_cmux_workspace: false

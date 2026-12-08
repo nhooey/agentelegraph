@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use agentelegraph::config::FlagOverrides;
+use agentelegraph::config::{FlagOverrides, PromptNamePolicy};
 use agentelegraph::core::{Harness, PreviewMode, RegisterMode};
 use agentelegraph::healthz::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 
@@ -70,6 +70,7 @@ impl From<&ServeOverrides> for FlagOverrides {
             db_path: value.db_path.clone(),
             ttl_seconds: value.ttl_seconds,
             log_level: value.log_level.clone(),
+            ..Self::default()
         }
     }
 }
@@ -206,6 +207,12 @@ pub enum Command {
         /// Registration mode controlling how inbound messages are handled (defaults to `listen`, or inherits `AGENTELEGRAPH_LAUNCH_MODE` on wrapper re-entry).
         #[arg(long, value_enum)]
         mode: Option<RegisterModeArg>,
+        /// Always prompt on `/dev/tty` for a session name on eligible fresh launches (overrides `launch.prompt_name`).
+        #[arg(long = "prompt-name", conflicts_with = "no_prompt_name")]
+        prompt_name: bool,
+        /// Never prompt for a session name (overrides `launch.prompt_name`).
+        #[arg(long = "no-prompt-name", conflicts_with = "prompt_name")]
+        no_prompt_name: bool,
         /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
         #[arg(long = "check-broker", alias = "require-broker")]
         check_broker: bool,
@@ -362,17 +369,27 @@ pub async fn run(cli: Cli) -> ExitCode {
             bin,
             name,
             mode,
+            prompt_name,
+            no_prompt_name,
             check_broker,
             healthz_timeout_ms,
             dry_run,
             extra_args,
         }) => {
+            let prompt_name_override = if prompt_name {
+                Some(PromptNamePolicy::Always)
+            } else if no_prompt_name {
+                Some(PromptNamePolicy::Never)
+            } else {
+                None
+            };
             launch::run(launch::LaunchRequest {
                 harness: harness.into(),
                 broker: &broker,
                 bin: bin.as_deref(),
                 name: name.as_deref(),
                 mode: mode.map(RegisterMode::from),
+                prompt_name_override,
                 check_broker,
                 healthz_timeout_ms,
                 dry_run,
@@ -500,6 +517,20 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agentelegraph", "launch", "agy", "--db-path", ":memory:"])
                 .is_err()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--prompt-name"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--no-prompt-name"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--prompt-name",
+                "--no-prompt-name"
+            ])
+            .is_err()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-session-start"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-prompt-submit"]).is_ok());

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::{FlagOverrides, PromptNamePolicy, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
 use agentelegraph::hooks::timing::{
@@ -27,6 +27,7 @@ pub struct LaunchRequest<'a> {
     pub bin: Option<&'a Path>,
     pub name: Option<&'a str>,
     pub mode: Option<RegisterMode>,
+    pub prompt_name_override: Option<PromptNamePolicy>,
     pub check_broker: bool,
     pub healthz_timeout_ms: u64,
     pub dry_run: bool,
@@ -34,7 +35,10 @@ pub struct LaunchRequest<'a> {
 }
 
 pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
-    let flags = FlagOverrides::from(req.broker);
+    let flags = FlagOverrides {
+        prompt_name: req.prompt_name_override,
+        ..FlagOverrides::from(req.broker)
+    };
     let effective = match load_from_environment(req.broker.config.as_deref(), &flags) {
         Ok(effective) => effective,
         Err(err) => {
@@ -226,6 +230,7 @@ mod tests {
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
+            prompt_name_override: None,
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -250,6 +255,7 @@ mod tests {
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
+            prompt_name_override: None,
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -265,6 +271,7 @@ mod tests {
             bin: Some(Path::new("/opt/wrappers/agy-env")),
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
+            prompt_name_override: None,
             check_broker: false,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -294,6 +301,7 @@ mod tests {
                 bin: Some(Path::new("/opt/wrappers/harness-bin")),
                 name: Some("test-session"),
                 mode: Some(RegisterMode::Listen),
+                prompt_name_override: None,
                 check_broker: false,
                 healthz_timeout_ms: 300,
                 dry_run: true,
@@ -312,6 +320,7 @@ mod tests {
                 bin: Some(Path::new("/opt/wrappers/harness-bin")),
                 name: Some("test-session"),
                 mode: Some(RegisterMode::Listen),
+                prompt_name_override: None,
                 check_broker: false,
                 healthz_timeout_ms: 300,
                 dry_run: true,
