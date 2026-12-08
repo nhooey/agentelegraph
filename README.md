@@ -175,7 +175,7 @@ Pass `-- --agents claude,codex --keep-temp` to run a subset or preserve per-agen
 
 ## Declarative multiplexer integration test driver
 
-Run the declarative `plan` -> `apply` -> `verify` -> `teardown` integration suite in an isolated `tmux` server or run-scoped `cmux` workspace (`tools/agentelegraph-mux-e2e --help`):
+Run the declarative `plan` -> `apply` -> `verify` -> `teardown` integration suite in an isolated `tmux` server or run-scoped `cmux` workspace (`agentelegraph-mux-e2e --help`):
 
 ```bash
 nix run .#mux-integration-test -- --help

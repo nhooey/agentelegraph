@@ -5,20 +5,10 @@
 }:
 let
   shellcheckScripts = [
-    ../../tools/agentelegraph-mux-e2e
-    ../../tools/lib/role_launcher.sh
-    ../../tools/lib/mux_tmux.sh
-    ../../tools/lib/mux_cmux.sh
-    ../../tools/lib/state_io.sh
-    ../../tools/lib/reconcile.sh
-    ../../tools/lib/verify.sh
-    ../../tools/lib/teardown.sh
     ../../tests/fixtures/launch/launch_path_trap.sh
     ../../tests/fixtures/launch/launch_target_ok.sh
     ../../tests/fixtures/launch/launch_healthy_ok.sh
     ../../tests/fixtures/launch/stalled_broker.sh
-    ../../tests/fixtures/mux/test_cmux_adapter.sh
-    ../../tests/fixtures/mux/test_ink_prompt_regexes.sh
     ../../tests/fixtures/agy/mock_agy_exit_hang.sh
     ../../tests/fixtures/agy/mock_agy_mcp_ready.sh
     ../../tests/fixtures/agy/mock_agy_tmux_exit_hang.sh
@@ -58,7 +48,6 @@ in
         nativeBuildInputs = [
           muxE2eApp
           pkgs.jq
-          pkgs.python3
         ];
       }
       ''

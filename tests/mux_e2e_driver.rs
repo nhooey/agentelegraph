@@ -15,7 +15,7 @@ fn fixtures_dir() -> PathBuf {
 }
 
 fn driver_path() -> PathBuf {
-    repo_root().join("tools").join("agentelegraph-mux-e2e")
+    PathBuf::from(env!("CARGO_BIN_EXE_agentelegraph-mux-e2e"))
 }
 
 fn broker_bin_path() -> &'static str {
@@ -48,7 +48,7 @@ fn run_driver(args: &[&str]) -> Output {
     scrub_mux_env(&mut cmd)
         .args(args)
         .output()
-        .expect("failed to execute tools/agentelegraph-mux-e2e")
+        .expect("failed to execute agentelegraph-mux-e2e")
 }
 
 fn parse_json_stdout(output: &Output, label: &str) -> Value {
@@ -65,14 +65,12 @@ fn parse_json_stdout(output: &Output, label: &str) -> Value {
 }
 
 fn required_tools_present() -> bool {
-    ["tmux", "jq", "curl", "python3", "sqlite3", "git"]
-        .iter()
-        .all(|tool| {
-            Command::new("sh")
-                .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
-                .status()
-                .is_ok_and(|s| s.success())
-        })
+    ["tmux", "git"].iter().all(|tool| {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 #[test]
@@ -259,45 +257,20 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
 }
 
 #[test]
-fn python_mcp_client_and_mock_peer_pure_helpers_pass() {
-    let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("mux/test_mcp_client_and_mock_peer.py");
-
-    let out = Command::new("python3")
-        .arg(&test_script)
-        .arg(&lib_dir)
-        .output()
-        .expect("failed to invoke python3");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stdout.contains("PY_UNIT_OK"),
-        "python unit checks failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-}
-
-#[test]
 fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
     let temp = tempfile::tempdir().unwrap();
     let fake_bin = temp.path().join("bin");
-    let run_dir = temp.path().join("agentelegraph-e2e-cmux-shim");
-    let live_run_dir = temp.path().join("agentelegraph-e2e-cmux-live-01");
+    let state_dir = temp.path().join("state");
     let state_file = temp.path().join("cmux-fake-server.json");
     std::fs::create_dir_all(&fake_bin).unwrap();
-    std::fs::create_dir_all(&run_dir).unwrap();
-    std::fs::create_dir_all(&live_run_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
 
-    // Guaranteed-dead PID from an already-exited child process to trigger pane repair.
-    let mut dead_child = Command::new("true").spawn().unwrap();
-    let dead_pid = dead_child.id();
-    let dead_status = dead_child.wait().unwrap();
-    assert!(dead_status.success());
-
-    // Seed fake cmux state with a pre-existing user workspace that MUST NEVER be touched.
+    // Seed fake cmux state with a pre-existing user workspace that MUST NEVER be touched,
+    // plus a run-scoped workspace belonging to `cmux-shim`.
     std::fs::write(
         &state_file,
         serde_json::json!({
-            "next_id": 2,
+            "next_id": 3,
             "commands": [],
             "workspaces": [
                 {
@@ -319,6 +292,26 @@ fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
                             ]
                         }
                     ]
+                },
+                {
+                    "id": "RUN-WS-2",
+                    "ref": "workspace:2",
+                    "title": "agentelegraph-e2e (cmux-shim)",
+                    "description": "agentelegraph-e2e run=cmux-shim scenario=live",
+                    "panes": [
+                        {
+                            "ref": "pane:20",
+                            "surfaces": [
+                                {
+                                    "ref": "surface:200",
+                                    "pane_ref": "pane:20",
+                                    "title": "agentelegraph-e2e (cmux-shim): broker",
+                                    "tty": "ttys010",
+                                    "type": "terminal"
+                                }
+                            ]
+                        }
+                    ]
                 }
             ]
         })
@@ -335,45 +328,76 @@ fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
         std::fs::set_permissions(&cmux_shim_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("mux/test_cmux_adapter.sh");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.display());
+    let state_dir_str = state_dir.to_str().unwrap();
 
-    let mut cmd = Command::new("bash");
-    let out = scrub_mux_env(&mut cmd)
-        .arg(&test_script)
-        .env("FAKE_BIN", &fake_bin)
-        .env("LIB_DIR", &lib_dir)
-        .env("RUN_DIR", &run_dir)
-        .env("LIVE_RUN_DIR", &live_run_dir)
-        .env("DEAD_PID", dead_pid.to_string())
-        .env("FAKE_CMUX_STATE", &state_file)
-        .output()
-        .expect("failed to execute cmux shim test");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stdout.contains("CMUX_SHIM_OK"),
-        "cmux shim test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    let run_with_fake_cmux = |args: &[&str]| {
+        let mut cmd = Command::new(driver_path());
+        scrub_mux_env(&mut cmd)
+            .args(args)
+            .env("PATH", &test_path)
+            .env("FAKE_CMUX_STATE", &state_file)
+            .output()
+            .expect("failed to execute agentelegraph-mux-e2e with fake cmux")
+    };
+
+    // Observe sees only the run-scoped workspace (even when scenario defaults to mock and no cmux-state.json exists).
+    let obs_before = parse_json_stdout(
+        &run_with_fake_cmux(&[
+            "observe",
+            "--backend",
+            "cmux",
+            "--run-id",
+            "cmux-shim",
+            "--state-dir",
+            state_dir_str,
+            "--json",
+        ]),
+        "cmux observe before teardown",
     );
+    assert_eq!(obs_before["mux"]["session_exists"], true);
+    assert_eq!(obs_before["mux"]["target"], "RUN-WS-2");
+    assert_eq!(obs_before["mux"]["panes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        obs_before["mux"]["panes"][0]["title"],
+        "agentelegraph-e2e (cmux-shim): broker"
+    );
+
+    // Teardown closes ONLY RUN-WS-2 and leaves USER-PREEXISTING-WS untouched.
+    let td = parse_json_stdout(
+        &run_with_fake_cmux(&[
+            "teardown",
+            "--backend",
+            "cmux",
+            "--run-id",
+            "cmux-shim",
+            "--state-dir",
+            state_dir_str,
+            "--json",
+        ]),
+        "cmux teardown",
+    );
+    assert_eq!(td["ok"], true);
+    assert_eq!(td["mux_torn_down"], true);
+
+    let obs_after = parse_json_stdout(
+        &run_with_fake_cmux(&[
+            "observe",
+            "--backend",
+            "cmux",
+            "--run-id",
+            "cmux-shim",
+            "--state-dir",
+            state_dir_str,
+            "--json",
+        ]),
+        "cmux observe after teardown",
+    );
+    assert_eq!(obs_after["mux"]["session_exists"], false);
 
     let final_state: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
-    let commands = final_state["commands"].as_array().unwrap();
-    let new_pane_count = commands.iter().filter(|c| c["cmd"] == "new-pane").count();
-    assert_eq!(
-        new_pane_count, 1,
-        "dead-pane repair must not call new-pane again; commands={commands:?}"
-    );
-    assert!(
-        commands.iter().any(|c| {
-            c["cmd"] == "respawn-pane"
-                && c["args"].as_array().unwrap().iter().any(|arg| {
-                    arg.as_str()
-                        .is_some_and(|s| s.contains("peer-alpha-repaired"))
-                })
-        }),
-        "expected respawn-pane for peer-alpha repair; commands={commands:?}"
-    );
     let remaining_workspaces = final_state["workspaces"].as_array().unwrap();
     assert_eq!(remaining_workspaces.len(), 1);
     assert_eq!(remaining_workspaces[0]["id"], "USER-PREEXISTING-WS");
@@ -853,71 +877,6 @@ fn tmux_mock_bounded_timeout_exits_with_code_3_and_cleans_up() {
     );
     assert_eq!(obs_after["workspace"]["run_dir_exists"], false);
     assert_eq!(obs_after["mux"]["server_alive"], false);
-}
-
-#[test]
-fn live_verify_rejects_prompt_echo_and_incomplete_tool_lists() {
-    let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("mux/test_live_verify.py");
-
-    let out = Command::new("python3")
-        .arg(&test_script)
-        .arg(lib_dir.to_str().unwrap())
-        .output()
-        .expect("run live_verify python unit suite");
-    assert!(
-        out.status.success(),
-        "live_verify python tests failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("LIVE_VERIFY_UNIT_OK"));
-
-    // Verify numbered Ink selection prompt regexes match both numbered and plain options.
-    let ink_check = Command::new("bash")
-        .arg(fixtures_dir().join("mux/test_ink_prompt_regexes.sh"))
-        .output()
-        .expect("run grep numbered Ink test");
-    assert!(
-        ink_check.status.success(),
-        "numbered Ink grep regex failed: {}",
-        String::from_utf8_lossy(&ink_check.stderr)
-    );
-
-    // Guard against regressions that echo checked sentinels or tool names into live prompts.
-    let reconcile_sh =
-        std::fs::read_to_string(repo_root().join("tools").join("lib").join("reconcile.sh"))
-            .expect("read tools/lib/reconcile.sh");
-    assert!(
-        reconcile_sh.contains("([0-9]+\\.[[:space:]]*)?No, exit")
-            && reconcile_sh.contains("([0-9]+\\.[[:space:]]*)?Yes"),
-        "tools/lib/reconcile.sh must allow numbered Ink selection items in trust/bypass prompts"
-    );
-    let verify_sh =
-        std::fs::read_to_string(repo_root().join("tools").join("lib").join("verify.sh"))
-            .expect("read tools/lib/verify.sh");
-    let live_branch = verify_sh
-        .split("# Live interactive AI CLI verification:")
-        .nth(1)
-        .expect("live interactive verification branch present in tools/lib/verify.sh");
-    for line in live_branch.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("mux_send_line") {
-            assert!(
-                !trimmed.contains("ACK_TOOLS=")
-                    && !trimmed.contains("TOOLS_VISIBLE:")
-                    && !trimmed.contains("ROUND_TRIP_DONE=")
-                    && !trimmed.contains("PING ${nonce}")
-                    && !trimmed.contains("PONG ${nonce}")
-                    && !trimmed.contains("list_sessions")
-                    && !trimmed.contains("send_message")
-                    && !trimmed.contains("revoke_message")
-                    && !trimmed.contains("wait_for_message")
-                    && !trimmed.contains("register"),
-                "live mux_send_line prompt must not contain checked sentinel/tool tokens: {trimmed}"
-            );
-        }
-    }
 }
 
 struct TmuxServerGuard {

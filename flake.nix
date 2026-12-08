@@ -112,7 +112,6 @@
             || (pkgs.lib.hasSuffix "launchd-agent.plist.in" path)
             || (pkgs.lib.hasSuffix "SKILL.md" path)
             || (pkgs.lib.hasInfix "/plugins/" path)
-            || (pkgs.lib.hasInfix "/tools/" path)
             || (pkgs.lib.hasInfix "/tests/fixtures/" path)
             || (craneLib.filterCargoSources path type);
           src = pkgs.lib.cleanSourceWith {
@@ -151,31 +150,17 @@
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
-          muxE2eAssetsDir = pkgs.runCommand "agentelegraph-mux-e2e-assets" { } ''
-            mkdir --parents "$out/plugins" "$out/skills"
-            cp --recursive ${./plugins}/. "$out/plugins/"
-            cp --recursive ${./skills}/. "$out/skills/"
-          '';
-
           muxE2eApp = pkgs.writeShellApplication {
             name = "agentelegraph-mux-e2e";
             runtimeInputs = [
               agentelegraph
-              pkgs.bash
-              pkgs.coreutils
-              pkgs.curl
               pkgs.git
-              pkgs.jq
-              pkgs.python3
-              pkgs.sqlite
               pkgs.tmux
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
-            runtimeEnv = {
-              AGENTELEGRAPH_MUX_E2E_LIB_DIR = "${./tools/lib}";
-              AGENTELEGRAPH_MUX_E2E_ASSETS_DIR = "${muxE2eAssetsDir}";
-            };
-            text = builtins.readFile ./tools/agentelegraph-mux-e2e;
+            text = ''
+              exec agentelegraph-mux-e2e "$@"
+            '';
           };
 
           checkAgyWorkaroundsApp = pkgs.writeShellApplication {
@@ -303,7 +288,7 @@
                 category = "test";
                 name = "agentelegraph-mux-e2e";
                 help = "Run declarative mux integration tests across tmux or cmux";
-                command = ''exec "$PRJ_ROOT/tools/agentelegraph-mux-e2e" "$@"'';
+                command = ''exec cargo run --quiet --bin agentelegraph-mux-e2e -- "$@"'';
               }
             ];
             packages = [
