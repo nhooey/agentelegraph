@@ -2,6 +2,7 @@
 //! from `PATH` directly into a pre-named, ready-to-receive `agentelegraph` session.
 
 pub mod exit_banner;
+pub mod prompt;
 #[cfg(unix)]
 pub mod pty;
 
@@ -11,6 +12,12 @@ pub use crate::core::{Harness, RegisterMode};
 pub use exit_banner::{
     AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, AnyNeedle, ExitBannerWatcher, PromptReadyWatcher,
     SingleNeedle, StreamMatcher, StreamPredicate,
+};
+pub use prompt::{
+    PromptDecision, PromptEligibilityInput, TtyPromptOutcome, expand_name_shorthand,
+    format_collision_notice, format_prompted_session_name, has_session_collision, is_tty_available,
+    next_available_session_name, prompt_session_name_on_tty, prompt_session_name_with_io,
+    should_prompt_for_name, should_query_broker_for_prompt,
 };
 #[cfg(unix)]
 pub use pty::{
