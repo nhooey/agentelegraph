@@ -5,6 +5,7 @@ needs:
   - pre-launch-name-prompt
   - end-to-end-name-sync
   - antigravity-session-start
+  - antigravity-resume-and-secret-cache
   - flash-lite-relay-evaluation
   - skill-and-launch-docs
 observed-commit: 3f9764e
@@ -19,6 +20,7 @@ observed-commit: 3f9764e
 Session names are synchronized only between the broker `session_id` and the harness conversation title (via `claude --name`, `opencode` `session.update`, or `agentelegraph session-title` in Antigravity), leaving `cmux` tabs, `tmux` windows, and terminal titles out of sync on launch and after `/rename`.
 `plugins/antigravity/hooks.json` registers only `PreInvocation` and `PreToolUse` hooks with no `SessionStart` handler, so Antigravity CLI sessions currently emit a `run_command` call (`agentelegraph session-title --ensure/--set`) on Turn 1 to title the conversation.
 Isolated `tmux` experiments against bare `agy` v1.5.23 confirmed that `SessionStart` fires synchronously roughly 400 ms before `PreInvocation` with `conversationId` in stdin JSON and `ANTIGRAVITY_CONVERSATION_ID` plus `AGENTELEGRAPH_LAUNCH_NAME` in the environment, but `agy` v1.5.23 does not inject `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN` into hook subprocesses (only into `run_command` subprocesses); when those two variables are present, `ConversationService/UpdateConversation` succeeds with HTTP 200 before Turn 1.
+Antigravity also has no on-disk per-conversation `session_secret` or title cache keyed by `conversationId`, so after multiple compactions drop `session_secret` from context, a fast `agy --continue` re-register fails as a live duplicate until TTL expiry, and `antigravity-pre-register` falls back to `Allow` when `ConversationServiceEnv` is absent instead of blocking guessed or drifted session names.
 
 ## Non-goals
 
@@ -40,12 +42,13 @@ Isolated `tmux` experiments against bare `agy` v1.5.23 confirmed that `SessionSt
 - `agentelegraph launch` queries `GET /sessions` before booting any harness (`agy`, `claude`, `codex`, or `opencode`), prompts on `/dev/tty` according to the effective policy and CLI overrides (`--prompt-name` and `--no-prompt-name`), suggests an auto-incremented collision-free default (`<cwd-basename>-2`, `-3`, ...), and applies predictable `<repo>: <input>` shorthand expansion with a `=<literal>` escape hatch.
 - Every resolved session name is synchronized across all three layers—broker `session_id`, harness native conversation title, and multiplexer/terminal tab title (`cmux rename-tab --surface "$CMUX_SURFACE_ID"`, `tmux rename-window`, or OSC 2 fallback)—on launch and whenever a session is renamed via `/rename` + `/agentelegraph register` or `agentelegraph session-title --set`.
 - `plugins/antigravity/hooks.json` wires `agentelegraph hook antigravity-session-start` on `SessionStart` to sync multiplexer tab titles before Turn 1, call `ConversationService/UpdateConversation` immediately when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present, inject concise `systemMessage` guidance telling the model whether `agentelegraph session-title` can be skipped, and track upstream `agy` hook env injection via a `check-agy-workarounds` canary.
+- Antigravity persists owner-only per-conversation state (`$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`, mode `0o600`) across `session-title`, `SessionStart`, and a new `PostToolUse` (`antigravity-post-register`) hook so `agy --continue` and compacted sessions re-inject cached `session_secret` on `register`/`wait_for_message` (tracked by a `check-agy-workarounds` `updatedInput` canary), enforce cached title parity in `PreToolUse` even while `agy` strips `ANTIGRAVITY_LS_ADDRESS`/`ANTIGRAVITY_CSRF_TOKEN`, and surface resumed session state on `SessionStart` without leaking raw secrets.
 - The `flash_lite` relay subagent trade-off is documented against empirical harness capabilities (`agy`, `claude`, `codex`, `opencode`) with a clear decision to defer the relay subagent and keep `wait_for_message` in the main agent.
 - `skills/agentelegraph/SKILL.md` and `README.md` document pre-launch naming, shorthand expansion, end-to-end title synchronization, and `/rename` re-sync concisely.
 
 ### Check
 
 - `agentelegraph config show --defaults` and `agentelegraph config schema` include the `launch` section and pass `shipped_schema_yaml_matches_generated_schema`.
-- `cargo test` passes unit and integration tests for `GET /sessions` collision detection, auto-incremented default generation, shorthand expansion and `=<literal>` escape, `/dev/tty` non-TTY fallback, multiplexer title sync adapters, and `AntigravitySessionStart` hook handling with and without `ANTIGRAVITY_LS_ADDRESS`/`ANTIGRAVITY_CSRF_TOKEN`.
+- `cargo test` passes unit and integration tests for `GET /sessions` collision detection, auto-incremented default generation, shorthand expansion and `=<literal>` escape, `/dev/tty` non-TTY fallback, multiplexer title sync adapters, `AntigravitySessionStart` hook handling with and without `ANTIGRAVITY_LS_ADDRESS`/`ANTIGRAVITY_CSRF_TOKEN`, and Antigravity per-conversation state caching, `PostToolUse` secret persistence, and `PreToolUse` cached-title parity enforcement and secret injection.
 - `nix flake check` passes all Rust tests, Clippy lints, formatting checks, and Nix checks.
 - `plans check --plans plans --stale --json` reports `ok: true` with zero errors.
