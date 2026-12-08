@@ -246,7 +246,11 @@ async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes
 
     let target = match request.into_target() {
         Ok(target) => target,
-        Err(message) => {
+        Err(err) => {
+            let message = match std::error::Error::source(&err) {
+                Some(source) => format!("{err}: {source}"),
+                None => err.to_string(),
+            };
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ApiErrorResponse::new(message)),

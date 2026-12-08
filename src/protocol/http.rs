@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{PeerSummary, SessionId, TimestampMs};
+use crate::core::{DomainError, PeerSummary, SessionId, TimestampMs};
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,19 +132,30 @@ impl From<CancelTarget> for CancelWaitersRequest {
     }
 }
 
+/// Typed validation errors returned by [`CancelWaitersRequest::into_target`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CancelTargetError {
+    #[error("cannot specify both session_id and all: true")]
+    ConflictingTarget,
+    #[error("specify session_id or all: true")]
+    MissingTarget,
+    #[error("invalid session_id")]
+    InvalidSessionId(#[source] DomainError),
+}
+
 impl CancelWaitersRequest {
     /// Validates the wire request into a mutually exclusive [`CancelTarget`].
-    pub fn into_target(self) -> Result<CancelTarget, String> {
+    pub fn into_target(self) -> Result<CancelTarget, CancelTargetError> {
         if self.session_id.is_some() && self.all == Some(true) {
-            return Err("cannot specify both session_id and all: true".to_owned());
+            return Err(CancelTargetError::ConflictingTarget);
         }
         if self.session_id.is_none() && self.all == Some(false) {
-            return Err("specify session_id or all: true".to_owned());
+            return Err(CancelTargetError::MissingTarget);
         }
         match self.session_id {
             Some(raw_id) => SessionId::parse(&raw_id)
                 .map(CancelTarget::Session)
-                .map_err(|err| err.to_string()),
+                .map_err(CancelTargetError::InvalidSessionId),
             None => Ok(CancelTarget::All),
         }
     }
@@ -199,15 +210,31 @@ mod tests {
             session_id: Some("agy-main".to_owned()),
             all: Some(true),
         }
-        .into_target();
-        assert!(conflict.is_err());
+        .into_target()
+        .unwrap_err();
+        assert_eq!(conflict, CancelTargetError::ConflictingTarget);
+        assert!(std::error::Error::source(&conflict).is_none());
 
         let neither = CancelWaitersRequest {
             session_id: None,
             all: Some(false),
         }
-        .into_target();
-        assert!(neither.is_err());
+        .into_target()
+        .unwrap_err();
+        assert_eq!(neither, CancelTargetError::MissingTarget);
+        assert!(std::error::Error::source(&neither).is_none());
+
+        let invalid_id = CancelWaitersRequest {
+            session_id: Some("   ".to_owned()),
+            all: None,
+        }
+        .into_target()
+        .unwrap_err();
+        assert!(matches!(
+            invalid_id,
+            CancelTargetError::InvalidSessionId(DomainError::InvalidSessionId { .. })
+        ));
+        assert!(std::error::Error::source(&invalid_id).is_some());
     }
 
     #[test]
