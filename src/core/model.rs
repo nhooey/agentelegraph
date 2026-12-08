@@ -246,6 +246,28 @@ pub fn is_session_reclaimable(
         == RecipientStatus::Stale
 }
 
+/// Existing persisted session state consulted during `register`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingSession<'a> {
+    Absent,
+    Present {
+        registered_at: TimestampMs,
+        last_seen_at: TimestampMs,
+        secret: Option<&'a SessionSecret>,
+    },
+}
+
+/// Pure decision produced when validating a `register` request against existing state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrationDecision {
+    CreateNew,
+    RefreshExisting {
+        registered_at: TimestampMs,
+        secret: SessionSecret,
+    },
+    ReclaimExpired,
+}
+
 /// Resolved persistence state for a `register` operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationResolution {
@@ -254,29 +276,28 @@ pub struct RegistrationResolution {
     pub session_secret: SessionSecret,
 }
 
-/// Resolves whether a `register` call creates a new session, refreshes an existing one,
+/// Decides whether a `register` call creates a new session, refreshes an existing one,
 /// reclaims an expired session with no active listener, or fails with
 /// `DomainError::UnauthorizedSession`.
-pub fn resolve_registration(
-    existing: Option<(TimestampMs, TimestampMs, Option<&SessionSecret>)>,
+pub fn decide_registration(
+    existing: ExistingSession<'_>,
     input: &RegisterInput,
-) -> Result<RegistrationResolution, DomainError> {
+) -> Result<RegistrationDecision, DomainError> {
     match existing {
-        None => Ok(RegistrationResolution {
-            created: true,
-            registered_at: input.now,
-            session_secret: input.generated_secret.clone(),
-        }),
-        Some((registered_at, last_seen_at, Some(stored_secret))) => {
+        ExistingSession::Absent => Ok(RegistrationDecision::CreateNew),
+        ExistingSession::Present {
+            registered_at,
+            last_seen_at,
+            secret: Some(stored_secret),
+        } => {
             if authorize_registration(
                 input.caller_already_bound,
                 stored_secret,
                 input.provided_secret.as_ref(),
             ) {
-                Ok(RegistrationResolution {
-                    created: false,
+                Ok(RegistrationDecision::RefreshExisting {
                     registered_at,
-                    session_secret: stored_secret.clone(),
+                    secret: stored_secret.clone(),
                 })
             } else if is_session_reclaimable(
                 input.has_active_listener,
@@ -284,37 +305,58 @@ pub fn resolve_registration(
                 input.now,
                 input.session_ttl_seconds,
             ) {
-                Ok(RegistrationResolution {
-                    created: true,
-                    registered_at: input.now,
-                    session_secret: input.generated_secret.clone(),
-                })
+                Ok(RegistrationDecision::ReclaimExpired)
             } else {
                 Err(DomainError::UnauthorizedSession {
                     session_id: input.session_id.clone(),
                 })
             }
         }
-        Some((registered_at, last_seen_at, None)) => {
+        ExistingSession::Present {
+            registered_at,
+            last_seen_at,
+            secret: None,
+        } => {
             if is_session_reclaimable(
                 input.has_active_listener,
                 last_seen_at,
                 input.now,
                 input.session_ttl_seconds,
             ) {
-                Ok(RegistrationResolution {
-                    created: true,
-                    registered_at: input.now,
-                    session_secret: input.generated_secret.clone(),
-                })
+                Ok(RegistrationDecision::ReclaimExpired)
             } else {
-                Ok(RegistrationResolution {
-                    created: false,
+                Ok(RegistrationDecision::RefreshExisting {
                     registered_at,
-                    session_secret: input.generated_secret.clone(),
+                    secret: input.generated_secret.clone(),
                 })
             }
         }
+    }
+}
+
+/// Resolves whether a `register` call creates a new session, refreshes an existing one,
+/// reclaims an expired session with no active listener, or fails with
+/// `DomainError::UnauthorizedSession`.
+pub fn resolve_registration(
+    existing: ExistingSession<'_>,
+    input: &RegisterInput,
+) -> Result<RegistrationResolution, DomainError> {
+    match decide_registration(existing, input)? {
+        RegistrationDecision::CreateNew | RegistrationDecision::ReclaimExpired => {
+            Ok(RegistrationResolution {
+                created: true,
+                registered_at: input.now,
+                session_secret: input.generated_secret.clone(),
+            })
+        }
+        RegistrationDecision::RefreshExisting {
+            registered_at,
+            secret,
+        } => Ok(RegistrationResolution {
+            created: false,
+            registered_at,
+            session_secret: secret,
+        }),
     }
 }
 
@@ -503,6 +545,93 @@ impl DeliveryState {
     }
 }
 
+/// Explicit delivery lifecycle state machine with its associated transition timestamp.
+///
+/// Impossible combinations (such as a message being both delivered and revoked, or delivered
+/// without a timestamp) are unrepresentable by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeliveryStatus {
+    Pending,
+    Delivered { at: TimestampMs },
+    Revoked { at: TimestampMs },
+}
+
+impl DeliveryStatus {
+    pub const fn state(self) -> DeliveryState {
+        match self {
+            Self::Pending => DeliveryState::Pending,
+            Self::Delivered { .. } => DeliveryState::Delivered,
+            Self::Revoked { .. } => DeliveryState::Revoked,
+        }
+    }
+
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub const fn delivered_at(self) -> Option<TimestampMs> {
+        match self {
+            Self::Delivered { at } => Some(at),
+            Self::Pending | Self::Revoked { .. } => None,
+        }
+    }
+
+    pub const fn revoked_at(self) -> Option<TimestampMs> {
+        match self {
+            Self::Revoked { at } => Some(at),
+            Self::Pending | Self::Delivered { .. } => None,
+        }
+    }
+
+    /// Transitions a pending message to `Delivered { at }`, rejecting terminal states.
+    pub const fn deliver(self, at: TimestampMs) -> Result<Self, DeliveryState> {
+        match self {
+            Self::Pending => Ok(Self::Delivered { at }),
+            Self::Delivered { .. } => Err(DeliveryState::Delivered),
+            Self::Revoked { .. } => Err(DeliveryState::Revoked),
+        }
+    }
+
+    /// Transitions a pending message to `Revoked { at }`, rejecting terminal states.
+    pub const fn revoke(self, at: TimestampMs) -> Result<Self, DeliveryState> {
+        match self {
+            Self::Pending => Ok(Self::Revoked { at }),
+            Self::Delivered { .. } => Err(DeliveryState::Delivered),
+            Self::Revoked { .. } => Err(DeliveryState::Revoked),
+        }
+    }
+
+    /// Reconstructs a validated [`DeliveryStatus`] from separate state and nullable timestamp columns.
+    pub fn from_parts(
+        state: DeliveryState,
+        delivered_at: Option<TimestampMs>,
+        revoked_at: Option<TimestampMs>,
+    ) -> Result<Self, DomainError> {
+        match (state, delivered_at, revoked_at) {
+            (DeliveryState::Pending, None, None) => Ok(Self::Pending),
+            (DeliveryState::Delivered, Some(at), None) => Ok(Self::Delivered { at }),
+            (DeliveryState::Revoked, None, Some(at)) => Ok(Self::Revoked { at }),
+            (state, delivered_at, revoked_at) => Err(DomainError::InvalidDeliveryState {
+                value: format!(
+                    "{} (delivered_at={:?}, revoked_at={:?})",
+                    state.as_str(),
+                    delivered_at.map(TimestampMs::as_i64),
+                    revoked_at.map(TimestampMs::as_i64),
+                ),
+            }),
+        }
+    }
+
+    /// Projects this status into its wire/SQLite `(state, delivered_at, revoked_at)` columns.
+    pub const fn to_parts(self) -> (DeliveryState, Option<TimestampMs>, Option<TimestampMs>) {
+        match self {
+            Self::Pending => (DeliveryState::Pending, None, None),
+            Self::Delivered { at } => (DeliveryState::Delivered, Some(at), None),
+            Self::Revoked { at } => (DeliveryState::Revoked, None, Some(at)),
+        }
+    }
+}
+
 /// Registered agent session metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -533,7 +662,7 @@ pub struct PeerSummary {
 }
 
 /// Durable peer-to-peer message record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRecord {
     pub id: MessageId,
     pub from_session: SessionId,
@@ -541,11 +670,75 @@ pub struct MessageRecord {
     pub thread_id: Option<String>,
     pub body: String,
     pub metadata: BTreeMap<String, String>,
-    pub state: DeliveryState,
+    pub status: DeliveryStatus,
     pub created_at: TimestampMs,
-    pub delivered_at: Option<TimestampMs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<TimestampMs>,
+}
+
+#[derive(Serialize)]
+struct MessageRecordWireRef<'a> {
+    id: MessageId,
+    from_session: &'a SessionId,
+    to_session: &'a SessionId,
+    thread_id: &'a Option<String>,
+    body: &'a str,
+    metadata: &'a BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    delivered_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<TimestampMs>,
+}
+
+#[derive(Deserialize)]
+struct MessageRecordWire {
+    id: MessageId,
+    from_session: SessionId,
+    to_session: SessionId,
+    thread_id: Option<String>,
+    body: String,
+    metadata: BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    delivered_at: Option<TimestampMs>,
+    #[serde(default)]
+    revoked_at: Option<TimestampMs>,
+}
+
+impl Serialize for MessageRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (state, delivered_at, revoked_at) = self.status.to_parts();
+        MessageRecordWireRef {
+            id: self.id,
+            from_session: &self.from_session,
+            to_session: &self.to_session,
+            thread_id: &self.thread_id,
+            body: &self.body,
+            metadata: &self.metadata,
+            state,
+            created_at: self.created_at,
+            delivered_at,
+            revoked_at,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = MessageRecordWire::deserialize(deserializer)?;
+        let status = DeliveryStatus::from_parts(wire.state, wire.delivered_at, wire.revoked_at)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            from_session: wire.from_session,
+            to_session: wire.to_session,
+            thread_id: wire.thread_id,
+            body: wire.body,
+            metadata: wire.metadata,
+            status,
+            created_at: wire.created_at,
+        })
+    }
 }
 
 /// Input to `register`.
@@ -865,6 +1058,370 @@ mod tests {
 
         for (raw, expected) in allowed {
             assert_eq!(Workspace::parse(raw).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states() {
+        let base = |status: DeliveryStatus| MessageRecord {
+            id: MessageId::new(42).unwrap(),
+            from_session: SessionId::parse("sender").unwrap(),
+            to_session: SessionId::parse("receiver").unwrap(),
+            thread_id: Some("topic".to_owned()),
+            body: "hello".to_owned(),
+            metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+            status,
+            created_at: TimestampMs::new(1_000).unwrap(),
+        };
+
+        // Pending omits revoked_at and serializes delivered_at as null.
+        let pending = base(DeliveryStatus::Pending);
+        let pending_val = serde_json::to_value(&pending).unwrap();
+        assert_eq!(pending_val["state"], "pending");
+        assert!(pending_val.get("delivered_at").unwrap().is_null());
+        assert!(pending_val.get("revoked_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
+            pending
+        );
+
+        // Delivered sets delivered_at and omits revoked_at.
+        let delivered = base(DeliveryStatus::Delivered {
+            at: TimestampMs::new(1_500).unwrap(),
+        });
+        let delivered_val = serde_json::to_value(&delivered).unwrap();
+        assert_eq!(delivered_val["state"], "delivered");
+        assert_eq!(delivered_val["delivered_at"], 1_500);
+        assert!(delivered_val.get("revoked_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<MessageRecord>(delivered_val).unwrap(),
+            delivered
+        );
+
+        // Revoked sets revoked_at and keeps delivered_at null.
+        let revoked = base(DeliveryStatus::Revoked {
+            at: TimestampMs::new(1_600).unwrap(),
+        });
+        let revoked_val = serde_json::to_value(&revoked).unwrap();
+        assert_eq!(revoked_val["state"], "revoked");
+        assert!(revoked_val.get("delivered_at").unwrap().is_null());
+        assert_eq!(revoked_val["revoked_at"], 1_600);
+        assert_eq!(
+            serde_json::from_value::<MessageRecord>(revoked_val).unwrap(),
+            revoked
+        );
+
+        // Impossible combinations fail deserialization.
+        let impossible_cases = [
+            serde_json::json!({
+                "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+                "body": "hi", "metadata": {}, "state": "pending",
+                "created_at": 1000, "delivered_at": 1500
+            }),
+            serde_json::json!({
+                "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+                "body": "hi", "metadata": {}, "state": "delivered",
+                "created_at": 1000, "delivered_at": null
+            }),
+            serde_json::json!({
+                "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+                "body": "hi", "metadata": {}, "state": "delivered",
+                "created_at": 1000, "delivered_at": 1500, "revoked_at": 1600
+            }),
+            serde_json::json!({
+                "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+                "body": "hi", "metadata": {}, "state": "revoked",
+                "created_at": 1000, "delivered_at": null
+            }),
+            serde_json::json!({
+                "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+                "body": "hi", "metadata": {}, "state": "revoked",
+                "created_at": 1000, "delivered_at": 1500, "revoked_at": 1600
+            }),
+        ];
+        for bad in impossible_cases {
+            assert!(
+                serde_json::from_value::<MessageRecord>(bad.clone()).is_err(),
+                "expected invalid MessageRecord JSON to fail: {bad}"
+            );
+        }
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum DeliveryOp {
+            Deliver(i64),
+            Revoke(i64),
+        }
+
+        #[derive(Debug, Clone)]
+        enum SecretChoice {
+            None,
+            Matching,
+            Wrong,
+        }
+
+        #[derive(Debug, Clone)]
+        struct RegisterOp {
+            delta_ms: u32,
+            caller_already_bound: bool,
+            secret_choice: SecretChoice,
+            has_active_listener: bool,
+            ttl_seconds: u64,
+            seed_legacy_without_secret: bool,
+        }
+
+        fn delivery_op_strategy() -> impl Strategy<Value = DeliveryOp> {
+            prop_oneof![
+                (0_i64..10_000_000).prop_map(DeliveryOp::Deliver),
+                (0_i64..10_000_000).prop_map(DeliveryOp::Revoke),
+            ]
+        }
+
+        fn register_op_strategy() -> impl Strategy<Value = RegisterOp> {
+            (
+                0_u32..120_000,
+                any::<bool>(),
+                prop_oneof![
+                    Just(SecretChoice::None),
+                    Just(SecretChoice::Matching),
+                    Just(SecretChoice::Wrong),
+                ],
+                any::<bool>(),
+                1_u64..120,
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(
+                        delta_ms,
+                        caller_already_bound,
+                        secret_choice,
+                        has_active_listener,
+                        ttl_seconds,
+                        seed_legacy_without_secret,
+                    )| RegisterOp {
+                        delta_ms,
+                        caller_already_bound,
+                        secret_choice,
+                        has_active_listener,
+                        ttl_seconds,
+                        seed_legacy_without_secret,
+                    },
+                )
+        }
+
+        proptest! {
+            #[test]
+            fn delivery_status_sequence_oracle_forbids_terminal_transitions(
+                ops in prop::collection::vec(delivery_op_strategy(), 1..40)
+            ) {
+                let mut status = DeliveryStatus::Pending;
+                let mut terminal_at: Option<(DeliveryState, TimestampMs)> = None;
+
+                for op in ops {
+                    match op {
+                        DeliveryOp::Deliver(raw_ts) => {
+                            let at = TimestampMs::new(raw_ts).unwrap();
+                            let result = status.deliver(at);
+                            match terminal_at {
+                                None => {
+                                    let next = result.expect("deliver from Pending must succeed");
+                                    prop_assert_eq!(next, DeliveryStatus::Delivered { at });
+                                    status = next;
+                                    terminal_at = Some((DeliveryState::Delivered, at));
+                                }
+                                Some((expected_state, expected_at)) => {
+                                    prop_assert_eq!(result, Err(expected_state));
+                                    match expected_state {
+                                        DeliveryState::Delivered => {
+                                            prop_assert_eq!(status, DeliveryStatus::Delivered { at: expected_at });
+                                        }
+                                        DeliveryState::Revoked => {
+                                            prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
+                                        }
+                                        DeliveryState::Pending => unreachable!(),
+                                    }
+                                }
+                            }
+                        }
+                        DeliveryOp::Revoke(raw_ts) => {
+                            let at = TimestampMs::new(raw_ts).unwrap();
+                            let result = status.revoke(at);
+                            match terminal_at {
+                                None => {
+                                    let next = result.expect("revoke from Pending must succeed");
+                                    prop_assert_eq!(next, DeliveryStatus::Revoked { at });
+                                    status = next;
+                                    terminal_at = Some((DeliveryState::Revoked, at));
+                                }
+                                Some((expected_state, expected_at)) => {
+                                    prop_assert_eq!(result, Err(expected_state));
+                                    match expected_state {
+                                        DeliveryState::Delivered => {
+                                            prop_assert_eq!(status, DeliveryStatus::Delivered { at: expected_at });
+                                        }
+                                        DeliveryState::Revoked => {
+                                            prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
+                                        }
+                                        DeliveryState::Pending => unreachable!(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Lossless column projection and reconstruction invariant.
+                    let (state, delivered_at, revoked_at) = status.to_parts();
+                    prop_assert_eq!(
+                        DeliveryStatus::from_parts(state, delivered_at, revoked_at).unwrap(),
+                        status
+                    );
+                    // Mutual exclusion: delivered_at and revoked_at can never both be Some.
+                    prop_assert!(!(delivered_at.is_some() && revoked_at.is_some()));
+                }
+            }
+
+            #[test]
+            fn registration_decision_sequence_oracle_never_reclaims_live_session(
+                ops in prop::collection::vec(register_op_strategy(), 1..30)
+            ) {
+                let mut clock_ms: i64 = 1_000;
+                let mut slot: Option<(TimestampMs, TimestampMs, Option<SessionSecret>)> = None;
+
+                for (step, op) in ops.into_iter().enumerate() {
+                    clock_ms = clock_ms.saturating_add(i64::from(op.delta_ms));
+                    let now = TimestampMs::new(clock_ms).unwrap();
+                    let generated_secret = SessionSecret::parse(&format!("gen-{step}")).unwrap();
+
+                    if op.seed_legacy_without_secret
+                        && let Some((_, _, ref mut sec)) = slot
+                    {
+                        *sec = None;
+                    }
+
+                    let provided_secret = match (&slot, &op.secret_choice) {
+                        (_, SecretChoice::None) => None,
+                        (Some((_, _, Some(stored))), SecretChoice::Matching) => Some(stored.clone()),
+                        (_, SecretChoice::Matching | SecretChoice::Wrong) => {
+                            Some(SessionSecret::parse(&format!("wrong-{step}")).unwrap())
+                        }
+                    };
+
+                    let input = RegisterInput {
+                        session_id: SessionId::parse("peer-slot").unwrap(),
+                        vendor: ClientVendor::Known(Harness::Antigravity),
+                        workspace: "/repo/app".to_owned(),
+                        description: None,
+                        supports_claude_channel: false,
+                        mode: RegisterMode::Listen,
+                        caller_already_bound: op.caller_already_bound,
+                        provided_secret,
+                        generated_secret: generated_secret.clone(),
+                        has_active_listener: op.has_active_listener,
+                        session_ttl_seconds: op.ttl_seconds,
+                        now,
+                    };
+
+                    let existing = match slot.as_ref() {
+                        None => ExistingSession::Absent,
+                        Some((registered_at, last_seen_at, secret)) => ExistingSession::Present {
+                            registered_at: *registered_at,
+                            last_seen_at: *last_seen_at,
+                            secret: secret.as_ref(),
+                        },
+                    };
+
+                    let decision = decide_registration(existing, &input);
+                    let resolution = resolve_registration(existing, &input);
+
+                    match slot.clone() {
+                        None => {
+                            prop_assert_eq!(decision, Ok(RegistrationDecision::CreateNew));
+                            let res = resolution.unwrap();
+                            prop_assert!(res.created);
+                            prop_assert_eq!(res.registered_at, now);
+                            prop_assert_eq!(&res.session_secret, &generated_secret);
+                            slot = Some((res.registered_at, now, Some(res.session_secret)));
+                        }
+                        Some((orig_reg, last_seen, Some(stored))) => {
+                            let authorized = op.caller_already_bound
+                                || input
+                                    .provided_secret
+                                    .as_ref()
+                                    .is_some_and(|p| stored.constant_time_eq(p));
+                            let reclaimable = is_session_reclaimable(
+                                op.has_active_listener,
+                                last_seen,
+                                now,
+                                op.ttl_seconds,
+                            );
+
+                            if authorized {
+                                prop_assert_eq!(
+                                    decision,
+                                    Ok(RegistrationDecision::RefreshExisting {
+                                        registered_at: orig_reg,
+                                        secret: stored.clone(),
+                                    })
+                                );
+                                let res = resolution.unwrap();
+                                prop_assert!(!res.created);
+                                prop_assert_eq!(res.registered_at, orig_reg);
+                                prop_assert_eq!(&res.session_secret, &stored);
+                                slot = Some((res.registered_at, now, Some(res.session_secret)));
+                            } else if reclaimable {
+                                prop_assert!(!op.has_active_listener);
+                                prop_assert_eq!(decision, Ok(RegistrationDecision::ReclaimExpired));
+                                let res = resolution.unwrap();
+                                prop_assert!(res.created);
+                                prop_assert_eq!(res.registered_at, now);
+                                prop_assert_eq!(&res.session_secret, &generated_secret);
+                                slot = Some((res.registered_at, now, Some(res.session_secret)));
+                            } else {
+                                // Live session with unauthorized caller must NEVER be reclaimed.
+                                let expected_err = DomainError::UnauthorizedSession {
+                                    session_id: input.session_id.clone(),
+                                };
+                                prop_assert_eq!(decision, Err(expected_err.clone()));
+                                prop_assert_eq!(resolution, Err(expected_err));
+                            }
+                        }
+                        Some((orig_reg, last_seen, None)) => {
+                            let reclaimable = is_session_reclaimable(
+                                op.has_active_listener,
+                                last_seen,
+                                now,
+                                op.ttl_seconds,
+                            );
+                            if reclaimable {
+                                prop_assert_eq!(decision, Ok(RegistrationDecision::ReclaimExpired));
+                                let res = resolution.unwrap();
+                                prop_assert!(res.created);
+                                prop_assert_eq!(res.registered_at, now);
+                                prop_assert_eq!(&res.session_secret, &generated_secret);
+                                slot = Some((res.registered_at, now, Some(res.session_secret)));
+                            } else {
+                                prop_assert_eq!(
+                                    decision,
+                                    Ok(RegistrationDecision::RefreshExisting {
+                                        registered_at: orig_reg,
+                                        secret: generated_secret.clone(),
+                                    })
+                                );
+                                let res = resolution.unwrap();
+                                prop_assert!(!res.created);
+                                prop_assert_eq!(res.registered_at, orig_reg);
+                                prop_assert_eq!(&res.session_secret, &generated_secret);
+                                slot = Some((res.registered_at, now, Some(res.session_secret)));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
