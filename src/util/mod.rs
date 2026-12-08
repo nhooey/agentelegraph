@@ -1,4 +1,6 @@
-//! Shared low-level utilities (wall-clock timestamps and POSIX shell quoting).
+//! Shared low-level utilities (wall-clock timestamps, POSIX shell quoting, and XDG paths).
+
+pub mod xdg;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

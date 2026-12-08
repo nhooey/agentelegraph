@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::hooks::timing::{RegisterTimingRecord, parse_register_prompt, record_register_timing};
 use crate::hooks::{HookDecision, HookError, is_register_tool_name, validate_session_name_parity};
+use crate::util::xdg::non_empty_trimmed;
 
 const CONVERSATION_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -119,16 +120,44 @@ impl ConversationServiceEnv {
         csrf_token: Option<&str>,
         conversation_id: Option<&str>,
     ) -> Option<Self> {
-        let clean = |val: Option<&str>| {
-            val.map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
+        let clean = |val: Option<&str>| non_empty_trimmed(val).map(ToOwned::to_owned);
         Some(Self {
             ls_address: clean(ls_address)?,
             csrf_token: clean(csrf_token)?,
             conversation_id: clean(conversation_id)?,
         })
+    }
+
+    /// Resolves `ConversationServiceEnv` using an injectable environment lookup,
+    /// preferring `ANTIGRAVITY_CONVERSATION_ID` from the environment and falling back
+    /// to `fallback_conversation_id` when the environment variable is absent or blank.
+    pub fn from_env_with_lookup<F>(
+        fallback_conversation_id: Option<&str>,
+        lookup: F,
+    ) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let ls_address = lookup("ANTIGRAVITY_LS_ADDRESS");
+        let csrf_token = lookup("ANTIGRAVITY_CSRF_TOKEN");
+        let env_conversation_id = lookup("ANTIGRAVITY_CONVERSATION_ID");
+        let conversation_id =
+            non_empty_trimmed(env_conversation_id.as_deref()).or(fallback_conversation_id);
+        Self::from_parts(
+            ls_address.as_deref(),
+            csrf_token.as_deref(),
+            conversation_id,
+        )
+    }
+
+    /// Reads `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
+    /// `ANTIGRAVITY_CONVERSATION_ID` from the process environment, falling back to
+    /// `fallback_conversation_id` (such as hook stdin `conversationId`) when
+    /// `ANTIGRAVITY_CONVERSATION_ID` is absent or blank.
+    pub fn from_env_with_fallback_conversation_id(
+        fallback_conversation_id: Option<&str>,
+    ) -> Option<Self> {
+        Self::from_env_with_lookup(fallback_conversation_id, |key| std::env::var(key).ok())
     }
 
     /// Reads `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
@@ -138,14 +167,33 @@ impl ConversationServiceEnv {
     /// Antigravity CLI does not inject `ANTIGRAVITY_*` into `PreToolUse` hook
     /// subprocesses).
     pub fn from_env() -> Option<Self> {
-        let ls_address = std::env::var("ANTIGRAVITY_LS_ADDRESS").ok();
-        let csrf_token = std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok();
-        let conversation_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
-        Self::from_parts(
-            ls_address.as_deref(),
-            csrf_token.as_deref(),
-            conversation_id.as_deref(),
-        )
+        Self::from_env_with_fallback_conversation_id(None)
+    }
+}
+
+/// Pure decision for synchronizing an Antigravity conversation title with a
+/// `register` call's requested `session_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleSyncAction {
+    /// Conversation has no title yet and a non-empty `session_id` was requested;
+    /// initialize the conversation title to match.
+    SetInitialTitle(String),
+    /// Delegate to standard session-name parity validation.
+    ValidateParity,
+}
+
+/// Decides whether to initialize an unset conversation title or validate parity
+/// against the existing title.
+pub fn decide_title_sync_action(
+    current_title: Option<&str>,
+    requested: Option<&str>,
+) -> TitleSyncAction {
+    match (
+        non_empty_trimmed(current_title),
+        non_empty_trimmed(requested),
+    ) {
+        (None, Some(req)) => TitleSyncAction::SetInitialTitle(req.to_owned()),
+        (None, None) | (Some(_), _) => TitleSyncAction::ValidateParity,
     }
 }
 
@@ -173,18 +221,17 @@ pub async fn evaluate_payload(
     let client = conversation_service_client()?;
     let current_title = get_conversation_title(&client, env).await?;
 
-    if current_title.is_none()
-        && let Some(req) = requested
-    {
-        update_conversation_title(&client, env, req).await?;
-        return Ok(HookDecision::Allow);
+    match decide_title_sync_action(current_title.as_deref(), requested) {
+        TitleSyncAction::SetInitialTitle(title) => {
+            update_conversation_title(&client, env, &title).await?;
+            Ok(HookDecision::Allow)
+        }
+        TitleSyncAction::ValidateParity => Ok(validate_session_name_parity(
+            requested,
+            current_title.as_deref(),
+            "run `/rename <name>`",
+        )),
     }
-
-    Ok(validate_session_name_parity(
-        requested,
-        current_title.as_deref(),
-        "run `/rename <name>`",
-    ))
 }
 
 /// Extracts `session_id` if the hook payload targets `agentelegraph`'s `register` tool.
@@ -657,5 +704,126 @@ mod tests {
             24_200,
         );
         assert_eq!(elapsed, Some(4_200));
+    }
+
+    #[test]
+    fn conversation_service_env_prefers_env_conversation_id_and_uses_fallback() {
+        let env_with_id = std::collections::BTreeMap::from([
+            (
+                "ANTIGRAVITY_LS_ADDRESS".to_owned(),
+                "127.0.0.1:4321".to_owned(),
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN".to_owned(), "tok-1".to_owned()),
+            (
+                "ANTIGRAVITY_CONVERSATION_ID".to_owned(),
+                "env-conv".to_owned(),
+            ),
+        ]);
+        let resolved_env = ConversationServiceEnv::from_env_with_lookup(Some("stdin-conv"), |k| {
+            env_with_id.get(k).cloned()
+        });
+        assert_eq!(
+            resolved_env,
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "env-conv".to_owned(),
+            })
+        );
+
+        let env_without_id = std::collections::BTreeMap::from([
+            (
+                "ANTIGRAVITY_LS_ADDRESS".to_owned(),
+                "127.0.0.1:4321".to_owned(),
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN".to_owned(), "tok-1".to_owned()),
+        ]);
+        let resolved_fallback =
+            ConversationServiceEnv::from_env_with_lookup(Some("  stdin-conv  "), |k| {
+                env_without_id.get(k).cloned()
+            });
+        assert_eq!(
+            resolved_fallback,
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "stdin-conv".to_owned(),
+            })
+        );
+
+        let env_with_blank_id = std::collections::BTreeMap::from([
+            (
+                "ANTIGRAVITY_LS_ADDRESS".to_owned(),
+                "127.0.0.1:4321".to_owned(),
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN".to_owned(), "tok-1".to_owned()),
+            ("ANTIGRAVITY_CONVERSATION_ID".to_owned(), "   ".to_owned()),
+        ]);
+        assert_eq!(
+            ConversationServiceEnv::from_env_with_lookup(Some("stdin-conv"), |k| {
+                env_with_blank_id.get(k).cloned()
+            }),
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "stdin-conv".to_owned(),
+            })
+        );
+
+        // Missing or blank fallback with no env ID yields None.
+        assert_eq!(
+            ConversationServiceEnv::from_env_with_lookup(None, |k| env_without_id.get(k).cloned()),
+            None
+        );
+        assert_eq!(
+            ConversationServiceEnv::from_env_with_lookup(Some("   "), |k| {
+                env_without_id.get(k).cloned()
+            }),
+            None
+        );
+
+        // Missing CSRF token or LS address still yields None even with a fallback ID.
+        let env_missing_csrf = std::collections::BTreeMap::from([(
+            "ANTIGRAVITY_LS_ADDRESS".to_owned(),
+            "127.0.0.1:4321".to_owned(),
+        )]);
+        assert_eq!(
+            ConversationServiceEnv::from_env_with_lookup(Some("stdin-conv"), |k| {
+                env_missing_csrf.get(k).cloned()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn decide_title_sync_action_covers_all_title_and_requested_combinations() {
+        assert_eq!(
+            decide_title_sync_action(None, Some("agy-alpha")),
+            TitleSyncAction::SetInitialTitle("agy-alpha".to_owned())
+        );
+        assert_eq!(
+            decide_title_sync_action(Some("   "), Some("  agy-alpha  ")),
+            TitleSyncAction::SetInitialTitle("agy-alpha".to_owned())
+        );
+        assert_eq!(
+            decide_title_sync_action(None, None),
+            TitleSyncAction::ValidateParity
+        );
+        assert_eq!(
+            decide_title_sync_action(None, Some("   ")),
+            TitleSyncAction::ValidateParity
+        );
+        assert_eq!(
+            decide_title_sync_action(Some("existing"), None),
+            TitleSyncAction::ValidateParity
+        );
+        assert_eq!(
+            decide_title_sync_action(Some("existing"), Some("existing")),
+            TitleSyncAction::ValidateParity
+        );
+        assert_eq!(
+            decide_title_sync_action(Some("existing"), Some("different")),
+            TitleSyncAction::ValidateParity
+        );
     }
 }

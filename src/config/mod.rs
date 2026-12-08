@@ -318,22 +318,13 @@ fn collect_rendered_provenance_lines(
     }
 }
 
-fn default_user_config_dir(
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home.filter(|s| !s.trim().is_empty()) {
-        return Some(PathBuf::from(xdg).join("agentelegraph"));
-    }
-    home_dir.map(|home| home.join(".config").join("agentelegraph"))
-}
-
 /// Resolves the primary default user configuration path (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`).
 pub fn default_user_config_path(
     xdg_config_home: Option<&str>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    default_user_config_dir(xdg_config_home, home_dir).map(|dir| dir.join("config.yaml"))
+    crate::util::xdg::resolve_app_config_dir(xdg_config_home, home_dir)
+        .map(|dir| dir.join("config.yaml"))
 }
 
 /// Resolves the default user configuration path on disk, preferring `config.yaml`
@@ -342,7 +333,7 @@ pub fn resolve_default_user_config_path(
     xdg_config_home: Option<&str>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let dir = default_user_config_dir(xdg_config_home, home_dir)?;
+    let dir = crate::util::xdg::resolve_app_config_dir(xdg_config_home, home_dir)?;
     let yaml_path = dir.join("config.yaml");
     if yaml_path.exists() {
         return Some(yaml_path);
