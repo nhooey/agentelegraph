@@ -21,7 +21,7 @@ if [ "$do_mcp" = "1" ]; then
 	(
 		sleep "$mcp_delay"
 		headers_file="$(mktemp)"
-		trap 'rm -f "$headers_file"' EXIT
+		trap '[ ! -e "$headers_file" ] || rm -- "$headers_file"' EXIT
 
 		curl --silent --show-error --fail --noproxy '*' \
 			--dump-header "$headers_file" \

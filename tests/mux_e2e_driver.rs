@@ -709,17 +709,21 @@ fn live_verify_rejects_prompt_echo_and_incomplete_tool_lists() {
     );
 
     // Guard against regressions that echo checked sentinels or tool names into live prompts.
-    let state_sh = std::fs::read_to_string(repo_root().join("tools").join("lib").join("state.sh"))
-        .expect("read tools/lib/state.sh");
+    let reconcile_sh =
+        std::fs::read_to_string(repo_root().join("tools").join("lib").join("reconcile.sh"))
+            .expect("read tools/lib/reconcile.sh");
     assert!(
-        state_sh.contains("([0-9]+\\.[[:space:]]*)?No, exit")
-            && state_sh.contains("([0-9]+\\.[[:space:]]*)?Yes"),
-        "tools/lib/state.sh must allow numbered Ink selection items in trust/bypass prompts"
+        reconcile_sh.contains("([0-9]+\\.[[:space:]]*)?No, exit")
+            && reconcile_sh.contains("([0-9]+\\.[[:space:]]*)?Yes"),
+        "tools/lib/reconcile.sh must allow numbered Ink selection items in trust/bypass prompts"
     );
-    let live_branch = state_sh
+    let verify_sh =
+        std::fs::read_to_string(repo_root().join("tools").join("lib").join("verify.sh"))
+            .expect("read tools/lib/verify.sh");
+    let live_branch = verify_sh
         .split("# Live interactive AI CLI verification:")
         .nth(1)
-        .expect("live interactive verification branch present in tools/lib/state.sh");
+        .expect("live interactive verification branch present in tools/lib/verify.sh");
     for line in live_branch.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("mux_send_line") {
@@ -1209,7 +1213,45 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let park_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let list_raw = http
+            .post(&mcp_url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &schema_sid)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_sessions",
+                    "arguments": {
+                        "filter": {
+                            "session_id": "delete-mcp-peer",
+                            "status": ["listening"]
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let list_res = parse_sse_or_json_rpc_result(&list_raw);
+        let list_payload: Value =
+            serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        if !list_payload["sessions"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < park_deadline,
+            "timed out waiting for delete-mcp-peer waiter to park before DELETE /mcp"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let del_resp = http
         .delete(&mcp_url)
         .header("Mcp-Session-Id", &del_sid)

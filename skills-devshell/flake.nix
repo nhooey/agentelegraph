@@ -2,6 +2,7 @@
   description = "agentelegraph dev-shell skill set — an isolated sub-flake invoked at runtime by the root dev shell, never a root input, so skill sources live only in this flake's lock.";
 
   inputs = {
+    # Tracks nixos-unstable for current agent-skills-nix and skill packaging tooling.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     systems.url = "github:nix-systems/default";
 
@@ -18,12 +19,6 @@
     # flake; this repository takes the `applications` and `rust` sets.
     agent-skills-nixpkgs-combinations = {
       url = "github:nhooey/agent-skills-nixpkgs?dir=sources/combinations";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Nix language packaging guidance for Rust and launchd packaging work.
-    nix-skills = {
-      url = "github:nhooey/nix-skills";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

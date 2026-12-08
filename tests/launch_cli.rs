@@ -17,11 +17,23 @@ fn bin_path() -> &'static str {
 }
 
 #[cfg(unix)]
-fn write_executable_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+fn copy_executable_fixture(
+    dir: &std::path::Path,
+    dest_name: &str,
+    fixture_name: &str,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture_name);
+    assert!(
+        fixture.exists(),
+        "missing test fixture at {}",
+        fixture.display()
+    );
+    let path = dir.join(dest_name);
+    std::fs::copy(&fixture, &path).unwrap();
     // u=rwx,go=rx
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
@@ -176,18 +188,10 @@ fn launch_bin_override_bypasses_path_and_prevents_wrapper_recursion() {
     std::fs::create_dir_all(&target_dir).unwrap();
 
     // A trap `agy` on PATH that fails loudly if `agentelegraph launch` resolves PATH instead of `--bin`.
-    write_executable_script(
-        &trap_dir,
-        "agy",
-        "#!/bin/sh\necho 'RECURSION_TRAP_TRIGGERED' >&2\nexit 99\n",
-    );
+    copy_executable_fixture(&trap_dir, "agy", "launch_path_trap.sh");
 
     // Explicit target binary passed via `--bin` that prints its argv and succeeds.
-    let target_bin = write_executable_script(
-        &target_dir,
-        "agy-env",
-        "#!/bin/sh\nprintf 'TARGET_OK:%s\\n' \"$*\"\n",
-    );
+    let target_bin = copy_executable_fixture(&target_dir, "agy-env", "launch_target_ok.sh");
 
     let output = Command::new(bin_path())
         .env("PATH", &trap_dir)
@@ -259,7 +263,7 @@ async fn launch_check_broker_fails_with_exit_69_when_unreachable_or_timed_out() 
     let slow_app = Router::new().route(
         "/healthz",
         get(|| async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            std::future::pending::<()>().await;
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "status": "ok" })),
@@ -314,11 +318,7 @@ async fn launch_check_broker_fails_with_exit_69_when_unreachable_or_timed_out() 
 #[tokio::test]
 async fn launch_check_broker_execs_bin_when_broker_is_healthy() {
     let temp = tempfile::tempdir().unwrap();
-    let target_bin = write_executable_script(
-        temp.path(),
-        "agy-env",
-        "#!/bin/sh\nprintf 'HEALTHY_LAUNCH:%s\\n' \"$*\"\n",
-    );
+    let target_bin = copy_executable_fixture(temp.path(), "agy-env", "launch_healthy_ok.sh");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -382,7 +382,9 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
 
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
-    use agentelegraph::protocol::mcp::{RegisterParams, WaitForMessageParams};
+    use agentelegraph::core::filter::SessionFilter;
+    use agentelegraph::core::model::RecipientStatus;
+    use agentelegraph::protocol::mcp::{ListSessionsParams, RegisterParams, WaitForMessageParams};
     use agentelegraph::server::build_router;
     use agentelegraph::storage::InMemoryStore;
 
@@ -489,7 +491,33 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
         resp.cancelled
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let listed = broker
+            .list_sessions(
+                ListSessionsParams {
+                    ttl_seconds: None,
+                    filter: Some(SessionFilter {
+                        status: vec![RecipientStatus::Listening],
+                        ..SessionFilter::default()
+                    }),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let both_listening = ["agy-pty-named", "agy-resumed-renamed"]
+            .iter()
+            .all(|id| listed.sessions.iter().any(|s| s.session_id.as_str() == *id));
+        if both_listening {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < park_deadline,
+            "timed out waiting for agy-pty-named and agy-resumed-renamed waiters to park"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
