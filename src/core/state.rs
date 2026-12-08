@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace,
-    normalize_optional_text, resolve_registration,
+    DeliveryStatus, DomainError, ExistingSession, MessageBody, MessageId, MessageRecord,
+    PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    TimestampMs, Workspace, normalize_optional_text, resolve_registration,
 };
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
@@ -67,13 +67,14 @@ impl BrokerState {
         let workspace = Workspace::parse(&input.workspace)?;
         let description = normalize_optional_text(input.description.as_deref());
 
-        let existing = self.sessions.get(&input.session_id).map(|record| {
-            (
-                record.registered_at,
-                record.last_seen_at,
-                self.session_secrets.get(&input.session_id),
-            )
-        });
+        let existing = match self.sessions.get(&input.session_id) {
+            Some(record) => ExistingSession::Present {
+                registered_at: record.registered_at,
+                last_seen_at: record.last_seen_at,
+                secret: self.session_secrets.get(&input.session_id),
+            },
+            None => ExistingSession::Absent,
+        };
         let resolution = resolve_registration(existing, &input)?;
 
         let record = SessionRecord {
@@ -127,9 +128,7 @@ impl BrokerState {
                 let unread_count = self
                     .messages
                     .values()
-                    .filter(|msg| {
-                        msg.to_session == session.session_id && msg.state == DeliveryState::Pending
-                    })
+                    .filter(|msg| msg.to_session == session.session_id && msg.status.is_pending())
                     .count();
                 PeerSummary {
                     session_id: session.session_id.clone(),
@@ -165,10 +164,8 @@ impl BrokerState {
             thread_id,
             body: body.into_inner(),
             metadata: input.metadata,
-            state: DeliveryState::Pending,
+            status: DeliveryStatus::Pending,
             created_at: input.now,
-            delivered_at: None,
-            revoked_at: None,
         };
 
         let messages = self
@@ -194,10 +191,9 @@ impl BrokerState {
         let delivered: Vec<MessageRecord> = self
             .messages
             .values()
-            .filter(|msg| msg.to_session == *session_id && msg.state == DeliveryState::Pending)
+            .filter(|msg| msg.to_session == *session_id && msg.status.is_pending())
             .map(|msg| MessageRecord {
-                state: DeliveryState::Delivered,
-                delivered_at: Some(now),
+                status: DeliveryStatus::Delivered { at: now },
                 ..msg.clone()
             })
             .collect();
@@ -206,16 +202,14 @@ impl BrokerState {
             .messages
             .iter()
             .map(|(id, msg)| {
-                let updated =
-                    if msg.to_session == *session_id && msg.state == DeliveryState::Pending {
-                        MessageRecord {
-                            state: DeliveryState::Delivered,
-                            delivered_at: Some(now),
-                            ..msg.clone()
-                        }
-                    } else {
-                        msg.clone()
-                    };
+                let updated = if msg.to_session == *session_id && msg.status.is_pending() {
+                    MessageRecord {
+                        status: DeliveryStatus::Delivered { at: now },
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
                 (*id, updated)
             })
             .collect();
@@ -262,16 +256,13 @@ impl BrokerState {
                 session_id: from_session.clone(),
             });
         }
-        if existing.state != DeliveryState::Pending {
-            return Err(DomainError::MessageNotRevocable {
-                message_id,
-                state: existing.state,
-            });
-        }
+        let status = existing
+            .status
+            .revoke(now)
+            .map_err(|state| DomainError::MessageNotRevocable { message_id, state })?;
 
         let revoked = MessageRecord {
-            state: DeliveryState::Revoked,
-            revoked_at: Some(now),
+            status,
             ..existing.clone()
         };
 
@@ -339,7 +330,7 @@ mod tests {
 
     use super::*;
     use crate::core::harness::Harness;
-    use crate::core::model::{ClientVendor, RegisterMode};
+    use crate::core::model::{ClientVendor, DeliveryState, RegisterMode};
 
     fn sid(s: &str) -> SessionId {
         SessionId::parse(s).unwrap()
@@ -613,7 +604,7 @@ mod tests {
             drained
                 .delivered
                 .iter()
-                .all(|m| m.state == DeliveryState::Delivered)
+                .all(|m| m.status.state() == DeliveryState::Delivered)
         );
 
         let drained_again = drained.state.drain_unread(&sid("receiver"), ts(301));
@@ -770,8 +761,10 @@ mod tests {
             .state
             .revoke_message(&sid("sender"), first.message.id, ts(260))
             .unwrap();
-        assert_eq!(revoked.message.state, DeliveryState::Revoked);
-        assert_eq!(revoked.message.revoked_at, Some(ts(260)));
+        assert_eq!(
+            revoked.message.status,
+            DeliveryStatus::Revoked { at: ts(260) }
+        );
         assert_eq!(revoked.state.messages.len(), 2);
 
         // Double revoke is rejected as not revocable.

@@ -72,6 +72,67 @@ pub struct HealthMetrics {
     pub mcp_tools_listed_count: u64,
 }
 
+/// Explicit authentication and auto-registration plan for `wait_for_message`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitAuthPlan {
+    /// Connection is already bound to a session; authorize against that binding without
+    /// auto-registering or recovering missing sessions.
+    Bound,
+    /// Connection is unbound, no `session_secret` was supplied, and full registration
+    /// metadata (`session_id`, `vendor`, `workspace`) is present: auto-register before waiting.
+    AutoRegister,
+    /// Connection is unbound and either a `session_secret` was supplied or registration
+    /// metadata is incomplete: verify secret first, and when `can_recover_missing` is true,
+    /// re-register seamlessly if the session row is absent (for example after a DB reset).
+    AuthenticateOrRecover { can_recover_missing: bool },
+}
+
+impl WaitAuthPlan {
+    /// Classifies how `wait_for_message` should authenticate or auto-register the caller.
+    pub fn plan(bound_session: Option<&SessionId>, params: &WaitForMessageParams) -> Self {
+        if bound_session.is_some() {
+            return Self::Bound;
+        }
+        let has_registration_metadata = params
+            .session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && params
+                .vendor
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && params
+                .workspace
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let has_secret = params
+            .session_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_secret && has_registration_metadata {
+            Self::AutoRegister
+        } else {
+            Self::AuthenticateOrRecover {
+                can_recover_missing: has_registration_metadata,
+            }
+        }
+    }
+}
+
+/// Typed parameters for sending a message matched by a [`SessionFilter`].
+#[derive(Debug, Clone)]
+struct SendFilteredRequest {
+    from_session: SessionId,
+    filter: SessionFilter,
+    min_recipients: usize,
+    max_recipients: usize,
+    dry_run: bool,
+    thread_id: Option<String>,
+    body: String,
+    metadata: std::collections::BTreeMap<String, String>,
+    now: TimestampMs,
+}
+
 /// Mutually exclusive outcome of a `wait_for_message` call.
 ///
 /// Makes illegal flag combinations (`timed_out && cancelled`, `timed_out && !messages.is_empty()`)
@@ -376,6 +437,13 @@ impl BrokerService {
         self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
     }
 
+    async fn echo_inbound_rendered_for(&self, session_id: &SessionId) -> Result<bool, BrokerError> {
+        let store = self.store.lock().await;
+        Ok(store
+            .get_session(session_id)?
+            .is_none_or(|s| !s.vendor.inbound_display_capability().is_programmatic()))
+    }
+
     pub async fn list_sessions(
         &self,
         params: ListSessionsParams,
@@ -454,17 +522,17 @@ impl BrokerService {
                 max_recipients,
                 dry_run,
             } => {
-                self.send_filtered_message(
+                self.send_filtered_message(SendFilteredRequest {
                     from_session,
                     filter,
                     min_recipients,
                     max_recipients,
                     dry_run,
-                    params.thread_id,
-                    params.body,
-                    params.metadata,
+                    thread_id: params.thread_id,
+                    body: params.body,
+                    metadata: params.metadata,
                     now,
-                )
+                })
                 .await
             }
         }
@@ -557,19 +625,21 @@ impl BrokerService {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_filtered_message(
         &self,
-        from_session: SessionId,
-        filter: SessionFilter,
-        min_recipients: usize,
-        max_recipients: usize,
-        dry_run: bool,
-        thread_id: Option<String>,
-        body: String,
-        metadata: std::collections::BTreeMap<String, String>,
-        now: TimestampMs,
+        request: SendFilteredRequest,
     ) -> Result<SendMessageResponse, BrokerError> {
+        let SendFilteredRequest {
+            from_session,
+            filter,
+            min_recipients,
+            max_recipients,
+            dry_run,
+            thread_id,
+            body,
+            metadata,
+            now,
+        } = request;
         let validated_body = MessageBody::parse(&body)?;
         let effective_ttl = filter
             .ttl_seconds
@@ -783,86 +853,26 @@ impl BrokerService {
     where
         F: FnOnce(&SessionId),
     {
-        let has_registration_metadata = params
-            .session_id
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            && params
-                .vendor
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            && params
-                .workspace
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-
-        let has_secret = params
-            .session_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-
-        let should_auto_register =
-            bound_session.is_none() && !has_secret && has_registration_metadata;
-
-        let (session_id, echo_rendered, auto_secret) = if should_auto_register {
-            let vendor = params.vendor.unwrap_or_default();
-            let workspace = params.workspace.unwrap_or_default();
-            let reg = self
-                .register(
-                    RegisterParams {
-                        session_id: params.session_id,
-                        vendor,
-                        workspace,
-                        description: params.description,
-                        supports_claude_channel: None,
-                        session_secret: None,
-                        mode: params.mode,
-                    },
-                    None,
-                    peer,
-                )
-                .await?;
-            (
-                reg.session.session_id,
-                reg.echo_inbound_rendered,
-                Some(reg.session_secret),
-            )
-        } else {
-            match self
-                .resolve_authorized_session(
-                    bound_session,
-                    params.session_id.as_deref(),
-                    params.session_secret.as_deref(),
-                )
-                .await
-            {
-                Ok(session_id) => {
-                    let echo_rendered = {
-                        let store = self.store.lock().await;
-                        store.get_session(&session_id)?.is_none_or(|s| {
-                            !s.vendor.inbound_display_capability().is_programmatic()
-                        })
-                    };
+        let (session_id, echo_rendered, auto_secret) =
+            match WaitAuthPlan::plan(bound_session, &params) {
+                WaitAuthPlan::Bound => {
+                    let session_id = self
+                        .resolve_authorized_session(
+                            bound_session,
+                            params.session_id.as_deref(),
+                            params.session_secret.as_deref(),
+                        )
+                        .await?;
+                    let echo_rendered = self.echo_inbound_rendered_for(&session_id).await?;
                     (session_id, echo_rendered, None)
                 }
-                Err(BrokerError::Domain(DomainError::UnauthorizedSession {
-                    session_id: missing,
-                })) if bound_session.is_none() && has_registration_metadata => {
-                    let session_exists = {
-                        let store = self.store.lock().await;
-                        store.get_session(&missing)?.is_some()
-                    };
-                    if session_exists {
-                        return Err(BrokerError::Domain(DomainError::UnauthorizedSession {
-                            session_id: missing,
-                        }));
-                    }
+                WaitAuthPlan::AutoRegister => {
                     let vendor = params.vendor.unwrap_or_default();
                     let workspace = params.workspace.unwrap_or_default();
                     let reg = self
                         .register(
                             RegisterParams {
-                                session_id: Some(missing.as_str().to_owned()),
+                                session_id: params.session_id,
                                 vendor,
                                 workspace,
                                 description: params.description,
@@ -880,9 +890,58 @@ impl BrokerService {
                         Some(reg.session_secret),
                     )
                 }
-                Err(err) => return Err(err),
-            }
-        };
+                WaitAuthPlan::AuthenticateOrRecover {
+                    can_recover_missing,
+                } => match self
+                    .resolve_authorized_session(
+                        None,
+                        params.session_id.as_deref(),
+                        params.session_secret.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(session_id) => {
+                        let echo_rendered = self.echo_inbound_rendered_for(&session_id).await?;
+                        (session_id, echo_rendered, None)
+                    }
+                    Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                        session_id: missing,
+                    })) if can_recover_missing => {
+                        let session_exists = {
+                            let store = self.store.lock().await;
+                            store.get_session(&missing)?.is_some()
+                        };
+                        if session_exists {
+                            return Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                                session_id: missing,
+                            }));
+                        }
+                        let vendor = params.vendor.unwrap_or_default();
+                        let workspace = params.workspace.unwrap_or_default();
+                        let reg = self
+                            .register(
+                                RegisterParams {
+                                    session_id: Some(missing.as_str().to_owned()),
+                                    vendor,
+                                    workspace,
+                                    description: params.description,
+                                    supports_claude_channel: None,
+                                    session_secret: None,
+                                    mode: params.mode,
+                                },
+                                None,
+                                peer,
+                            )
+                            .await?;
+                        (
+                            reg.session.session_id,
+                            reg.echo_inbound_rendered,
+                            Some(reg.session_secret),
+                        )
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
 
         on_bind(&session_id);
 
@@ -2008,7 +2067,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(revoked.message.state, crate::core::DeliveryState::Revoked);
+        assert_eq!(
+            revoked.message.status.state(),
+            crate::core::DeliveryState::Revoked
+        );
         assert_eq!(
             revoked.rendered,
             format!("↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked", idle_msg.id.as_i64())
@@ -2767,5 +2829,62 @@ mod tests {
             .unwrap();
         assert!(rebound.timed_out);
         assert!(rebound.session_secret.is_none());
+    }
+
+    mod wait_auth_plan_proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn opt_field_strategy() -> impl Strategy<Value = Option<String>> {
+            prop_oneof![
+                Just(None),
+                Just(Some(String::new())),
+                Just(Some("   \t ".to_owned())),
+                "[a-zA-Z0-9/_-]{1,16}".prop_map(Some),
+            ]
+        }
+
+        fn is_non_blank(field: &Option<String>) -> bool {
+            field.as_deref().is_some_and(|s| !s.trim().is_empty())
+        }
+
+        proptest! {
+            #[test]
+            fn wait_auth_plan_classification_preserves_invariants(
+                has_bound in any::<bool>(),
+                session_id in opt_field_strategy(),
+                vendor in opt_field_strategy(),
+                workspace in opt_field_strategy(),
+                session_secret in opt_field_strategy(),
+            ) {
+                let bound = has_bound.then(|| SessionId::parse("bound-peer").unwrap());
+                let params = WaitForMessageParams {
+                    session_id: session_id.clone(),
+                    vendor: vendor.clone(),
+                    workspace: workspace.clone(),
+                    session_secret: session_secret.clone(),
+                    ..WaitForMessageParams::default()
+                };
+
+                let plan = WaitAuthPlan::plan(bound.as_ref(), &params);
+                let has_metadata =
+                    is_non_blank(&session_id) && is_non_blank(&vendor) && is_non_blank(&workspace);
+                let has_secret = is_non_blank(&session_secret);
+
+                if has_bound {
+                    prop_assert_eq!(plan, WaitAuthPlan::Bound);
+                } else if !has_secret && has_metadata {
+                    prop_assert_eq!(plan, WaitAuthPlan::AutoRegister);
+                } else {
+                    prop_assert_eq!(
+                        plan,
+                        WaitAuthPlan::AuthenticateOrRecover {
+                            can_recover_missing: has_metadata,
+                        }
+                    );
+                }
+            }
+        }
     }
 }

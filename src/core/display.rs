@@ -83,7 +83,7 @@ impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
             thread_id: msg.thread_id.as_deref(),
             body: msg.body.as_str(),
             created_at: Some(msg.created_at),
-            delivered_at: msg.delivered_at,
+            delivered_at: msg.status.delivered_at(),
         }
     }
 }
@@ -156,7 +156,7 @@ pub fn format_inbound_message_with_style(
     target: RenderTarget,
     terminal_width: Option<u16>,
 ) -> String {
-    let sent_age = format_relative_age(msg.delivered_at.unwrap_or(now), msg.created_at);
+    let sent_age = format_relative_age(msg.status.delivered_at().unwrap_or(now), msg.created_at);
     format_message_with_style_and_age(
         &fmt.inbound_prefix,
         msg.from_session.as_str(),
@@ -1593,7 +1593,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::core::harness::Harness;
-    use crate::core::model::{DeliveryState, MessageId, SessionId, TimestampMs};
+    use crate::core::model::{DeliveryStatus, MessageId, SessionId, TimestampMs};
 
     use super::*;
 
@@ -1605,10 +1605,8 @@ mod tests {
             thread_id: thread_id.map(ToOwned::to_owned),
             body: body.to_owned(),
             metadata: BTreeMap::new(),
-            state: DeliveryState::Pending,
+            status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(1000).unwrap(),
-            delivered_at: None,
-            revoked_at: None,
         }
     }
 
@@ -2331,7 +2329,7 @@ mod tests {
             let delivered = TimestampMs::new(created.as_i64() + delta_ms).unwrap();
             let mut msg = sample_message(57, "claude-reviewer", Some("PR review"), "Looks good.");
             msg.created_at = created;
-            msg.delivered_at = Some(delivered);
+            msg.status = DeliveryStatus::Delivered { at: delivered };
 
             let expected_md_header = format!(
                 "📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"PR review\"`  🔖·`57`  🕒·`{expected_age}`"
@@ -2381,7 +2379,7 @@ mod tests {
         // When delivered_at is None, format_inbound_message_with_style falls back to `now`.
         let mut pending = sample_message(58, "ops-agent", None, "Pending delivery");
         pending.created_at = created;
-        pending.delivered_at = None;
+        pending.status = DeliveryStatus::Pending;
         let now = TimestampMs::new(created.as_i64() + 12_000).unwrap();
         let pending_header = "📩 ❮❮❮ 🤖·`ops-agent`  🔖·`58`  🕒·`12s ago`";
         let pending_divider = "┄".repeat(strip_ansi_and_backticks_width(pending_header));

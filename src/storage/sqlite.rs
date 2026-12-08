@@ -5,16 +5,19 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
-    ClientVendor, DeliveryState, DomainError, MessageBody, MessageId, MessageRecord, PeerSummary,
-    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs, Workspace, normalize_optional_text, resolve_registration,
+    ClientVendor, DeliveryState, DeliveryStatus, DomainError, ExistingSession, MessageBody,
+    MessageId, MessageRecord, PeerSummary, RegisterInput, RegisterMode, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
+    resolve_registration,
 };
 use crate::storage::{BrokerStore, StorageError, StoredRegistration};
 
-const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
-const MIGRATION_0002: &str = include_str!("../../migrations/0002_session_secrets.sql");
-const MIGRATION_0003: &str = include_str!("../../migrations/0003_revoked_state.sql");
-const MIGRATION_0004: &str = include_str!("../../migrations/0004_session_mode.sql");
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/0001_initial.sql")),
+    (2, include_str!("../../migrations/0002_session_secrets.sql")),
+    (3, include_str!("../../migrations/0003_revoked_state.sql")),
+    (4, include_str!("../../migrations/0004_session_mode.sql")),
+];
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -59,10 +62,11 @@ impl SqliteStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(MIGRATION_0001)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-            params![1_i64, current_unix_ms()],
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
         )?;
 
         let current_version: i64 = tx.query_row(
@@ -70,26 +74,15 @@ impl SqliteStore {
             [],
             |row| row.get(0),
         )?;
-        if current_version < 2 {
-            tx.execute_batch(MIGRATION_0002)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-                params![2_i64, current_unix_ms()],
-            )?;
-        }
-        if current_version < 3 {
-            tx.execute_batch(MIGRATION_0003)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-                params![3_i64, current_unix_ms()],
-            )?;
-        }
-        if current_version < 4 {
-            tx.execute_batch(MIGRATION_0004)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-                params![4_i64, current_unix_ms()],
-            )?;
+
+        for &(version, sql) in MIGRATIONS {
+            if current_version < version {
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                    params![version, current_unix_ms()],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -285,12 +278,15 @@ impl BrokerStore for SqliteStore {
             None => None,
         };
 
-        let resolution = resolve_registration(
-            existing_parsed
-                .as_ref()
-                .map(|(reg, last_seen, secret)| (*reg, *last_seen, secret.as_ref())),
-            &input,
-        )?;
+        let existing = match existing_parsed.as_ref() {
+            Some((registered_at, last_seen_at, secret)) => ExistingSession::Present {
+                registered_at: *registered_at,
+                last_seen_at: *last_seen_at,
+                secret: secret.as_ref(),
+            },
+            None => ExistingSession::Absent,
+        };
+        let resolution = resolve_registration(existing, &input)?;
 
         tx.execute(
             "INSERT INTO sessions (
@@ -397,10 +393,8 @@ impl BrokerStore for SqliteStore {
             thread_id,
             body: body.into_inner(),
             metadata: input.metadata,
-            state: DeliveryState::Pending,
+            status: DeliveryStatus::Pending,
             created_at: input.now,
-            delivered_at: None,
-            revoked_at: None,
         })
     }
 
@@ -473,10 +467,8 @@ impl BrokerStore for SqliteStore {
                     thread_id: row.thread_id,
                     body: row.body,
                     metadata,
-                    state: DeliveryState::Delivered,
+                    status: DeliveryStatus::Delivered { at: now },
                     created_at: TimestampMs::new(row.created_at)?,
-                    delivered_at: Some(now),
-                    revoked_at: None,
                 })
             })
             .collect()
@@ -502,6 +494,7 @@ impl BrokerStore for SqliteStore {
             delivery_state: String,
             created_at: i64,
             delivered_at: Option<i64>,
+            revoked_at: Option<i64>,
         }
 
         let row = tx
@@ -515,7 +508,8 @@ impl BrokerStore for SqliteStore {
                     metadata_json,
                     delivery_state,
                     created_at_ms,
-                    delivered_at_ms
+                    delivered_at_ms,
+                    revoked_at_ms
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -530,6 +524,7 @@ impl BrokerStore for SqliteStore {
                         delivery_state: row.get(6)?,
                         created_at: row.get(7)?,
                         delivered_at: row.get(8)?,
+                        revoked_at: row.get(9)?,
                     })
                 },
             )
@@ -548,13 +543,14 @@ impl BrokerStore for SqliteStore {
             }));
         }
 
-        let state = DeliveryState::parse(&row.delivery_state)?;
-        if state != DeliveryState::Pending {
-            return Err(StorageError::Domain(DomainError::MessageNotRevocable {
-                message_id,
-                state,
-            }));
-        }
+        let current_status = DeliveryStatus::from_parts(
+            DeliveryState::parse(&row.delivery_state)?,
+            row.delivered_at.map(TimestampMs::new).transpose()?,
+            row.revoked_at.map(TimestampMs::new).transpose()?,
+        )?;
+        let revoked_status = current_status.revoke(now).map_err(|state| {
+            StorageError::Domain(DomainError::MessageNotRevocable { message_id, state })
+        })?;
 
         tx.execute(
             "UPDATE messages
@@ -565,7 +561,6 @@ impl BrokerStore for SqliteStore {
         tx.commit()?;
 
         let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
-        let delivered_at = row.delivered_at.map(TimestampMs::new).transpose()?;
         Ok(MessageRecord {
             id: MessageId::new(row.id)?,
             from_session: row_from,
@@ -573,10 +568,8 @@ impl BrokerStore for SqliteStore {
             thread_id: row.thread_id,
             body: row.body,
             metadata,
-            state: DeliveryState::Revoked,
+            status: revoked_status,
             created_at: TimestampMs::new(row.created_at)?,
-            delivered_at,
-            revoked_at: Some(now),
         })
     }
 
@@ -829,8 +822,7 @@ mod tests {
         let revoked = store
             .revoke_message(&sid("sender"), pending.id, ts(1_300))
             .unwrap();
-        assert_eq!(revoked.state, DeliveryState::Revoked);
-        assert_eq!(revoked.revoked_at, Some(ts(1_300)));
+        assert_eq!(revoked.status, DeliveryStatus::Revoked { at: ts(1_300) });
 
         // Audit row remains in SQLite with delivery_state = 'revoked' and revoked_at_ms set.
         let (state_str, revoked_at_ms): (String, Option<i64>) = store
@@ -1012,5 +1004,85 @@ mod tests {
         let drained = store.drain_unread(&sid("reclaim-me"), ts(61_003)).unwrap();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].body, "pending before expiry");
+    }
+
+    #[test]
+    fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
+        let expected_versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        let read_versions = |conn: &Connection| -> Vec<i64> {
+            let mut stmt = conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<i64>, _>>()
+                .unwrap()
+        };
+
+        // 1. Fresh database applies every migration in order and reopening is idempotent.
+        let dir = tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh.sqlite3");
+        {
+            let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+            assert_eq!(read_versions(&store.conn), expected_versions);
+        }
+        {
+            let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+            assert_eq!(read_versions(&store.conn), expected_versions);
+        }
+
+        // 2. Legacy v1 database (with existing session + message) upgrades cleanly to latest.
+        let v1_path = dir.path().join("legacy_v1.sqlite3");
+        {
+            let conn = Connection::open(&v1_path).unwrap();
+            conn.execute_batch(MIGRATIONS[0].1).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, registered_at_ms, last_seen_at_ms)
+                 VALUES ('legacy-peer', 'codex', '/repo/legacy', NULL, 0, 500, 500)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (from_session, to_session, thread_id, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms)
+                 VALUES ('sender', 'legacy-peer', NULL, 'survives upgrade', '{}', 'pending', 600, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut upgraded = SqliteStore::open(&v1_path, 5000).unwrap();
+        assert_eq!(read_versions(&upgraded.conn), expected_versions);
+        let legacy_session = upgraded
+            .get_session(&sid("legacy-peer"))
+            .unwrap()
+            .expect("legacy v1 session must survive upgrade");
+        assert_eq!(legacy_session.mode, RegisterMode::Listen);
+        let drained = upgraded.drain_unread(&sid("legacy-peer"), ts(900)).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].body, "survives upgrade");
+        assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
+
+        // 3. Legacy v2 and v3 databases upgrade cleanly without re-running earlier DDL.
+        for stop_at in [2_usize, 3_usize] {
+            let path = dir.path().join(format!("legacy_v{stop_at}.sqlite3"));
+            {
+                let conn = Connection::open(&path).unwrap();
+                for &(version, sql) in &MIGRATIONS[..stop_at] {
+                    conn.execute_batch(sql).unwrap();
+                    conn.execute(
+                        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                        params![version],
+                    )
+                    .unwrap();
+                }
+            }
+            let store = SqliteStore::open(&path, 5000).unwrap();
+            assert_eq!(read_versions(&store.conn), expected_versions);
+        }
     }
 }

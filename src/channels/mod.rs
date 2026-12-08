@@ -130,7 +130,7 @@ pub fn build_channel_notification_with_style(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::core::{DeliveryState, MessageId, TimestampMs};
+    use crate::core::{DeliveryStatus, MessageId, TimestampMs};
 
     use super::*;
 
@@ -143,10 +143,8 @@ mod tests {
             thread_id: Some("review-1".to_owned()),
             body: "Ready for review".to_owned(),
             metadata: BTreeMap::from([("repo".to_owned(), "agentelegraph".to_owned())]),
-            state: DeliveryState::Pending,
+            status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(12345).unwrap(),
-            delivered_at: None,
-            revoked_at: None,
         };
 
         let notif = build_channel_notification_with_style(&message, &DisplayFormat::default());
