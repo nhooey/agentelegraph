@@ -55,6 +55,10 @@ pub const KNOWN_KEYS: &[&str] = &[
     "display.frame_body",
     "display.rule_max_width",
     "display.rule_fallback_width",
+    "launch.prompt_name",
+    "launch.name_shorthand",
+    "launch.sync_mux_title",
+    "launch.sync_cmux_workspace",
 ];
 
 /// Validated runtime configuration for `agentelegraph`.
@@ -71,6 +75,8 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     /// Message and session list display formatting settings.
     pub display: DisplayConfig,
+    /// Launch UX and multiplexer title synchronization settings.
+    pub launch: LaunchConfig,
 }
 
 /// Streamable HTTP MCP server listener configuration.
@@ -156,6 +162,50 @@ pub struct LoggingConfig {
 /// Message and session list display formatting configuration.
 pub use crate::core::DisplayFormat as DisplayConfig;
 
+/// Policy controlling when `agentelegraph launch` prompts on `/dev/tty` for a session name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptNamePolicy {
+    /// Prompt only when `<cwd-basename>` collides with an active session on the broker.
+    #[default]
+    OnCollision,
+    /// Always prompt for a session name on eligible fresh interactive launches.
+    Always,
+    /// Never prompt for a session name.
+    Never,
+}
+
+impl PromptNamePolicy {
+    /// Returns the kebab-case string representation of this prompt policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnCollision => "on-collision",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl fmt::Display for PromptNamePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Launch UX and multiplexer title synchronization configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchConfig {
+    /// Controls when `agentelegraph launch` prompts on `/dev/tty` for a session name.
+    pub prompt_name: PromptNamePolicy,
+    /// Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.
+    pub name_shorthand: bool,
+    /// Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+    pub sync_mux_title: bool,
+    /// Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
+    pub sync_cmux_workspace: bool,
+}
+
 /// Renders the JSON Schema for [`AppConfig`] serialized as YAML.
 pub fn render_schema_yaml() -> Result<String, ConfigError> {
     let schema = schemars::schema_for!(AppConfig);
@@ -193,6 +243,7 @@ pub struct FlagOverrides {
     pub db_path: Option<String>,
     pub ttl_seconds: Option<u64>,
     pub log_level: Option<String>,
+    pub prompt_name: Option<PromptNamePolicy>,
 }
 
 /// Merged configuration paired with per-key provenance and deprecation warnings.
@@ -651,7 +702,6 @@ fn record_leaf_sources(
 enum EnvValueKind {
     String,
     U64,
-    #[allow(dead_code)]
     Bool,
 }
 
@@ -738,7 +788,7 @@ fn collect_env_overrides_with_mapping(
 fn collect_env_overrides(
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, serde_yaml_ng::Value, String)>, ConfigError> {
-    let mapping: [(&str, &str, EnvValueKind); 8] = [
+    let mapping: [(&str, &str, EnvValueKind); 12] = [
         (
             "AGENTELEGRAPH_SERVER_HOST",
             "server.host",
@@ -779,13 +829,33 @@ fn collect_env_overrides(
             "logging.level",
             EnvValueKind::String,
         ),
+        (
+            "AGENTELEGRAPH_LAUNCH_PROMPT_NAME",
+            "launch.prompt_name",
+            EnvValueKind::String,
+        ),
+        (
+            "AGENTELEGRAPH_LAUNCH_NAME_SHORTHAND",
+            "launch.name_shorthand",
+            EnvValueKind::Bool,
+        ),
+        (
+            "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE",
+            "launch.sync_mux_title",
+            EnvValueKind::Bool,
+        ),
+        (
+            "AGENTELEGRAPH_LAUNCH_SYNC_CMUX_WORKSPACE",
+            "launch.sync_cmux_workspace",
+            EnvValueKind::Bool,
+        ),
     ];
 
     collect_env_overrides_with_mapping(env_vars, &mapping)
 }
 
 fn collect_flag_overrides(flags: &FlagOverrides) -> Vec<(String, serde_yaml_ng::Value, String)> {
-    let candidates: [Option<(&str, serde_yaml_ng::Value, &str)>; 6] = [
+    let candidates: [Option<(&str, serde_yaml_ng::Value, &str)>; 7] = [
         flags.host.as_ref().map(|v| {
             (
                 "server.host",
@@ -826,6 +896,18 @@ fn collect_flag_overrides(flags: &FlagOverrides) -> Vec<(String, serde_yaml_ng::
                 "logging.level",
                 serde_yaml_ng::Value::String(v.clone()),
                 "--log-level",
+            )
+        }),
+        flags.prompt_name.map(|policy| {
+            let flag = match policy {
+                PromptNamePolicy::Always => "--prompt-name",
+                PromptNamePolicy::Never => "--no-prompt-name",
+                PromptNamePolicy::OnCollision => "--prompt-name=on-collision",
+            };
+            (
+                "launch.prompt_name",
+                serde_yaml_ng::Value::String(policy.as_str().to_owned()),
+                flag,
             )
         }),
     ];
@@ -1455,5 +1537,211 @@ display:
         )
         .unwrap_err();
         assert!(too_small.to_string().contains("display.rule_max_width"));
+    }
+
+    #[test]
+    fn launch_defaults_deserialize_and_prompt_name_policy_variants_parse() {
+        let defaults = load_config(None, &BTreeMap::new(), &FlagOverrides::default()).unwrap();
+        assert_eq!(
+            defaults.config.launch,
+            LaunchConfig {
+                prompt_name: PromptNamePolicy::OnCollision,
+                name_shorthand: true,
+                sync_mux_title: true,
+                sync_cmux_workspace: false,
+            }
+        );
+
+        for (raw, expected) in [
+            ("on-collision", PromptNamePolicy::OnCollision),
+            ("always", PromptNamePolicy::Always),
+            ("never", PromptNamePolicy::Never),
+        ] {
+            let user_yaml = format!("launch:\n  prompt_name: {raw}\n");
+            let effective = load_config(
+                Some((Path::new("user.yaml"), &user_yaml)),
+                &BTreeMap::new(),
+                &FlagOverrides::default(),
+            )
+            .unwrap();
+            assert_eq!(effective.config.launch.prompt_name, expected);
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+        }
+
+        for invalid in ["on_collision", "sometimes", "true", ""] {
+            let user_yaml = format!("launch:\n  prompt_name: {invalid:?}\n");
+            let err = load_config(
+                Some((Path::new("user.yaml"), &user_yaml)),
+                &BTreeMap::new(),
+                &FlagOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Schema { .. }),
+                "expected schema error for launch.prompt_name={invalid:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_sparse_overrides_env_and_flag_precedence() {
+        let user_yaml = "launch:\n  prompt_name: always\n  sync_cmux_workspace: true\n";
+        let env = BTreeMap::from([
+            (
+                "AGENTELEGRAPH_LAUNCH_PROMPT_NAME".to_owned(),
+                "never".to_owned(),
+            ),
+            (
+                "AGENTELEGRAPH_LAUNCH_NAME_SHORTHAND".to_owned(),
+                "false".to_owned(),
+            ),
+            (
+                "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE".to_owned(),
+                "0".to_owned(),
+            ),
+        ]);
+
+        let env_effective = load_config(
+            Some((Path::new("/tmp/user.yaml"), user_yaml)),
+            &env,
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            env_effective.config.launch,
+            LaunchConfig {
+                prompt_name: PromptNamePolicy::Never,
+                name_shorthand: false,
+                sync_mux_title: false,
+                sync_cmux_workspace: true,
+            }
+        );
+        assert_eq!(
+            env_effective.provenance.get("launch.prompt_name"),
+            Some(&ConfigSource::Env(
+                "AGENTELEGRAPH_LAUNCH_PROMPT_NAME".to_owned()
+            ))
+        );
+        assert_eq!(
+            env_effective.provenance.get("launch.name_shorthand"),
+            Some(&ConfigSource::Env(
+                "AGENTELEGRAPH_LAUNCH_NAME_SHORTHAND".to_owned()
+            ))
+        );
+        assert_eq!(
+            env_effective.provenance.get("launch.sync_mux_title"),
+            Some(&ConfigSource::Env(
+                "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE".to_owned()
+            ))
+        );
+        assert_eq!(
+            env_effective.provenance.get("launch.sync_cmux_workspace"),
+            Some(&ConfigSource::User(PathBuf::from("/tmp/user.yaml")))
+        );
+
+        let flag_always = FlagOverrides {
+            prompt_name: Some(PromptNamePolicy::Always),
+            ..FlagOverrides::default()
+        };
+        let always_effective = load_config(
+            Some((Path::new("/tmp/user.yaml"), user_yaml)),
+            &env,
+            &flag_always,
+        )
+        .unwrap();
+        assert_eq!(
+            always_effective.config.launch.prompt_name,
+            PromptNamePolicy::Always
+        );
+        assert_eq!(
+            always_effective.provenance.get("launch.prompt_name"),
+            Some(&ConfigSource::Flag("--prompt-name".to_owned()))
+        );
+
+        let flag_never = FlagOverrides {
+            prompt_name: Some(PromptNamePolicy::Never),
+            ..FlagOverrides::default()
+        };
+        let never_effective = load_config(
+            Some((Path::new("/tmp/user.yaml"), user_yaml)),
+            &BTreeMap::new(),
+            &flag_never,
+        )
+        .unwrap();
+        assert_eq!(
+            never_effective.config.launch.prompt_name,
+            PromptNamePolicy::Never
+        );
+        assert_eq!(
+            never_effective.provenance.get("launch.prompt_name"),
+            Some(&ConfigSource::Flag("--no-prompt-name".to_owned()))
+        );
+
+        let bad_bool_env = BTreeMap::from([(
+            "AGENTELEGRAPH_LAUNCH_SYNC_CMUX_WORKSPACE".to_owned(),
+            "yes".to_owned(),
+        )]);
+        let err = load_config(None, &bad_bool_env, &FlagOverrides::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("launch.sync_cmux_workspace"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn unknown_launch_key_fails_with_suggestion() {
+        let err = load_config(
+            Some((Path::new("user.yaml"), "launch:\n  sync_mux_titel: false\n")),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("\"launch.sync_mux_titel\""), "got: {msg}");
+        assert!(msg.contains("\"launch.sync_mux_title\""), "got: {msg}");
+    }
+
+    #[test]
+    fn render_with_provenance_includes_launch_section_and_round_trips() {
+        let user_yaml = "launch:\n  sync_cmux_workspace: true\n";
+        let env = BTreeMap::from([(
+            "AGENTELEGRAPH_LAUNCH_NAME_SHORTHAND".to_owned(),
+            "false".to_owned(),
+        )]);
+        let flags = FlagOverrides {
+            prompt_name: Some(PromptNamePolicy::Always),
+            ..FlagOverrides::default()
+        };
+
+        let effective =
+            load_config(Some((Path::new("/tmp/user.yaml"), user_yaml)), &env, &flags).unwrap();
+        let rendered = effective.render_with_provenance();
+        assert!(rendered.contains("launch:\n"), "got:\n{rendered}");
+        assert!(
+            rendered.contains("  prompt_name: \"always\"  # flag: --prompt-name"),
+            "got:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("  name_shorthand: false  # env: AGENTELEGRAPH_LAUNCH_NAME_SHORTHAND"),
+            "got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  sync_mux_title: true  # defaults"),
+            "got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  sync_cmux_workspace: true  # user: /tmp/user.yaml"),
+            "got:\n{rendered}"
+        );
+
+        let reloaded = load_config(
+            Some((Path::new("/tmp/rendered.yaml"), &rendered)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.config, effective.config);
     }
 }

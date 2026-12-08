@@ -6,6 +6,9 @@ properties:
   display:
     description: Message and session list display formatting settings.
     $ref: '#/$defs/DisplayFormat'
+  launch:
+    description: Launch UX and multiplexer title synchronization settings.
+    $ref: '#/$defs/LaunchConfig'
   logging:
     description: Broker logging settings.
     $ref: '#/$defs/LoggingConfig'
@@ -25,6 +28,7 @@ required:
 - sessions
 - logging
 - display
+- launch
 $defs:
   DisplayFormat:
     description: Message and session list display formatting configuration.
@@ -102,6 +106,28 @@ $defs:
     - frame_body
     - rule_max_width
     - rule_fallback_width
+  LaunchConfig:
+    description: Launch UX and multiplexer title synchronization configuration.
+    type: object
+    properties:
+      name_shorthand:
+        description: 'Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.'
+        type: boolean
+      prompt_name:
+        description: Controls when `agentelegraph launch` prompts on `/dev/tty` for a session name.
+        $ref: '#/$defs/PromptNamePolicy'
+      sync_cmux_workspace:
+        description: Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
+        type: boolean
+      sync_mux_title:
+        description: Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+        type: boolean
+    additionalProperties: false
+    required:
+    - prompt_name
+    - name_shorthand
+    - sync_mux_title
+    - sync_cmux_workspace
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
     oneOf:
@@ -130,6 +156,18 @@ $defs:
     additionalProperties: false
     required:
     - level
+  PromptNamePolicy:
+    description: Policy controlling when `agentelegraph launch` prompts on `/dev/tty` for a session name.
+    oneOf:
+    - description: Prompt only when `<cwd-basename>` collides with an active session on the broker.
+      type: string
+      const: on-collision
+    - description: Always prompt for a session name on eligible fresh interactive launches.
+      type: string
+      const: always
+    - description: Never prompt for a session name.
+      type: string
+      const: never
   ServerConfig:
     description: Streamable HTTP MCP server listener configuration.
     type: object
