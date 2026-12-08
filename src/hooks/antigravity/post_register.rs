@@ -1,0 +1,256 @@
+//! Antigravity `PostToolUse` register hook handler.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::hooks::is_register_tool_name;
+use crate::util::now_unix_ms;
+use crate::util::xdg::non_empty_trimmed;
+
+use super::state_cache::record_registration_credentials;
+use super::{AntigravityToolCall, is_broker_server_name};
+
+#[derive(Debug, Deserialize)]
+struct AntigravityPostToolUsePayload {
+    #[serde(default, rename = "conversationId", alias = "conversation_id")]
+    conversation_id: Option<String>,
+    #[serde(default, rename = "toolCall")]
+    tool_call: Option<AntigravityToolCall>,
+    #[serde(default)]
+    tool_name: String,
+    #[serde(default, rename = "toolResponse", alias = "tool_response")]
+    tool_response: Value,
+    #[serde(default)]
+    result: Value,
+    #[serde(default, rename = "toolResult")]
+    tool_result: Value,
+}
+
+/// Outcome of evaluating an Antigravity `PostToolUse` payload for `register`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityPostRegisterOutcome {
+    pub registered_session_id: String,
+    pub cached: bool,
+    pub hook_output: Value,
+}
+
+/// Evaluates an Antigravity `PostToolUse` payload for `register` at timestamp `now_ms`,
+/// extracting `session.session_id` and `session_secret` and persisting them under
+/// `conversationId` (falling back to `fallback_conversation_id`).
+pub fn evaluate_post_register_with_state(
+    raw_json: &str,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+    now_ms: i64,
+) -> Option<AntigravityPostRegisterOutcome> {
+    let payload: AntigravityPostToolUsePayload = serde_json::from_str(raw_json).ok()?;
+    if !is_post_register_tool(&payload) {
+        return None;
+    }
+
+    let response_value = if !payload.tool_response.is_null() {
+        &payload.tool_response
+    } else if !payload.result.is_null() {
+        &payload.result
+    } else {
+        &payload.tool_result
+    };
+
+    let envelope = unwrap_register_response_json(response_value, 0)?;
+    let registered_id = envelope
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))?;
+    let session_secret = envelope
+        .get("session_secret")
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))?;
+
+    let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
+        .or_else(|| non_empty_trimmed(fallback_conversation_id));
+
+    let cached = match (state_dir, conv_id) {
+        (Some(dir), Some(cid)) => {
+            record_registration_credentials(dir, cid, registered_id, session_secret, now_ms)
+                .ok()
+                .flatten()
+                .is_some()
+        }
+        _ => false,
+    };
+
+    Some(AntigravityPostRegisterOutcome {
+        registered_session_id: registered_id.to_owned(),
+        cached,
+        hook_output: json!({}),
+    })
+}
+
+/// Evaluates an Antigravity `PostToolUse` payload for `register` using the current timestamp.
+pub fn evaluate_post_register(
+    raw_json: &str,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+) -> Option<AntigravityPostRegisterOutcome> {
+    evaluate_post_register_with_state(raw_json, state_dir, fallback_conversation_id, now_unix_ms())
+}
+
+fn is_post_register_tool(payload: &AntigravityPostToolUsePayload) -> bool {
+    if let Some(tc) = &payload.tool_call {
+        if tc.name == "call_mcp_tool" {
+            let server = tc
+                .args
+                .get("ServerName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tool = tc
+                .args
+                .get("ToolName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return is_broker_server_name(server) && tool == "register";
+        }
+        return is_register_tool_name(&tc.name);
+    }
+    payload.tool_name.is_empty() || is_register_tool_name(&payload.tool_name)
+}
+
+fn unwrap_register_response_json(value: &Value, depth: u8) -> Option<Value> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("session_secret") && map.contains_key("session") {
+                return Some(value.clone());
+            }
+            if let Some(Value::Array(blocks)) = map.get("content")
+                && let Some(found) = extract_register_from_blocks(blocks, depth + 1)
+            {
+                return Some(found);
+            }
+            for key in ["result", "output", "response", "text"] {
+                if let Some(inner) = map.get(key)
+                    && let Some(found) = unwrap_register_response_json(inner, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(blocks) => extract_register_from_blocks(blocks, depth + 1),
+        Value::String(raw) => {
+            let parsed = serde_json::from_str::<Value>(raw).ok()?;
+            unwrap_register_response_json(&parsed, depth + 1)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+fn extract_register_from_blocks(blocks: &[Value], depth: u8) -> Option<Value> {
+    blocks.iter().find_map(|block| {
+        let text = block.get("text").and_then(Value::as_str)?;
+        let parsed = serde_json::from_str::<Value>(text).ok()?;
+        unwrap_register_response_json(&parsed, depth)
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::super::state_cache::{load_conversation_state, record_conversation_title};
+    use super::*;
+
+    #[test]
+    fn antigravity_post_register_caches_credentials_and_preserves_title() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-post", "agy-worker", 1_000).unwrap();
+
+        // call_mcp_tool envelope with content-block JSON string.
+        let post_payload = json!({
+            "conversationId": "conv-post",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agy-worker" }
+                }
+            },
+            "toolResponse": {
+                "content": [{
+                    "type": "text",
+                    "text": json!({
+                        "session": { "session_id": "agy-worker" },
+                        "session_secret": "sec-post-123",
+                        "mode": "listen"
+                    }).to_string()
+                }]
+            }
+        })
+        .to_string();
+
+        let outcome =
+            evaluate_post_register_with_state(&post_payload, Some(state_dir.path()), None, 2_000)
+                .unwrap();
+        assert_eq!(outcome.registered_session_id, "agy-worker");
+        assert!(outcome.cached);
+        assert_eq!(outcome.hook_output, json!({}));
+
+        let cached = load_conversation_state(state_dir.path(), "conv-post").unwrap();
+        assert_eq!(cached.title.as_deref(), Some("agy-worker"));
+        assert_eq!(cached.session_id.as_deref(), Some("agy-worker"));
+        assert_eq!(cached.session_secret.as_deref(), Some("sec-post-123"));
+        assert_eq!(cached.updated_at_ms, 2_000);
+
+        // Falls back to ANTIGRAVITY_CONVERSATION_ID when stdin omits conversationId.
+        let fallback_payload = json!({
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_response": {
+                "session": { "session_id": "agy-fallback" },
+                "session_secret": "sec-fallback-456"
+            }
+        })
+        .to_string();
+        let fallback_out = evaluate_post_register_with_state(
+            &fallback_payload,
+            Some(state_dir.path()),
+            Some("conv-env-fallback"),
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(fallback_out.registered_session_id, "agy-fallback");
+        assert!(fallback_out.cached);
+        let cached_fallback =
+            load_conversation_state(state_dir.path(), "conv-env-fallback").unwrap();
+        assert_eq!(
+            cached_fallback.session_secret.as_deref(),
+            Some("sec-fallback-456")
+        );
+
+        // Non-register tools are ignored cleanly.
+        let other_payload = json!({
+            "conversationId": "conv-post",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "list_sessions",
+                    "Arguments": {}
+                }
+            },
+            "toolResponse": {
+                "session": { "session_id": "ignored" },
+                "session_secret": "ignored"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_post_register_with_state(&other_payload, Some(state_dir.path()), None, 4_000),
+            None
+        );
+    }
+}

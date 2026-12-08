@@ -1,0 +1,47 @@
+//! Antigravity `SessionStart`, `PreInvocation`, `PreToolUse`, and `PostToolUse` hooks for `agentelegraph`.
+
+mod client;
+mod post_register;
+mod pre_register;
+mod prompt_submit;
+mod session_start;
+mod state_cache;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+pub use client::{
+    ConversationServiceEnv, conversation_service_client, extract_conversation_title,
+    get_conversation_title, update_conversation_title,
+};
+pub use post_register::{
+    AntigravityPostRegisterOutcome, evaluate_post_register, evaluate_post_register_with_state,
+};
+pub use pre_register::{
+    PreRegisterOutcome, TitleSyncAction, decide_title_sync_action, evaluate_payload,
+    evaluate_pre_register, evaluate_pre_register_with_state, extract_payload_conversation_id,
+};
+pub use prompt_submit::handle_prompt_submit_with_dir;
+pub use session_start::{
+    AntigravitySessionStartEnv, AntigravitySessionStartPayload, SessionStartOutcome,
+    SessionStartTitleAction, decide_session_start_title_action,
+    format_resumed_session_start_system_message, format_session_start_system_message,
+    handle_session_start, handle_session_start_at,
+};
+pub use state_cache::{
+    AntigravityConversationState, ConversationStateUpdate, conversation_state_path,
+    default_state_dir, load_conversation_state, merge_conversation_state,
+    record_conversation_title, record_registration_credentials, update_conversation_state,
+};
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AntigravityToolCall {
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) args: Value,
+}
+
+pub(super) fn is_broker_server_name(server: &str) -> bool {
+    server.contains("agentelegraph") || server == "broker" || server.ends_with("_broker")
+}
