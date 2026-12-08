@@ -1,0 +1,501 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+
+use crate::core::harness::Harness;
+
+use super::*;
+
+#[test]
+fn client_vendor_serializes_canonical_string_labels_and_parses_aliases() {
+    let cases = [
+        (ClientVendor::Known(Harness::Antigravity), "\"antigravity\""),
+        (ClientVendor::Known(Harness::ClaudeCode), "\"claude-code\""),
+        (ClientVendor::Known(Harness::Codex), "\"codex\""),
+        (ClientVendor::Known(Harness::OpenCode), "\"opencode\""),
+        (ClientVendor::Other("custom".to_owned()), "\"custom\""),
+    ];
+
+    for (vendor, expected_json) in cases {
+        let encoded = serde_json::to_string(&vendor).unwrap();
+        assert_eq!(encoded, expected_json);
+        let decoded: ClientVendor = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, vendor);
+    }
+
+    let alias: ClientVendor = serde_json::from_str("\"open-code\"").unwrap();
+    assert_eq!(alias, ClientVendor::Known(Harness::OpenCode));
+    let agy_alias: ClientVendor = serde_json::from_str("\"agy\"").unwrap();
+    assert_eq!(agy_alias, ClientVendor::Known(Harness::Antigravity));
+    assert!(serde_json::from_str::<ClientVendor>("\"   \"").is_err());
+}
+
+#[test]
+fn register_mode_defaults_to_listen_and_formats_kebab_case() {
+    assert_eq!(RegisterMode::default(), RegisterMode::Listen);
+    assert_eq!(RegisterMode::Listen.as_str(), "listen");
+    assert_eq!(RegisterMode::OnDemand.as_str(), "on-demand");
+    assert_eq!(RegisterMode::SendOnly.as_str(), "send-only");
+}
+
+#[test]
+fn domain_validation_and_registration_authorization_helpers_enforce_invariants() {
+    assert_eq!(
+        Workspace::parse("  /repo/app  ").unwrap().as_str(),
+        "/repo/app"
+    );
+    assert_eq!(Workspace::parse("   "), Err(DomainError::EmptyWorkspace));
+
+    assert_eq!(
+        MessageBody::parse("  indented line\n").unwrap().as_str(),
+        "  indented line\n"
+    );
+    assert_eq!(
+        MessageBody::parse(" \n\t "),
+        Err(DomainError::EmptyMessageBody)
+    );
+
+    assert_eq!(
+        normalize_optional_text(Some("  topic  ")).as_deref(),
+        Some("topic")
+    );
+    assert_eq!(normalize_optional_text(Some("   ")), None);
+    assert_eq!(normalize_optional_text(None), None);
+
+    let stored = SessionSecret::parse("secret-1").unwrap();
+    let wrong = SessionSecret::parse("secret-2").unwrap();
+    assert!(authorize_registration(true, &stored, None));
+    assert!(authorize_registration(true, &stored, Some(&wrong)));
+    assert!(authorize_registration(false, &stored, Some(&stored)));
+    assert!(!authorize_registration(false, &stored, Some(&wrong)));
+    assert!(!authorize_registration(false, &stored, None));
+
+    assert!(!is_session_reclaimable(
+        false,
+        TimestampMs::new(1_000).unwrap(),
+        TimestampMs::new(61_000).unwrap(),
+        60,
+    ));
+    assert!(is_session_reclaimable(
+        false,
+        TimestampMs::new(1_000).unwrap(),
+        TimestampMs::new(61_001).unwrap(),
+        60,
+    ));
+    assert!(!is_session_reclaimable(
+        true,
+        TimestampMs::new(1_000).unwrap(),
+        TimestampMs::new(10_000_000).unwrap(),
+        60,
+    ));
+}
+
+#[test]
+fn workspace_parse_rejects_nix_store_paths_and_allows_normal_paths() {
+    let rejected = [
+        ("/nix/store", "/nix/store"),
+        ("/nix/store/", "/nix/store/"),
+        (
+            "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+            "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+        ),
+        (
+            "  /nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills \t\n",
+            "/nix/store/0rbrzkk8lk9cggzbv9vprqz2c5gxip4a-claude-skill-demo-0.1.0/share/claude-skills",
+        ),
+        ("  /nix/store  ", "/nix/store"),
+    ];
+
+    for (raw, expected) in rejected {
+        let err = Workspace::parse(raw).unwrap_err();
+        assert_eq!(
+            err,
+            DomainError::NixStoreWorkspace {
+                workspace: expected.to_owned(),
+            }
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("repository checkout root directory")
+                && msg.contains("/nix/store")
+                && msg.contains(expected),
+            "unexpected error message for {raw:?}: {msg}"
+        );
+    }
+
+    let allowed = [
+        ("/repo/app", "/repo/app"),
+        ("  /repo/nix-skills  ", "/repo/nix-skills"),
+        ("/nix/storefront", "/nix/storefront"),
+        ("/tmp/nix/store", "/tmp/nix/store"),
+        ("agentelegraph", "agentelegraph"),
+    ];
+
+    for (raw, expected) in allowed {
+        assert_eq!(Workspace::parse(raw).unwrap().as_str(), expected);
+    }
+}
+
+#[test]
+fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states() {
+    let base = |status: DeliveryStatus| MessageRecord {
+        id: MessageId::new(42).unwrap(),
+        from_session: SessionId::parse("sender").unwrap(),
+        to_session: SessionId::parse("receiver").unwrap(),
+        thread_id: Some("topic".to_owned()),
+        body: "hello".to_owned(),
+        metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+        status,
+        created_at: TimestampMs::new(1_000).unwrap(),
+    };
+
+    // Pending omits revoked_at and serializes delivered_at as null.
+    let pending = base(DeliveryStatus::Pending);
+    let pending_val = serde_json::to_value(&pending).unwrap();
+    assert_eq!(pending_val["state"], "pending");
+    assert!(pending_val.get("delivered_at").unwrap().is_null());
+    assert!(pending_val.get("revoked_at").is_none());
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
+        pending
+    );
+
+    // Delivered sets delivered_at and omits revoked_at.
+    let delivered = base(DeliveryStatus::Delivered {
+        at: TimestampMs::new(1_500).unwrap(),
+    });
+    let delivered_val = serde_json::to_value(&delivered).unwrap();
+    assert_eq!(delivered_val["state"], "delivered");
+    assert_eq!(delivered_val["delivered_at"], 1_500);
+    assert!(delivered_val.get("revoked_at").is_none());
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(delivered_val).unwrap(),
+        delivered
+    );
+
+    // Revoked sets revoked_at and keeps delivered_at null.
+    let revoked = base(DeliveryStatus::Revoked {
+        at: TimestampMs::new(1_600).unwrap(),
+    });
+    let revoked_val = serde_json::to_value(&revoked).unwrap();
+    assert_eq!(revoked_val["state"], "revoked");
+    assert!(revoked_val.get("delivered_at").unwrap().is_null());
+    assert_eq!(revoked_val["revoked_at"], 1_600);
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(revoked_val).unwrap(),
+        revoked
+    );
+
+    // Impossible combinations fail deserialization.
+    let impossible_cases = [
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "pending",
+            "created_at": 1000, "delivered_at": 1500
+        }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "delivered",
+            "created_at": 1000, "delivered_at": null
+        }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "delivered",
+            "created_at": 1000, "delivered_at": 1500, "revoked_at": 1600
+        }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "revoked",
+            "created_at": 1000, "delivered_at": null
+        }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "revoked",
+            "created_at": 1000, "delivered_at": 1500, "revoked_at": 1600
+        }),
+    ];
+    for bad in impossible_cases {
+        assert!(
+            serde_json::from_value::<MessageRecord>(bad.clone()).is_err(),
+            "expected invalid MessageRecord JSON to fail: {bad}"
+        );
+    }
+}
+
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    enum DeliveryOp {
+        Deliver(i64),
+        Revoke(i64),
+    }
+
+    #[derive(Debug, Clone)]
+    enum SecretChoice {
+        None,
+        Matching,
+        Wrong,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RegisterOp {
+        delta_ms: u32,
+        caller_already_bound: bool,
+        secret_choice: SecretChoice,
+        has_active_listener: bool,
+        ttl_seconds: u64,
+        seed_legacy_without_secret: bool,
+    }
+
+    fn delivery_op_strategy() -> impl Strategy<Value = DeliveryOp> {
+        prop_oneof![
+            (0_i64..10_000_000).prop_map(DeliveryOp::Deliver),
+            (0_i64..10_000_000).prop_map(DeliveryOp::Revoke),
+        ]
+    }
+
+    fn register_op_strategy() -> impl Strategy<Value = RegisterOp> {
+        (
+            0_u32..120_000,
+            any::<bool>(),
+            prop_oneof![
+                Just(SecretChoice::None),
+                Just(SecretChoice::Matching),
+                Just(SecretChoice::Wrong),
+            ],
+            any::<bool>(),
+            1_u64..120,
+            any::<bool>(),
+        )
+            .prop_map(
+                |(
+                    delta_ms,
+                    caller_already_bound,
+                    secret_choice,
+                    has_active_listener,
+                    ttl_seconds,
+                    seed_legacy_without_secret,
+                )| RegisterOp {
+                    delta_ms,
+                    caller_already_bound,
+                    secret_choice,
+                    has_active_listener,
+                    ttl_seconds,
+                    seed_legacy_without_secret,
+                },
+            )
+    }
+
+    proptest! {
+        #[test]
+        fn delivery_status_sequence_oracle_forbids_terminal_transitions(
+            ops in prop::collection::vec(delivery_op_strategy(), 1..40)
+        ) {
+            let mut status = DeliveryStatus::Pending;
+            let mut terminal_at: Option<(DeliveryState, TimestampMs)> = None;
+
+            for op in ops {
+                match op {
+                    DeliveryOp::Deliver(raw_ts) => {
+                        let at = TimestampMs::new(raw_ts).unwrap();
+                        let result = status.deliver(at);
+                        match terminal_at {
+                            None => {
+                                let next = result.expect("deliver from Pending must succeed");
+                                prop_assert_eq!(next, DeliveryStatus::Delivered { at });
+                                status = next;
+                                terminal_at = Some((DeliveryState::Delivered, at));
+                            }
+                            Some((expected_state, expected_at)) => {
+                                prop_assert_eq!(result, Err(expected_state));
+                                match expected_state {
+                                    DeliveryState::Delivered => {
+                                        prop_assert_eq!(status, DeliveryStatus::Delivered { at: expected_at });
+                                    }
+                                    DeliveryState::Revoked => {
+                                        prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
+                                    }
+                                    DeliveryState::Pending => unreachable!(),
+                                }
+                            }
+                        }
+                    }
+                    DeliveryOp::Revoke(raw_ts) => {
+                        let at = TimestampMs::new(raw_ts).unwrap();
+                        let result = status.revoke(at);
+                        match terminal_at {
+                            None => {
+                                let next = result.expect("revoke from Pending must succeed");
+                                prop_assert_eq!(next, DeliveryStatus::Revoked { at });
+                                status = next;
+                                terminal_at = Some((DeliveryState::Revoked, at));
+                            }
+                            Some((expected_state, expected_at)) => {
+                                prop_assert_eq!(result, Err(expected_state));
+                                match expected_state {
+                                    DeliveryState::Delivered => {
+                                        prop_assert_eq!(status, DeliveryStatus::Delivered { at: expected_at });
+                                    }
+                                    DeliveryState::Revoked => {
+                                        prop_assert_eq!(status, DeliveryStatus::Revoked { at: expected_at });
+                                    }
+                                    DeliveryState::Pending => unreachable!(),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Lossless column projection and reconstruction invariant.
+                let (state, delivered_at, revoked_at) = status.to_parts();
+                prop_assert_eq!(
+                    DeliveryStatus::from_parts(state, delivered_at, revoked_at).unwrap(),
+                    status
+                );
+                // Mutual exclusion: delivered_at and revoked_at can never both be Some.
+                prop_assert!(!(delivered_at.is_some() && revoked_at.is_some()));
+            }
+        }
+
+        #[test]
+        fn registration_decision_sequence_oracle_never_reclaims_live_session(
+            ops in prop::collection::vec(register_op_strategy(), 1..30)
+        ) {
+            let mut clock_ms: i64 = 1_000;
+            let mut slot: Option<(TimestampMs, TimestampMs, Option<SessionSecret>)> = None;
+
+            for (step, op) in ops.into_iter().enumerate() {
+                clock_ms = clock_ms.saturating_add(i64::from(op.delta_ms));
+                let now = TimestampMs::new(clock_ms).unwrap();
+                let generated_secret = SessionSecret::parse(&format!("gen-{step}")).unwrap();
+
+                if op.seed_legacy_without_secret
+                    && let Some((_, _, ref mut sec)) = slot
+                {
+                    *sec = None;
+                }
+
+                let provided_secret = match (&slot, &op.secret_choice) {
+                    (_, SecretChoice::None) => None,
+                    (Some((_, _, Some(stored))), SecretChoice::Matching) => Some(stored.clone()),
+                    (_, SecretChoice::Matching | SecretChoice::Wrong) => {
+                        Some(SessionSecret::parse(&format!("wrong-{step}")).unwrap())
+                    }
+                };
+
+                let input = RegisterInput {
+                    session_id: SessionId::parse("peer-slot").unwrap(),
+                    vendor: ClientVendor::Known(Harness::Antigravity),
+                    workspace: "/repo/app".to_owned(),
+                    description: None,
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    caller_already_bound: op.caller_already_bound,
+                    provided_secret,
+                    generated_secret: generated_secret.clone(),
+                    has_active_listener: op.has_active_listener,
+                    session_ttl_seconds: op.ttl_seconds,
+                    now,
+                };
+
+                let existing = match slot.as_ref() {
+                    None => ExistingSession::Absent,
+                    Some((registered_at, last_seen_at, secret)) => ExistingSession::Present {
+                        registered_at: *registered_at,
+                        last_seen_at: *last_seen_at,
+                        secret: secret.as_ref(),
+                    },
+                };
+
+                let decision = decide_registration(existing, &input);
+                let resolution = resolve_registration(existing, &input);
+
+                match slot.clone() {
+                    None => {
+                        prop_assert_eq!(decision, Ok(RegistrationDecision::CreateNew));
+                        let res = resolution.unwrap();
+                        prop_assert!(res.created);
+                        prop_assert_eq!(res.registered_at, now);
+                        prop_assert_eq!(&res.session_secret, &generated_secret);
+                        slot = Some((res.registered_at, now, Some(res.session_secret)));
+                    }
+                    Some((orig_reg, last_seen, Some(stored))) => {
+                        let authorized = op.caller_already_bound
+                            || input
+                                .provided_secret
+                                .as_ref()
+                                .is_some_and(|p| stored.constant_time_eq(p));
+                        let reclaimable = is_session_reclaimable(
+                            op.has_active_listener,
+                            last_seen,
+                            now,
+                            op.ttl_seconds,
+                        );
+
+                        if authorized {
+                            prop_assert_eq!(
+                                decision,
+                                Ok(RegistrationDecision::RefreshExisting {
+                                    registered_at: orig_reg,
+                                    secret: stored.clone(),
+                                })
+                            );
+                            let res = resolution.unwrap();
+                            prop_assert!(!res.created);
+                            prop_assert_eq!(res.registered_at, orig_reg);
+                            prop_assert_eq!(&res.session_secret, &stored);
+                            slot = Some((res.registered_at, now, Some(res.session_secret)));
+                        } else if reclaimable {
+                            prop_assert!(!op.has_active_listener);
+                            prop_assert_eq!(decision, Ok(RegistrationDecision::ReclaimExpired));
+                            let res = resolution.unwrap();
+                            prop_assert!(res.created);
+                            prop_assert_eq!(res.registered_at, now);
+                            prop_assert_eq!(&res.session_secret, &generated_secret);
+                            slot = Some((res.registered_at, now, Some(res.session_secret)));
+                        } else {
+                            // Live session with unauthorized caller must NEVER be reclaimed.
+                            let expected_err = DomainError::UnauthorizedSession {
+                                session_id: input.session_id.clone(),
+                            };
+                            prop_assert_eq!(decision, Err(expected_err.clone()));
+                            prop_assert_eq!(resolution, Err(expected_err));
+                        }
+                    }
+                    Some((orig_reg, last_seen, None)) => {
+                        let reclaimable = is_session_reclaimable(
+                            op.has_active_listener,
+                            last_seen,
+                            now,
+                            op.ttl_seconds,
+                        );
+                        if reclaimable {
+                            prop_assert_eq!(decision, Ok(RegistrationDecision::ReclaimExpired));
+                            let res = resolution.unwrap();
+                            prop_assert!(res.created);
+                            prop_assert_eq!(res.registered_at, now);
+                            prop_assert_eq!(&res.session_secret, &generated_secret);
+                            slot = Some((res.registered_at, now, Some(res.session_secret)));
+                        } else {
+                            prop_assert_eq!(
+                                decision,
+                                Ok(RegistrationDecision::RefreshExisting {
+                                    registered_at: orig_reg,
+                                    secret: generated_secret.clone(),
+                                })
+                            );
+                            let res = resolution.unwrap();
+                            prop_assert!(!res.created);
+                            prop_assert_eq!(res.registered_at, orig_reg);
+                            prop_assert_eq!(&res.session_secret, &generated_secret);
+                            slot = Some((res.registered_at, now, Some(res.session_secret)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
