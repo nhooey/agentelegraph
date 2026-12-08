@@ -84,16 +84,160 @@ impl AnsiStripper {
     }
 }
 
+#[derive(Debug, Clone)]
+enum MatcherState {
+    Watching { tail: Vec<u8>, ansi: AnsiStripper },
+    Triggered,
+}
+
+/// Predicate evaluated against the rolling ANSI-stripped tail buffer of [`StreamMatcher`].
+pub trait StreamPredicate {
+    /// Maximum byte length of any pattern matched by this predicate.
+    fn max_needle_len(&self) -> usize;
+
+    /// Returns `true` when `haystack` contains a match.
+    fn matches(&self, haystack: &[u8]) -> bool;
+}
+
+/// Matches a single static byte sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleNeedle {
+    needle: &'static [u8],
+}
+
+impl SingleNeedle {
+    /// Creates a predicate matching `needle`.
+    #[must_use]
+    pub const fn new(needle: &'static str) -> Self {
+        Self {
+            needle: needle.as_bytes(),
+        }
+    }
+}
+
+impl StreamPredicate for SingleNeedle {
+    fn max_needle_len(&self) -> usize {
+        self.needle.len()
+    }
+
+    fn matches(&self, haystack: &[u8]) -> bool {
+        !self.needle.is_empty() && contains_subslice(haystack, self.needle)
+    }
+}
+
+/// Matches any non-empty marker in a static list of strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnyNeedle {
+    needles: &'static [&'static str],
+    max_needle_len: usize,
+}
+
+impl AnyNeedle {
+    /// Creates a predicate matching any non-empty marker in `needles`.
+    #[must_use]
+    pub fn new(needles: &'static [&'static str]) -> Self {
+        let max_needle_len = needles.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            needles,
+            max_needle_len,
+        }
+    }
+}
+
+impl StreamPredicate for AnyNeedle {
+    fn max_needle_len(&self) -> usize {
+        self.max_needle_len
+    }
+
+    fn matches(&self, haystack: &[u8]) -> bool {
+        self.needles.iter().any(|needle| {
+            let bytes = needle.as_bytes();
+            !bytes.is_empty() && contains_subslice(haystack, bytes)
+        })
+    }
+}
+
+/// Incremental, single-shot byte-stream matcher that scans ANSI-stripped PTY output
+/// across arbitrary read chunk boundaries until its [`StreamPredicate`] matches.
+#[derive(Debug, Clone)]
+pub struct StreamMatcher<P> {
+    predicate: P,
+    state: MatcherState,
+}
+
+impl<P: StreamPredicate> StreamMatcher<P> {
+    /// Creates a new matcher backed by `predicate`.
+    #[must_use]
+    pub fn new(predicate: P) -> Self {
+        let capacity = predicate.max_needle_len().saturating_mul(2);
+        Self {
+            predicate,
+            state: MatcherState::Watching {
+                tail: Vec::with_capacity(capacity),
+                ansi: AnsiStripper::default(),
+            },
+        }
+    }
+
+    /// Returns `true` if the predicate has already matched.
+    #[must_use]
+    pub const fn is_triggered(&self) -> bool {
+        matches!(self.state, MatcherState::Triggered)
+    }
+
+    /// Feeds the next raw PTY output chunk into the matcher.
+    ///
+    /// Returns `true` on the exact chunk where a match is first completed,
+    /// and `false` on all subsequent chunks (single-shot).
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        let max_needle_len = self.predicate.max_needle_len();
+        if max_needle_len == 0 {
+            return false;
+        }
+
+        match &mut self.state {
+            MatcherState::Triggered => false,
+            MatcherState::Watching { tail, ansi } => {
+                for &byte in chunk {
+                    if let Some(plain) = ansi.step(byte) {
+                        tail.push(plain);
+                    }
+                }
+
+                if self.predicate.matches(tail) {
+                    self.state = MatcherState::Triggered;
+                    return true;
+                }
+
+                let keep = max_needle_len.saturating_sub(1);
+                if tail.len() > keep {
+                    let drain_len = tail.len() - keep;
+                    tail.drain(..drain_len);
+                }
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn tail_len(&self) -> usize {
+        match &self.state {
+            MatcherState::Watching { tail, .. } => tail.len(),
+            MatcherState::Triggered => 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn max_needle_len(&self) -> usize {
+        self.predicate.max_needle_len()
+    }
+}
+
 /// Incremental, single-shot byte-stream matcher that detects [`AGY_EXIT_BANNER`]
 /// across arbitrary PTY read chunk boundaries while ignoring interleaved ANSI
 /// CSI/OSC/charset escape sequences.
 #[derive(Debug, Clone)]
-pub struct ExitBannerWatcher {
-    needle: &'static [u8],
-    tail: Vec<u8>,
-    ansi: AnsiStripper,
-    triggered: bool,
-}
+pub struct ExitBannerWatcher(StreamMatcher<SingleNeedle>);
 
 impl Default for ExitBannerWatcher {
     fn default() -> Self {
@@ -105,18 +249,13 @@ impl ExitBannerWatcher {
     /// Creates a new watcher matching `needle` (must be non-empty ASCII/UTF-8 text).
     #[must_use]
     pub fn new(needle: &'static str) -> Self {
-        Self {
-            needle: needle.as_bytes(),
-            tail: Vec::with_capacity(needle.len().saturating_mul(2)),
-            ansi: AnsiStripper::default(),
-            triggered: false,
-        }
+        Self(StreamMatcher::new(SingleNeedle::new(needle)))
     }
 
     /// Returns `true` if the banner has already been observed.
     #[must_use]
     pub const fn is_triggered(&self) -> bool {
-        self.triggered
+        self.0.is_triggered()
     }
 
     /// Feeds the next raw PTY output chunk into the watcher.
@@ -124,28 +263,7 @@ impl ExitBannerWatcher {
     /// Returns `true` on the exact chunk where the banner is first completed,
     /// and `false` on all subsequent chunks (single-shot).
     pub fn feed(&mut self, chunk: &[u8]) -> bool {
-        if self.triggered || self.needle.is_empty() {
-            return false;
-        }
-
-        for &byte in chunk {
-            if let Some(plain) = self.ansi.step(byte) {
-                self.tail.push(plain);
-            }
-        }
-
-        if contains_subslice(&self.tail, self.needle) {
-            self.triggered = true;
-            self.tail.clear();
-            return true;
-        }
-
-        let keep = self.needle.len().saturating_sub(1);
-        if self.tail.len() > keep {
-            let drain_len = self.tail.len() - keep;
-            self.tail.drain(..drain_len);
-        }
-        false
+        self.0.feed(chunk)
     }
 }
 
@@ -153,13 +271,7 @@ impl ExitBannerWatcher {
 /// interactive prompt has mounted (any marker in [`AGY_PROMPT_READY_MARKERS`]),
 /// across arbitrary PTY read chunk boundaries while ignoring ANSI escape sequences.
 #[derive(Debug, Clone)]
-pub struct PromptReadyWatcher {
-    needles: &'static [&'static str],
-    max_needle_len: usize,
-    tail: Vec<u8>,
-    ansi: AnsiStripper,
-    triggered: bool,
-}
+pub struct PromptReadyWatcher(StreamMatcher<AnyNeedle>);
 
 impl Default for PromptReadyWatcher {
     fn default() -> Self {
@@ -171,20 +283,13 @@ impl PromptReadyWatcher {
     /// Creates a new watcher that triggers when any non-empty marker in `needles` appears.
     #[must_use]
     pub fn new(needles: &'static [&'static str]) -> Self {
-        let max_needle_len = needles.iter().map(|s| s.len()).max().unwrap_or(0);
-        Self {
-            needles,
-            max_needle_len,
-            tail: Vec::with_capacity(max_needle_len.saturating_mul(2)),
-            ansi: AnsiStripper::default(),
-            triggered: false,
-        }
+        Self(StreamMatcher::new(AnyNeedle::new(needles)))
     }
 
     /// Returns `true` if any prompt-readiness marker has already been observed.
     #[must_use]
     pub const fn is_triggered(&self) -> bool {
-        self.triggered
+        self.0.is_triggered()
     }
 
     /// Feeds the next raw PTY output chunk into the watcher.
@@ -192,32 +297,7 @@ impl PromptReadyWatcher {
     /// Returns `true` on the exact chunk where a readiness marker is first completed,
     /// and `false` on all subsequent chunks (single-shot).
     pub fn feed(&mut self, chunk: &[u8]) -> bool {
-        if self.triggered || self.max_needle_len == 0 {
-            return false;
-        }
-
-        for &byte in chunk {
-            if let Some(plain) = self.ansi.step(byte) {
-                self.tail.push(plain);
-            }
-        }
-
-        let matched = self.needles.iter().any(|needle| {
-            let bytes = needle.as_bytes();
-            !bytes.is_empty() && contains_subslice(&self.tail, bytes)
-        });
-        if matched {
-            self.triggered = true;
-            self.tail.clear();
-            return true;
-        }
-
-        let keep = self.max_needle_len.saturating_sub(1);
-        if self.tail.len() > keep {
-            let drain_len = self.tail.len() - keep;
-            self.tail.drain(..drain_len);
-        }
-        false
+        self.0.feed(chunk)
     }
 }
 
@@ -288,7 +368,7 @@ mod tests {
             assert!(!watcher.feed(b"Resume with -c (or something else)\r\n"));
         }
         assert!(!watcher.is_triggered());
-        assert!(watcher.tail.len() < AGY_EXIT_BANNER.len());
+        assert!(watcher.0.tail_len() < AGY_EXIT_BANNER.len());
     }
 
     #[test]
@@ -330,7 +410,7 @@ mod tests {
             assert!(!watcher.feed(b"Connecting to MCP servers...\r\n"));
         }
         assert!(!watcher.is_triggered());
-        assert!(watcher.tail.len() < watcher.max_needle_len);
+        assert!(watcher.0.tail_len() < watcher.0.max_needle_len());
 
         let stream = b"\x1b[2mAuto mode: off\x1b[0m";
         let mut triggers = 0usize;
@@ -341,5 +421,17 @@ mod tests {
         }
         assert_eq!(triggers, 1);
         assert!(watcher.is_triggered());
+        assert_eq!(watcher.0.tail_len(), 0);
+    }
+
+    #[test]
+    fn stream_matcher_ignores_empty_needles() {
+        let mut single = ExitBannerWatcher::new("");
+        assert!(!single.feed(b"anything"));
+        assert!(!single.is_triggered());
+
+        let mut multi = PromptReadyWatcher::new(&[]);
+        assert!(!multi.feed(b"anything"));
+        assert!(!multi.is_triggered());
     }
 }

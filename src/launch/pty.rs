@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -206,16 +205,212 @@ pub async fn cancel_agy_session_waiters(ctx: &PtyCancelContext) -> usize {
     total_cancelled
 }
 
-fn trigger_cancel_once(fired: &Arc<AtomicBool>, ctx: &PtyCancelContext) {
-    if fired
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let ctx_clone = ctx.clone();
-        tokio::spawn(async move {
-            let _ = cancel_agy_session_waiters(&ctx_clone).await;
-        });
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptPhase {
+    Disabled,
+    WaitingBoth { prompt: String },
+    WaitingMcp { prompt: String },
+    WaitingTui { prompt: String },
+    Done,
+}
+
+impl PromptPhase {
+    fn from_injection(prompt_injection: Option<&PtyPromptInjection>) -> Self {
+        match prompt_injection {
+            Some(cfg) => Self::WaitingBoth {
+                prompt: cfg.prompt.clone(),
+            },
+            None => Self::Disabled,
+        }
     }
+
+    const fn wants_tui_ready(&self) -> bool {
+        matches!(self, Self::WaitingBoth { .. } | Self::WaitingTui { .. })
+    }
+
+    const fn wants_mcp_ready(&self) -> bool {
+        matches!(self, Self::WaitingBoth { .. } | Self::WaitingMcp { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPhase {
+    Armed,
+    Fired,
+}
+
+impl CancelPhase {
+    const fn is_armed(self) -> bool {
+        matches!(self, Self::Armed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtyEvent {
+    TuiReady,
+    McpReady,
+    FallbackExpired,
+    ExitBanner,
+    SigTerm,
+    SigHup,
+    SigWinch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PtyEffect {
+    StartFallbackTimer,
+    CancelFallbackTimer,
+    AbortMcpPoller,
+    InjectPrompt(String),
+    TriggerCancel,
+    ForwardSignal(Signal),
+    ResizePty,
+}
+
+fn cancel_prompt_phase(prompt: PromptPhase) -> (PromptPhase, Vec<PtyEffect>) {
+    match prompt {
+        PromptPhase::Disabled => (PromptPhase::Disabled, Vec::new()),
+        PromptPhase::Done => (PromptPhase::Done, Vec::new()),
+        PromptPhase::WaitingBoth { prompt: _ } => {
+            (PromptPhase::Done, vec![PtyEffect::AbortMcpPoller])
+        }
+        PromptPhase::WaitingMcp { prompt: _ } => (
+            PromptPhase::Done,
+            vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller],
+        ),
+        PromptPhase::WaitingTui { prompt: _ } => (PromptPhase::Done, Vec::new()),
+    }
+}
+
+fn step_cancel(
+    prompt: PromptPhase,
+    cancel: CancelPhase,
+    forwarded_signal: Option<Signal>,
+) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
+    let (next_prompt, mut effects) = cancel_prompt_phase(prompt);
+    let next_cancel = match cancel {
+        CancelPhase::Armed => {
+            effects.push(PtyEffect::TriggerCancel);
+            CancelPhase::Fired
+        }
+        CancelPhase::Fired => CancelPhase::Fired,
+    };
+    if let Some(sig) = forwarded_signal {
+        effects.push(PtyEffect::ForwardSignal(sig));
+    }
+    (next_prompt, next_cancel, effects)
+}
+
+fn step_pty(
+    prompt: PromptPhase,
+    cancel: CancelPhase,
+    ev: PtyEvent,
+) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
+    match ev {
+        PtyEvent::SigWinch => (prompt, cancel, vec![PtyEffect::ResizePty]),
+        PtyEvent::ExitBanner => step_cancel(prompt, cancel, None),
+        PtyEvent::SigTerm => step_cancel(prompt, cancel, Some(Signal::TERM)),
+        PtyEvent::SigHup => step_cancel(prompt, cancel, Some(Signal::HUP)),
+        PtyEvent::TuiReady => match (prompt, cancel) {
+            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingMcp { prompt },
+                CancelPhase::Armed,
+                vec![PtyEffect::StartFallbackTimer],
+            ),
+            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
+                PromptPhase::Done,
+                CancelPhase::Armed,
+                vec![PtyEffect::InjectPrompt(prompt)],
+            ),
+            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingMcp { prompt },
+                CancelPhase::Armed,
+                Vec::new(),
+            ),
+            (
+                active @ (PromptPhase::WaitingBoth { .. }
+                | PromptPhase::WaitingMcp { .. }
+                | PromptPhase::WaitingTui { .. }),
+                CancelPhase::Fired,
+            ) => {
+                let (next_prompt, effects) = cancel_prompt_phase(active);
+                (next_prompt, CancelPhase::Fired, effects)
+            }
+            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+        },
+        PtyEvent::McpReady => match (prompt, cancel) {
+            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingTui { prompt },
+                CancelPhase::Armed,
+                vec![PtyEffect::AbortMcpPoller],
+            ),
+            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
+                PromptPhase::Done,
+                CancelPhase::Armed,
+                vec![
+                    PtyEffect::CancelFallbackTimer,
+                    PtyEffect::AbortMcpPoller,
+                    PtyEffect::InjectPrompt(prompt),
+                ],
+            ),
+            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingTui { prompt },
+                CancelPhase::Armed,
+                Vec::new(),
+            ),
+            (
+                active @ (PromptPhase::WaitingBoth { .. }
+                | PromptPhase::WaitingMcp { .. }
+                | PromptPhase::WaitingTui { .. }),
+                CancelPhase::Fired,
+            ) => {
+                let (next_prompt, effects) = cancel_prompt_phase(active);
+                (next_prompt, CancelPhase::Fired, effects)
+            }
+            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+        },
+        PtyEvent::FallbackExpired => match (prompt, cancel) {
+            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
+                PromptPhase::Done,
+                CancelPhase::Armed,
+                vec![
+                    PtyEffect::CancelFallbackTimer,
+                    PtyEffect::AbortMcpPoller,
+                    PtyEffect::InjectPrompt(prompt),
+                ],
+            ),
+            (
+                active @ (PromptPhase::WaitingBoth { .. }
+                | PromptPhase::WaitingMcp { .. }
+                | PromptPhase::WaitingTui { .. }),
+                CancelPhase::Fired,
+            ) => {
+                let (next_prompt, effects) = cancel_prompt_phase(active);
+                (next_prompt, CancelPhase::Fired, effects)
+            }
+            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingBoth { prompt },
+                CancelPhase::Armed,
+                Vec::new(),
+            ),
+            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
+                PromptPhase::WaitingTui { prompt },
+                CancelPhase::Armed,
+                Vec::new(),
+            ),
+            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+        },
+    }
+}
+
+fn spawn_cancel_waiters(ctx: &PtyCancelContext) {
+    let ctx_clone = ctx.clone();
+    tokio::spawn(async move {
+        let _ = cancel_agy_session_waiters(&ctx_clone).await;
+    });
 }
 
 fn forward_signal(child_pid: Option<u32>, sig: Signal) {
@@ -432,111 +627,71 @@ pub async fn run_pty_launch(
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sighup = signal(SignalKind::hangup())?;
 
-    let cancel_fired = Arc::new(AtomicBool::new(false));
-    let mut banner_pending = true;
-
-    let (mut pending_prompt, fallback_timeout, mut mcp_poll_handle) = match prompt_injection {
+    let mut prompt_phase = PromptPhase::from_injection(prompt_injection.as_ref());
+    let mut cancel_phase = CancelPhase::Armed;
+    let (fallback_timeout, mut mcp_poll_handle) = match prompt_injection {
         Some(cfg) => {
             let handle = spawn_mcp_ready_poller(
                 cancel_ctx.broker_addr,
                 cfg.baseline_tools_listed,
                 mcp_ready_tx,
             );
-            (Some(cfg.prompt), cfg.fallback_timeout, Some(handle))
+            (cfg.fallback_timeout, Some(handle))
         }
         None => {
             drop(mcp_ready_tx);
-            (None, DEFAULT_MCP_READY_FALLBACK_TIMEOUT, None)
+            (DEFAULT_MCP_READY_FALLBACK_TIMEOUT, None)
         }
     };
-    let mut prompt_ready_pending = pending_prompt.is_some();
-    let mut mcp_ready_pending = pending_prompt.is_some();
-    let mut tui_ready = false;
-    let mut mcp_ready = false;
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     let exit_result = loop {
-        tokio::select! {
+        let event = tokio::select! {
             res = &mut exit_rx => {
                 break res.unwrap_or_else(|_| Err(std::io::Error::other("child wait task dropped")));
             }
-            _ = &mut prompt_ready_rx, if prompt_ready_pending => {
-                prompt_ready_pending = false;
-                tui_ready = true;
-                if mcp_ready {
-                    fallback_sleep = None;
-                    if !cancel_fired.load(Ordering::Acquire)
-                        && let Some(prompt) = pending_prompt.take()
-                    {
-                        if let Some(handle) = mcp_poll_handle.take() {
-                            handle.abort();
-                        }
-                        inject_prompt_into_pty(Arc::clone(&writer), prompt);
-                    }
-                } else if pending_prompt.is_some() {
-                    fallback_sleep = Some(Box::pin(tokio::time::sleep(fallback_timeout)));
-                }
-            }
-            _ = &mut mcp_ready_rx, if mcp_ready_pending => {
-                mcp_ready_pending = false;
-                mcp_ready = true;
-                if let Some(handle) = mcp_poll_handle.take() {
-                    handle.abort();
-                }
-                if tui_ready {
-                    fallback_sleep = None;
-                    if !cancel_fired.load(Ordering::Acquire)
-                        && let Some(prompt) = pending_prompt.take()
-                    {
-                        inject_prompt_into_pty(Arc::clone(&writer), prompt);
-                    }
-                }
-            }
+            _ = &mut prompt_ready_rx, if prompt_phase.wants_tui_ready() => PtyEvent::TuiReady,
+            _ = &mut mcp_ready_rx, if prompt_phase.wants_mcp_ready() => PtyEvent::McpReady,
             () = async {
                 if let Some(sleep) = fallback_sleep.as_mut() {
                     sleep.as_mut().await;
                 }
-            }, if fallback_sleep.is_some() => {
-                fallback_sleep = None;
-                mcp_ready_pending = false;
-                if let Some(handle) = mcp_poll_handle.take() {
-                    handle.abort();
+            }, if fallback_sleep.is_some() => PtyEvent::FallbackExpired,
+            _ = &mut banner_rx, if cancel_phase.is_armed() => PtyEvent::ExitBanner,
+            Some(()) = sigwinch.recv() => PtyEvent::SigWinch,
+            Some(()) = sigterm.recv() => PtyEvent::SigTerm,
+            Some(()) = sighup.recv() => PtyEvent::SigHup,
+        };
+
+        let (next_prompt, next_cancel, effects) = step_pty(prompt_phase, cancel_phase, event);
+        prompt_phase = next_prompt;
+        cancel_phase = next_cancel;
+
+        for effect in effects {
+            match effect {
+                PtyEffect::StartFallbackTimer => {
+                    fallback_sleep = Some(Box::pin(tokio::time::sleep(fallback_timeout)));
                 }
-                if !cancel_fired.load(Ordering::Acquire)
-                    && let Some(prompt) = pending_prompt.take()
-                {
+                PtyEffect::CancelFallbackTimer => {
+                    fallback_sleep = None;
+                }
+                PtyEffect::AbortMcpPoller => {
+                    if let Some(handle) = mcp_poll_handle.take() {
+                        handle.abort();
+                    }
+                }
+                PtyEffect::InjectPrompt(prompt) => {
                     inject_prompt_into_pty(Arc::clone(&writer), prompt);
                 }
-            }
-            _ = &mut banner_rx, if banner_pending => {
-                banner_pending = false;
-                pending_prompt = None;
-                fallback_sleep = None;
-                if let Some(handle) = mcp_poll_handle.take() {
-                    handle.abort();
+                PtyEffect::TriggerCancel => {
+                    spawn_cancel_waiters(&cancel_ctx);
                 }
-                trigger_cancel_once(&cancel_fired, &cancel_ctx);
-            }
-            Some(()) = sigwinch.recv() => {
-                let _ = pair.master.resize(current_pty_size());
-            }
-            Some(()) = sigterm.recv() => {
-                pending_prompt = None;
-                fallback_sleep = None;
-                if let Some(handle) = mcp_poll_handle.take() {
-                    handle.abort();
+                PtyEffect::ForwardSignal(sig) => {
+                    forward_signal(child_pid, sig);
                 }
-                trigger_cancel_once(&cancel_fired, &cancel_ctx);
-                forward_signal(child_pid, Signal::TERM);
-            }
-            Some(()) = sighup.recv() => {
-                pending_prompt = None;
-                fallback_sleep = None;
-                if let Some(handle) = mcp_poll_handle.take() {
-                    handle.abort();
+                PtyEffect::ResizePty => {
+                    let _ = pair.master.resize(current_pty_size());
                 }
-                trigger_cancel_once(&cancel_fired, &cancel_ctx);
-                forward_signal(child_pid, Signal::HUP);
             }
         }
     };
@@ -696,5 +851,463 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), agy_other_ws).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), codex_same_ws).await;
         server.abort();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ObservableEffects {
+        injected_prompts: Vec<String>,
+        cancel_count: usize,
+        forwarded_signals: Vec<Signal>,
+        resize_count: usize,
+        poller_active: bool,
+        fallback_active: bool,
+    }
+
+    /// Reference model replicating the prior nine-variable `tokio::select!` loop semantics.
+    struct LegacyPtyModel {
+        cancel_fired: bool,
+        banner_pending: bool,
+        pending_prompt: Option<String>,
+        mcp_poll_active: bool,
+        prompt_ready_pending: bool,
+        mcp_ready_pending: bool,
+        tui_ready: bool,
+        mcp_ready: bool,
+        fallback_active: bool,
+        injected_prompts: Vec<String>,
+        cancel_count: usize,
+        forwarded_signals: Vec<Signal>,
+        resize_count: usize,
+    }
+
+    impl LegacyPtyModel {
+        fn new(prompt: Option<&str>) -> Self {
+            let has_prompt = prompt.is_some();
+            Self {
+                cancel_fired: false,
+                banner_pending: true,
+                pending_prompt: prompt.map(str::to_owned),
+                mcp_poll_active: has_prompt,
+                prompt_ready_pending: has_prompt,
+                mcp_ready_pending: has_prompt,
+                tui_ready: false,
+                mcp_ready: false,
+                fallback_active: false,
+                injected_prompts: Vec::new(),
+                cancel_count: 0,
+                forwarded_signals: Vec::new(),
+                resize_count: 0,
+            }
+        }
+
+        fn trigger_cancel_once(&mut self) {
+            if !self.cancel_fired {
+                self.cancel_fired = true;
+                self.cancel_count += 1;
+            }
+        }
+
+        fn step(&mut self, ev: PtyEvent) {
+            match ev {
+                PtyEvent::TuiReady => {
+                    if !self.prompt_ready_pending {
+                        return;
+                    }
+                    self.prompt_ready_pending = false;
+                    self.tui_ready = true;
+                    if self.mcp_ready {
+                        self.fallback_active = false;
+                        if !self.cancel_fired
+                            && let Some(prompt) = self.pending_prompt.take()
+                        {
+                            self.mcp_poll_active = false;
+                            self.injected_prompts.push(prompt);
+                        }
+                    } else if self.pending_prompt.is_some() {
+                        self.fallback_active = true;
+                    }
+                }
+                PtyEvent::McpReady => {
+                    if !self.mcp_ready_pending {
+                        return;
+                    }
+                    self.mcp_ready_pending = false;
+                    self.mcp_ready = true;
+                    self.mcp_poll_active = false;
+                    if self.tui_ready {
+                        self.fallback_active = false;
+                        if !self.cancel_fired
+                            && let Some(prompt) = self.pending_prompt.take()
+                        {
+                            self.injected_prompts.push(prompt);
+                        }
+                    }
+                }
+                PtyEvent::FallbackExpired => {
+                    if !self.fallback_active {
+                        return;
+                    }
+                    self.fallback_active = false;
+                    self.mcp_ready_pending = false;
+                    self.mcp_poll_active = false;
+                    if !self.cancel_fired
+                        && let Some(prompt) = self.pending_prompt.take()
+                    {
+                        self.injected_prompts.push(prompt);
+                    }
+                }
+                PtyEvent::ExitBanner => {
+                    if !self.banner_pending {
+                        return;
+                    }
+                    self.banner_pending = false;
+                    self.pending_prompt = None;
+                    self.fallback_active = false;
+                    self.mcp_poll_active = false;
+                    self.trigger_cancel_once();
+                }
+                PtyEvent::SigWinch => {
+                    self.resize_count += 1;
+                }
+                PtyEvent::SigTerm => {
+                    self.pending_prompt = None;
+                    self.fallback_active = false;
+                    self.mcp_poll_active = false;
+                    self.trigger_cancel_once();
+                    self.forwarded_signals.push(Signal::TERM);
+                }
+                PtyEvent::SigHup => {
+                    self.pending_prompt = None;
+                    self.fallback_active = false;
+                    self.mcp_poll_active = false;
+                    self.trigger_cancel_once();
+                    self.forwarded_signals.push(Signal::HUP);
+                }
+            }
+        }
+
+        fn observable(&self) -> ObservableEffects {
+            ObservableEffects {
+                injected_prompts: self.injected_prompts.clone(),
+                cancel_count: self.cancel_count,
+                forwarded_signals: self.forwarded_signals.clone(),
+                resize_count: self.resize_count,
+                poller_active: self.mcp_poll_active,
+                fallback_active: self.fallback_active,
+            }
+        }
+    }
+
+    struct StateMachineHarness {
+        prompt_phase: PromptPhase,
+        cancel_phase: CancelPhase,
+        poller_active: bool,
+        fallback_active: bool,
+        injected_prompts: Vec<String>,
+        cancel_count: usize,
+        forwarded_signals: Vec<Signal>,
+        resize_count: usize,
+    }
+
+    impl StateMachineHarness {
+        fn new(prompt: Option<&str>) -> Self {
+            let prompt_phase = match prompt {
+                Some(p) => PromptPhase::WaitingBoth {
+                    prompt: p.to_owned(),
+                },
+                None => PromptPhase::Disabled,
+            };
+            Self {
+                prompt_phase,
+                cancel_phase: CancelPhase::Armed,
+                poller_active: prompt.is_some(),
+                fallback_active: false,
+                injected_prompts: Vec::new(),
+                cancel_count: 0,
+                forwarded_signals: Vec::new(),
+                resize_count: 0,
+            }
+        }
+
+        fn apply_effects(&mut self, effects: Vec<PtyEffect>) {
+            for effect in effects {
+                match effect {
+                    PtyEffect::StartFallbackTimer => {
+                        assert!(
+                            !self.fallback_active,
+                            "StartFallbackTimer emitted while timer already active"
+                        );
+                        self.fallback_active = true;
+                    }
+                    PtyEffect::CancelFallbackTimer => {
+                        self.fallback_active = false;
+                    }
+                    PtyEffect::AbortMcpPoller => {
+                        self.poller_active = false;
+                    }
+                    PtyEffect::InjectPrompt(prompt) => {
+                        self.injected_prompts.push(prompt);
+                    }
+                    PtyEffect::TriggerCancel => {
+                        self.cancel_count += 1;
+                    }
+                    PtyEffect::ForwardSignal(sig) => {
+                        self.forwarded_signals.push(sig);
+                    }
+                    PtyEffect::ResizePty => {
+                        self.resize_count += 1;
+                    }
+                }
+            }
+        }
+
+        fn step_guarded(&mut self, ev: PtyEvent) {
+            let enabled = match ev {
+                PtyEvent::TuiReady => self.prompt_phase.wants_tui_ready(),
+                PtyEvent::McpReady => self.prompt_phase.wants_mcp_ready(),
+                PtyEvent::FallbackExpired => self.fallback_active,
+                PtyEvent::ExitBanner => self.cancel_phase.is_armed(),
+                PtyEvent::SigTerm | PtyEvent::SigHup | PtyEvent::SigWinch => true,
+            };
+            if !enabled {
+                return;
+            }
+            self.step_unguarded(ev);
+        }
+
+        fn step_unguarded(&mut self, ev: PtyEvent) {
+            let prompt = std::mem::replace(&mut self.prompt_phase, PromptPhase::Done);
+            let (next_prompt, next_cancel, effects) = step_pty(prompt, self.cancel_phase, ev);
+            self.prompt_phase = next_prompt;
+            self.cancel_phase = next_cancel;
+            self.apply_effects(effects);
+        }
+
+        fn observable(&self) -> ObservableEffects {
+            ObservableEffects {
+                injected_prompts: self.injected_prompts.clone(),
+                cancel_count: self.cancel_count,
+                forwarded_signals: self.forwarded_signals.clone(),
+                resize_count: self.resize_count,
+                poller_active: self.poller_active,
+                fallback_active: self.fallback_active,
+            }
+        }
+    }
+
+    fn arb_pty_event() -> impl proptest::strategy::Strategy<Value = PtyEvent> {
+        proptest::prop_oneof![
+            proptest::strategy::Just(PtyEvent::TuiReady),
+            proptest::strategy::Just(PtyEvent::McpReady),
+            proptest::strategy::Just(PtyEvent::FallbackExpired),
+            proptest::strategy::Just(PtyEvent::ExitBanner),
+            proptest::strategy::Just(PtyEvent::SigTerm),
+            proptest::strategy::Just(PtyEvent::SigHup),
+            proptest::strategy::Just(PtyEvent::SigWinch),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn step_pty_matches_legacy_select_model_across_arbitrary_sequences(
+            has_prompt in proptest::bool::ANY,
+            events in proptest::collection::vec(arb_pty_event(), 0..64),
+        ) {
+            let prompt = has_prompt.then_some("/agentelegraph register as \"peer\"");
+            let mut legacy = LegacyPtyModel::new(prompt);
+            let mut sm = StateMachineHarness::new(prompt);
+
+            for ev in events {
+                legacy.step(ev);
+                sm.step_guarded(ev);
+                proptest::prop_assert_eq!(sm.observable(), legacy.observable());
+            }
+        }
+
+        #[test]
+        fn step_pty_preserves_invariants_under_unguarded_arbitrary_sequences(
+            has_prompt in proptest::bool::ANY,
+            events in proptest::collection::vec(arb_pty_event(), 0..64),
+        ) {
+            let prompt = has_prompt.then_some("/agentelegraph register as \"peer\"");
+            let mut sm = StateMachineHarness::new(prompt);
+
+            for ev in events {
+                let prev_prompt = sm.prompt_phase.clone();
+                let prev_cancel = sm.cancel_phase;
+                let prev_injections = sm.injected_prompts.len();
+
+                sm.step_unguarded(ev);
+
+                // Single-injection and disabled invariants.
+                if has_prompt {
+                    proptest::prop_assert!(sm.injected_prompts.len() <= 1);
+                } else {
+                    proptest::prop_assert!(sm.injected_prompts.is_empty());
+                    proptest::prop_assert_eq!(&sm.prompt_phase, &PromptPhase::Disabled);
+                }
+
+                // Single-cancellation invariant.
+                proptest::prop_assert!(sm.cancel_count <= 1);
+                proptest::prop_assert_eq!(
+                    sm.cancel_count == 1,
+                    sm.cancel_phase == CancelPhase::Fired
+                );
+
+                // Never inject after cancel has fired.
+                if prev_cancel == CancelPhase::Fired {
+                    proptest::prop_assert_eq!(sm.injected_prompts.len(), prev_injections);
+                    proptest::prop_assert_eq!(sm.cancel_phase, CancelPhase::Fired);
+                }
+
+                // Done is absorbing.
+                if prev_prompt == PromptPhase::Done {
+                    proptest::prop_assert_eq!(&sm.prompt_phase, &PromptPhase::Done);
+                }
+
+                // Timer and poller ownership match PromptPhase exactly.
+                proptest::prop_assert_eq!(
+                    sm.fallback_active,
+                    matches!(sm.prompt_phase, PromptPhase::WaitingMcp { .. })
+                );
+                proptest::prop_assert_eq!(
+                    sm.poller_active,
+                    matches!(
+                        sm.prompt_phase,
+                        PromptPhase::WaitingBoth { .. } | PromptPhase::WaitingMcp { .. }
+                    )
+                );
+
+                // SIGWINCH is pure resize with no state mutation.
+                if ev == PtyEvent::SigWinch {
+                    proptest::prop_assert_eq!(&sm.prompt_phase, &prev_prompt);
+                    proptest::prop_assert_eq!(sm.cancel_phase, prev_cancel);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_pty_differential_duplicate_and_out_of_order_events() {
+        // Duplicate TuiReady in WaitingMcp must not restart fallback timer or inject.
+        let (p, c, fx) = step_pty(
+            PromptPhase::WaitingMcp {
+                prompt: "p".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::TuiReady,
+        );
+        assert_eq!(
+            p,
+            PromptPhase::WaitingMcp {
+                prompt: "p".to_owned()
+            }
+        );
+        assert_eq!(c, CancelPhase::Armed);
+        assert!(fx.is_empty());
+
+        // Duplicate McpReady in WaitingTui must not double-abort or inject.
+        let (p, c, fx) = step_pty(
+            PromptPhase::WaitingTui {
+                prompt: "p".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::McpReady,
+        );
+        assert_eq!(
+            p,
+            PromptPhase::WaitingTui {
+                prompt: "p".to_owned()
+            }
+        );
+        assert_eq!(c, CancelPhase::Armed);
+        assert!(fx.is_empty());
+
+        // Spurious FallbackExpired outside WaitingMcp is a no-op when Armed.
+        for phase in [
+            PromptPhase::Disabled,
+            PromptPhase::WaitingBoth {
+                prompt: "p".to_owned(),
+            },
+            PromptPhase::WaitingTui {
+                prompt: "p".to_owned(),
+            },
+            PromptPhase::Done,
+        ] {
+            let (p, c, fx) = step_pty(phase.clone(), CancelPhase::Armed, PtyEvent::FallbackExpired);
+            assert_eq!(p, phase);
+            assert_eq!(c, CancelPhase::Armed);
+            assert!(fx.is_empty());
+        }
+    }
+
+    #[test]
+    fn step_pty_differential_active_prompt_with_cancel_already_fired_never_injects() {
+        // Defensive arms: even if constructed directly with CancelPhase::Fired,
+        // prompt events never emit InjectPrompt and always clean up into Done.
+        let cases = [
+            (
+                PromptPhase::WaitingBoth {
+                    prompt: "p".to_owned(),
+                },
+                vec![PtyEffect::AbortMcpPoller],
+            ),
+            (
+                PromptPhase::WaitingMcp {
+                    prompt: "p".to_owned(),
+                },
+                vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller],
+            ),
+            (
+                PromptPhase::WaitingTui {
+                    prompt: "p".to_owned(),
+                },
+                vec![],
+            ),
+        ];
+        for (phase, expected_fx) in cases {
+            for ev in [
+                PtyEvent::TuiReady,
+                PtyEvent::McpReady,
+                PtyEvent::FallbackExpired,
+            ] {
+                let (p, c, fx) = step_pty(phase.clone(), CancelPhase::Fired, ev);
+                assert_eq!(p, PromptPhase::Done);
+                assert_eq!(c, CancelPhase::Fired);
+                assert_eq!(fx, expected_fx);
+            }
+        }
+    }
+
+    #[test]
+    fn step_pty_differential_repeated_cancel_signals_forward_each_signal_but_cancel_once() {
+        let (p, c, fx) = step_pty(
+            PromptPhase::WaitingMcp {
+                prompt: "p".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::SigTerm,
+        );
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            fx,
+            vec![
+                PtyEffect::CancelFallbackTimer,
+                PtyEffect::AbortMcpPoller,
+                PtyEffect::TriggerCancel,
+                PtyEffect::ForwardSignal(Signal::TERM),
+            ]
+        );
+
+        let (p, c, fx) = step_pty(p, c, PtyEvent::SigHup);
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(fx, vec![PtyEffect::ForwardSignal(Signal::HUP)]);
+
+        let (p, c, fx) = step_pty(p, c, PtyEvent::ExitBanner);
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(c, CancelPhase::Fired);
+        assert!(fx.is_empty());
     }
 }

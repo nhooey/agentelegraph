@@ -9,7 +9,8 @@ use std::path::Path;
 
 pub use crate::core::{Harness, RegisterMode};
 pub use exit_banner::{
-    AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, ExitBannerWatcher, PromptReadyWatcher,
+    AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, AnyNeedle, ExitBannerWatcher, PromptReadyWatcher,
+    SingleNeedle, StreamMatcher, StreamPredicate,
 };
 #[cfg(unix)]
 pub use pty::{
