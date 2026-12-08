@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::util::xdg::{app_cache_dir, read_non_empty_env};
+
 /// Maximum age in milliseconds for a recorded registration start timestamp (5 minutes).
 pub const MAX_REGISTER_TIMING_AGE_MS: i64 = 5 * 60 * 1_000;
 
@@ -44,27 +46,7 @@ pub fn default_register_timing_dir() -> Option<PathBuf> {
     if let Some(override_dir) = read_non_empty_env(ENV_REGISTER_TIMING_DIR) {
         return Some(PathBuf::from(override_dir));
     }
-    if let Some(xdg_cache) = read_non_empty_env("XDG_CACHE_HOME") {
-        return Some(
-            PathBuf::from(xdg_cache)
-                .join("agentelegraph")
-                .join("register-timing"),
-        );
-    }
-    let home = read_non_empty_env("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join(".cache")
-            .join("agentelegraph")
-            .join("register-timing"),
-    )
-}
-
-fn read_non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+    app_cache_dir().map(|dir| dir.join("register-timing"))
 }
 
 /// Normalizes a workspace path string for matching by trimming whitespace and

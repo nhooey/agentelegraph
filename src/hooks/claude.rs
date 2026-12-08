@@ -7,6 +7,7 @@
 //!   surfaces reconnect `unread_count > 0` via `systemMessage`.
 //! - `PostToolUse` (`claude-post-wait-for-message`): surfaces inbound messages via `systemMessage`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use crate::hooks::{
     validate_session_name_parity,
 };
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
+use crate::util::xdg::{app_state_dir, non_empty_trimmed, read_non_empty_env};
 
 /// Environment inputs read by Claude Code hooks (injectable for hermetic tests).
 #[derive(Debug, Clone, Default)]
@@ -56,13 +58,6 @@ impl ClaudeHookEnv {
     }
 }
 
-fn read_non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
 fn normalize_register_mode(raw: &str) -> Option<&'static str> {
     match raw.trim() {
         "listen" => Some("listen"),
@@ -74,21 +69,7 @@ fn normalize_register_mode(raw: &str) -> Option<&'static str> {
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/secrets` (falling back to `~/.local/state/agentelegraph/secrets`).
 pub fn default_secrets_dir() -> Option<PathBuf> {
-    if let Some(xdg_state) = read_non_empty_env("XDG_STATE_HOME") {
-        return Some(
-            PathBuf::from(xdg_state)
-                .join("agentelegraph")
-                .join("secrets"),
-        );
-    }
-    let home = read_non_empty_env("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("agentelegraph")
-            .join("secrets"),
-    )
+    app_state_dir().map(|dir| dir.join("secrets"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,60 +227,75 @@ pub fn evaluate_pre_register_with_env(
         ));
     }
 
-    let mut updated = payload
+    let base_input = payload
         .tool_input
         .as_object()
         .cloned()
         .unwrap_or_else(Map::new);
-    let mut modified = false;
 
-    if requested.is_none() {
-        updated.insert("session_id".to_owned(), Value::String(title.to_owned()));
-        modified = true;
-    }
-
-    if is_missing_string_field(&updated, "vendor") {
-        updated.insert("vendor".to_owned(), Value::String("claude-code".to_owned()));
-        modified = true;
-    }
-
-    if is_missing_string_field(&updated, "workspace")
-        && let Some(cwd) = payload
-            .cwd
+    let cached_secret = if is_missing_string_field(&base_input, "session_secret") {
+        env.secrets_dir
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        updated.insert("workspace".to_owned(), Value::String(cwd.to_owned()));
-        modified = true;
-    }
-
-    if is_missing_string_field(&updated, "mode")
-        && let Some(mode) = env.normalized_launch_mode()
-    {
-        updated.insert("mode".to_owned(), Value::String(mode.to_owned()));
-        modified = true;
-    }
-
-    if is_missing_string_field(&updated, "session_secret")
-        && let (Some(secrets_dir), Some(claude_sid)) =
-            (env.secrets_dir.as_deref(), payload.session_id.as_deref())
-        && let Some(cached) = load_cached_secret(secrets_dir, claude_sid)
-        && cached.session_id == title
-        && !cached.session_secret.trim().is_empty()
-    {
-        updated.insert(
-            "session_secret".to_owned(),
-            Value::String(cached.session_secret),
-        );
-        modified = true;
-    }
-
-    if modified {
-        Ok(HookDecision::AllowWithUpdatedInput(Value::Object(updated)))
+            .zip(payload.session_id.as_deref())
+            .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid))
+            .filter(|cached| cached.session_id == title)
+            .and_then(|cached| {
+                non_empty_trimmed(Some(&cached.session_secret)).map(ToOwned::to_owned)
+            })
     } else {
-        Ok(HookDecision::Allow)
+        None
+    };
+
+    let context = RegisterPatchContext {
+        title,
+        cwd: payload.cwd.as_deref(),
+        launch_mode: env.launch_mode.as_deref(),
+        cached_secret: cached_secret.as_deref(),
+    };
+    let patch = compute_register_patch(&base_input, &context);
+    if patch.is_empty() {
+        return Ok(HookDecision::Allow);
     }
+
+    let updated: Map<String, Value> = base_input
+        .into_iter()
+        .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
+        .collect();
+    Ok(HookDecision::AllowWithUpdatedInput(Value::Object(updated)))
+}
+
+/// Resolved context inputs used to derive missing fields for a Claude Code `register` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterPatchContext<'a> {
+    pub title: &'a str,
+    pub cwd: Option<&'a str>,
+    pub launch_mode: Option<&'a str>,
+    pub cached_secret: Option<&'a str>,
+}
+
+/// Computes the deterministic set of missing `register` fields to populate via `updatedInput`.
+///
+/// Returns an empty map when every applicable field is already populated on `tool_input`.
+pub fn compute_register_patch(
+    tool_input: &Map<String, Value>,
+    context: &RegisterPatchContext<'_>,
+) -> BTreeMap<&'static str, Value> {
+    let candidates: [(&'static str, Option<&str>); 5] = [
+        ("session_id", non_empty_trimmed(Some(context.title))),
+        ("vendor", Some("claude-code")),
+        ("workspace", non_empty_trimmed(context.cwd)),
+        (
+            "mode",
+            context.launch_mode.and_then(normalize_register_mode),
+        ),
+        ("session_secret", non_empty_trimmed(context.cached_secret)),
+    ];
+
+    candidates
+        .into_iter()
+        .filter(|(key, _)| is_missing_string_field(tool_input, key))
+        .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
+        .collect()
 }
 
 fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
@@ -967,5 +963,74 @@ mod tests {
             14_200,
         );
         assert_eq!(elapsed, Some(4_200));
+    }
+
+    #[test]
+    fn compute_register_patch_populates_only_missing_or_blank_fields() {
+        let context = RegisterPatchContext {
+            title: "claude-reviewer",
+            cwd: Some("  /work/repo  "),
+            launch_mode: Some("on-demand"),
+            cached_secret: Some("sec-123"),
+        };
+
+        // Empty tool_input gets every available field populated.
+        let empty_input = Map::new();
+        let full_patch = compute_register_patch(&empty_input, &context);
+        assert_eq!(
+            full_patch,
+            BTreeMap::from([
+                ("mode", Value::String("on-demand".to_owned())),
+                ("session_id", Value::String("claude-reviewer".to_owned())),
+                ("session_secret", Value::String("sec-123".to_owned())),
+                ("vendor", Value::String("claude-code".to_owned())),
+                ("workspace", Value::String("/work/repo".to_owned())),
+            ])
+        );
+
+        // Already-populated fields are preserved (not patched), while blank fields are patched.
+        let partial_input = serde_json::json!({
+            "session_id": "claude-reviewer",
+            "vendor": "claude-code",
+            "workspace": "   ",
+            "mode": "listen",
+            "session_secret": "existing-secret"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let partial_patch = compute_register_patch(&partial_input, &context);
+        assert_eq!(
+            partial_patch,
+            BTreeMap::from([("workspace", Value::String("/work/repo".to_owned()))])
+        );
+
+        // Complete tool_input produces an empty patch.
+        let complete_input = serde_json::json!({
+            "session_id": "claude-reviewer",
+            "vendor": "claude-code",
+            "workspace": "/work/repo",
+            "mode": "listen",
+            "session_secret": "existing-secret"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(compute_register_patch(&complete_input, &context).is_empty());
+
+        // Blank optional context values and invalid launch modes are omitted.
+        let sparse_context = RegisterPatchContext {
+            title: "claude-reviewer",
+            cwd: Some("   "),
+            launch_mode: Some("invalid-mode"),
+            cached_secret: Some(""),
+        };
+        assert_eq!(
+            compute_register_patch(&empty_input, &sparse_context),
+            BTreeMap::from([
+                ("session_id", Value::String("claude-reviewer".to_owned())),
+                ("vendor", Value::String("claude-code".to_owned())),
+            ])
+        );
     }
 }
