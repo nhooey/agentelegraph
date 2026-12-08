@@ -1,0 +1,171 @@
+//! WAL-mode SQLite persistence backend for [`BrokerStore`].
+//!
+//! # Library boundary
+//!
+//! Schema migrations use a raw `schema_migrations` table rather than `rusqlite_migration`
+//! to keep migration behavior minimal and preserve compatibility with existing user
+//! databases.
+
+mod messages;
+mod migrations;
+mod sessions;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use crate::core::{
+    MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs,
+};
+use crate::storage::{BrokerStore, StorageError, StoredRegistration};
+
+/// WAL-mode SQLite implementation of `BrokerStore`.
+pub struct SqliteStore {
+    pub(super) conn: Connection,
+}
+
+impl SqliteStore {
+    /// Opens or creates a SQLite database at `path` (or `:memory:`), enables WAL mode,
+    /// and applies idempotent migrations.
+    pub fn open(path: &Path, busy_timeout_ms: u64) -> Result<Self, StorageError> {
+        let is_memory = path == Path::new(":memory:");
+        let conn = if is_memory {
+            Connection::open_in_memory()?
+        } else {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let existed = parent.exists();
+                std::fs::create_dir_all(parent).map_err(|err| StorageError::Io {
+                    path: parent.display().to_string(),
+                    message: err.to_string(),
+                })?;
+                if !existed {
+                    restrict_dir_permissions(parent)?;
+                }
+            }
+            Connection::open(path)?
+        };
+
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+        let mut store = Self { conn };
+        store.migrate()?;
+        if !is_memory {
+            restrict_db_file_permissions(path)?;
+        }
+        Ok(store)
+    }
+}
+
+impl BrokerStore for SqliteStore {
+    fn health_check(&self) -> Result<(), StorageError> {
+        let value: i64 = self.conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        if value == 1 {
+            Ok(())
+        } else {
+            Err(StorageError::Sqlite(rusqlite::Error::InvalidQuery))
+        }
+    }
+
+    fn list_sessions(
+        &self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Result<Vec<PeerSummary>, StorageError> {
+        self.list_sessions_sql(now, ttl_seconds)
+    }
+
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError> {
+        self.get_session_sql(session_id)
+    }
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        self.verify_session_secret_sql(session_id, secret)
+    }
+
+    fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
+        self.register_sql(input)
+    }
+
+    fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {
+        self.send_message_sql(input)
+    }
+
+    fn drain_unread(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.drain_unread_sql(session_id, now)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        self.revoke_message_sql(from_session, message_id, now)
+    }
+
+    fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
+        self.prune_expired_sql(now, ttl_seconds)
+    }
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    // u=rwx,go= (owner-only directory access)
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+        StorageError::Io {
+            path: dir.display().to_string(),
+            message: err.to_string(),
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_db_file_permissions(db_path: &Path) -> Result<(), StorageError> {
+    use std::os::unix::fs::PermissionsExt;
+    // u=rw,go= (owner-only read/write on SQLite database and WAL/SHM sidecars)
+    let mode = std::fs::Permissions::from_mode(0o600);
+    let mut paths = vec![db_path.to_path_buf()];
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    paths.push(wal.into());
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    paths.push(shm.into());
+
+    for candidate in paths {
+        if candidate.exists() {
+            std::fs::set_permissions(&candidate, mode.clone()).map_err(|err| StorageError::Io {
+                path: candidate.display().to_string(),
+                message: err.to_string(),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_db_file_permissions(_db_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
