@@ -367,8 +367,9 @@
                 }
                 ''
                   check-agy-workarounds --help > /dev/null
-                  check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 2' > /dev/null
+                  check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 3' > /dev/null
                   check-agy-workarounds --check exit-hang --dry-run --json | jq --exit-status '.planned_probes[0].name == "exit-hang" and (.planned_probes | length) == 1' > /dev/null
+                  check-agy-workarounds --check hook-conversation-service-env --dry-run --json | jq --exit-status '.planned_probes[0].name == "hook-conversation-service-env" and (.planned_probes | length) == 1' > /dev/null
                   touch "$out"
                 '';
 

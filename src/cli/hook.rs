@@ -24,6 +24,7 @@ enum SyncHookAction {
 
 pub async fn run(action: HookCommand) -> ExitCode {
     match action {
+        HookCommand::AntigravitySessionStart => run_antigravity_session_start().await,
         HookCommand::AntigravityPreRegister => run_antigravity_pre_register().await,
         HookCommand::ClaudeSessionStart => run_sync(SyncHookAction::ClaudeSessionStart),
         HookCommand::ClaudePromptSubmit => run_sync(SyncHookAction::ClaudePromptSubmit),
@@ -51,6 +52,27 @@ fn read_process_stdin() -> Result<String, std::io::Error> {
     let stdin = std::io::stdin();
     let mut handle = stdin.lock();
     read_stdin(&mut handle)
+}
+
+async fn run_antigravity_session_start() -> ExitCode {
+    let input = match tokio::task::spawn_blocking(read_process_stdin).await {
+        Ok(Ok(input)) => input,
+        Ok(Err(err)) => {
+            eprintln!("hook error: failed to read stdin: {err}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("hook error: stdin reader task failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let env = antigravity::AntigravitySessionStartEnv::from_env();
+    let outcome = antigravity::handle_session_start(&input, &env).await;
+    if let Some(title) = outcome.mux_title.as_deref() {
+        sync_mux_title_from_env(title);
+    }
+    println!("{}", outcome.hook_output);
+    ExitCode::SUCCESS
 }
 
 async fn run_antigravity_pre_register() -> ExitCode {

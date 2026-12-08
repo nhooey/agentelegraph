@@ -50,6 +50,18 @@ pub(crate) struct Turn1RaceObservation {
     pub(crate) auth_or_network_error: Option<&'static str>,
 }
 
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `hook-conversation-service-env` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct HookConversationServiceEnvObservation {
+    pub(crate) session_start_fired: bool,
+    pub(crate) has_ls_address: bool,
+    pub(crate) has_csrf_token: bool,
+    pub(crate) has_conversation_id: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ProbeResult {
     pub(crate) check: &'static str,

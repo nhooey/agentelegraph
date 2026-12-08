@@ -1,3 +1,5 @@
+use std::env;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -8,9 +10,10 @@ use tokio::time::sleep;
 use crate::cli::{AGY_EXIT_BANNER, CANARY_PING_TOOL, ProbeKind, TURN1_TOOLS_LIST_DELAY_MS};
 use crate::mock_server::{CancelSignals, RunningMockServer};
 use crate::report::{
-    ExitHangObservation, ProbeResult, ProbeStatus, Turn1RaceObservation, make_probe_result,
+    ExitHangObservation, HookConversationServiceEnvObservation, ProbeResult, ProbeStatus,
+    Turn1RaceObservation, make_probe_result,
 };
-use crate::runtime::{TmuxServerGuard, init_probe_workspace};
+use crate::runtime::{TmuxServerGuard, init_hook_probe_workspace, init_probe_workspace};
 
 pub(crate) fn strip_ansi(raw: &str) -> String {
     agentelegraph::util::ansi::strip_ansi(raw).replace('\r', "")
@@ -557,6 +560,68 @@ impl Turn1RaceOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// Hook ConversationService env probe
+// ---------------------------------------------------------------------------
+
+fn parse_hook_env_probe_output(raw: &str) -> (bool, bool, bool) {
+    let mut has_ls_address = false;
+    let mut has_csrf_token = false;
+    let mut has_conversation_id = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ls_address=") {
+            has_ls_address = val == "1";
+        } else if let Some(val) = trimmed.strip_prefix("csrf_token=") {
+            has_csrf_token = val == "1";
+        } else if let Some(val) = trimmed.strip_prefix("conversation_id=") {
+            has_conversation_id = val == "1";
+        }
+    }
+    (has_ls_address, has_csrf_token, has_conversation_id)
+}
+
+fn classify_hook_conversation_service_env(
+    obs: &HookConversationServiceEnvObservation,
+) -> ProbeResult {
+    let spec = ProbeKind::HookConversationServiceEnv.spec();
+    let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
+
+    if let Some(err) = obs.auth_or_network_error {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            format!("agy hit an external auth/network condition ({err})"),
+            signals,
+        );
+    }
+
+    if !obs.session_start_fired {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "bare agy never fired the SessionStart hook before timeout".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.has_ls_address && obs.has_csrf_token {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "bare agy injected ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN into the SessionStart hook subprocess".to_owned(),
+            signals,
+        );
+    }
+
+    make_probe_result(
+        spec,
+        ProbeStatus::StillBroken,
+        "SessionStart fired without ANTIGRAVITY_LS_ADDRESS and/or ANTIGRAVITY_CSRF_TOKEN in the hook environment".to_owned(),
+        signals,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Async probe shells
 // ---------------------------------------------------------------------------
 
@@ -777,6 +842,83 @@ pub(crate) async fn run_turn1_mcp_race_probe(
     drop(workspace);
 
     Ok(outcome.into_probe_result())
+}
+
+pub(crate) async fn run_hook_conversation_service_env_probe(
+    agy_bin: &Path,
+    timeout_seconds: u64,
+) -> Result<ProbeResult, String> {
+    let (workspace, marker_path) = init_hook_probe_workspace()?;
+    let tmux = TmuxServerGuard::new("hook-conv-env");
+    let session = "canary-hook-conv-env";
+    let target = "canary-hook-conv-env:0.0";
+
+    let mut spawn_cmd = tmux.cmd();
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("ANTIGRAVITY_") {
+            spawn_cmd.env_remove(&key);
+        }
+    }
+    let spawn_status = spawn_cmd
+        .args(["new-session", "-d", "-s", session, "-c"])
+        .arg(workspace.path())
+        .args(["-x", "160", "-y", "48"])
+        .arg(agy_bin)
+        .args([
+            "--dangerously-skip-permissions",
+            "--prompt-interactive",
+            "Reply with OK.",
+        ])
+        .status()
+        .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
+    if !spawn_status.success() {
+        return Err("tmux new-session failed for hook-conversation-service-env probe".to_owned());
+    }
+    let _ = tmux
+        .cmd()
+        .args(["set-option", "-t", session, "remain-on-exit", "on"])
+        .status();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut captured_output: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(&marker_path) {
+            captured_output = Some(contents);
+            break;
+        }
+        if tmux.pane_is_dead(target) {
+            captured_output = fs::read_to_string(&marker_path).ok();
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let screen = tmux.capture_pane(target);
+    tmux.send_line(target, "/exit");
+    sleep(Duration::from_millis(300)).await;
+
+    let (session_start_fired, has_ls_address, has_csrf_token, has_conversation_id) =
+        match captured_output.as_deref() {
+            Some(raw) => {
+                let (ls, csrf, conv) = parse_hook_env_probe_output(raw);
+                (true, ls, csrf, conv)
+            }
+            None => (false, false, false, false),
+        };
+
+    let obs = HookConversationServiceEnvObservation {
+        session_start_fired,
+        has_ls_address,
+        has_csrf_token,
+        has_conversation_id,
+        timed_out: !session_start_fired,
+        auth_or_network_error: detect_auth_or_network_error(&screen),
+    };
+
+    drop(tmux);
+    drop(workspace);
+
+    Ok(classify_hook_conversation_service_env(&obs))
 }
 
 #[cfg(test)]
@@ -1023,6 +1165,90 @@ mod tests {
         assert_eq!(
             detect_auth_or_network_error("Please sign in with OAuth"),
             Some("oauth-login-required")
+        );
+    }
+
+    #[test]
+    fn classifies_hook_conversation_service_env_and_parses_probe_output() {
+        use crate::cli::{CheckSelection, expand_checks};
+
+        assert_eq!(
+            parse_hook_env_probe_output("ls_address=\ncsrf_token=\nconversation_id=1\n"),
+            (false, false, true)
+        );
+        assert_eq!(
+            parse_hook_env_probe_output("ls_address=1\ncsrf_token=1\nconversation_id=1\n"),
+            (true, true, true)
+        );
+        assert_eq!(parse_hook_env_probe_output(""), (false, false, false));
+
+        let still_broken =
+            classify_hook_conversation_service_env(&HookConversationServiceEnvObservation {
+                session_start_fired: true,
+                has_ls_address: false,
+                has_csrf_token: false,
+                has_conversation_id: true,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(still_broken.status, ProbeStatus::StillBroken);
+        assert_eq!(still_broken.check, "hook-conversation-service-env");
+
+        let partial_broken =
+            classify_hook_conversation_service_env(&HookConversationServiceEnvObservation {
+                session_start_fired: true,
+                has_ls_address: true,
+                has_csrf_token: false,
+                has_conversation_id: true,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(partial_broken.status, ProbeStatus::StillBroken);
+
+        let fixed =
+            classify_hook_conversation_service_env(&HookConversationServiceEnvObservation {
+                session_start_fired: true,
+                has_ls_address: true,
+                has_csrf_token: true,
+                has_conversation_id: true,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(fixed.status, ProbeStatus::Fixed);
+
+        let inc_timeout =
+            classify_hook_conversation_service_env(&HookConversationServiceEnvObservation {
+                session_start_fired: false,
+                has_ls_address: false,
+                has_csrf_token: false,
+                has_conversation_id: false,
+                timed_out: true,
+                auth_or_network_error: None,
+            });
+        assert_eq!(inc_timeout.status, ProbeStatus::Inconclusive);
+
+        let inc_auth =
+            classify_hook_conversation_service_env(&HookConversationServiceEnvObservation {
+                session_start_fired: false,
+                has_ls_address: false,
+                has_csrf_token: false,
+                has_conversation_id: false,
+                timed_out: true,
+                auth_or_network_error: Some("oauth-login-required"),
+            });
+        assert_eq!(inc_auth.status, ProbeStatus::Inconclusive);
+
+        assert_eq!(
+            expand_checks(CheckSelection::All),
+            vec![
+                ProbeKind::ExitHang,
+                ProbeKind::Turn1McpRace,
+                ProbeKind::HookConversationServiceEnv,
+            ]
+        );
+        assert_eq!(
+            expand_checks(CheckSelection::HookConversationServiceEnv),
+            vec![ProbeKind::HookConversationServiceEnv]
         );
     }
 }

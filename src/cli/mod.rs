@@ -333,6 +333,8 @@ pub enum HookCommand {
     ClaudePostRegister,
     /// Display inbound `wait_for_message` results via Claude Code's PostToolUse `systemMessage`.
     ClaudePostWaitForMessage,
+    /// Sync multiplexer tab title and (when ConversationService env is available) pre-set Antigravity conversation title on SessionStart.
+    AntigravitySessionStart,
     /// Record `/agentelegraph register` start timestamp on Antigravity PreInvocation (reads JSON from stdin).
     AntigravityPromptSubmit,
     /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
@@ -535,6 +537,9 @@ mod tests {
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-session-start"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-prompt-submit"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "hook", "claude-post-register"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "hook", "antigravity-session-start"]).is_ok()
+        );
         assert!(
             Cli::try_parse_from(["agentelegraph", "hook", "antigravity-prompt-submit"]).is_ok()
         );

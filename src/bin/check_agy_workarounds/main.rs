@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{Cli, ProbeKind, expand_checks};
-use crate::probes::{run_exit_hang_probe, run_turn1_mcp_race_probe};
+use crate::probes::{
+    run_exit_hang_probe, run_hook_conversation_service_env_probe, run_turn1_mcp_race_probe,
+};
 use crate::report::{
     build_dry_run_report, build_final_report, emit_inconclusive, format_dry_run_human,
     format_final_human,
@@ -65,6 +67,9 @@ async fn main() -> ExitCode {
             ProbeKind::ExitHang => run_exit_hang_probe(&agy_path, cli.timeout_seconds).await,
             ProbeKind::Turn1McpRace => {
                 run_turn1_mcp_race_probe(&agy_path, cli.timeout_seconds).await
+            }
+            ProbeKind::HookConversationServiceEnv => {
+                run_hook_conversation_service_env_probe(&agy_path, cli.timeout_seconds).await
             }
         };
         match probe_res {
