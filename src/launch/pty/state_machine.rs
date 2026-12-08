@@ -67,12 +67,12 @@ impl CancelPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PtyEvent {
     TuiReady,
     McpReady,
     FallbackExpired,
-    ExitBanner,
+    ExitBanner { conversation_id: String },
     SigTerm,
     SigHup,
     SigWinch,
@@ -84,7 +84,7 @@ pub(super) enum PtyEffect {
     CancelFallbackTimer,
     AbortMcpPoller,
     InjectPrompt(String),
-    TriggerCancel,
+    TriggerCancel { conversation_id: Option<String> },
     ForwardSignal(Signal),
     ResizePty,
 }
@@ -107,12 +107,13 @@ fn cancel_prompt_phase(prompt: PromptPhase) -> (PromptPhase, Vec<PtyEffect>) {
 fn step_cancel(
     prompt: PromptPhase,
     cancel: CancelPhase,
+    conversation_id: Option<String>,
     forwarded_signal: Option<Signal>,
 ) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
     let (next_prompt, mut effects) = cancel_prompt_phase(prompt);
     let next_cancel = match cancel {
         CancelPhase::Armed => {
-            effects.push(PtyEffect::TriggerCancel);
+            effects.push(PtyEffect::TriggerCancel { conversation_id });
             CancelPhase::Fired
         }
         CancelPhase::Fired => CancelPhase::Fired,
@@ -130,9 +131,11 @@ pub(super) fn step_pty(
 ) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
     match ev {
         PtyEvent::SigWinch => (prompt, cancel, vec![PtyEffect::ResizePty]),
-        PtyEvent::ExitBanner => step_cancel(prompt, cancel, None),
-        PtyEvent::SigTerm => step_cancel(prompt, cancel, Some(Signal::TERM)),
-        PtyEvent::SigHup => step_cancel(prompt, cancel, Some(Signal::HUP)),
+        PtyEvent::ExitBanner { conversation_id } => {
+            step_cancel(prompt, cancel, Some(conversation_id), None)
+        }
+        PtyEvent::SigTerm => step_cancel(prompt, cancel, None, Some(Signal::TERM)),
+        PtyEvent::SigHup => step_cancel(prompt, cancel, None, Some(Signal::HUP)),
         PtyEvent::TuiReady => match (prompt, cancel) {
             (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
                 PromptPhase::WaitingMcp { prompt },
@@ -248,7 +251,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ObservableEffects {
         injected_prompts: Vec<String>,
-        cancel_count: usize,
+        cancel_conversation_ids: Vec<Option<String>>,
         forwarded_signals: Vec<Signal>,
         resize_count: usize,
         poller_active: bool,
@@ -267,7 +270,7 @@ mod tests {
         mcp_ready: bool,
         fallback_active: bool,
         injected_prompts: Vec<String>,
-        cancel_count: usize,
+        cancel_conversation_ids: Vec<Option<String>>,
         forwarded_signals: Vec<Signal>,
         resize_count: usize,
     }
@@ -286,16 +289,16 @@ mod tests {
                 mcp_ready: false,
                 fallback_active: false,
                 injected_prompts: Vec::new(),
-                cancel_count: 0,
+                cancel_conversation_ids: Vec::new(),
                 forwarded_signals: Vec::new(),
                 resize_count: 0,
             }
         }
 
-        fn trigger_cancel_once(&mut self) {
+        fn trigger_cancel_once(&mut self, conversation_id: Option<String>) {
             if !self.cancel_fired {
                 self.cancel_fired = true;
-                self.cancel_count += 1;
+                self.cancel_conversation_ids.push(conversation_id);
             }
         }
 
@@ -348,7 +351,7 @@ mod tests {
                         self.injected_prompts.push(prompt);
                     }
                 }
-                PtyEvent::ExitBanner => {
+                PtyEvent::ExitBanner { conversation_id } => {
                     if !self.banner_pending {
                         return;
                     }
@@ -356,7 +359,7 @@ mod tests {
                     self.pending_prompt = None;
                     self.fallback_active = false;
                     self.mcp_poll_active = false;
-                    self.trigger_cancel_once();
+                    self.trigger_cancel_once(Some(conversation_id));
                 }
                 PtyEvent::SigWinch => {
                     self.resize_count += 1;
@@ -365,14 +368,14 @@ mod tests {
                     self.pending_prompt = None;
                     self.fallback_active = false;
                     self.mcp_poll_active = false;
-                    self.trigger_cancel_once();
+                    self.trigger_cancel_once(None);
                     self.forwarded_signals.push(Signal::TERM);
                 }
                 PtyEvent::SigHup => {
                     self.pending_prompt = None;
                     self.fallback_active = false;
                     self.mcp_poll_active = false;
-                    self.trigger_cancel_once();
+                    self.trigger_cancel_once(None);
                     self.forwarded_signals.push(Signal::HUP);
                 }
             }
@@ -381,7 +384,7 @@ mod tests {
         fn observable(&self) -> ObservableEffects {
             ObservableEffects {
                 injected_prompts: self.injected_prompts.clone(),
-                cancel_count: self.cancel_count,
+                cancel_conversation_ids: self.cancel_conversation_ids.clone(),
                 forwarded_signals: self.forwarded_signals.clone(),
                 resize_count: self.resize_count,
                 poller_active: self.mcp_poll_active,
@@ -396,7 +399,7 @@ mod tests {
         poller_active: bool,
         fallback_active: bool,
         injected_prompts: Vec<String>,
-        cancel_count: usize,
+        cancel_conversation_ids: Vec<Option<String>>,
         forwarded_signals: Vec<Signal>,
         resize_count: usize,
     }
@@ -415,7 +418,7 @@ mod tests {
                 poller_active: prompt.is_some(),
                 fallback_active: false,
                 injected_prompts: Vec::new(),
-                cancel_count: 0,
+                cancel_conversation_ids: Vec::new(),
                 forwarded_signals: Vec::new(),
                 resize_count: 0,
             }
@@ -440,8 +443,8 @@ mod tests {
                     PtyEffect::InjectPrompt(prompt) => {
                         self.injected_prompts.push(prompt);
                     }
-                    PtyEffect::TriggerCancel => {
-                        self.cancel_count += 1;
+                    PtyEffect::TriggerCancel { conversation_id } => {
+                        self.cancel_conversation_ids.push(conversation_id);
                     }
                     PtyEffect::ForwardSignal(sig) => {
                         self.forwarded_signals.push(sig);
@@ -454,11 +457,11 @@ mod tests {
         }
 
         fn step_guarded(&mut self, ev: PtyEvent) {
-            let enabled = match ev {
+            let enabled = match &ev {
                 PtyEvent::TuiReady => self.prompt_phase.wants_tui_ready(),
                 PtyEvent::McpReady => self.prompt_phase.wants_mcp_ready(),
                 PtyEvent::FallbackExpired => self.fallback_active,
-                PtyEvent::ExitBanner => self.cancel_phase.is_armed(),
+                PtyEvent::ExitBanner { .. } => self.cancel_phase.is_armed(),
                 PtyEvent::SigTerm | PtyEvent::SigHup | PtyEvent::SigWinch => true,
             };
             if !enabled {
@@ -478,7 +481,7 @@ mod tests {
         fn observable(&self) -> ObservableEffects {
             ObservableEffects {
                 injected_prompts: self.injected_prompts.clone(),
-                cancel_count: self.cancel_count,
+                cancel_conversation_ids: self.cancel_conversation_ids.clone(),
                 forwarded_signals: self.forwarded_signals.clone(),
                 resize_count: self.resize_count,
                 poller_active: self.poller_active,
@@ -492,7 +495,9 @@ mod tests {
             proptest::strategy::Just(PtyEvent::TuiReady),
             proptest::strategy::Just(PtyEvent::McpReady),
             proptest::strategy::Just(PtyEvent::FallbackExpired),
-            proptest::strategy::Just(PtyEvent::ExitBanner),
+            proptest::strategy::Just(PtyEvent::ExitBanner {
+                conversation_id: "conv-prop-1".to_owned(),
+            }),
             proptest::strategy::Just(PtyEvent::SigTerm),
             proptest::strategy::Just(PtyEvent::SigHup),
             proptest::strategy::Just(PtyEvent::SigWinch),
@@ -510,7 +515,7 @@ mod tests {
             let mut sm = StateMachineHarness::new(prompt);
 
             for ev in events {
-                legacy.step(ev);
+                legacy.step(ev.clone());
                 sm.step_guarded(ev);
                 proptest::prop_assert_eq!(sm.observable(), legacy.observable());
             }
@@ -528,6 +533,7 @@ mod tests {
                 let prev_prompt = sm.prompt_phase.clone();
                 let prev_cancel = sm.cancel_phase;
                 let prev_injections = sm.injected_prompts.len();
+                let is_winch = ev == PtyEvent::SigWinch;
 
                 sm.step_unguarded(ev);
 
@@ -540,9 +546,9 @@ mod tests {
                 }
 
                 // Single-cancellation invariant.
-                proptest::prop_assert!(sm.cancel_count <= 1);
+                proptest::prop_assert!(sm.cancel_conversation_ids.len() <= 1);
                 proptest::prop_assert_eq!(
-                    sm.cancel_count == 1,
+                    sm.cancel_conversation_ids.len() == 1,
                     sm.cancel_phase == CancelPhase::Fired
                 );
 
@@ -571,7 +577,7 @@ mod tests {
                 );
 
                 // SIGWINCH is pure resize with no state mutation.
-                if ev == PtyEvent::SigWinch {
+                if is_winch {
                     proptest::prop_assert_eq!(&sm.prompt_phase, &prev_prompt);
                     proptest::prop_assert_eq!(sm.cancel_phase, prev_cancel);
                 }
@@ -687,7 +693,9 @@ mod tests {
             vec![
                 PtyEffect::CancelFallbackTimer,
                 PtyEffect::AbortMcpPoller,
-                PtyEffect::TriggerCancel,
+                PtyEffect::TriggerCancel {
+                    conversation_id: None,
+                },
                 PtyEffect::ForwardSignal(Signal::TERM),
             ]
         );
@@ -697,9 +705,34 @@ mod tests {
         assert_eq!(c, CancelPhase::Fired);
         assert_eq!(fx, vec![PtyEffect::ForwardSignal(Signal::HUP)]);
 
-        let (p, c, fx) = step_pty(p, c, PtyEvent::ExitBanner);
+        let (p, c, fx) = step_pty(
+            p,
+            c,
+            PtyEvent::ExitBanner {
+                conversation_id: "conv-late".to_owned(),
+            },
+        );
         assert_eq!(p, PromptPhase::Done);
         assert_eq!(c, CancelPhase::Fired);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn step_pty_exit_banner_propagates_conversation_id_into_trigger_cancel() {
+        let (p, c, fx) = step_pty(
+            PromptPhase::Done,
+            CancelPhase::Armed,
+            PtyEvent::ExitBanner {
+                conversation_id: "conv-xyz-99".to_owned(),
+            },
+        );
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            fx,
+            vec![PtyEffect::TriggerCancel {
+                conversation_id: Some("conv-xyz-99".to_owned()),
+            }]
+        );
     }
 }
