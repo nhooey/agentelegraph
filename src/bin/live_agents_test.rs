@@ -181,6 +181,23 @@ struct BenchmarkReport {
     hops: Vec<HopBenchmark>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum LiveTestError {
+    #[error("timed out waiting for agent processes to exit")]
+    AgentExitTimeout(#[source] tokio::time::error::Elapsed),
+}
+
+struct BenchmarkInputs<'a> {
+    nonce: &'a str,
+    agents_order: &'a [Harness],
+    broker_startup_ms: u64,
+    peer_registration_phase_ms: u64,
+    total_wall_ms: u64,
+    run_outputs: &'a [AgentRunOutput],
+    sessions: &'a [StoredSessionRow],
+    messages: &'a [StoredMessageRow],
+}
+
 fn log_info(json_mode: bool, msg: &str) {
     if json_mode {
         eprintln!("{msg}");
@@ -222,7 +239,11 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("FAIL: {err}");
+            if let Some(source) = err.source() {
+                eprintln!("FAIL: {err}: {source}");
+            } else {
+                eprintln!("FAIL: {err}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -251,7 +272,7 @@ async fn run_test_in_dir(
 ) -> Result<BenchmarkReport, Box<dyn std::error::Error>> {
     let run_start = Instant::now();
     let logs_dir = root.join("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+    tokio::fs::create_dir_all(&logs_dir).await?;
 
     let db_path = root.join("broker.sqlite3");
     let port = pick_ephemeral_port()?;
@@ -363,7 +384,7 @@ async fn run_test_in_dir(
             task,
         )
         .await
-        .map_err(|_| "timed out waiting for agent processes to exit")??;
+        .map_err(LiveTestError::AgentExitTimeout)??;
         results.push(output);
     }
 
@@ -400,16 +421,16 @@ async fn run_test_in_dir(
     }
 
     let (sessions, messages) = read_sqlite_telemetry(&db_path)?;
-    let report = build_benchmark_report(
-        &nonce,
-        &agents,
+    let report = build_benchmark_report(&BenchmarkInputs {
+        nonce: &nonce,
+        agents_order: &agents,
         broker_startup_ms,
         peer_registration_phase_ms,
         total_wall_ms,
-        &results,
-        &sessions,
-        &messages,
-    )?;
+        run_outputs: &results,
+        sessions: &sessions,
+        messages: &messages,
+    })?;
     Ok(report)
 }
 
@@ -673,7 +694,7 @@ fn spawn_collector(
                 stderr_path,
             },
             Err(err) => {
-                let _ = std::fs::write(&stderr_path, err.to_string());
+                let _ = tokio::fs::write(&stderr_path, err.to_string()).await;
                 AgentRunOutput {
                     harness,
                     role,
@@ -785,17 +806,17 @@ fn read_sqlite_telemetry(
     Ok((sessions, messages))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_benchmark_report(
-    nonce: &str,
-    agents_order: &[Harness],
-    broker_startup_ms: u64,
-    peer_registration_phase_ms: u64,
-    total_wall_ms: u64,
-    run_outputs: &[AgentRunOutput],
-    sessions: &[StoredSessionRow],
-    messages: &[StoredMessageRow],
-) -> Result<BenchmarkReport, String> {
+fn build_benchmark_report(inputs: &BenchmarkInputs<'_>) -> Result<BenchmarkReport, String> {
+    let BenchmarkInputs {
+        nonce,
+        agents_order,
+        broker_startup_ms,
+        peer_registration_phase_ms,
+        total_wall_ms,
+        run_outputs,
+        sessions,
+        messages,
+    } = *inputs;
     let session_by_id: BTreeMap<&str, &StoredSessionRow> = sessions
         .iter()
         .map(|row| (row.session_id.as_str(), row))
@@ -1102,16 +1123,19 @@ mod tests {
     #[test]
     fn computes_registration_broker_delivery_and_hop_turn_latencies() {
         let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
-        let report = build_benchmark_report(
-            "relay-abc12345",
-            &agents_order,
-            45,
-            8_900,
-            28_500,
-            &sample_run_outputs(),
-            &sample_sessions(),
-            &sample_messages(),
-        )
+        let run_outputs = sample_run_outputs();
+        let sessions = sample_sessions();
+        let messages = sample_messages();
+        let report = build_benchmark_report(&BenchmarkInputs {
+            nonce: "relay-abc12345",
+            agents_order: &agents_order,
+            broker_startup_ms: 45,
+            peer_registration_phase_ms: 8_900,
+            total_wall_ms: 28_500,
+            run_outputs: &run_outputs,
+            sessions: &sessions,
+            messages: &messages,
+        })
         .expect("benchmark report should succeed");
 
         assert_eq!(report.broker_startup_ms, 45);
@@ -1140,19 +1164,21 @@ mod tests {
     #[test]
     fn rejects_missing_delivered_hop() {
         let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
+        let run_outputs = sample_run_outputs();
+        let sessions = sample_sessions();
         let mut messages = sample_messages();
         messages.pop();
 
-        let err = build_benchmark_report(
-            "relay-abc12345",
-            &agents_order,
-            45,
-            8_900,
-            28_500,
-            &sample_run_outputs(),
-            &sample_sessions(),
-            &messages,
-        )
+        let err = build_benchmark_report(&BenchmarkInputs {
+            nonce: "relay-abc12345",
+            agents_order: &agents_order,
+            broker_startup_ms: 45,
+            peer_registration_phase_ms: 8_900,
+            total_wall_ms: 28_500,
+            run_outputs: &run_outputs,
+            sessions: &sessions,
+            messages: &messages,
+        })
         .expect_err("missing hop must fail");
 
         assert!(err.contains("codex-test"));
@@ -1162,16 +1188,19 @@ mod tests {
     #[test]
     fn formats_aligned_tables_and_valid_json() {
         let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
-        let report = build_benchmark_report(
-            "relay-abc12345",
-            &agents_order,
-            45,
-            8_900,
-            28_500,
-            &sample_run_outputs(),
-            &sample_sessions(),
-            &sample_messages(),
-        )
+        let run_outputs = sample_run_outputs();
+        let sessions = sample_sessions();
+        let messages = sample_messages();
+        let report = build_benchmark_report(&BenchmarkInputs {
+            nonce: "relay-abc12345",
+            agents_order: &agents_order,
+            broker_startup_ms: 45,
+            peer_registration_phase_ms: 8_900,
+            total_wall_ms: 28_500,
+            run_outputs: &run_outputs,
+            sessions: &sessions,
+            messages: &messages,
+        })
         .expect("benchmark report should succeed");
 
         let rendered = format_benchmark_tables(&report);

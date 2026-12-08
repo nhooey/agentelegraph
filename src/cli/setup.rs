@@ -57,7 +57,17 @@ pub fn run(
     }
     let selected =
         clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
-    let files = plan_setup(&selected, service, &home, &bin_path, &broker_url);
+    let files = match plan_setup(&selected, service, &home, &bin_path, &broker_url) {
+        Ok(files) => files,
+        Err(err) => {
+            if let Some(source) = std::error::Error::source(&err) {
+                eprintln!("setup error: {err}: {source}");
+            } else {
+                eprintln!("setup error: {err}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     if files.is_empty() {
         println!(
             "No clients detected or selected; pass --clients claude,agy,codex,opencode or --service."

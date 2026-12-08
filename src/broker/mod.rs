@@ -217,6 +217,28 @@ impl WaitOutcome {
 }
 
 /// Shared broker service coordinating storage, in-process wakeups, and Claude channel push.
+///
+/// # Storage locking invariants (Design It Twice)
+///
+/// `store` wraps `Box<dyn BrokerStore>` in a `tokio::sync::Mutex` and executes synchronous
+/// `rusqlite` calls inside strictly scoped non-awaiting blocks:
+///
+/// - **Never `.await` while holding `self.store.lock()`:** every critical section computes its
+///   storage read/write and drops the guard before any channel push, timer, or wakeup `.await`.
+/// - **Why documented loopback acceptance over `spawn_blocking` or a dedicated SQLite actor:**
+///   `agentelegraph` is a single-host loopback daemon serving a small number of local interactive
+///   AI coding agent sessions over WAL-mode SQLite (`journal_mode = WAL`, `synchronous = NORMAL`)
+///   with indexed sub-millisecond queries. Wrapping each call in `tokio::task::spawn_blocking`
+///   would require `'static` cloning of inputs and `WakeupHub`/`ChannelRegistry`/`CancellationToken`
+///   state or splitting atomic check-and-act sequences (`register` + `list_sessions`,
+///   `send_filtered_message` guard + enqueue, `wait_for_message` cancellation + `drain_unread`).
+///   A dedicated SQLite actor thread would add a command enum, oneshot allocations, and thread
+///   shutdown lifecycle to every `BrokerService::new` and `InMemoryStore` test without improving
+///   tail latency at local-loopback concurrency. `tokio::sync::Mutex` yields contending tasks to
+///   the runtime without lock poisoning while preserving atomic composite store operations.
+/// - **Revisit trigger:** if the broker is ever deployed for high-concurrency multi-host traffic
+///   or multi-millisecond analytical queries, move `Box<dyn BrokerStore>` behind a dedicated
+///   SQLite actor thread with a bounded command channel.
 #[derive(Clone)]
 pub struct BrokerService {
     store: Arc<Mutex<Box<dyn BrokerStore>>>,

@@ -30,6 +30,12 @@ pub struct PlannedFile {
 pub enum SetupError {
     #[error("refusing to overwrite Nix-managed symlink {path} -> {target}")]
     NixManagedPath { path: String, target: String },
+    #[error("failed to read {path}")]
+    ReadIo {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to write {path}: {message}")]
     Io { path: String, message: String },
 }
@@ -41,7 +47,7 @@ pub fn plan_setup(
     home_dir: &Path,
     bin_path: &Path,
     broker_url: &str,
-) -> Vec<PlannedFile> {
+) -> Result<Vec<PlannedFile>, SetupError> {
     let bin_str = bin_path.display().to_string();
     let mut files = Vec::new();
 
@@ -113,7 +119,16 @@ pub fn plan_setup(
             Harness::OpenCode => {
                 let config_dir = home_dir.join(".config").join("opencode");
                 let config_path = config_dir.join("opencode.json");
-                let existing = std::fs::read_to_string(&config_path).ok();
+                let existing = match std::fs::read_to_string(&config_path) {
+                    Ok(raw) => Some(raw),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(source) => {
+                        return Err(SetupError::ReadIo {
+                            path: config_path.display().to_string(),
+                            source,
+                        });
+                    }
+                };
                 if let Some(contents) = merge_opencode_mcp_config(existing.as_deref(), broker_url) {
                     files.push(PlannedFile {
                         path: config_path,
@@ -144,7 +159,7 @@ pub fn plan_setup(
         });
     }
 
-    files
+    Ok(files)
 }
 
 /// Returns the user `launchd` plist destination under `home_dir`.
@@ -341,7 +356,8 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
-        );
+        )
+        .unwrap();
 
         let plist = files
             .iter()
@@ -377,7 +393,8 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
-        );
+        )
+        .unwrap();
 
         let agy_mcp = files
             .iter()
@@ -410,7 +427,8 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
-        );
+        )
+        .unwrap();
 
         for name in ["hooks.json"] {
             for file in files.iter().filter(|f| f.path.ends_with(name)) {
@@ -468,7 +486,8 @@ mod tests {
             home.path(),
             Path::new("/usr/local/bin/agentelegraph"),
             "http://127.0.0.1:7337/mcp",
-        );
+        )
+        .unwrap();
         let err = apply_plan(&files, false).unwrap_err();
         assert!(matches!(err, SetupError::NixManagedPath { .. }));
     }
@@ -485,7 +504,8 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
-        );
+        )
+        .unwrap();
         let config_file = fresh_files
             .iter()
             .find(|f| f.path.ends_with("opencode.json"))
@@ -519,7 +539,8 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
-        );
+        )
+        .unwrap();
         let merged = merged_files
             .iter()
             .find(|f| f.path.ends_with("opencode.json"))
@@ -540,11 +561,58 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
-        );
+        )
+        .unwrap();
         assert!(
             !skipped_files
                 .iter()
                 .any(|f| f.path.ends_with("opencode.json"))
         );
+    }
+
+    #[test]
+    fn opencode_setup_propagates_non_not_found_read_errors() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/usr/local/bin/agentelegraph");
+        let config_path = home
+            .path()
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+
+        // Invalid UTF-8 bytes must return SetupError::ReadIo instead of clobbering the file.
+        std::fs::write(&config_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let err = plan_setup(
+            &[Harness::OpenCode],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:7337/mcp",
+        )
+        .unwrap_err();
+        match &err {
+            SetupError::ReadIo { path, source } => {
+                assert!(path.ends_with("opencode.json"));
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            SetupError::NixManagedPath { .. } | SetupError::Io { .. } => {
+                panic!("expected SetupError::ReadIo, got {err:?}");
+            }
+        }
+        assert!(std::error::Error::source(&err).is_some());
+
+        // A directory at opencode.json also fails with SetupError::ReadIo instead of NotFound.
+        std::fs::remove_file(&config_path).unwrap();
+        std::fs::create_dir(&config_path).unwrap();
+        let dir_err = plan_setup(
+            &[Harness::OpenCode],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:7337/mcp",
+        )
+        .unwrap_err();
+        assert!(matches!(dir_err, SetupError::ReadIo { .. }));
     }
 }
