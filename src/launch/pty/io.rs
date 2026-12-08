@@ -2,7 +2,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::client::BrokerClient;
 use crate::core::SessionId;
+use crate::hooks::antigravity::{default_state_dir, load_conversation_state};
 use crate::launch::LaunchSpec;
 use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
 use crate::protocol::http::CancelTarget;
@@ -114,77 +115,70 @@ fn map_pty_io_error(
     std::io::Error::other(err.as_ref().to_string())
 }
 
-fn canonicalize_lossy(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn resolve_cancel_session_id(
+    ctx: &PtyCancelContext,
+    conversation_id: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Option<SessionId> {
+    if let Some(conv_id) = conversation_id
+        && let Some(dir) = state_dir
+        && let Some(state) = load_conversation_state(dir, conv_id)
+        && let Some(raw_session_id) = state.session_id.as_deref()
+        && let Ok(session_id) = SessionId::parse(raw_session_id)
+    {
+        return Some(session_id);
+    }
+
+    ctx.session_name
+        .as_deref()
+        .and_then(|raw_name| SessionId::parse(raw_name).ok())
 }
 
-fn workspaces_match(session_workspace: &str, canonical_target: &Path, raw_target: &Path) -> bool {
-    let trimmed = session_workspace.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let candidate = Path::new(trimmed);
-    if candidate == raw_target || candidate == canonical_target {
-        return true;
-    }
-    std::fs::canonicalize(candidate)
-        .map(|canon| canon == canonical_target)
-        .unwrap_or(false)
-}
-
-/// Cancels parked `wait_for_message` listener(s) belonging to the launched `agy` session.
+/// Cancels the parked `wait_for_message` listener belonging to the launched `agy` session
+/// without ever performing a workspace-wide cancellation sweep.
 ///
-/// Strategy:
-/// 1. If `ctx.session_name` was provided (explicit `--name` or non-resume default),
-///    try cancelling that exact `session_id` first. If it cancelled at least one waiter,
-///    stop immediately so sibling `agy` sessions in the same workspace are untouched.
-/// 2. If `ctx.session_name` is `None` (e.g. `agy --continue` / `--resume`) or cancelling
-///    the initial name returned `cancelled == 0` (e.g. renamed mid-session), query
-///    `GET /sessions` and cancel active `antigravity` sessions matching `ctx.workspace`
-///    (by canonical path).
-pub async fn cancel_agy_session_waiters(ctx: &PtyCancelContext) -> usize {
+/// Resolution order:
+/// 1. When the exit footer supplies a `conversation_id`, read
+///    `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` to resolve the
+///    bound `session_id` (covering `--continue`/`--resume` and mid-session `/rename`).
+/// 2. Otherwise, fall back to `ctx.session_name` when set.
+/// 3. If a `session_id` is resolved, call `POST /waiters/cancel` for that session alone
+///    and return its cancelled count (including `0`).
+/// 4. If neither source resolves a `session_id`, leave sibling workspace listeners untouched.
+pub async fn cancel_agy_session_waiters(
+    ctx: &PtyCancelContext,
+    conversation_id: Option<&str>,
+) -> usize {
+    let state_dir = default_state_dir();
+    cancel_agy_session_waiters_with_state_dir(ctx, conversation_id, state_dir.as_deref()).await
+}
+
+/// Variant of [`cancel_agy_session_waiters`] accepting an explicit Antigravity state
+/// directory (useful for deterministic testing without mutating process environment).
+pub async fn cancel_agy_session_waiters_with_state_dir(
+    ctx: &PtyCancelContext,
+    conversation_id: Option<&str>,
+    state_dir: Option<&Path>,
+) -> usize {
+    let Some(session_id) = resolve_cancel_session_id(ctx, conversation_id, state_dir) else {
+        return 0;
+    };
     let Ok(client) = BrokerClient::from_socket_addr(ctx.broker_addr, CANCEL_HTTP_TIMEOUT) else {
         return 0;
     };
-
-    if let Some(ref raw_name) = ctx.session_name
-        && let Ok(session_id) = SessionId::parse(raw_name)
-        && let Ok(resp) = client
-            .cancel_waiters(&CancelTarget::Session(session_id))
-            .await
-        && let Ok(payload) = resp.body
-        && payload.cancelled > 0
-    {
-        return payload.cancelled;
-    }
-
-    let Ok(sessions_resp) = client.sessions().await else {
+    let Ok(resp) = client
+        .cancel_waiters(&CancelTarget::Session(session_id))
+        .await
+    else {
         return 0;
     };
-    let Ok(sessions_body) = sessions_resp.body else {
-        return 0;
-    };
-
-    let canonical_target = canonicalize_lossy(&ctx.workspace);
-    let mut total_cancelled = 0usize;
-    for session in sessions_body.sessions {
-        if session.vendor == "antigravity"
-            && workspaces_match(&session.workspace, &canonical_target, &ctx.workspace)
-            && let Ok(resp) = client
-                .cancel_waiters(&CancelTarget::Session(session.session_id))
-                .await
-            && let Ok(payload) = resp.body
-        {
-            total_cancelled = total_cancelled.saturating_add(payload.cancelled);
-        }
-    }
-    total_cancelled
+    resp.body.map_or(0, |payload| payload.cancelled)
 }
 
-fn spawn_cancel_waiters(ctx: &PtyCancelContext) {
+fn spawn_cancel_waiters(ctx: &PtyCancelContext, conversation_id: Option<String>) {
     let ctx_clone = ctx.clone();
     tokio::spawn(async move {
-        let _ = cancel_agy_session_waiters(&ctx_clone).await;
+        let _ = cancel_agy_session_waiters(&ctx_clone, conversation_id.as_deref()).await;
     });
 }
 
@@ -300,7 +294,7 @@ pub async fn run_pty_launch(
         None
     };
 
-    let (banner_tx, mut banner_rx) = oneshot::channel::<()>();
+    let (banner_tx, mut banner_rx) = oneshot::channel::<String>();
     let (prompt_ready_tx, mut prompt_ready_rx) = oneshot::channel::<()>();
     let (mcp_ready_tx, mut mcp_ready_rx) = oneshot::channel::<()>();
     let (reader_done_tx, reader_done_rx) = oneshot::channel::<()>();
@@ -331,10 +325,10 @@ pub async fn run_pty_launch(
                         {
                             let _ = tx.send(());
                         }
-                        if exit_watcher.feed(chunk)
+                        if let Some(conversation_id) = exit_watcher.feed(chunk)
                             && let Some(tx) = banner_tx.take()
                         {
-                            let _ = tx.send(());
+                            let _ = tx.send(conversation_id);
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -396,23 +390,30 @@ pub async fn run_pty_launch(
         }
     };
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut banner_open = true;
 
     let exit_result = loop {
         let event = tokio::select! {
             res = &mut exit_rx => {
                 break res.unwrap_or_else(|_| Err(std::io::Error::other("child wait task dropped")));
             }
-            _ = &mut prompt_ready_rx, if prompt_phase.wants_tui_ready() => PtyEvent::TuiReady,
-            _ = &mut mcp_ready_rx, if prompt_phase.wants_mcp_ready() => PtyEvent::McpReady,
+            _ = &mut prompt_ready_rx, if prompt_phase.wants_tui_ready() => Some(PtyEvent::TuiReady),
+            _ = &mut mcp_ready_rx, if prompt_phase.wants_mcp_ready() => Some(PtyEvent::McpReady),
             () = async {
                 if let Some(sleep) = fallback_sleep.as_mut() {
                     sleep.as_mut().await;
                 }
-            }, if fallback_sleep.is_some() => PtyEvent::FallbackExpired,
-            _ = &mut banner_rx, if cancel_phase.is_armed() => PtyEvent::ExitBanner,
-            Some(()) = sigwinch.recv() => PtyEvent::SigWinch,
-            Some(()) = sigterm.recv() => PtyEvent::SigTerm,
-            Some(()) = sighup.recv() => PtyEvent::SigHup,
+            }, if fallback_sleep.is_some() => Some(PtyEvent::FallbackExpired),
+            res = &mut banner_rx, if banner_open && cancel_phase.is_armed() => {
+                banner_open = false;
+                res.ok().map(|conversation_id| PtyEvent::ExitBanner { conversation_id })
+            }
+            Some(()) = sigwinch.recv() => Some(PtyEvent::SigWinch),
+            Some(()) = sigterm.recv() => Some(PtyEvent::SigTerm),
+            Some(()) = sighup.recv() => Some(PtyEvent::SigHup),
+        };
+        let Some(event) = event else {
+            continue;
         };
 
         let (next_prompt, next_cancel, effects) = step_pty(prompt_phase, cancel_phase, event);
@@ -435,8 +436,8 @@ pub async fn run_pty_launch(
                 PtyEffect::InjectPrompt(prompt) => {
                     inject_prompt_into_pty(Arc::clone(&writer), prompt);
                 }
-                PtyEffect::TriggerCancel => {
-                    spawn_cancel_waiters(&cancel_ctx);
+                PtyEffect::TriggerCancel { conversation_id } => {
+                    spawn_cancel_waiters(&cancel_ctx, conversation_id);
                 }
                 PtyEffect::ForwardSignal(sig) => {
                     forward_signal(child_pid, sig);
@@ -525,9 +526,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_agy_session_waiters_targets_named_session_and_falls_back_to_workspace() {
+    async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_sweeps_workspace()
+     {
+        use crate::hooks::antigravity::{ConversationStateUpdate, update_conversation_state};
+
         let ws_a = tempfile::tempdir().unwrap();
         let ws_b = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
 
         let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
             .unwrap()
@@ -539,11 +544,39 @@ mod tests {
         );
 
         let agy_named = register_and_park(&broker, "agy-named", "antigravity", ws_a.path()).await;
-        let agy_sibling =
+        let agy_resumed =
+            register_and_park(&broker, "agy-resumed", "antigravity", ws_a.path()).await;
+        let agy_renamed =
             register_and_park(&broker, "agy-renamed", "antigravity", ws_a.path()).await;
+        let agy_sibling =
+            register_and_park(&broker, "agy-sibling", "antigravity", ws_a.path()).await;
         let agy_other_ws =
             register_and_park(&broker, "agy-other-ws", "antigravity", ws_b.path()).await;
         let codex_same_ws = register_and_park(&broker, "codex-same", "codex", ws_a.path()).await;
+
+        // Persist cached conversation_id -> session_id mappings for resumed and renamed sessions.
+        update_conversation_state(
+            state_dir.path(),
+            "conv-resumed",
+            ConversationStateUpdate {
+                title: Some("agy-resumed"),
+                session_id: Some("agy-resumed"),
+                session_secret: Some("sec-resumed"),
+            },
+            1_000,
+        )
+        .unwrap();
+        update_conversation_state(
+            state_dir.path(),
+            "conv-renamed",
+            ConversationStateUpdate {
+                title: Some("agy-renamed"),
+                session_id: Some("agy-renamed"),
+                session_secret: Some("sec-renamed"),
+            },
+            1_000,
+        )
+        .unwrap();
 
         tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -554,12 +587,16 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. Explicit session_name cancels ONLY that session, leaving sibling untouched.
-        let cancelled = cancel_agy_session_waiters(&PtyCancelContext {
-            broker_addr: addr,
-            workspace: ws_a.path().to_path_buf(),
-            session_name: Some("agy-named".to_owned()),
-        })
+        // 1. Explicit session_name (no cached conversation_id) cancels ONLY that session.
+        let cancelled = cancel_agy_session_waiters_with_state_dir(
+            &PtyCancelContext {
+                broker_addr: addr,
+                workspace: ws_a.path().to_path_buf(),
+                session_name: Some("agy-named".to_owned()),
+            },
+            Some("conv-uncached"),
+            Some(state_dir.path()),
+        )
         .await;
         assert_eq!(cancelled, 1);
         assert!(
@@ -568,30 +605,97 @@ mod tests {
                 .unwrap()
                 .unwrap()
         );
+        assert!(!agy_resumed.is_finished());
+        assert!(!agy_renamed.is_finished());
         assert!(!agy_sibling.is_finished());
         assert!(!agy_other_ws.is_finished());
         assert!(!codex_same_ws.is_finished());
 
-        // 2. Omitted session_name (--continue) cancels only antigravity sessions in ws_a,
-        //    leaving codex in ws_a and antigravity in ws_b untouched.
-        let cancelled_ws = cancel_agy_session_waiters(&PtyCancelContext {
-            broker_addr: addr,
-            workspace: ws_a.path().to_path_buf(),
-            session_name: None,
-        })
+        // 2. Named exit with cancelled == 0 (e.g. idle or already unparked) MUST NOT
+        //    fall back to cancelling sibling antigravity waiters in the same workspace.
+        let cancelled_zero = cancel_agy_session_waiters_with_state_dir(
+            &PtyCancelContext {
+                broker_addr: addr,
+                workspace: ws_a.path().to_path_buf(),
+                session_name: Some("agy-named".to_owned()),
+            },
+            None,
+            Some(state_dir.path()),
+        )
         .await;
-        assert_eq!(cancelled_ws, 1);
+        assert_eq!(cancelled_zero, 0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!agy_resumed.is_finished());
+        assert!(!agy_renamed.is_finished());
+        assert!(!agy_sibling.is_finished());
+
+        // 3. `--continue` (session_name: None) with cached conversation_id cancels ONLY
+        //    the mapped session and preserves sibling waiters in ws_a.
+        let cancelled_resumed = cancel_agy_session_waiters_with_state_dir(
+            &PtyCancelContext {
+                broker_addr: addr,
+                workspace: ws_a.path().to_path_buf(),
+                session_name: None,
+            },
+            Some("conv-resumed"),
+            Some(state_dir.path()),
+        )
+        .await;
+        assert_eq!(cancelled_resumed, 1);
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), agy_sibling)
+            tokio::time::timeout(Duration::from_secs(2), agy_resumed)
                 .await
                 .unwrap()
                 .unwrap()
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!agy_renamed.is_finished());
+        assert!(!agy_sibling.is_finished());
+
+        // 4. Mid-session `/rename`: cached conversation_id overrides stale initial session_name
+        //    and cancels ONLY the renamed session.
+        let cancelled_renamed = cancel_agy_session_waiters_with_state_dir(
+            &PtyCancelContext {
+                broker_addr: addr,
+                workspace: ws_a.path().to_path_buf(),
+                session_name: Some("agy-old-initial-name".to_owned()),
+            },
+            Some("conv-renamed"),
+            Some(state_dir.path()),
+        )
+        .await;
+        assert_eq!(cancelled_renamed, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), agy_renamed)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!agy_sibling.is_finished());
+
+        // 5. No session_name and no cached conversation_id (e.g. SIGTERM/SIGHUP on `--continue`
+        //    or uncached conversation) leaves sibling waiters untouched.
+        for conv_id in [None, Some("conv-missing")] {
+            let cancelled_none = cancel_agy_session_waiters_with_state_dir(
+                &PtyCancelContext {
+                    broker_addr: addr,
+                    workspace: ws_a.path().to_path_buf(),
+                    session_name: None,
+                },
+                conv_id,
+                Some(state_dir.path()),
+            )
+            .await;
+            assert_eq!(cancelled_none, 0);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!agy_sibling.is_finished());
         assert!(!agy_other_ws.is_finished());
         assert!(!codex_same_ws.is_finished());
 
         broker.cancel_all_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), agy_sibling).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), agy_other_ws).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), codex_same_ws).await;
         server.abort();

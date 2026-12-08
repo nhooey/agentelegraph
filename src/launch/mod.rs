@@ -13,7 +13,8 @@ use std::path::Path;
 
 pub use crate::core::{Harness, RegisterMode};
 pub use exit_banner::{
-    AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, ExitBannerWatcher, PromptReadyWatcher,
+    AGY_CONVERSATION_CMD_PREFIX, AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, ExitBannerWatcher,
+    PromptReadyWatcher,
 };
 pub use inputs::{
     LaunchInputs, NameSource, ResolvedName, default_session_name,
@@ -34,8 +35,9 @@ pub use prompt::{
 #[cfg(unix)]
 pub use pty::{
     DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PtyCancelContext,
-    PtyPromptInjection, cancel_agy_session_waiters, resolve_mcp_ready_fallback_timeout,
-    run_pty_launch, should_use_pty_proxy, snapshot_mcp_tools_listed_count,
+    PtyPromptInjection, cancel_agy_session_waiters, cancel_agy_session_waiters_with_state_dir,
+    resolve_mcp_ready_fallback_timeout, run_pty_launch, should_use_pty_proxy,
+    snapshot_mcp_tools_listed_count,
 };
 pub use stream_matcher::{AnyNeedle, SingleNeedle, StreamMatcher, StreamPredicate};
 

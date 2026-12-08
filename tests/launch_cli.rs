@@ -424,6 +424,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::core::filter::SessionFilter;
     use agentelegraph::core::model::RecipientStatus;
+    use agentelegraph::hooks::antigravity::{ConversationStateUpdate, update_conversation_state};
     use agentelegraph::protocol::mcp::{ListSessionsParams, RegisterParams, WaitForMessageParams};
     use agentelegraph::server::build_router;
     use agentelegraph::storage::InMemoryStore;
@@ -437,8 +438,27 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     );
 
     let ws = tempfile::tempdir().unwrap();
+    let xdg_state = tempfile::tempdir().unwrap();
+    let agy_state_dir = xdg_state.path().join("agentelegraph").join("antigravity");
     let release_named = ws.path().join("release-named");
+    let release_idle = ws.path().join("release-idle");
     let release_resumed = ws.path().join("release-resumed");
+    let release_sibling = ws.path().join("release-sibling");
+    // Pre-create release_idle so the idle named session exits immediately after printing its footer.
+    std::fs::write(&release_idle, b"already-idle").unwrap();
+
+    // Persist cached conversation_id -> session_id mapping for the `--continue` session.
+    update_conversation_state(
+        &agy_state_dir,
+        "mock-conv-resumed",
+        ConversationStateUpdate {
+            title: Some("agy-resumed-renamed"),
+            session_id: Some("agy-resumed-renamed"),
+            session_secret: Some("sec-resumed"),
+        },
+        1_000,
+    )
+    .unwrap();
 
     let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
         .unwrap()
@@ -449,91 +469,70 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
         config.display.clone(),
     );
 
-    let reg_named = broker
-        .register(
-            RegisterParams {
-                session_id: Some("agy-pty-named".to_owned()),
-                vendor: "antigravity".to_owned(),
-                workspace: ws.path().to_string_lossy().into_owned(),
-                description: None,
-                supports_claude_channel: Some(false),
-                session_secret: None,
-                mode: None,
-            },
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let reg_resumed = broker
-        .register(
-            RegisterParams {
-                session_id: Some("agy-resumed-renamed".to_owned()),
-                vendor: "antigravity".to_owned(),
-                workspace: ws.path().to_string_lossy().into_owned(),
-                description: None,
-                supports_claude_channel: Some(false),
-                session_secret: None,
-                mode: None,
-            },
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let broker_for_named = broker.clone();
-    let release_named_clone = release_named.clone();
-    let named_waiter = tokio::spawn(async move {
-        let (_, resp) = broker_for_named
-            .wait_for_message(
-                WaitForMessageParams {
-                    session_id: Some("agy-pty-named".to_owned()),
-                    session_secret: Some(reg_named.session_secret),
-                    timeout_seconds: Some(-1),
-                    vendor: None,
-                    workspace: None,
+    async fn spawn_parked(
+        broker: &BrokerService,
+        workspace: &std::path::Path,
+        session_id: &'static str,
+        release_path: PathBuf,
+    ) -> tokio::task::JoinHandle<bool> {
+        let reg = broker
+            .register(
+                RegisterParams {
+                    session_id: Some(session_id.to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: workspace.to_string_lossy().into_owned(),
                     description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
                     mode: None,
                 },
                 None,
                 None,
-                CancellationToken::new(),
             )
             .await
             .unwrap();
-        if resp.cancelled {
-            std::fs::write(&release_named_clone, b"released").unwrap();
-        }
-        resp.cancelled
-    });
+        let broker_clone = broker.clone();
+        tokio::spawn(async move {
+            let (_, resp) = broker_clone
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: Some(session_id.to_owned()),
+                        session_secret: Some(reg.session_secret),
+                        timeout_seconds: Some(-1),
+                        vendor: None,
+                        workspace: None,
+                        description: None,
+                        mode: None,
+                    },
+                    None,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            if resp.cancelled {
+                std::fs::write(&release_path, b"released").unwrap();
+            }
+            resp.cancelled
+        })
+    }
 
-    let broker_for_resumed = broker.clone();
-    let release_resumed_clone = release_resumed.clone();
-    let resumed_waiter = tokio::spawn(async move {
-        let (_, resp) = broker_for_resumed
-            .wait_for_message(
-                WaitForMessageParams {
-                    session_id: Some("agy-resumed-renamed".to_owned()),
-                    session_secret: Some(reg_resumed.session_secret),
-                    timeout_seconds: Some(-1),
-                    vendor: None,
-                    workspace: None,
-                    description: None,
-                    mode: None,
-                },
-                None,
-                None,
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        if resp.cancelled {
-            std::fs::write(&release_resumed_clone, b"released").unwrap();
-        }
-        resp.cancelled
-    });
+    let named_waiter =
+        spawn_parked(&broker, ws.path(), "agy-pty-named", release_named.clone()).await;
+    let resumed_waiter = spawn_parked(
+        &broker,
+        ws.path(),
+        "agy-resumed-renamed",
+        release_resumed.clone(),
+    )
+    .await;
+    let sibling_waiter = spawn_parked(
+        &broker,
+        ws.path(),
+        "agy-sibling-untouched",
+        release_sibling.clone(),
+    )
+    .await;
 
     let park_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -550,63 +549,80 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             )
             .await
             .unwrap();
-        let both_listening = ["agy-pty-named", "agy-resumed-renamed"]
-            .iter()
-            .all(|id| listed.sessions.iter().any(|s| s.session_id.as_str() == *id));
-        if both_listening {
+        let all_listening = [
+            "agy-pty-named",
+            "agy-resumed-renamed",
+            "agy-sibling-untouched",
+        ]
+        .iter()
+        .all(|id| listed.sessions.iter().any(|s| s.session_id.as_str() == *id));
+        if all_listening {
             break;
         }
         assert!(
             tokio::time::Instant::now() < park_deadline,
-            "timed out waiting for agy-pty-named and agy-resumed-renamed waiters to park"
+            "timed out waiting for agy waiters to park"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = build_router(broker, &config);
+    let app = build_router(broker.clone(), &config);
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
     // Helper that spawns `agentelegraph launch agy` inside an outer PTY so it sees a real TTY.
-    let run_in_outer_pty =
-        |args: Vec<String>, cwd: PathBuf, release_path: PathBuf, mock_exit_code: &str| {
-            let exit_code_str = mock_exit_code.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let pty_system = native_pty_system();
-                let pair = pty_system
-                    .openpty(PtySize {
-                        rows: 24,
-                        cols: 80,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    })
-                    .unwrap();
-                let mut cmd = agentelegraph_pty_cmd();
-                cmd.args(&args);
-                cmd.cwd(cwd);
-                cmd.env("MOCK_AGY_RELEASE_FILE", release_path);
-                cmd.env("MOCK_AGY_EXIT_CODE", exit_code_str);
-                let mut child = pair.slave.spawn_command(cmd).unwrap();
-                drop(pair.slave);
+    let run_in_outer_pty = |args: Vec<String>,
+                            cwd: PathBuf,
+                            release_path: PathBuf,
+                            mock_exit_code: &str,
+                            conversation_id: &str,
+                            inline_noise: bool| {
+        let exit_code_str = mock_exit_code.to_owned();
+        let conv_id_str = conversation_id.to_owned();
+        let xdg_state_path = xdg_state.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.args(&args);
+            cmd.cwd(cwd);
+            cmd.env("XDG_STATE_HOME", xdg_state_path);
+            cmd.env("MOCK_AGY_RELEASE_FILE", release_path);
+            cmd.env("MOCK_AGY_EXIT_CODE", exit_code_str);
+            cmd.env("MOCK_AGY_CONVERSATION_ID", conv_id_str);
+            if inline_noise {
+                cmd.env("MOCK_AGY_INLINE_NOISE", "1");
+            }
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
 
-                let mut reader = pair.master.try_clone_reader().unwrap();
-                let drain = std::thread::spawn(move || {
-                    let mut out = Vec::new();
-                    let _ = reader.read_to_end(&mut out);
-                    String::from_utf8_lossy(&out).into_owned()
-                });
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
 
-                let status = child.wait().unwrap();
-                drop(pair.master);
-                let output = drain.join().unwrap();
-                (status.exit_code(), output)
-            })
-        };
+            let status = child.wait().unwrap();
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        })
+    };
 
-    // 1. Explicit `--name` cancels only `agy-pty-named` and propagates exit code 7.
+    // 1. Explicit `--name` with mid-session inline banner prose:
+    //    inline prose does not fire early cancel or consume the latch; real two-line footer
+    //    cancels ONLY `agy-pty-named`, propagates exit code 7, and leaves siblings parked.
     let started = Instant::now();
     let (code_1, out_1) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -624,6 +640,8 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             ws.path().to_path_buf(),
             release_named,
             "7",
+            "mock-conv-named-uncached",
+            true,
         ),
     )
     .await
@@ -647,10 +665,51 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     );
     assert!(
         !resumed_waiter.is_finished(),
-        "sibling session waiter must remain parked when explicit --name matched"
+        "resumed sibling waiter must remain parked when explicit --name matched"
+    );
+    assert!(
+        !sibling_waiter.is_finished(),
+        "other sibling waiter must remain parked when explicit --name matched"
     );
 
-    // 2. Resumed launch (`--continue`, no `--name`) resolves `agy-resumed-renamed` via workspace.
+    // 2. Named exit with `cancelled == 0` (idle session with no parked waiter) must NOT
+    //    collateral-cancel sibling antigravity waiters in the same workspace.
+    let (code_idle, out_idle) = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_in_outer_pty(
+            vec![
+                "launch".to_owned(),
+                "agy".to_owned(),
+                "--bin".to_owned(),
+                fixture.to_string_lossy().into_owned(),
+                "--name".to_owned(),
+                "agy-idle-no-waiter".to_owned(),
+                "--port".to_owned(),
+                port.to_string(),
+            ],
+            ws.path().to_path_buf(),
+            release_idle,
+            "0",
+            "mock-conv-idle-uncached",
+            false,
+        ),
+    )
+    .await
+    .expect("idle named PTY launch must exit promptly")
+    .unwrap();
+    assert_eq!(code_idle, 0, "expected exit code 0; output={out_idle:?}");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !resumed_waiter.is_finished(),
+        "cancelled == 0 named exit must not touch resumed sibling waiter"
+    );
+    assert!(
+        !sibling_waiter.is_finished(),
+        "cancelled == 0 named exit must not touch other sibling waiter"
+    );
+
+    // 3. Resumed launch (`--continue`, no `--name`) resolves `agy-resumed-renamed` via the
+    //    cached `conversation_id` state file and leaves `agy-sibling-untouched` parked.
     let (code_2, out_2) = tokio::time::timeout(
         Duration::from_secs(5),
         run_in_outer_pty(
@@ -667,10 +726,12 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             ws.path().to_path_buf(),
             release_resumed,
             "0",
+            "mock-conv-resumed",
+            false,
         ),
     )
     .await
-    .expect("resumed PTY launch must unblock via workspace lookup")
+    .expect("resumed PTY launch must unblock via conversation_id state cache")
     .unwrap();
     assert_eq!(code_2, 0, "expected exit code 0; output={out_2:?}");
     assert!(
@@ -679,7 +740,14 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             .unwrap()
             .unwrap()
     );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !sibling_waiter.is_finished(),
+        "conversation_id-resolved cancel must leave sibling antigravity waiter untouched"
+    );
 
+    broker.cancel_all_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sibling_waiter).await;
     server.abort();
 }
 

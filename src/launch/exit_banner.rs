@@ -1,20 +1,45 @@
 //! Chunk-boundary-safe, ANSI-tolerant PTY output watchers for Antigravity CLI (`agy`).
 
 pub use crate::launch::stream_matcher::{AnyNeedle, SingleNeedle, StreamMatcher, StreamPredicate};
+use crate::util::ansi::AnsiStripper;
 
-/// Exact banner line printed by `agy` immediately on `/exit` or `Ctrl+D Ctrl+D`
+/// Exact first line printed by `agy` immediately on `/exit` or `Ctrl+D Ctrl+D`
 /// before it blocks waiting on in-flight background MCP tool calls.
 pub const AGY_EXIT_BANNER: &str = "Resume with -c (or command below):";
+
+/// Exact command prefix on the second line of `agy`'s exit footer carrying the
+/// conversation ID (`agy --conversation=<conversation_id>`).
+pub const AGY_CONVERSATION_CMD_PREFIX: &str = "agy --conversation=";
 
 /// Substrings emitted by `agy`'s Ink TUI once its interactive input prompt is mounted
 /// and ready to receive keystrokes.
 pub const AGY_PROMPT_READY_MARKERS: &[&str] = &["? for shortcuts", "Auto mode:", "Type a message"];
 
-/// Incremental, single-shot byte-stream matcher that detects [`AGY_EXIT_BANNER`]
-/// across arbitrary PTY read chunk boundaries while ignoring interleaved ANSI
-/// CSI/OSC/charset escape sequences.
+/// Maximum ANSI-stripped line length retained while scanning for the two-line exit footer.
+const MAX_EXIT_LINE_LEN: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BannerState {
+    Watching { saw_banner_line: bool },
+    Triggered { conversation_id: String },
+}
+
+/// Incremental, single-shot line-oriented PTY matcher that detects `agy`'s real
+/// two-line exit footer across arbitrary read chunk boundaries while ignoring
+/// interleaved ANSI CSI/OSC/charset escape sequences:
+///
+/// 1. A standalone line matching [`AGY_EXIT_BANNER`] after ANSI stripping and CR/LF trimming.
+/// 2. Immediately followed by a standalone line `agy --conversation=<conversation_id>`.
 #[derive(Debug, Clone)]
-pub struct ExitBannerWatcher(StreamMatcher<SingleNeedle>);
+pub struct ExitBannerWatcher {
+    banner_line: &'static str,
+    command_prefix: &'static str,
+    ansi: AnsiStripper,
+    line_buf: Vec<u8>,
+    line_overflowed: bool,
+    pending_cr: bool,
+    state: BannerState,
+}
 
 impl Default for ExitBannerWatcher {
     fn default() -> Self {
@@ -23,24 +48,130 @@ impl Default for ExitBannerWatcher {
 }
 
 impl ExitBannerWatcher {
-    /// Creates a new watcher matching `needle` (must be non-empty ASCII/UTF-8 text).
+    /// Creates a new watcher matching a standalone `banner_line` immediately followed
+    /// by a standalone `agy --conversation=<conversation_id>` line.
     #[must_use]
-    pub fn new(needle: &'static str) -> Self {
-        Self(StreamMatcher::new(SingleNeedle::new(needle)))
+    pub fn new(banner_line: &'static str) -> Self {
+        Self {
+            banner_line,
+            command_prefix: AGY_CONVERSATION_CMD_PREFIX,
+            ansi: AnsiStripper::default(),
+            line_buf: Vec::with_capacity(128),
+            line_overflowed: false,
+            pending_cr: false,
+            state: BannerState::Watching {
+                saw_banner_line: false,
+            },
+        }
     }
 
-    /// Returns `true` if the banner has already been observed.
+    /// Returns `true` if the two-line exit footer has already been observed.
     #[must_use]
     pub const fn is_triggered(&self) -> bool {
-        self.0.is_triggered()
+        matches!(self.state, BannerState::Triggered { .. })
+    }
+
+    /// Returns the extracted `conversation_id` once the exit footer has matched.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&str> {
+        match &self.state {
+            BannerState::Watching { .. } => None,
+            BannerState::Triggered { conversation_id } => Some(conversation_id.as_str()),
+        }
     }
 
     /// Feeds the next raw PTY output chunk into the watcher.
     ///
-    /// Returns `true` on the exact chunk where the banner is first completed,
-    /// and `false` on all subsequent chunks (single-shot).
-    pub fn feed(&mut self, chunk: &[u8]) -> bool {
-        self.0.feed(chunk)
+    /// Returns `Some(conversation_id)` on the exact chunk where the two-line footer
+    /// is first completed, and `None` on all other chunks (single-shot).
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<String> {
+        if self.banner_line.is_empty() || self.command_prefix.is_empty() || self.is_triggered() {
+            return None;
+        }
+
+        for &byte in chunk {
+            let Some(plain) = self.ansi.step(byte) else {
+                continue;
+            };
+            match plain {
+                b'\n' => {
+                    if let Some(conversation_id) = self.process_completed_line() {
+                        return Some(conversation_id);
+                    }
+                }
+                b'\r' => {
+                    self.pending_cr = true;
+                }
+                other => {
+                    if self.pending_cr {
+                        self.line_buf.clear();
+                        self.line_overflowed = false;
+                        self.pending_cr = false;
+                    }
+                    if !self.line_overflowed {
+                        if self.line_buf.len() < MAX_EXIT_LINE_LEN {
+                            self.line_buf.push(other);
+                        } else {
+                            self.line_overflowed = true;
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn process_completed_line(&mut self) -> Option<String> {
+        let overflowed = self.line_overflowed;
+        self.line_overflowed = false;
+        self.pending_cr = false;
+
+        if overflowed {
+            self.line_buf.clear();
+            if let BannerState::Watching { saw_banner_line } = &mut self.state {
+                *saw_banner_line = false;
+            }
+            return None;
+        }
+
+        let trimmed_line = std::str::from_utf8(&self.line_buf).ok().map(str::trim);
+        let matched = match (&mut self.state, trimmed_line) {
+            (BannerState::Triggered { .. }, _) => None,
+            (BannerState::Watching { saw_banner_line }, Some(trimmed)) => {
+                if *saw_banner_line {
+                    if let Some(conv_id) = trimmed
+                        .strip_prefix(self.command_prefix)
+                        .filter(|id| !id.is_empty() && !id.chars().any(char::is_whitespace))
+                    {
+                        let conversation_id = conv_id.to_owned();
+                        self.state = BannerState::Triggered {
+                            conversation_id: conversation_id.clone(),
+                        };
+                        Some(conversation_id)
+                    } else {
+                        *saw_banner_line = trimmed == self.banner_line;
+                        None
+                    }
+                } else {
+                    if trimmed == self.banner_line {
+                        *saw_banner_line = true;
+                    }
+                    None
+                }
+            }
+            (BannerState::Watching { saw_banner_line }, None) => {
+                *saw_banner_line = false;
+                None
+            }
+        };
+
+        self.line_buf.clear();
+        matched
+    }
+
+    #[cfg(test)]
+    pub(crate) fn line_buf_len(&self) -> usize {
+        self.line_buf.len()
     }
 }
 
@@ -83,63 +214,143 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_exact_banner_and_fires_only_once() {
+    fn matches_two_line_footer_extracts_conversation_id_and_fires_only_once() {
         let mut watcher = ExitBannerWatcher::default();
         assert!(!watcher.is_triggered());
-        assert!(!watcher.feed(b"some normal output\r\n"));
-        assert!(
-            watcher.feed(b"\r\nResume with -c (or command below):\r\nagy --conversation=abc\r\n")
+        assert_eq!(watcher.conversation_id(), None);
+        assert_eq!(watcher.feed(b"some normal output\r\n"), None);
+        assert_eq!(
+            watcher
+                .feed(b"\r\nResume with -c (or command below):\r\nagy --conversation=abc-123\r\n"),
+            Some("abc-123".to_owned())
         );
         assert!(watcher.is_triggered());
-        // Single-shot: repeating the banner must not fire again.
-        assert!(!watcher.feed(b"Resume with -c (or command below):\r\n"));
+        assert_eq!(watcher.conversation_id(), Some("abc-123"));
+        // Single-shot: repeating the footer must not fire again.
+        assert_eq!(
+            watcher.feed(b"Resume with -c (or command below):\r\nagy --conversation=def-456\r\n"),
+            None
+        );
+        assert_eq!(watcher.conversation_id(), Some("abc-123"));
     }
 
     #[test]
-    fn matches_banner_split_one_byte_at_a_time() {
+    fn ignores_inline_prose_and_malformed_second_lines_without_consuming_latch() {
         let mut watcher = ExitBannerWatcher::default();
-        let stream = b"prefix text Resume with -c (or command below): suffix";
-        let mut trigger_count = 0usize;
-        for byte in stream {
-            if watcher.feed(std::slice::from_ref(byte)) {
-                trigger_count += 1;
-            }
+
+        // Inline prose quoting the banner string (e.g. assistant reply, git diff, read_file).
+        let false_positives: &[&[u8]] = &[
+            b"prefix text Resume with -c (or command below): suffix\r\n",
+            b"agy --conversation=inline-ignored\r\n",
+            b"+pub const AGY_EXIT_BANNER: &str = \"Resume with -c (or command below):\";\r\n",
+            b"agy --conversation=diff-ignored\r\n",
+            b"> Resume with -c (or command below):\r\n",
+            b"agy --conversation=quote-ignored\r\n",
+            // Standalone line 1 followed by non-matching line 2 resets the state.
+            b"Resume with -c (or command below):\r\n",
+            b"some unrelated output in between\r\n",
+            b"agy --conversation=separated-ignored\r\n",
+            // Blank line between line 1 and line 2 also does not match.
+            b"Resume with -c (or command below):\r\n\r\n",
+            b"agy --conversation=blank-line-ignored\r\n",
+            // Line 2 with trailing prose or empty conversation ID does not match.
+            b"Resume with -c (or command below):\r\n",
+            b"agy --conversation=abc extra words\r\n",
+            b"Resume with -c (or command below):\r\n",
+            b"agy --conversation=\r\n",
+        ];
+        for chunk in false_positives {
+            assert_eq!(
+                watcher.feed(chunk),
+                None,
+                "unexpected trigger on false-positive chunk: {:?}",
+                String::from_utf8_lossy(chunk)
+            );
+            assert!(!watcher.is_triggered());
         }
-        assert_eq!(trigger_count, 1);
+
+        // Real two-line footer later in the session still triggers cleanly.
+        assert_eq!(
+            watcher.feed(b"Resume with -c (or command below):\r\nagy --conversation=real-789\r\n"),
+            Some("real-789".to_owned())
+        );
         assert!(watcher.is_triggered());
     }
 
     #[test]
-    fn matches_banner_with_interleaved_and_split_ansi_csi_and_osc_sequences() {
+    fn matches_two_line_footer_split_one_byte_at_a_time() {
         let mut watcher = ExitBannerWatcher::default();
-        // Interleave CSI color/erase codes and an OSC title sequence, split mid-escape.
+        let stream =
+            b"normal output\r\nResume with -c (or command below):\r\nagy --conversation=uuid-1234-5678\r\n";
+        let mut matches = Vec::new();
+        for byte in stream {
+            if let Some(conv_id) = watcher.feed(std::slice::from_ref(byte)) {
+                matches.push(conv_id);
+            }
+        }
+        assert_eq!(matches, vec!["uuid-1234-5678".to_owned()]);
+        assert!(watcher.is_triggered());
+    }
+
+    #[test]
+    fn matches_two_line_footer_with_interleaved_and_split_ansi_csi_and_osc_sequences() {
+        let mut watcher = ExitBannerWatcher::default();
+        // Simulate Ink rewriting a spinner line with `\r\x1b[2K`, then emitting the
+        // two-line footer with interleaved CSI color/erase codes and OSC sequences.
         let chunks: &[&[u8]] = &[
-            b"\x1b[2K\x1b[38;5;",
+            b"spinner...\r\x1b[2K\x1b[38;5;",
             b"245mResume ",
             b"\x1b[1mwith -c\x1b",
             b"[22m (or ",
             b"\x1b]0;window title\x07command ",
             b"\x1b]2;another\x1b",
-            b"\\below):\x1b[0m\r\n",
+            b"\\below):\x1b[0m\r",
+            b"\n\x1b[2K\x1b[36magy --conver",
+            b"sation=ansi-conv-",
+            b"42\x1b[0m\r\n",
         ];
-        let mut triggered_at = None;
+        let mut triggered = None;
         for (idx, chunk) in chunks.iter().enumerate() {
-            if watcher.feed(chunk) {
-                triggered_at = Some(idx);
+            if let Some(conv_id) = watcher.feed(chunk) {
+                triggered = Some((idx, conv_id));
             }
         }
-        assert_eq!(triggered_at, Some(chunks.len() - 1));
+        assert_eq!(
+            triggered,
+            Some((chunks.len() - 1, "ansi-conv-42".to_owned()))
+        );
         assert!(watcher.is_triggered());
     }
 
     #[test]
-    fn ignores_near_misses_and_bounds_tail_memory() {
+    fn matches_consecutive_banner_lines_followed_by_conversation_command() {
+        let mut watcher = ExitBannerWatcher::default();
+        assert_eq!(watcher.feed(b"Resume with -c (or command below):\n"), None);
+        assert_eq!(watcher.feed(b"Resume with -c (or command below):\n"), None);
+        assert_eq!(
+            watcher.feed(b"agy --conversation=conv-after-repeat\n"),
+            Some("conv-after-repeat".to_owned())
+        );
+    }
+
+    #[test]
+    fn ignores_near_misses_and_bounds_line_buffer_memory() {
         let mut watcher = ExitBannerWatcher::default();
         for _ in 0..100 {
-            assert!(!watcher.feed(b"Resume with -c (or something else)\r\n"));
+            assert_eq!(
+                watcher.feed(b"Resume with -c (or something else)\r\n"),
+                None
+            );
         }
+        // Feed a very long line without newline to verify O(1) memory bound.
+        let huge = vec![b'x'; 4096];
+        assert_eq!(watcher.feed(&huge), None);
         assert!(!watcher.is_triggered());
-        assert!(watcher.0.tail_len() < AGY_EXIT_BANNER.len());
+        assert!(watcher.line_buf_len() <= MAX_EXIT_LINE_LEN);
+
+        // Newline resets overflow state cleanly.
+        assert_eq!(watcher.feed(b"\n"), None);
+        assert_eq!(watcher.line_buf_len(), 0);
     }
 
     #[test]
@@ -198,7 +409,7 @@ mod tests {
     #[test]
     fn watchers_ignore_empty_needles() {
         let mut single = ExitBannerWatcher::new("");
-        assert!(!single.feed(b"anything"));
+        assert_eq!(single.feed(b"\n\nagy --conversation=abc\n"), None);
         assert!(!single.is_triggered());
 
         let mut multi = PromptReadyWatcher::new(&[]);

@@ -16,8 +16,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub use io::{
-    cancel_agy_session_waiters, resolve_mcp_ready_fallback_timeout, run_pty_launch,
-    should_use_pty_proxy, snapshot_mcp_tools_listed_count,
+    cancel_agy_session_waiters, cancel_agy_session_waiters_with_state_dir,
+    resolve_mcp_ready_fallback_timeout, run_pty_launch, should_use_pty_proxy,
+    snapshot_mcp_tools_listed_count,
 };
 pub use state_machine::format_pty_prompt_payload;
 
