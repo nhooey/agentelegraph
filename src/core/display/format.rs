@@ -1,0 +1,297 @@
+//! Display formatting configuration, render targets, and pure timestamp/field helpers.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::core::model::TimestampMs;
+
+use super::wrap::display_width_char;
+
+pub(super) const AGE_EMOJI: &str = "🕒";
+
+/// Message and session list display formatting configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayFormat {
+    /// Non-empty prefix rendered before session registration status lines.
+    #[schemars(length(min = 1))]
+    pub register_prefix: String,
+    /// Non-empty prefix rendered before inbound (received) peer messages.
+    #[schemars(length(min = 1))]
+    pub inbound_prefix: String,
+    /// Non-empty prefix rendered before outbound (sent) peer messages.
+    #[schemars(length(min = 1))]
+    pub outbound_prefix: String,
+    /// Non-empty prefix rendered before active session listings.
+    #[schemars(length(min = 1))]
+    pub sessions_prefix: String,
+    /// Emoji denoter placed before session identifiers and session counts (empty disables the denoter).
+    pub session_emoji: String,
+    /// Emoji denoter placed before thread subjects (empty disables the denoter).
+    pub thread_emoji: String,
+    /// Emoji denoter placed before message sequence IDs (empty disables the denoter).
+    pub sequence_emoji: String,
+    /// Light connector placed between an emoji denoter and its value (e.g. "·", " ", or "").
+    pub field_connector: String,
+    /// Separator placed between metadata groups in a message header (e.g. "  " or " · ").
+    pub group_separator: String,
+    /// Wrap thread subjects in double quotes (styled as inline code in Markdown).
+    pub quote_thread: bool,
+    /// Render a decorative underline beneath message headers when `display.frame_body` is false or the body is empty.
+    pub underline_headers: bool,
+    /// Single character repeated to draw header underlines and card rules.
+    pub underline_char: String,
+    /// Frame message cards using unified Markdown blockquotes (`> `) with an inner header divider in Markdown output and wrapped rounded box cards (`╭─╮`, `├─┤`, `╰─╯`) in terminal output.
+    pub frame_body: bool,
+    /// Maximum visible width in columns for horizontal rule, border, and underline lines when terminal width is known (>= 20).
+    #[schemars(range(min = 20))]
+    pub rule_max_width: u16,
+    /// Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to `rule_max_width`).
+    #[schemars(range(min = 20))]
+    pub rule_fallback_width: u16,
+}
+
+impl DisplayFormat {
+    /// Resolves the horizontal rule, card border, and header underline width in columns.
+    ///
+    /// When `terminal_width` is known (`Some(w)` with `w > 0`), returns `min(rule_max_width, w)`
+    /// so rules never wrap on narrower terminals or grow past the configured maximum.
+    /// When `terminal_width` is unknown (`None` or `Some(0)`), falls back to
+    /// `rule_fallback_width` (capped by `rule_max_width`).
+    pub fn effective_rule_width(&self, terminal_width: Option<u16>) -> usize {
+        let max_width = usize::from(self.rule_max_width).max(1);
+        let width = match terminal_width.filter(|&w| w > 0) {
+            Some(detected) => usize::from(detected).min(max_width),
+            None => usize::from(self.rule_fallback_width).min(max_width),
+        };
+        width.max(1)
+    }
+}
+
+/// Parses an optional `COLUMNS` environment value into a positive terminal column width.
+///
+/// Empty, `"0"`, or non-numeric strings return `None` so callers fall back to TTY detection
+/// or `display.rule_fallback_width`.
+pub fn parse_columns_env(raw: Option<&str>) -> Option<u16> {
+    let parsed = raw?.trim().parse::<u32>().ok()?;
+    if parsed == 0 {
+        None
+    } else {
+        Some(u16::try_from(parsed).unwrap_or(u16::MAX))
+    }
+}
+
+/// Output target selected for rendering formatted output and example previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTarget {
+    /// Compact plain text with zero backticks, underlines, blockquotes, or ANSI escapes
+    /// (used for MCP Channels, `PostToolUse` `systemMessage`, and TUI toasts).
+    Plain,
+    /// Clean GFM Markdown for Antigravity CLI / agent chat surfaces (zero ANSI escapes).
+    Markdown,
+    /// Direct terminal output with Unicode box-drawn tables and optional ANSI styling.
+    Terminal { color: bool },
+}
+
+/// CLI / caller preference for selecting a [`RenderTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Auto,
+    Terminal,
+    Markdown,
+}
+
+/// Pure execution-context detector choosing between [`RenderTarget::Markdown`] and
+/// [`RenderTarget::Terminal`].
+pub const fn detect_render_target(
+    mode: PreviewMode,
+    is_tty: bool,
+    in_agent_context: bool,
+    no_color: bool,
+) -> RenderTarget {
+    match mode {
+        PreviewMode::Markdown => RenderTarget::Markdown,
+        PreviewMode::Terminal => RenderTarget::Terminal { color: !no_color },
+        PreviewMode::Auto => {
+            if in_agent_context || !is_tty {
+                RenderTarget::Markdown
+            } else {
+                RenderTarget::Terminal { color: !no_color }
+            }
+        }
+    }
+}
+
+pub(super) fn normalized_thread_id(thread_id: Option<&str>) -> Option<&str> {
+    thread_id.map(str::trim).filter(|t| !t.is_empty())
+}
+
+pub(super) fn normalized_body_lines(body: &str) -> Vec<&str> {
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |idx| idx + 1);
+    lines.into_iter().take(end).collect()
+}
+
+pub(super) fn format_denoted_field(
+    emoji: &str,
+    connector: &str,
+    value: &str,
+    as_code: bool,
+    as_quoted: bool,
+    target: RenderTarget,
+) -> String {
+    let styled_value = match target {
+        RenderTarget::Plain => {
+            if as_quoted {
+                format!("\"{value}\"")
+            } else {
+                value.to_owned()
+            }
+        }
+        RenderTarget::Markdown => {
+            if as_quoted {
+                format!("`\"{value}\"`")
+            } else if as_code {
+                format!("`{value}`")
+            } else {
+                value.to_owned()
+            }
+        }
+        RenderTarget::Terminal { color } => {
+            let raw = if as_quoted {
+                format!("\"{value}\"")
+            } else {
+                value.to_owned()
+            };
+            if !color {
+                raw
+            } else if as_quoted || as_code {
+                format!("\x1b[36m{raw}\x1b[0m")
+            } else {
+                raw
+            }
+        }
+    };
+
+    if emoji.is_empty() {
+        styled_value
+    } else {
+        format!("{emoji}{connector}{styled_value}")
+    }
+}
+
+pub(super) fn repeat_rule_chars(ch: char, columns: usize) -> String {
+    let ch_width = display_width_char(ch).max(1);
+    let count = columns / ch_width;
+    std::iter::repeat_n(ch, count).collect()
+}
+
+pub(super) fn format_optional_underline(
+    header: &str,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    if matches!(target, RenderTarget::Plain) || !fmt.underline_headers {
+        return header.to_owned();
+    }
+    let ch = fmt.underline_char.chars().next().unwrap_or('─');
+    let rule_width = fmt.effective_rule_width(terminal_width);
+    let bar = repeat_rule_chars(ch, rule_width);
+    match target {
+        RenderTarget::Plain => header.to_owned(),
+        RenderTarget::Markdown => format!("{header}  \n{bar}  "),
+        RenderTarget::Terminal { color: true } => format!("{header}\n\x1b[2m{bar}\x1b[0m"),
+        RenderTarget::Terminal { color: false } => format!("{header}\n{bar}"),
+    }
+}
+
+/// Formats a human-readable relative age between `now` and `then` (pure `std`).
+pub fn format_relative_age(now: TimestampMs, then: TimestampMs) -> String {
+    let diff_ms = now.as_i64().saturating_sub(then.as_i64()).max(0);
+    let secs = diff_ms / 1000;
+    if secs < 5 {
+        "just now".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        if rem_secs == 0 {
+            format!("{mins}m ago")
+        } else {
+            format!("{mins}m {rem_secs}s ago")
+        }
+    } else if secs < 86_400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h ago")
+        } else {
+            format!("{hours}h {mins}m ago")
+        }
+    } else {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        if hours == 0 {
+            format!("{days}d ago")
+        } else {
+            format!("{days}d {hours}h ago")
+        }
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's
+/// pure civil-from-days algorithm (zero external date crates).
+pub fn format_utc_timestamp(ts: TimestampMs) -> String {
+    let total_secs = ts.as_i64().div_euclid(1000);
+    let days = total_secs.div_euclid(86_400);
+    let sec_of_day = total_secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Formats a millisecond duration into a compact human-readable string (pure `std`).
+///
+/// - `< 1000ms` → `"420ms"`
+/// - `< 60s` → `"4.2s"` (rounded to nearest tenth of a second, promoting `60.0s` to `"1m"`)
+/// - `>= 60s` → `"1m 12s"` (or `"1m"` when remaining seconds are zero)
+pub fn format_humantime_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let tenths = ms.saturating_add(50) / 100;
+    if tenths < 600 {
+        let secs = tenths / 10;
+        let frac = tenths % 10;
+        return format!("{secs}.{frac}s");
+    }
+    let total_secs = ms.saturating_add(500) / 1_000;
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    if rem_secs == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem_secs}s")
+    }
+}

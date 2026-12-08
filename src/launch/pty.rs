@@ -792,7 +792,11 @@ mod tests {
         let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
             .unwrap()
             .config;
-        let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
 
         let agy_named = register_and_park(&broker, "agy-named", "antigravity", ws_a.path()).await;
         let agy_sibling =

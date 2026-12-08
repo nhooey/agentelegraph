@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - unicode-width-and-ansi-consolidation
 touches:

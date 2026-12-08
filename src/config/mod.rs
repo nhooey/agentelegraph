@@ -491,6 +491,11 @@ pub fn load_config(
     })
 }
 
+/// Loads the complete shipped defaults from `config/defaults.yaml` with no user, env, or flag overrides.
+pub fn load_shipped_defaults() -> Result<EffectiveConfig, ConfigError> {
+    load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+}
+
 /// Convenience shell helper reading the user config file (if present) and `std::env::vars()`.
 pub fn load_from_environment(
     explicit_config_path: Option<&Path>,
@@ -1425,11 +1430,27 @@ mod tests {
     }
 
     #[test]
-    fn display_format_default_matches_shipped_defaults() {
-        let effective = load_config(None, &BTreeMap::new(), &FlagOverrides::default()).unwrap();
+    fn shipped_defaults_load_complete_display_config() {
+        let effective = load_shipped_defaults().unwrap();
+        let display = &effective.config.display;
+        assert_eq!(display.register_prefix, "📡 ❯");
+        assert_eq!(display.inbound_prefix, "📩 ❮❮❮");
+        assert_eq!(display.outbound_prefix, "📤 ❯❯❯");
+        assert_eq!(display.sessions_prefix, "📋 ❯");
+        assert_eq!(display.session_emoji, "🤖");
+        assert_eq!(display.thread_emoji, "🧵");
+        assert_eq!(display.sequence_emoji, "🔖");
+        assert_eq!(display.field_connector, "·");
+        assert_eq!(display.group_separator, "  ");
+        assert!(display.quote_thread);
+        assert!(display.underline_headers);
+        assert_eq!(display.underline_char, "─");
+        assert!(display.frame_body);
+        assert_eq!(display.rule_max_width, 120);
+        assert_eq!(display.rule_fallback_width, 80);
         assert_eq!(
-            effective.config.display,
-            crate::core::display::DisplayFormat::default()
+            effective.provenance.get("display.inbound_prefix"),
+            Some(&ConfigSource::Defaults)
         );
     }
 
