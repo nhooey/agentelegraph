@@ -32,7 +32,7 @@ Several core Rust modules have grown into multi-thousand-line files that bundle 
 
 ## Non-goals
 
-- Decomposing `src/core/display.rs` (2,749 lines) is already owned by [Codebase refactoring and skill compliance](../Codebase%20refactoring%20and%20skill%20compliance/remove-hardcoded-display-defaults.md) and is excluded here to avoid duplicate ownership.
+- Rewriting `src/core/display/` (already nested into `card.rs`, `format.rs`, `mod.rs`, `table.rs`, `tests.rs`, and `wrap.rs`) is unnecessary.
 - Changing runtime behavior, wire protocols, CLI flags, SQLite schemas, or configuration semantics is out of scope; every leaf in this plan is a strictly behavior-preserving structural reorganization.
 - Implementing new broker storage or multiplexer plugins under `plugins/storage/` and `plugins/multiplexers/` belongs to [Plugins](../Plugins/README.md).
 - Rewriting `src/bin/check_agy_workarounds/` (already nested into `cli.rs`, `main.rs`, `mock_server.rs`, `probes.rs`, `report.rs`, `runtime.rs`) is unnecessary.
