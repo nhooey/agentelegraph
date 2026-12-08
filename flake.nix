@@ -53,8 +53,8 @@
     }:
     let
       packageForSystem = system: self.packages.${system}.agentelegraph;
-      homeManagerModule = import ./nix/home-manager-module.nix packageForSystem;
-      darwinModule = import ./nix/darwin-module.nix packageForSystem;
+      homeManagerModule = import ./nix/modules/home-manager.nix packageForSystem;
+      darwinModule = import ./nix/modules/darwin.nix packageForSystem;
       harnessPermissions = import ./nix/harness-permissions.nix;
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
@@ -144,7 +144,7 @@
               postInstall = ''
                 install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
                 install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
-                install -D --mode=u=rw,go=r nix/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
+                install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
               '';
             }
           );
@@ -204,37 +204,6 @@
               exec agentelegraph-live-test "$@"
             '';
           };
-
-          evalModuleCheck =
-            name: module: stubOption: getPackages:
-            let
-              evaluated = pkgs.lib.evalModules {
-                modules = [
-                  {
-                    config._module.args.pkgs = pkgs;
-                    options = stubOption;
-                  }
-                  module
-                  {
-                    services.agentelegraph = {
-                      enable = true;
-                      port = 7337;
-                      logLevel = "debug";
-                    };
-                  }
-                ];
-              };
-              serialized = builtins.toJSON evaluated.config.launchd;
-              packages = getPackages evaluated.config;
-              expectedPackage = evaluated.config.services.agentelegraph.package;
-            in
-            assert pkgs.lib.assertMsg (builtins.elem expectedPackage packages)
-              "${name} must include services.agentelegraph.package in its packages list";
-            pkgs.runCommand "check-${name}" { } ''
-              printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
-              grep --quiet "io.github.nhooey.agentelegraph" "$out"
-              grep --quiet -- "--port" "$out"
-            '';
         in
         {
           treefmt = {
@@ -311,132 +280,20 @@
             };
           };
 
-          checks = {
-            inherit agentelegraph;
-            agentelegraph-mux-e2e = muxE2eApp;
-            claude-plugin = config.packages.plugin;
-            antigravity-plugin = config.packages.antigravity-plugin;
-            codex-plugin = config.packages.codex-plugin;
-            opencode-plugin = config.packages.opencode-plugin;
-
-            agentelegraph-clippy = craneLib.cargoClippy (
+          checks = import ./nix/checks {
+            inherit
+              pkgs
+              craneLib
               commonArgs
-              // {
-                inherit cargoArtifacts;
-                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              }
-            );
-
-            agentelegraph-tests = craneLib.cargoTest (
-              commonArgs
-              // {
-                inherit cargoArtifacts;
-                nativeBuildInputs =
-                  commonArgs.nativeBuildInputs
-                  ++ [
-                    pkgs.bash
-                    pkgs.coreutils
-                    pkgs.curl
-                    pkgs.git
-                    pkgs.jq
-                    pkgs.python3
-                    pkgs.sqlite
-                    pkgs.tmux
-                  ]
-                  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
-              }
-            );
-
-            mux-e2e-shellcheck =
-              pkgs.runCommand "check-mux-e2e-shellcheck"
-                {
-                  nativeBuildInputs = [ pkgs.shellcheck ];
-                }
-                ''
-                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state_io.sh} ${./tools/lib/reconcile.sh} ${./tools/lib/verify.sh} ${./tools/lib/teardown.sh} ${./tests/fixtures/launch/launch_path_trap.sh} ${./tests/fixtures/launch/launch_target_ok.sh} ${./tests/fixtures/launch/launch_healthy_ok.sh} ${./tests/fixtures/launch/stalled_broker.sh} ${./tests/fixtures/mux/test_cmux_adapter.sh} ${./tests/fixtures/mux/test_ink_prompt_regexes.sh} ${./tests/fixtures/agy/mock_agy_exit_hang.sh} ${./tests/fixtures/agy/mock_agy_mcp_ready.sh} ${./tests/fixtures/agy/mock_agy_tmux_exit_hang.sh}
-                  touch "$out"
-                '';
-
-            agy-workaround-canary =
-              pkgs.runCommand "check-agy-workaround-canary"
-                {
-                  nativeBuildInputs = [
-                    checkAgyWorkaroundsApp
-                    pkgs.jq
-                  ];
-                }
-                ''
-                  check-agy-workarounds --help > /dev/null
-                  check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 4' > /dev/null
-                  check-agy-workarounds --check exit-hang --dry-run --json | jq --exit-status '.planned_probes[0].name == "exit-hang" and (.planned_probes | length) == 1' > /dev/null
-                  check-agy-workarounds --check hook-conversation-service-env --dry-run --json | jq --exit-status '.planned_probes[0].name == "hook-conversation-service-env" and (.planned_probes | length) == 1' > /dev/null
-                  check-agy-workarounds --check pre-tool-use-updated-input --dry-run --json | jq --exit-status '.planned_probes[0].name == "pre-tool-use-updated-input" and (.planned_probes | length) == 1' > /dev/null
-                  touch "$out"
-                '';
-
-            mux-e2e-cli =
-              pkgs.runCommand "check-mux-e2e-cli"
-                {
-                  nativeBuildInputs = [
-                    muxE2eApp
-                    pkgs.jq
-                    pkgs.python3
-                  ];
-                }
-                ''
-                  agentelegraph-mux-e2e --help > /dev/null
-                  agentelegraph-mux-e2e plan --backend tmux --scenario mock --run-id check-tmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "tmux"' > /dev/null
-                  agentelegraph-mux-e2e plan --backend cmux --scenario live --agents agy,claude --run-id check-cmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "cmux"' > /dev/null
-                  agentelegraph-mux-e2e --dry-run --backend tmux --scenario mock --run-id check-dry --state-dir "$TMPDIR" > /dev/null
-                  touch "$out"
-                '';
-
-            home-manager-module-eval = evalModuleCheck "home-manager-module" homeManagerModule {
-              home.packages = pkgs.lib.mkOption {
-                type = pkgs.lib.types.listOf pkgs.lib.types.package;
-                default = [ ];
-              };
-              launchd.agents = pkgs.lib.mkOption {
-                type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
-                default = { };
-              };
-            } (cfg: cfg.home.packages);
-
-            darwin-module-eval = evalModuleCheck "darwin-module" darwinModule {
-              environment.systemPackages = pkgs.lib.mkOption {
-                type = pkgs.lib.types.listOf pkgs.lib.types.package;
-                default = [ ];
-              };
-              launchd.user.agents = pkgs.lib.mkOption {
-                type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
-                default = { };
-              };
-            } (cfg: cfg.environment.systemPackages);
-
-            harness-permissions =
-              let
-                agyAllow = harnessPermissions.antigravity.allow;
-                claudeAllow = harnessPermissions.claude.allow;
-                allRules = agyAllow ++ claudeAllow;
-                hasSessionTitle =
-                  (builtins.any (pkgs.lib.hasInfix "session-title") agyAllow)
-                  && (builtins.any (pkgs.lib.hasInfix "session-title") claudeAllow);
-                hasForbidden = builtins.any (
-                  rule: (pkgs.lib.hasInfix "setup" rule) || (pkgs.lib.hasInfix "serve" rule)
-                ) allRules;
-                serialized = builtins.toJSON harnessPermissions;
-              in
-              assert pkgs.lib.assertMsg (
-                builtins.isList agyAllow && agyAllow != [ ] && builtins.isList claudeAllow && claudeAllow != [ ]
-              ) "harnessPermissions must export non-empty antigravity.allow and claude.allow lists";
-              assert pkgs.lib.assertMsg hasSessionTitle
-                "harnessPermissions must include session-title in both antigravity.allow and claude.allow";
-              assert pkgs.lib.assertMsg (!hasForbidden) "harnessPermissions must exclude setup and serve";
-              pkgs.runCommand "check-harness-permissions" { } ''
-                printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
-                grep --quiet "session-title" "$out"
-                ! grep --quiet --extended-regexp "setup|serve" "$out"
-              '';
+              cargoArtifacts
+              agentelegraph
+              muxE2eApp
+              checkAgyWorkaroundsApp
+              homeManagerModule
+              darwinModule
+              harnessPermissions
+              ;
+            pluginPackages = config.packages;
           };
 
           devshells.default = {

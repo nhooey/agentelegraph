@@ -20,7 +20,7 @@ const CODEX_PLUGIN_JSON: &str =
     include_str!("../../plugins/harnesses/codex/.codex-plugin/plugin.json");
 const CODEX_MCP_JSON: &str = include_str!("../../plugins/harnesses/codex/.mcp.json");
 const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/harnesses/opencode/agentelegraph.ts");
-const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/launchd-agent.plist.in");
+const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/modules/launchd-agent.plist.in");
 
 /// A single file planned for installation by `agentelegraph setup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
