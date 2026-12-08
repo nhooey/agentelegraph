@@ -12,7 +12,7 @@ workspace="${MOCK_AGY_WORKSPACE:?MOCK_AGY_WORKSPACE must be set}"
 wait_output="${MOCK_AGY_WAIT_OUTPUT:?MOCK_AGY_WAIT_OUTPUT must be set}"
 
 headers_file="$(mktemp)"
-trap 'rm -f "$headers_file"' EXIT
+trap '[ ! -e "$headers_file" ] || rm -- "$headers_file"' EXIT
 
 curl --silent --show-error --fail --noproxy '*' \
 	--dump-header "$headers_file" \

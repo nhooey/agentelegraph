@@ -4,7 +4,7 @@
 set -euo pipefail
 
 resolve_script_dir() {
-	python3 -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$1"
+	dirname "$(realpath "$1")"
 }
 
 SCRIPT_DIR="$(resolve_script_dir "${BASH_SOURCE[0]}")"
@@ -13,7 +13,13 @@ LIB_DIR="${AGENTELEGRAPH_MUX_E2E_LIB_DIR:-${SCRIPT_DIR}/lib}"
 ASSETS_DIR="${AGENTELEGRAPH_MUX_E2E_ASSETS_DIR:-$(dirname "${SCRIPT_DIR}")}"
 
 # shellcheck disable=SC1091
-source "${LIB_DIR}/state.sh"
+source "${LIB_DIR}/state_io.sh"
+# shellcheck disable=SC1091
+source "${LIB_DIR}/reconcile.sh"
+# shellcheck disable=SC1091
+source "${LIB_DIR}/verify.sh"
+# shellcheck disable=SC1091
+source "${LIB_DIR}/teardown.sh"
 
 print_top_help() {
 	cat <<'HELPEOF'

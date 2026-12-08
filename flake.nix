@@ -2,6 +2,7 @@
   description = "Lightweight local Streamable HTTP MCP broker for peer-to-peer messaging across interactive AI coding agent sessions";
 
   inputs = {
+    # Tracks nixos-unstable for current Rust, rmcp, and AI agent CLI toolchains.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     flake-parts = {
@@ -10,8 +11,6 @@
     };
 
     systems.url = "github:nix-systems/default";
-
-    crane.url = "github:ipetkov/crane";
 
     # Pure Nix plugin builder library for Claude Code, Antigravity, Codex, and OpenCode.
     agent-plugins-nix = {
@@ -36,6 +35,8 @@
       };
     };
 
+    crane.url = "github:ipetkov/crane";
+
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -44,10 +45,10 @@
 
   outputs =
     inputs@{
-      crane,
-      flake-parts,
       self,
+      flake-parts,
       systems,
+      crane,
       ...
     }:
     let
@@ -141,9 +142,9 @@
               doCheck = false;
               meta.mainProgram = "agentelegraph";
               postInstall = ''
-                install -D -m u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
-                install -D -m u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
-                install -D -m u=rw,go=r nix/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
+                install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
+                install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
+                install -D --mode=u=rw,go=r nix/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
               '';
             }
           );
@@ -231,8 +232,8 @@
               "${name} must include services.agentelegraph.package in its packages list";
             pkgs.runCommand "check-${name}" { } ''
               printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
-              grep -q "io.github.nhooey.agentelegraph" "$out"
-              grep -q -- "--port" "$out"
+              grep --quiet "io.github.nhooey.agentelegraph" "$out"
+              grep --quiet -- "--port" "$out"
             '';
         in
         {
@@ -257,7 +258,7 @@
               ];
               postPatch = ''
                 substituteInPlace hooks/hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
-                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+                install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };
 
@@ -266,7 +267,7 @@
               src = ./plugins/antigravity;
               postPatch = ''
                 substituteInPlace hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
-                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+                install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };
 
@@ -274,7 +275,7 @@
               enable = true;
               src = ./plugins/codex;
               postPatch = ''
-                install -D -m u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
+                install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };
 
@@ -352,7 +353,7 @@
                   nativeBuildInputs = [ pkgs.shellcheck ];
                 }
                 ''
-                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh} ${./tests/fixtures/mock_agy_mcp_ready.sh} ${./tests/fixtures/mock_agy_tmux_exit_hang.sh}
+                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state_io.sh} ${./tools/lib/reconcile.sh} ${./tools/lib/verify.sh} ${./tools/lib/teardown.sh} ${./tests/fixtures/launch_path_trap.sh} ${./tests/fixtures/launch_target_ok.sh} ${./tests/fixtures/launch_healthy_ok.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh} ${./tests/fixtures/mock_agy_mcp_ready.sh} ${./tests/fixtures/mock_agy_tmux_exit_hang.sh}
                   touch "$out"
                 '';
 
@@ -431,8 +432,8 @@
               assert pkgs.lib.assertMsg (!hasForbidden) "harnessPermissions must exclude setup and serve";
               pkgs.runCommand "check-harness-permissions" { } ''
                 printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
-                grep -q "session-title" "$out"
-                ! grep -qE "setup|serve" "$out"
+                grep --quiet "session-title" "$out"
+                ! grep --quiet --extended-regexp "setup|serve" "$out"
               '';
           };
 

@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 struct CanaryHandler {
     entered: Arc<Notify>,
     ct_cancelled: Arc<AtomicBool>,
+    ct_cancelled_notify: Arc<Notify>,
     release: CancellationToken,
 }
 
@@ -43,11 +44,13 @@ impl CanaryHandler {
     fn new(
         entered: Arc<Notify>,
         ct_cancelled: Arc<AtomicBool>,
+        ct_cancelled_notify: Arc<Notify>,
         release: CancellationToken,
     ) -> Self {
         Self {
             entered,
             ct_cancelled,
+            ct_cancelled_notify,
             release,
         }
     }
@@ -78,6 +81,7 @@ impl ServerHandler for CanaryHandler {
     ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
         let entered = Arc::clone(&self.entered);
         let ct_cancelled = Arc::clone(&self.ct_cancelled);
+        let ct_cancelled_notify = Arc::clone(&self.ct_cancelled_notify);
         let release = self.release.clone();
         async move {
             if request.name.as_ref() != "park" {
@@ -92,6 +96,7 @@ impl ServerHandler for CanaryHandler {
                 biased;
                 () = context.ct.cancelled() => {
                     ct_cancelled.store(true, Ordering::SeqCst);
+                    ct_cancelled_notify.notify_waiters();
                     Ok(CallToolResult::success(vec![ContentBlock::text("ct-cancelled")]))
                 }
                 () = release.cancelled() => {
@@ -226,6 +231,7 @@ async fn canary_rmcp_local_session_idle_timeout_kills_active_get_sse_stream() {
     let handler = CanaryHandler::new(
         Arc::new(Notify::new()),
         Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
         release.clone(),
     );
     let server = BareRmcpServer::start(
@@ -276,28 +282,33 @@ async fn canary_rmcp_local_session_idle_timeout_kills_active_get_sse_stream() {
          can now be retired."
     );
 
-    // Allow `spawn_session_worker` to finish removing the evicted session from the map.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let reconnect = http
-        .get(&server.mcp_url)
-        .header("Accept", "text/event-stream")
-        .header("Mcp-Session-Id", &session_id)
-        .send()
-        .await
-        .unwrap();
+    // Poll until `spawn_session_worker` finishes removing the evicted session from the map.
+    let evict_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let reconnect_status = loop {
+        let reconnect = http
+            .get(&server.mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .send()
+            .await
+            .unwrap();
+        let status = reconnect.status();
+        if status != StatusCode::OK || tokio::time::Instant::now() >= evict_deadline {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_ne!(
-        reconnect.status(),
+        reconnect_status,
         StatusCode::OK,
         "UPSTREAM FIX DETECTED (modelcontextprotocol/rust-sdk#1584): rmcp kept session alive \
          (200 OK on reconnect) past SessionConfig::keep_alive. Retire \
          `session_config.keep_alive = None` in `src/server/http.rs` (`build_session_manager`)."
     );
     assert_eq!(
-        reconnect.status(),
+        reconnect_status,
         StatusCode::NOT_FOUND,
-        "expected 404 Not Found after rmcp LocalSessionWorker IdleTimeout, got HTTP {}",
-        reconnect.status()
+        "expected 404 Not Found after rmcp LocalSessionWorker IdleTimeout, got HTTP {reconnect_status}"
     );
 
     release.cancel();
@@ -322,6 +333,7 @@ async fn canary_rmcp_local_session_idle_timeout_kills_inflight_post_call_tool() 
     let handler = CanaryHandler::new(
         Arc::clone(&entered),
         Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
         release.clone(),
     );
     let server = BareRmcpServer::start(
@@ -438,10 +450,12 @@ async fn canary_rmcp_local_session_idle_timeout_kills_inflight_post_call_tool() 
 async fn canary_rmcp_delete_mcp_does_not_cancel_inflight_call_tool_token() {
     let entered = Arc::new(Notify::new());
     let ct_cancelled = Arc::new(AtomicBool::new(false));
+    let ct_cancelled_notify = Arc::new(Notify::new());
     let release = CancellationToken::new();
     let handler = CanaryHandler::new(
         Arc::clone(&entered),
         Arc::clone(&ct_cancelled),
+        Arc::clone(&ct_cancelled_notify),
         release.clone(),
     );
     let server = BareRmcpServer::start(handler, None, Some(Duration::from_millis(50))).await;
@@ -488,9 +502,12 @@ async fn canary_rmcp_delete_mcp_does_not_cancel_inflight_call_tool_token() {
         delete_resp.status()
     );
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let cancel_observed =
+        tokio::time::timeout(Duration::from_millis(250), ct_cancelled_notify.notified())
+            .await
+            .is_ok();
     assert!(
-        !ct_cancelled.load(Ordering::SeqCst),
+        !cancel_observed && !ct_cancelled.load(Ordering::SeqCst),
         "UPSTREAM FIX DETECTED (rmcp): DELETE /mcp now cancels RequestContext::ct for in-flight \
          call_tool handlers! Retire `McpSessionCancellations` and `McpSessionCancelGuard` in \
          `src/server/mcp.rs` and `cancel_waiters_on_mcp_delete` in `src/server/http.rs`."

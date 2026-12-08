@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - tests/launch_cli.rs

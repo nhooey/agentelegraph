@@ -267,6 +267,37 @@ impl McpHttpClient {
         assert!(resp.status().is_success());
         resp
     }
+
+    async fn wait_for_session_status(
+        &mut self,
+        session_id: &str,
+        status: &str,
+        expected_present: bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let listed = self
+                .call_tool(
+                    "list_sessions",
+                    json!({
+                        "filter": {
+                            "session_id": session_id,
+                            "status": [status]
+                        }
+                    }),
+                )
+                .await;
+            let present = !listed["sessions"].as_array().unwrap().is_empty();
+            if present == expected_present {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for session {session_id} status={status} present={expected_present}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 fn parse_mcp_response_body(body: &str) -> Value {
@@ -414,7 +445,9 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    claude
+        .wait_for_session_status("agy-main", "listening", true)
+        .await;
     let send_to_agy = claude
         .call_tool(
             "send_message",
@@ -671,7 +704,9 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         resp.text().await.unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    sender
+        .wait_for_session_status("agy-cancel", "listening", true)
+        .await;
     cancel_notifier
         .send_cancelled(wait_request_id, "client cancelled")
         .await;
@@ -726,7 +761,9 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    sender
+        .wait_for_session_status("agy-cancel", "listening", true)
+        .await;
 
     let mut live_client = McpHttpClient::connect(&server.base_url, "agy-live").await;
     let secret_for_live = agy_secret.clone();
@@ -838,25 +875,10 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         resp.text().await.unwrap_or_default()
     });
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-
-    // Confirm the waiter is registered in WakeupHub (status == listening).
-    let listening_before = sender
-        .call_tool(
-            "list_sessions",
-            json!({
-                "filter": {
-                    "session_id": "agy-delete-mcp",
-                    "status": ["listening"]
-                }
-            }),
-        )
+    // Wait until the waiter is registered in WakeupHub (status == listening).
+    sender
+        .wait_for_session_status("agy-delete-mcp", "listening", true)
         .await;
-    assert_eq!(
-        listening_before["sessions"].as_array().unwrap().len(),
-        1,
-        "agy-delete-mcp must be classified as listening while wait_for_message is parked"
-    );
 
     // Send DELETE /mcp for the parked MCP session.
     let delete_resp = Client::new()
@@ -877,24 +899,10 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         .expect("DELETE /mcp must cancel and unblock parked wait_for_message")
         .unwrap();
 
-    // Give WaiterGuard::drop a brief tick and verify WakeupHub no longer lists a waiter.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let listening_after = sender
-        .call_tool(
-            "list_sessions",
-            json!({
-                "filter": {
-                    "session_id": "agy-delete-mcp",
-                    "status": ["listening"]
-                }
-            }),
-        )
+    // Verify WaiterGuard::drop removes the cancelled waiter from WakeupHub.
+    sender
+        .wait_for_session_status("agy-delete-mcp", "listening", false)
         .await;
-    assert_eq!(
-        listening_after["sessions"].as_array().unwrap().len(),
-        0,
-        "DELETE /mcp must remove the cancelled waiter from WakeupHub"
-    );
 
     // Messages sent after DELETE /mcp must stay queued in SQLite for the next drain.
     sender
@@ -976,7 +984,8 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    peer.wait_for_session_status("agy-exit", "listening", true)
+        .await;
 
     let cancel_one: Value = http
         .post(format!("{}/waiters/cancel", server.base_url))
@@ -1043,7 +1052,10 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    peer.wait_for_session_status("agy-exit", "listening", true)
+        .await;
+    peer.wait_for_session_status("codex-peer", "listening", true)
+        .await;
 
     let cancel_all: Value = http
         .post(format!("{}/waiters/cancel", server.base_url))
@@ -1459,8 +1471,10 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
         )
         .await;
 
-    // 2. Wait past the 1s TTL so codex-receiver becomes stale.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // 2. Wait until the 1s TTL expires and codex-receiver is classified as stale.
+    sender
+        .wait_for_session_status("codex-receiver", "stale", true)
+        .await;
 
     let stale_sent = sender
         .call_tool(
@@ -2468,7 +2482,9 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    sender
+        .wait_for_session_status("agy-listener", "listening", true)
+        .await;
 
     // Trigger graceful broker shutdown while both a parked wait_for_message and an open GET SSE stream exist.
     let started = std::time::Instant::now();
