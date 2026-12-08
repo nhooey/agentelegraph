@@ -14,12 +14,14 @@ pub(crate) enum CheckSelection {
     All,
     ExitHang,
     Turn1McpRace,
+    HookConversationServiceEnv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeKind {
     ExitHang,
     Turn1McpRace,
+    HookConversationServiceEnv,
 }
 
 impl ProbeKind {
@@ -27,6 +29,7 @@ impl ProbeKind {
         match self {
             Self::ExitHang => "exit-hang",
             Self::Turn1McpRace => "turn1-mcp-race",
+            Self::HookConversationServiceEnv => "hook-conversation-service-env",
         }
     }
 
@@ -47,6 +50,14 @@ impl ProbeKind {
                 workaround_files: &["src/launch/pty.rs"],
                 workaround_symbols: &["PromptReadyWatcher", "post-tools/list PTY injector"],
                 retirement_guidance: "Remove PromptReadyWatcher and the post-tools/list PTY prompt injector in src/launch/pty.rs (PR #50).",
+            },
+            Self::HookConversationServiceEnv => ProbeSpec {
+                name: "hook-conversation-service-env",
+                summary: "Verify whether bare agy injects ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN into SessionStart hook subprocesses.",
+                pr_ref: "antigravity-session-start",
+                workaround_files: &["skills/agentelegraph/SKILL.md", "src/hooks/antigravity.rs"],
+                workaround_symbols: &["agentelegraph session-title", "handle_session_start"],
+                retirement_guidance: "Retire the Turn 1 `agentelegraph session-title` CLI fallback from default Antigravity startup guidance in skills/agentelegraph/SKILL.md.",
             },
         }
     }
@@ -108,8 +119,15 @@ fn parse_positive_u64(raw: &str) -> Result<u64, String> {
 
 pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
     match selection {
-        CheckSelection::All => vec![ProbeKind::ExitHang, ProbeKind::Turn1McpRace],
+        CheckSelection::All => vec![
+            ProbeKind::ExitHang,
+            ProbeKind::Turn1McpRace,
+            ProbeKind::HookConversationServiceEnv,
+        ],
         CheckSelection::ExitHang => vec![ProbeKind::ExitHang],
         CheckSelection::Turn1McpRace => vec![ProbeKind::Turn1McpRace],
+        CheckSelection::HookConversationServiceEnv => {
+            vec![ProbeKind::HookConversationServiceEnv]
+        }
     }
 }

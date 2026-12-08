@@ -1,5 +1,12 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agentelegraph hook antigravity-session-start",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",

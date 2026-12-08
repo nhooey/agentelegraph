@@ -146,7 +146,19 @@ impl Drop for TmuxServerGuard {
     }
 }
 
-pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String> {
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("failed to chmod {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn init_git_temp_workspace() -> Result<(TempDir, PathBuf), String> {
     let dir = TempDir::with_prefix("agy-canary-")
         .map_err(|err| format!("failed to create temp workspace: {err}"))?;
     let plugin_dir = dir.path().join(".agents/plugins/agy-canary");
@@ -158,12 +170,6 @@ pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String
             .map_err(|err| format!("failed to serialize plugin.json: {err}"))?,
     )
     .map_err(|err| format!("failed to write plugin.json: {err}"))?;
-    fs::write(
-        plugin_dir.join("mcp_config.json"),
-        serde_json::to_string_pretty(mcp_config)
-            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
 
     let git_status = Command::new("git")
         .arg("-C")
@@ -176,5 +182,46 @@ pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String
     if !git_status.success() {
         return Err("git init failed in throwaway probe workspace".to_owned());
     }
+    Ok((dir, plugin_dir))
+}
+
+pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(mcp_config)
+            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
     Ok(dir)
+}
+
+pub(crate) fn init_hook_probe_workspace() -> Result<(TempDir, PathBuf), String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    let script_path = plugin_dir.join("record-env.sh");
+    let script = "#!/bin/sh\nset -eu\nout=\"$PWD/session-start-env.txt\"\nprintf 'ls_address=%s\\ncsrf_token=%s\\nconversation_id=%s\\n' \\\n  \"${ANTIGRAVITY_LS_ADDRESS:+1}\" \\\n  \"${ANTIGRAVITY_CSRF_TOKEN:+1}\" \\\n  \"${ANTIGRAVITY_CONVERSATION_ID:+1}\" > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nprintf '{}\\n'\n";
+    fs::write(&script_path, script)
+        .map_err(|err| format!("failed to write record-env.sh: {err}"))?;
+    make_executable(&script_path)?;
+
+    let hooks_config = json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": "./record-env.sh",
+                    "timeout": 5
+                }
+            ]
+        }
+    });
+    fs::write(
+        plugin_dir.join("hooks.json"),
+        serde_json::to_string_pretty(&hooks_config)
+            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+
+    let marker_path = plugin_dir.join("session-start-env.txt");
+    Ok((dir, marker_path))
 }

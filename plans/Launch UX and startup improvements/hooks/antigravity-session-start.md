@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - end-to-end-name-sync
 touches:

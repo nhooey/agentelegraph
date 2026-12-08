@@ -1,4 +1,4 @@
-//! Antigravity `PreToolUse` hook enforcing session-name parity via local `ConversationService`.
+//! Antigravity `SessionStart`, `PreInvocation`, and `PreToolUse` hooks for `agentelegraph`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::hooks::timing::{RegisterTimingRecord, parse_register_prompt, record_register_timing};
 use crate::hooks::{HookDecision, HookError, is_register_tool_name, validate_session_name_parity};
+use crate::launch::ENV_LAUNCH_NAME;
 use crate::util::xdg::non_empty_trimmed;
 
 const CONVERSATION_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +38,187 @@ struct AntigravityPreToolUsePayload {
     tool_input: Value,
     #[serde(default)]
     arguments: Value,
+}
+
+/// Antigravity `SessionStart` hook payload received on stdin.
+#[derive(Debug, Default, Deserialize)]
+pub struct AntigravitySessionStartPayload {
+    #[serde(default, rename = "conversationId")]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default, rename = "workspacePaths")]
+    pub workspace_paths: Vec<String>,
+}
+
+/// Environment inputs read by the Antigravity `SessionStart` hook (injectable for hermetic tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravitySessionStartEnv {
+    pub launch_name: Option<String>,
+    pub ls_address: Option<String>,
+    pub csrf_token: Option<String>,
+    pub conversation_id: Option<String>,
+}
+
+impl AntigravitySessionStartEnv {
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME` and `ANTIGRAVITY_*` variables via an injectable lookup.
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let clean = |key: &str| {
+            let raw = lookup(key);
+            non_empty_trimmed(raw.as_deref()).map(ToOwned::to_owned)
+        };
+        Self {
+            launch_name: clean(ENV_LAUNCH_NAME),
+            ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
+            csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
+            conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
+        }
+    }
+
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME` and `ANTIGRAVITY_*` variables from the process environment.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Resolves `ConversationServiceEnv`, preferring stdin `conversationId` and falling back
+    /// to `ANTIGRAVITY_CONVERSATION_ID` from the environment.
+    pub fn resolve_conversation_service_env(
+        &self,
+        stdin_conversation_id: Option<&str>,
+    ) -> Option<ConversationServiceEnv> {
+        let conversation_id = non_empty_trimmed(stdin_conversation_id)
+            .or_else(|| non_empty_trimmed(self.conversation_id.as_deref()));
+        ConversationServiceEnv::from_parts(
+            self.ls_address.as_deref(),
+            self.csrf_token.as_deref(),
+            conversation_id,
+        )
+    }
+}
+
+/// Pure decision for synchronizing the Antigravity conversation title during `SessionStart`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStartTitleAction {
+    /// Conversation title already matches the requested launch name.
+    AlreadyMatches,
+    /// Conversation title is unset or differs from the explicit launch name; update it.
+    UpdateTitle(String),
+}
+
+/// Decides whether `SessionStart` should update `annotations.title` via `UpdateConversation`.
+pub fn decide_session_start_title_action(
+    current_title: Option<&str>,
+    launch_name: &str,
+) -> SessionStartTitleAction {
+    match non_empty_trimmed(current_title) {
+        Some(existing) if existing == launch_name => SessionStartTitleAction::AlreadyMatches,
+        Some(_) | None => SessionStartTitleAction::UpdateTitle(launch_name.to_owned()),
+    }
+}
+
+/// Builds the Antigravity `SessionStart` `injectSteps` payload informing the model that
+/// the conversation title is already set so it can skip `agentelegraph session-title`.
+pub fn format_session_start_system_message(title: &str) -> Value {
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": format!(
+                        "Antigravity conversation title is already set to {title:?} by the SessionStart hook; skip running `agentelegraph session-title` and proceed directly to `register` with `session_id: {title:?}`."
+                    )
+                }
+            }
+        ]
+    })
+}
+
+/// Outcome of handling an Antigravity `SessionStart` hook invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStartOutcome {
+    /// Session name to synchronize to the multiplexer tab title (when `AGENTELEGRAPH_LAUNCH_NAME` is set).
+    pub mux_title: Option<String>,
+    /// Whether `UpdateConversation` was called and succeeded.
+    pub title_updated: bool,
+    /// JSON object to print to stdout (`{}` or `{"injectSteps": [...]}`).
+    pub hook_output: Value,
+}
+
+/// Handles an Antigravity `SessionStart` hook payload.
+///
+/// - When `AGENTELEGRAPH_LAUNCH_NAME` is absent or blank (e.g. resumed sessions without an
+///   explicit name), returns a clean no-op with `{}`.
+/// - When `AGENTELEGRAPH_LAUNCH_NAME` is set, returns `mux_title = Some(name)` so the CLI
+///   shell immediately syncs the multiplexer tab title before Turn 1.
+/// - When `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and a conversation ID (stdin
+///   `conversationId`, falling back to `ANTIGRAVITY_CONVERSATION_ID`) are all present, queries
+///   `GetConversation` and calls `UpdateConversation` when needed, then emits an `injectSteps`
+///   `systemMessage` telling the model to skip `agentelegraph session-title`.
+/// - Never fails or blocks startup; missing env vars or HTTP failures degrade cleanly to `{}`.
+pub async fn handle_session_start(
+    raw_json: &str,
+    env: &AntigravitySessionStartEnv,
+) -> SessionStartOutcome {
+    let Some(launch_name) = non_empty_trimmed(env.launch_name.as_deref()) else {
+        return SessionStartOutcome {
+            mux_title: None,
+            title_updated: false,
+            hook_output: json!({}),
+        };
+    };
+
+    let payload =
+        serde_json::from_str::<AntigravitySessionStartPayload>(raw_json).unwrap_or_default();
+    let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
+    else {
+        return SessionStartOutcome {
+            mux_title: Some(launch_name.to_owned()),
+            title_updated: false,
+            hook_output: json!({}),
+        };
+    };
+
+    let Ok(client) = conversation_service_client() else {
+        return SessionStartOutcome {
+            mux_title: Some(launch_name.to_owned()),
+            title_updated: false,
+            hook_output: json!({}),
+        };
+    };
+
+    let Ok(current_title) = get_conversation_title(&client, &conv_env).await else {
+        return SessionStartOutcome {
+            mux_title: Some(launch_name.to_owned()),
+            title_updated: false,
+            hook_output: json!({}),
+        };
+    };
+
+    let title_updated =
+        match decide_session_start_title_action(current_title.as_deref(), launch_name) {
+            SessionStartTitleAction::AlreadyMatches => false,
+            SessionStartTitleAction::UpdateTitle(target) => {
+                if update_conversation_title(&client, &conv_env, &target)
+                    .await
+                    .is_err()
+                {
+                    return SessionStartOutcome {
+                        mux_title: Some(launch_name.to_owned()),
+                        title_updated: false,
+                        hook_output: json!({}),
+                    };
+                }
+                true
+            }
+        };
+
+    SessionStartOutcome {
+        mux_title: Some(launch_name.to_owned()),
+        title_updated,
+        hook_output: format_session_start_system_message(launch_name),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -908,6 +1090,247 @@ mod tests {
             PreRegisterOutcome {
                 decision: HookDecision::Allow,
                 resolved_title: None,
+            }
+        );
+    }
+
+    #[test]
+    fn session_start_env_prefers_stdin_conversation_id_and_falls_back_to_env() {
+        let env = AntigravitySessionStartEnv::from_lookup(|k| match k {
+            "AGENTELEGRAPH_LAUNCH_NAME" => Some("  agy-main  ".to_owned()),
+            "ANTIGRAVITY_LS_ADDRESS" => Some("127.0.0.1:4321".to_owned()),
+            "ANTIGRAVITY_CSRF_TOKEN" => Some("tok-1".to_owned()),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some("env-conv".to_owned()),
+            _ => None,
+        });
+        assert_eq!(env.launch_name.as_deref(), Some("agy-main"));
+        assert_eq!(
+            env.resolve_conversation_service_env(Some("stdin-conv")),
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "stdin-conv".to_owned(),
+            })
+        );
+        assert_eq!(
+            env.resolve_conversation_service_env(Some("   ")),
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "env-conv".to_owned(),
+            })
+        );
+        assert_eq!(
+            env.resolve_conversation_service_env(None),
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "env-conv".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn decide_session_start_title_action_handles_unset_matching_and_divergent_titles() {
+        assert_eq!(
+            decide_session_start_title_action(None, "agy-alpha"),
+            SessionStartTitleAction::UpdateTitle("agy-alpha".to_owned())
+        );
+        assert_eq!(
+            decide_session_start_title_action(Some("   "), "agy-alpha"),
+            SessionStartTitleAction::UpdateTitle("agy-alpha".to_owned())
+        );
+        assert_eq!(
+            decide_session_start_title_action(Some("agy-alpha"), "agy-alpha"),
+            SessionStartTitleAction::AlreadyMatches
+        );
+        assert_eq!(
+            decide_session_start_title_action(Some("old-title"), "agy-alpha"),
+            SessionStartTitleAction::UpdateTitle("agy-alpha".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_updates_title_and_emits_inject_steps_when_env_present() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct MockState {
+            title: Arc<Mutex<Option<String>>>,
+            update_calls: Arc<AtomicUsize>,
+        }
+
+        let state = MockState {
+            title: Arc::new(Mutex::new(None)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/product.v1.ConversationService/GetConversation",
+                post(|State(st): State<MockState>| async move {
+                    let title = st.title.lock().unwrap().clone();
+                    Json(json!({
+                        "id": "conv-start",
+                        "annotations": { "title": title },
+                    }))
+                }),
+            )
+            .route(
+                "/product.v1.ConversationService/UpdateConversation",
+                post(
+                    |State(st): State<MockState>, Json(body): Json<Value>| async move {
+                        assert_eq!(body["conversationId"], "conv-start");
+                        st.update_calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(t) = body
+                            .get("annotations")
+                            .and_then(|a| a.get("title"))
+                            .and_then(Value::as_str)
+                        {
+                            *st.title.lock().unwrap() = Some(t.to_owned());
+                        }
+                        Json(json!({}))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-launch".to_owned()),
+            ls_address: Some(addr.to_string()),
+            csrf_token: Some("test-token".to_owned()),
+            conversation_id: None,
+        };
+        let stdin_json = json!({
+            "conversationId": "conv-start",
+            "hookEventName": "SessionStart",
+            "cwd": "/work/agentelegraph"
+        })
+        .to_string();
+
+        // 1. Unset title triggers UpdateConversation and emits injectSteps systemMessage.
+        let outcome = handle_session_start(&stdin_json, &env).await;
+        assert_eq!(outcome.mux_title.as_deref(), Some("agy-launch"));
+        assert!(outcome.title_updated);
+        assert_eq!(state.title.lock().unwrap().as_deref(), Some("agy-launch"));
+        assert_eq!(state.update_calls.load(Ordering::SeqCst), 1);
+        let msg = outcome.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("injectSteps systemMessage must be a string");
+        assert!(msg.contains("agy-launch"));
+        assert!(msg.contains("agentelegraph session-title"));
+
+        // 2. When title already matches, skips redundant UpdateConversation but still emits injectSteps.
+        let second = handle_session_start(&stdin_json, &env).await;
+        assert_eq!(second.mux_title.as_deref(), Some("agy-launch"));
+        assert!(!second.title_updated);
+        assert_eq!(state.update_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            second.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some()
+        );
+
+        // 3. Explicit new launch name overwrites divergent title (matching --set semantics).
+        let rename_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-renamed".to_owned()),
+            ..env
+        };
+        let renamed = handle_session_start(&stdin_json, &rename_env).await;
+        assert_eq!(renamed.mux_title.as_deref(), Some("agy-renamed"));
+        assert!(renamed.title_updated);
+        assert_eq!(state.title.lock().unwrap().as_deref(), Some("agy-renamed"));
+        assert_eq!(state.update_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn session_start_falls_back_cleanly_when_conversation_service_env_absent_or_failing() {
+        let stdin_json = json!({
+            "conversationId": "conv-1",
+            "hookEventName": "SessionStart"
+        })
+        .to_string();
+
+        // Missing LS address & CSRF token: still returns mux_title, emits {}.
+        let env_missing = AntigravitySessionStartEnv {
+            launch_name: Some("agy-main".to_owned()),
+            ls_address: None,
+            csrf_token: None,
+            conversation_id: Some("conv-1".to_owned()),
+        };
+        let outcome = handle_session_start(&stdin_json, &env_missing).await;
+        assert_eq!(
+            outcome,
+            SessionStartOutcome {
+                mux_title: Some("agy-main".to_owned()),
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        );
+
+        // Non-2xx from ConversationService degrades cleanly to {} without failing.
+        let app = Router::new().route(
+            "/product.v1.ConversationService/GetConversation",
+            post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let env_failing = AntigravitySessionStartEnv {
+            launch_name: Some("agy-main".to_owned()),
+            ls_address: Some(addr.to_string()),
+            csrf_token: Some("tok".to_owned()),
+            conversation_id: None,
+        };
+        let failed = handle_session_start(&stdin_json, &env_failing).await;
+        assert_eq!(
+            failed,
+            SessionStartOutcome {
+                mux_title: Some("agy-main".to_owned()),
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_is_noop_when_launch_name_unset() {
+        let env = AntigravitySessionStartEnv {
+            launch_name: None,
+            ls_address: Some("127.0.0.1:9999".to_owned()),
+            csrf_token: Some("tok".to_owned()),
+            conversation_id: Some("conv-1".to_owned()),
+        };
+        let outcome = handle_session_start(r#"{"conversationId":"conv-1"}"#, &env).await;
+        assert_eq!(
+            outcome,
+            SessionStartOutcome {
+                mux_title: None,
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        );
+
+        // Blank launch name is also treated as unset.
+        let blank_env = AntigravitySessionStartEnv {
+            launch_name: Some("   ".to_owned()),
+            ..env
+        };
+        let blank = handle_session_start("not-json", &blank_env).await;
+        assert_eq!(
+            blank,
+            SessionStartOutcome {
+                mux_title: None,
+                title_updated: false,
+                hook_output: json!({}),
             }
         );
     }
