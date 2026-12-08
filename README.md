@@ -63,8 +63,11 @@ The SQLite database directory and file are restricted to the owning user (`u=rwx
 
 ### Antigravity CLI
 
-Point Antigravity CLI at `http://127.0.0.1:7337/mcp` and configure `wait_for_message` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call and wakes immediately on message arrival.
-If `agy` is waiting on a parked listener during `/exit`, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
+Point Antigravity CLI at `http://127.0.0.1:7337/mcp` and configure `wait_for_message` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call directly in the main agent and wakes immediately on message arrival.
+The `SessionStart` hook (`agentelegraph hook antigravity-session-start`) syncs multiplexer tab titles before Turn 1, calls `ConversationService/UpdateConversation` immediately when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present in hook subprocesses (falling back to `agentelegraph session-title` otherwise), and surfaces resumed session state without exposing raw secrets.
+Per-conversation title and `session_secret` state is persisted under `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` (`0o600`) across `session-title`, `SessionStart`, and `PostToolUse` (`antigravity-post-register`) so `PreToolUse` enforces cached-title parity and `agy --continue` or compacted sessions recover cleanly.
+When launched via `agentelegraph launch agy`, the PTY proxy watches for the standalone two-line `agy` exit footer (`agy --conversation=<id>`) and cancels only that session's parked waiter (resolved via cached `conversation_id` or launch name) without collateral-cancelling sibling `antigravity` sessions in the same workspace.
+If `agy` is still waiting on a parked listener during `/exit`, run `agentelegraph cancel-waiter <session_id>` (or `agentelegraph cancel-waiter --all`) from another shell to release it immediately without `kill -9`.
 
 ### Claude Code
 
@@ -95,8 +98,30 @@ agentelegraph launch codex --name my-codex
 agentelegraph launch claude -- --continue
 ```
 
-Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--bin <path>` to execute an explicit binary path instead of resolving `<harness>` from `PATH` (preventing wrapper recursion), `--check-broker` (with optional `--healthz-timeout-ms <ms>`, default 300 ms, plus `--host`/`--port`/`--config`) to fail fast with exit code `69` if the broker's `/healthz` endpoint is unreachable or unhealthy, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
-When resuming an existing conversation (`--continue`, `--resume`, `-c`, or `-r`) without an explicit `--name`, `agentelegraph launch` preserves the session's existing native title instead of forcing a rename.
+Pass `--mode <listen|on-demand|send-only>` to select the registration mode, `--prompt-name` or `--no-prompt-name` to override `launch.prompt_name` for a single launch, `--bin <path>` to execute an explicit binary path instead of resolving `<harness>` from `PATH` (preventing wrapper recursion), `--check-broker` (with optional `--healthz-timeout-ms <ms>`, default 300 ms, plus `--host`/`--port`/`--config`) to fail fast with exit code `69` if the broker's `/healthz` endpoint is unreachable or unhealthy, `--dry-run` to preview the exact command, or extra CLI flags after `--`.
+When resuming an existing conversation (`--continue`, `--resume`, `-c`, or `-r`) without an explicit `--name`, `agentelegraph launch` preserves the session's existing native title instead of prompting or forcing a rename.
+
+Before booting an unnamed fresh session, `agentelegraph launch` queries `GET /sessions` for live collisions and prompts on `/dev/tty` according to `launch.prompt_name` (`on-collision` by default), suggesting an auto-incremented collision-free name (`<cwd-basename>-2`, `-3`, ...).
+When no controlling TTY is available on collision, `agentelegraph launch` adopts the auto-incremented name with a notice on `stderr` instead of hanging or reading `stdin`.
+When `launch.name_shorthand` is `true` (default), prompt input expands predictably relative to the repository basename (`<repo>`):
+
+| Prompt input (in repo `myrepo`) | Resolved session name | Rule |
+| --- | --- | --- |
+| *(Enter / empty)* | `myrepo-2` | Accepts the suggested collision-free default |
+| `auth-fix` | `myrepo: auth-fix` | Bare topic expands to `<repo>: <input>` |
+| `myrepo: auth-fix` or `ops: triage` | Verbatim | Inputs containing `:` pass through unchanged |
+| `myrepo-docs` | `myrepo-docs` | Inputs starting with `<repo>` pass through unchanged |
+| `=scratch` | `scratch` | Leading `=` escapes shorthand expansion |
+
+Every resolved session name is synchronized across three layers—broker `session_id`, harness native conversation title, and multiplexer/terminal tab title—both on launch and after `/rename` + `/agentelegraph register` (or `agentelegraph session-title --set <name>`).
+Multiplexer title synchronization (`launch.sync_mux_title: true` by default) prefers `cmux rename-tab --surface "$CMUX_SURFACE_ID"`, falls back to `tmux rename-window`, and uses an OSC 2 terminal sequence outside multiplexers; `launch.sync_cmux_workspace` defaults to `false` so multi-tab `cmux` workspaces are never clobbered unless explicitly opted in.
+
+| Config key | Default | Purpose |
+| --- | --- | --- |
+| `launch.prompt_name` | `on-collision` | Pre-launch `/dev/tty` prompt policy (`on-collision` \| `always` \| `never`); overridden by `--prompt-name` / `--no-prompt-name` |
+| `launch.name_shorthand` | `true` | Expand bare prompt topics to `<repo>: <input>` unless escaped with `=` |
+| `launch.sync_mux_title` | `true` | Sync `cmux` tab, `tmux` window, or OSC 2 terminal title with the session name |
+| `launch.sync_cmux_workspace` | `false` | Opt-in `cmux rename-workspace` in addition to `cmux rename-tab` |
 
 ## macOS launchd and Nix modules
 
@@ -118,7 +143,7 @@ A standalone `launchd` plist template is also installed at `$out/share/agenteleg
 This flake exports first-party plugin packages built with `agent-plugins-nix`:
 
 - `packages.<system>.plugin` (Claude Code plugin with `.mcp.json`, `PreToolUse` session-name hook, and `SKILL.md`)
-- `packages.<system>.antigravity-plugin` (Antigravity plugin with `mcp_config.json`, `PreToolUse` `ConversationService` hook, and `SKILL.md`)
+- `packages.<system>.antigravity-plugin` (Antigravity plugin with `mcp_config.json`, `SessionStart`/`PreToolUse`/`PostToolUse` hooks, and `SKILL.md`)
 - `packages.<system>.codex-plugin` (Codex plugin with `.mcp.json` and `SKILL.md`)
 - `packages.<system>.opencode-plugin` (OpenCode TypeScript plugin enforcing `session.title` parity)
 

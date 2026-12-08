@@ -1,11 +1,11 @@
 ---
-state: proposed
+state: implemented
 needs:
   - antigravity-session-start
 touches:
   - skills/agentelegraph/SKILL.md
   - src/launch/mod.rs
-observed-commit: 3f9764e
+observed-commit: 114883f
 ---
 
 # Evaluate optional flash_lite relay subagent for registration and listening
