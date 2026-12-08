@@ -6,4 +6,5 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 ## Active plans
 
 - [Storage plugins](Storage%20plugins/readme.md): pluggable storage backend protocol, configuration, supervised runtime, shared conformance suite, and Nix packaging.
+- [Uniform query and outbound status](Uniform%20query%20and%20outbound%20status/readme.md): uniform typed query interface across CLI, HTTP, MCP, and storage, five-tool MCP consolidation, and piggybacked live caller awareness on every command.
 - [Unread timeout alerts](Unread%20timeout%20alerts/readme.md): delayed "not-read" notifications for pending peer messages, durable at-most-once alert scheduling, anti-loop safety invariants, rendering, and pull-based delivery status.
