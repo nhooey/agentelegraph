@@ -7,15 +7,19 @@ use serde_json::Value;
 use crate::core::Harness;
 
 const SKILL_MD: &str = include_str!("../../skills/agentelegraph/SKILL.md");
-const CLAUDE_PLUGIN_JSON: &str = include_str!("../../plugins/claude/.claude-plugin/plugin.json");
-const CLAUDE_MCP_JSON: &str = include_str!("../../plugins/claude/.mcp.json");
-const CLAUDE_HOOKS_JSON: &str = include_str!("../../plugins/claude/hooks/hooks.json");
-const ANTIGRAVITY_PLUGIN_JSON: &str = include_str!("../../plugins/antigravity/plugin.json");
-const ANTIGRAVITY_MCP_JSON: &str = include_str!("../../plugins/antigravity/mcp_config.json");
-const ANTIGRAVITY_HOOKS_JSON: &str = include_str!("../../plugins/antigravity/hooks.json");
-const CODEX_PLUGIN_JSON: &str = include_str!("../../plugins/codex/.codex-plugin/plugin.json");
-const CODEX_MCP_JSON: &str = include_str!("../../plugins/codex/.mcp.json");
-const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/opencode/agentelegraph.ts");
+const CLAUDE_PLUGIN_JSON: &str =
+    include_str!("../../plugins/harnesses/claude/.claude-plugin/plugin.json");
+const CLAUDE_MCP_JSON: &str = include_str!("../../plugins/harnesses/claude/.mcp.json");
+const CLAUDE_HOOKS_JSON: &str = include_str!("../../plugins/harnesses/claude/hooks/hooks.json");
+const ANTIGRAVITY_PLUGIN_JSON: &str =
+    include_str!("../../plugins/harnesses/antigravity/plugin.json");
+const ANTIGRAVITY_MCP_JSON: &str =
+    include_str!("../../plugins/harnesses/antigravity/mcp_config.json");
+const ANTIGRAVITY_HOOKS_JSON: &str = include_str!("../../plugins/harnesses/antigravity/hooks.json");
+const CODEX_PLUGIN_JSON: &str =
+    include_str!("../../plugins/harnesses/codex/.codex-plugin/plugin.json");
+const CODEX_MCP_JSON: &str = include_str!("../../plugins/harnesses/codex/.mcp.json");
+const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/harnesses/opencode/agentelegraph.ts");
 const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/launchd-agent.plist.in");
 
 /// A single file planned for installation by `agentelegraph setup`.

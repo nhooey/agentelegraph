@@ -228,10 +228,10 @@ fn launch_bin_override_bypasses_path_and_prevents_wrapper_recursion() {
     std::fs::create_dir_all(&target_dir).unwrap();
 
     // A trap `agy` on PATH that fails loudly if `agentelegraph launch` resolves PATH instead of `--bin`.
-    copy_executable_fixture(&trap_dir, "agy", "launch_path_trap.sh");
+    copy_executable_fixture(&trap_dir, "agy", "launch/launch_path_trap.sh");
 
     // Explicit target binary passed via `--bin` that prints its argv and succeeds.
-    let target_bin = copy_executable_fixture(&target_dir, "agy-env", "launch_target_ok.sh");
+    let target_bin = copy_executable_fixture(&target_dir, "agy-env", "launch/launch_target_ok.sh");
 
     let output = agentelegraph_cmd()
         .env("PATH", &trap_dir)
@@ -358,7 +358,7 @@ async fn launch_check_broker_fails_with_exit_69_when_unreachable_or_timed_out() 
 #[tokio::test]
 async fn launch_check_broker_execs_bin_when_broker_is_healthy() {
     let temp = tempfile::tempdir().unwrap();
-    let target_bin = copy_executable_fixture(temp.path(), "agy-env", "launch_healthy_ok.sh");
+    let target_bin = copy_executable_fixture(temp.path(), "agy-env", "launch/launch_healthy_ok.sh");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -429,7 +429,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     use agentelegraph::storage::InMemoryStore;
 
     let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agy_exit_hang.sh");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_exit_hang.sh");
     assert!(
         fixture.exists(),
         "missing mock agy fixture at {}",
@@ -698,7 +698,7 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
     use agentelegraph::storage::InMemoryStore;
 
     let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agy_mcp_ready.sh");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
     assert!(
         fixture.exists(),
         "missing mock agy mcp-ready fixture at {}",
@@ -853,7 +853,7 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     use agentelegraph::storage::InMemoryStore;
 
     let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agy_mcp_ready.sh");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
     assert!(fixture.exists());
 
     let ws = tempfile::tempdir().unwrap();

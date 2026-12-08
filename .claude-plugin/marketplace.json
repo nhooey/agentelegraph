@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "agentelegraph",
-      "source": "./plugins/claude",
+      "source": "./plugins/harnesses/claude",
       "description": "Local Streamable HTTP MCP broker plugin for peer-to-peer messaging across interactive AI coding agent sessions."
     }
   ]

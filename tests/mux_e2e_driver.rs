@@ -261,7 +261,7 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
 #[test]
 fn python_mcp_client_and_mock_peer_pure_helpers_pass() {
     let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("test_mcp_client_and_mock_peer.py");
+    let test_script = fixtures_dir().join("mux/test_mcp_client_and_mock_peer.py");
 
     let out = Command::new("python3")
         .arg(&test_script)
@@ -327,7 +327,7 @@ fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
     .unwrap();
 
     let cmux_shim_path = fake_bin.join("cmux");
-    std::fs::copy(fixtures_dir().join("fake_cmux.py"), &cmux_shim_path).unwrap();
+    std::fs::copy(fixtures_dir().join("mux/fake_cmux.py"), &cmux_shim_path).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -336,7 +336,7 @@ fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
     }
 
     let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("test_cmux_adapter.sh");
+    let test_script = fixtures_dir().join("mux/test_cmux_adapter.sh");
 
     let mut cmd = Command::new("bash");
     let out = scrub_mux_env(&mut cmd)
@@ -801,7 +801,11 @@ fn tmux_mock_bounded_timeout_exits_with_code_3_and_cleans_up() {
 
     // Stub broker binary that stays alive without binding /healthz so bounded wait times out.
     let stalled_broker = temp.path().join("stalled-broker.sh");
-    std::fs::copy(fixtures_dir().join("stalled_broker.sh"), &stalled_broker).unwrap();
+    std::fs::copy(
+        fixtures_dir().join("launch/stalled_broker.sh"),
+        &stalled_broker,
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -854,7 +858,7 @@ fn tmux_mock_bounded_timeout_exits_with_code_3_and_cleans_up() {
 #[test]
 fn live_verify_rejects_prompt_echo_and_incomplete_tool_lists() {
     let lib_dir = repo_root().join("tools").join("lib");
-    let test_script = fixtures_dir().join("test_live_verify.py");
+    let test_script = fixtures_dir().join("mux/test_live_verify.py");
 
     let out = Command::new("python3")
         .arg(&test_script)
@@ -871,7 +875,7 @@ fn live_verify_rejects_prompt_echo_and_incomplete_tool_lists() {
 
     // Verify numbered Ink selection prompt regexes match both numbered and plain options.
     let ink_check = Command::new("bash")
-        .arg(fixtures_dir().join("test_ink_prompt_regexes.sh"))
+        .arg(fixtures_dir().join("mux/test_ink_prompt_regexes.sh"))
         .output()
         .expect("run grep numbered Ink test");
     assert!(
@@ -1204,7 +1208,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     let race_argv = temp.path().join("race.argv");
     let race_events = temp.path().join("race.events");
     let race_exit = temp.path().join("race.exit");
-    let mcp_ready_fixture = fixtures_dir().join("mock_agy_mcp_ready.sh");
+    let mcp_ready_fixture = fixtures_dir().join("agy/mock_agy_mcp_ready.sh");
     let race_cmd = format!(
         "cd {ws} && MOCK_AGY_ARGV_FILE={argv} MOCK_AGY_EVENT_LOG={events} MOCK_AGY_BROKER_URL={url} MOCK_AGY_DO_MCP_DISCOVERY=1 MOCK_AGY_MCP_DELAY_SECS=0.35 {bin} launch agy --bin {fixture} --name tmux-mcp-ready --port {port} -- --model fast",
         ws = temp.path().display(),
@@ -1310,7 +1314,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     // -------------------------------------------------------------------------
     let exit_wait_out = temp.path().join("exit_wait.out");
     let exit_code_file = temp.path().join("exit_hang.exit");
-    let tmux_exit_fixture = fixtures_dir().join("mock_agy_tmux_exit_hang.sh");
+    let tmux_exit_fixture = fixtures_dir().join("agy/mock_agy_tmux_exit_hang.sh");
     let exit_cmd = format!(
         "cd {ws} && MOCK_AGY_BROKER_URL={url} MOCK_AGY_SESSION_ID=tmux-exit-peer MOCK_AGY_WORKSPACE={ws} MOCK_AGY_WAIT_OUTPUT={wait_out} {bin} launch agy --bin {fixture} --name tmux-exit-peer --port {port}",
         ws = temp.path().display(),

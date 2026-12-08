@@ -249,7 +249,7 @@
           agent-plugins = {
             claudePlugin = {
               enable = true;
-              src = ./plugins/claude;
+              src = ./plugins/harnesses/claude;
               include = [
                 ".claude-plugin/plugin.json"
                 ".mcp.json"
@@ -264,7 +264,7 @@
 
             antigravityPlugin = {
               enable = true;
-              src = ./plugins/antigravity;
+              src = ./plugins/harnesses/antigravity;
               postPatch = ''
                 substituteInPlace hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
@@ -273,7 +273,7 @@
 
             codexPlugin = {
               enable = true;
-              src = ./plugins/codex;
+              src = ./plugins/harnesses/codex;
               postPatch = ''
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
@@ -281,7 +281,7 @@
 
             openCodePlugin = {
               enable = true;
-              src = ./plugins/opencode/agentelegraph.ts;
+              src = ./plugins/harnesses/opencode/agentelegraph.ts;
               name = "agentelegraph";
               version = "0.1.0";
             };
@@ -353,7 +353,7 @@
                   nativeBuildInputs = [ pkgs.shellcheck ];
                 }
                 ''
-                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state_io.sh} ${./tools/lib/reconcile.sh} ${./tools/lib/verify.sh} ${./tools/lib/teardown.sh} ${./tests/fixtures/launch_path_trap.sh} ${./tests/fixtures/launch_target_ok.sh} ${./tests/fixtures/launch_healthy_ok.sh} ${./tests/fixtures/test_cmux_adapter.sh} ${./tests/fixtures/stalled_broker.sh} ${./tests/fixtures/test_ink_prompt_regexes.sh} ${./tests/fixtures/mock_agy_exit_hang.sh} ${./tests/fixtures/mock_agy_mcp_ready.sh} ${./tests/fixtures/mock_agy_tmux_exit_hang.sh}
+                  shellcheck --severity=warning ${./tools/agentelegraph-mux-e2e} ${./tools/lib/role_launcher.sh} ${./tools/lib/mux_tmux.sh} ${./tools/lib/mux_cmux.sh} ${./tools/lib/state_io.sh} ${./tools/lib/reconcile.sh} ${./tools/lib/verify.sh} ${./tools/lib/teardown.sh} ${./tests/fixtures/launch/launch_path_trap.sh} ${./tests/fixtures/launch/launch_target_ok.sh} ${./tests/fixtures/launch/launch_healthy_ok.sh} ${./tests/fixtures/launch/stalled_broker.sh} ${./tests/fixtures/mux/test_cmux_adapter.sh} ${./tests/fixtures/mux/test_ink_prompt_regexes.sh} ${./tests/fixtures/agy/mock_agy_exit_hang.sh} ${./tests/fixtures/agy/mock_agy_mcp_ready.sh} ${./tests/fixtures/agy/mock_agy_tmux_exit_hang.sh}
                   touch "$out"
                 '';
 

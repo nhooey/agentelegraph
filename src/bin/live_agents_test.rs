@@ -512,7 +512,7 @@ async fn wait_for_sessions(
 }
 
 fn build_agy_mcp_config(mcp_url: &str) -> serde_json::Value {
-    // Align with `plugins/antigravity/mcp_config.json` (`"broker"` server key,
+    // Align with `plugins/harnesses/antigravity/mcp_config.json` (`"broker"` server key,
     // `timeoutSeconds: -1`, and all 5 eager tools) while keeping
     // `wait_for_message` synchronous (no `background: "always"`) so headless
     // `--print` mode blocks until delivery and exits cleanly.
