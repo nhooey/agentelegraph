@@ -147,6 +147,29 @@ impl BrokerMcpHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(session_id);
     }
+
+    async fn persist_bound_session(&self, mcp_session_id: Option<&str>, session_id: SessionId) {
+        self.set_bound_session(session_id.clone());
+        if let Some(mcp_id) = mcp_session_id
+            && let Err(err) = self.broker.bind_mcp_session(mcp_id, &session_id).await
+        {
+            tracing::warn!(
+                mcp_session_id = mcp_id,
+                session_id = %session_id,
+                error = %err,
+                "failed to persist bound session for MCP transport session"
+            );
+        }
+    }
+}
+
+fn extract_mcp_session_id(context: &RequestContext<RoleServer>) -> Option<String> {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.headers.get(MCP_SESSION_ID_HEADER))
+        .and_then(|val| val.to_str().ok())
+        .map(str::to_owned)
 }
 
 impl ServerHandler for BrokerMcpHandler {
@@ -194,7 +217,21 @@ impl ServerHandler for BrokerMcpHandler {
         let handler = self.clone();
         async move {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
-            let bound = handler.current_bound_session();
+            let mcp_session_id = extract_mcp_session_id(&context);
+            let bound = match handler.current_bound_session() {
+                Some(id) => Some(id),
+                None => {
+                    if let Some(ref mcp_id) = mcp_session_id
+                        && let Ok(Some(stored)) = broker.load_mcp_session(mcp_id).await
+                        && let Some(restored) = stored.bound_session_id
+                    {
+                        handler.set_bound_session(restored.clone());
+                        Some(restored)
+                    } else {
+                        None
+                    }
+                }
+            };
             match request.name.as_ref() {
                 "register" => {
                     let params: RegisterParams = match serde_json::from_value(args) {
@@ -208,7 +245,12 @@ impl ServerHandler for BrokerMcpHandler {
                         .await
                     {
                         Ok(resp) => {
-                            handler.set_bound_session(resp.session.session_id.clone());
+                            handler
+                                .persist_bound_session(
+                                    mcp_session_id.as_deref(),
+                                    resp.session.session_id.clone(),
+                                )
+                                .await;
                             ok_json_result(&resp)
                         }
                         Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
@@ -238,11 +280,18 @@ impl ServerHandler for BrokerMcpHandler {
                         Ok(resp) => {
                             if bound.is_none() {
                                 if let Some(ref msg) = resp.message {
-                                    handler.set_bound_session(msg.from_session.clone());
+                                    handler
+                                        .persist_bound_session(
+                                            mcp_session_id.as_deref(),
+                                            msg.from_session.clone(),
+                                        )
+                                        .await;
                                 } else if let Some(ref raw) = requested_from
                                     && let Ok(parsed) = SessionId::parse(raw)
                                 {
-                                    handler.set_bound_session(parsed);
+                                    handler
+                                        .persist_bound_session(mcp_session_id.as_deref(), parsed)
+                                        .await;
                                 }
                             }
                             ok_json_result(&resp)
@@ -260,7 +309,12 @@ impl ServerHandler for BrokerMcpHandler {
                     match broker.revoke_message(params, bound.as_ref()).await {
                         Ok(resp) => {
                             if bound.is_none() {
-                                handler.set_bound_session(resp.message.from_session.clone());
+                                handler
+                                    .persist_bound_session(
+                                        mcp_session_id.as_deref(),
+                                        resp.message.from_session.clone(),
+                                    )
+                                    .await;
                             }
                             ok_json_result(&resp)
                         }
@@ -274,15 +328,13 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
-                    let mcp_session_guard = context
-                        .extensions
-                        .get::<axum::http::request::Parts>()
-                        .and_then(|parts| parts.headers.get(MCP_SESSION_ID_HEADER))
-                        .and_then(|val| val.to_str().ok())
+                    let mcp_session_guard = mcp_session_id
+                        .as_deref()
                         .map(|id| handler.session_cancellations.register(id.to_owned()));
 
                     let was_unbound = bound.is_none();
                     let handler_for_bind = handler.clone();
+                    let mcp_id_for_bind = mcp_session_id.clone();
                     let wait_fut = broker.wait_for_message_with_on_bind(
                         params,
                         bound.as_ref(),
@@ -291,6 +343,15 @@ impl ServerHandler for BrokerMcpHandler {
                         move |session_id| {
                             if was_unbound {
                                 handler_for_bind.set_bound_session(session_id.clone());
+                                if let Some(mcp_id) = mcp_id_for_bind.clone() {
+                                    let broker_for_bind = handler_for_bind.broker.clone();
+                                    let session_id = session_id.clone();
+                                    tokio::spawn(async move {
+                                        let _ = broker_for_bind
+                                            .bind_mcp_session(&mcp_id, &session_id)
+                                            .await;
+                                    });
+                                }
                             }
                         },
                     );
@@ -309,7 +370,9 @@ impl ServerHandler for BrokerMcpHandler {
                     match wait_result {
                         Ok((session_id, resp)) => {
                             if was_unbound {
-                                handler.set_bound_session(session_id);
+                                handler
+                                    .persist_bound_session(mcp_session_id.as_deref(), session_id)
+                                    .await;
                             }
                             ok_json_result(&resp)
                         }

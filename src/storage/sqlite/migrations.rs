@@ -17,6 +17,7 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../../migrations/0003_revoked_state.sql"),
     ),
     (4, include_str!("../../../migrations/0004_session_mode.sql")),
+    (5, include_str!("../../../migrations/0005_mcp_sessions.sql")),
 ];
 
 impl SqliteStore {

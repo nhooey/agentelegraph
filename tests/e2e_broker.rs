@@ -2544,3 +2544,130 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
 
     restarted.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("mcp-session-restore.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut peer = McpHttpClient::connect(&server.base_url, "peer-session").await;
+    peer.call_tool(
+        "register",
+        json!({
+            "session_id": "peer-session",
+            "vendor": "claude-code",
+            "workspace": "/repo/agentelegraph"
+        }),
+    )
+    .await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-session").await;
+    agy.call_tool(
+        "register",
+        json!({
+            "session_id": "agy-session",
+            "vendor": "antigravity",
+            "workspace": "/repo/agentelegraph"
+        }),
+    )
+    .await;
+    let persisted_mcp_session_id = agy.session_id.clone();
+
+    // Stop the broker completely and start a fresh server instance against the same SQLite DB.
+    server.stop().await;
+    let restarted = TestServer::start(&db_path).await;
+
+    // Re-point the existing MCP clients to the restarted server WITHOUT re-running `initialize`,
+    // preserving their pre-restart `Mcp-Session-Id` headers (matching Antigravity's Go MCP SDK).
+    agy.mcp_url = format!("{}/mcp", restarted.base_url);
+    peer.mcp_url = format!("{}/mcp", restarted.base_url);
+
+    // 1. Standalone GET /mcp SSE reconnect must transparently restore the session (HTTP 200, not 404).
+    let sse_resp = agy
+        .http
+        .get(&agy.mcp_url)
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &persisted_mcp_session_id)
+        .send()
+        .await
+        .expect("standalone GET /mcp reconnect must succeed after restart");
+    assert_eq!(
+        sse_resp.status(),
+        reqwest::StatusCode::OK,
+        "reconnecting standalone SSE stream with pre-restart Mcp-Session-Id must not 404"
+    );
+    drop(sse_resp);
+
+    // 2. POST /mcp tools/call without explicit `from_session` must restore the bound broker session.
+    let send_resp = agy
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "peer-session",
+                "thread_id": "Post-restart session restore",
+                "body": "Sent using restored Mcp-Session-Id and bound session"
+            }),
+        )
+        .await;
+    assert_eq!(send_resp["message"]["from_session"], "agy-session");
+    assert_eq!(send_resp["message"]["to_session"], "peer-session");
+
+    // 3. Peer also reuses its pre-restart Mcp-Session-Id to receive the message and reply.
+    let peer_wait = peer
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(peer_wait["timed_out"], false);
+    assert_eq!(
+        peer_wait["messages"][0]["body"],
+        "Sent using restored Mcp-Session-Id and bound session"
+    );
+
+    peer.call_tool(
+        "send_message",
+        json!({
+            "to_session": "agy-session",
+            "thread_id": "Post-restart session restore",
+            "body": "Reply to restored listener"
+        }),
+    )
+    .await;
+
+    let agy_wait = agy
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(agy_wait["timed_out"], false);
+    assert_eq!(
+        agy_wait["messages"][0]["body"],
+        "Reply to restored listener"
+    );
+
+    // 4. Explicit DELETE /mcp removes the persisted MCP session so subsequent GET /mcp returns 404.
+    let del_resp = agy
+        .http
+        .delete(&agy.mcp_url)
+        .header("Mcp-Session-Id", &persisted_mcp_session_id)
+        .send()
+        .await
+        .expect("DELETE /mcp must succeed");
+    assert!(
+        del_resp.status().is_success(),
+        "DELETE /mcp returned unexpected status {}",
+        del_resp.status()
+    );
+    let after_delete = agy
+        .http
+        .get(&agy.mcp_url)
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &persisted_mcp_session_id)
+        .send()
+        .await
+        .expect("GET /mcp after DELETE should return HTTP response");
+    assert_eq!(
+        after_delete.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "explicitly deleted MCP session must not be restored from SQLite"
+    );
+
+    restarted.stop().await;
+}

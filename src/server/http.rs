@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rmcp::model::InitializeRequestParams;
 use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
+use rmcp::transport::streamable_http_server::session::store::{
+    SessionState, SessionStore, SessionStoreError,
+};
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -18,12 +23,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::BrokerService;
 use crate::config::AppConfig;
+use crate::core::TimestampMs;
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
     SessionSummaryDto, SessionsResponse,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
+use crate::storage::StoredMcpSession;
+use crate::util::now_unix_ms;
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
 /// and long-running `POST /mcp` (`wait_for_message`) streams.
@@ -46,6 +54,97 @@ pub fn build_session_manager() -> LocalSessionManager {
 /// Maximum time graceful shutdown waits for drained `wait_for_message` responses to flush
 /// before cancelling remaining MCP SSE streams.
 const SHUTDOWN_WAITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// `rmcp::SessionStore` adapter backed by [`BrokerService`]'s SQLite store so
+/// Streamable HTTP clients reconnecting after a broker restart transparently restore
+/// their existing `Mcp-Session-Id` instead of receiving HTTP 404 (`Session not found`).
+struct BrokerMcpSessionStore {
+    broker: BrokerService,
+}
+
+impl SessionStore for BrokerMcpSessionStore {
+    fn load<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<SessionState>, SessionStoreError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let broker = self.broker.clone();
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let Some(stored) = broker
+                .load_mcp_session(&session_id)
+                .await
+                .map_err(|err| Box::new(err) as SessionStoreError)?
+            else {
+                return Ok(None);
+            };
+            let params: InitializeRequestParams =
+                serde_json::from_str(&stored.initialize_params_json)
+                    .map_err(|err| Box::new(err) as SessionStoreError)?;
+            Ok(Some(SessionState::new(params)))
+        })
+    }
+
+    fn store<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+        state: &'life2 SessionState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let broker = self.broker.clone();
+        let session_id = session_id.to_owned();
+        let init_params = state.initialize_params.clone();
+        Box::pin(async move {
+            let initialize_params_json = serde_json::to_string(&init_params)
+                .map_err(|err| Box::new(err) as SessionStoreError)?;
+            let updated_at_ms = TimestampMs::new(now_unix_ms())
+                .map_err(|err| Box::new(err) as SessionStoreError)?;
+            broker
+                .save_mcp_session(&StoredMcpSession {
+                    mcp_session_id: session_id,
+                    initialize_params_json,
+                    bound_session_id: None,
+                    updated_at_ms,
+                })
+                .await
+                .map_err(|err| Box::new(err) as SessionStoreError)
+        })
+    }
+
+    fn delete<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        session_id: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionStoreError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let broker = self.broker.clone();
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            broker
+                .delete_mcp_session(&session_id)
+                .await
+                .map_err(|err| Box::new(err) as SessionStoreError)
+        })
+    }
+}
 
 /// Builds the `rmcp` Streamable HTTP server configuration with explicit SSE keep-alive.
 pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHttpServerConfig {
@@ -77,6 +176,11 @@ fn build_router_with_shutdown(
     let mcp_broker = broker.clone();
     let session_cancellations = McpSessionCancellations::new();
     let handler_cancellations = session_cancellations.clone();
+    let mut mcp_server_config =
+        build_mcp_server_config(sse_keep_alive).with_cancellation_token(mcp_cancellation_token);
+    mcp_server_config.session_store = Some(Arc::new(BrokerMcpSessionStore {
+        broker: broker.clone(),
+    }));
     let mcp_service = StreamableHttpService::new(
         move || {
             Ok(BrokerMcpHandler::with_session_cancellations(
@@ -85,7 +189,7 @@ fn build_router_with_shutdown(
             ))
         },
         Arc::new(build_session_manager()),
-        build_mcp_server_config(sse_keep_alive).with_cancellation_token(mcp_cancellation_token),
+        mcp_server_config,
     );
     let mcp_router =
         Router::new()

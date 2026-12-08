@@ -2,10 +2,22 @@
 
 pub mod sqlite;
 
+use std::collections::BTreeMap;
+
 use crate::core::{
     BrokerState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
     SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
+
+/// Persisted Streamable HTTP MCP transport session state used to transparently
+/// restore `Mcp-Session-Id` connections across broker restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMcpSession {
+    pub mcp_session_id: String,
+    pub initialize_params_json: String,
+    pub bound_session_id: Option<SessionId>,
+    pub updated_at_ms: TimestampMs,
+}
 
 /// Result of registering or refreshing a session in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,18 +78,36 @@ pub trait BrokerStore: Send {
     ) -> Result<MessageRecord, StorageError>;
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError>;
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError>;
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError>;
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError>;
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError>;
 }
 
 /// In-memory fake backed directly by the pure `BrokerState` for fast unit tests.
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     state: BrokerState,
+    mcp_sessions: BTreeMap<String, StoredMcpSession>,
 }
 
 impl InMemoryStore {
     pub fn new() -> Self {
         Self {
             state: BrokerState::new(),
+            mcp_sessions: BTreeMap::new(),
         }
     }
 }
@@ -148,5 +178,48 @@ impl BrokerStore for InMemoryStore {
         let before = self.state.sessions.len();
         self.state = self.state.prune_expired(now, ttl_seconds);
         Ok(before.saturating_sub(self.state.sessions.len()))
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        Ok(self.mcp_sessions.get(mcp_session_id).cloned())
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        let preserved_bound = session.bound_session_id.clone().or_else(|| {
+            self.mcp_sessions
+                .get(&session.mcp_session_id)
+                .and_then(|existing| existing.bound_session_id.clone())
+        });
+        self.mcp_sessions.insert(
+            session.mcp_session_id.clone(),
+            StoredMcpSession {
+                mcp_session_id: session.mcp_session_id.clone(),
+                initialize_params_json: session.initialize_params_json.clone(),
+                bound_session_id: preserved_bound,
+                updated_at_ms: session.updated_at_ms,
+            },
+        );
+        Ok(())
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        if let Some(existing) = self.mcp_sessions.get_mut(mcp_session_id) {
+            existing.bound_session_id = Some(bound_session_id.clone());
+            existing.updated_at_ms = updated_at_ms;
+        }
+        Ok(())
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.mcp_sessions.remove(mcp_session_id);
+        Ok(())
     }
 }
