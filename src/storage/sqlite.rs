@@ -1,3 +1,11 @@
+//! WAL-mode SQLite persistence backend for [`BrokerStore`].
+//!
+//! # Library boundary
+//!
+//! Schema migrations use a raw `schema_migrations` table rather than `rusqlite_migration`
+//! to keep migration behavior minimal and preserve compatibility with existing user
+//! databases.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;

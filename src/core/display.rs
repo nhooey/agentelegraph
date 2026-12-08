@@ -3,13 +3,23 @@
 //! Uses immutable values and algebraic data types so every harness integration
 //! (MCP Channels, hooks, TUI plugins, and skill fallback) shares one canonical
 //! formatting contract.
+//!
+//! # Library boundary
+//!
+//! - Terminal column widths use `unicode-width` (`UnicodeWidthChar` / `UnicodeWidthStr`),
+//!   and plain ANSI stripping uses [`crate::util::ansi::strip_ansi`], while the
+//!   SGR-preserving terminal card wrapper stays tailored in this module.
+//! - UTC timestamp and compact humantime formatting are intentionally kept as tiny
+//!   `std`-only helpers rather than adding a datetime or duration-formatting crate.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::core::model::{
     ClientVendor, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, TimestampMs,
 };
+use crate::util::ansi::strip_ansi;
 
 /// How an interactive agent harness displays inbound `agentelegraph` messages
 /// to the human user.
@@ -375,12 +385,9 @@ fn format_denoted_field(
     }
 }
 
-const fn char_display_width(ch: char) -> usize {
-    if ch as u32 >= 0x1F300 { 2 } else { 1 }
-}
-
 fn repeat_rule_chars(ch: char, columns: usize) -> String {
-    let count = columns / char_display_width(ch);
+    let ch_width = display_width_char(ch).max(1);
+    let count = columns / ch_width;
     std::iter::repeat_n(ch, count).collect()
 }
 
@@ -425,37 +432,21 @@ fn format_optional_underline(
 }
 
 fn strip_ansi_and_backticks_width(s: &str) -> usize {
-    let mut width = 0usize;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for esc in chars.by_ref() {
-                    if esc.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c == '`' {
-            continue;
-        }
-        width += display_width_char(c);
+    let plain = strip_ansi(s);
+    if plain.contains('`') {
+        let without_backticks: String = plain.chars().filter(|&c| c != '`').collect();
+        display_width_str(&without_backticks)
+    } else {
+        display_width_str(&plain)
     }
-    width
 }
 
 fn display_width_char(ch: char) -> usize {
-    match ch {
-        '\u{fe0f}' | '\u{fe0e}' | '\u{200d}' => 0,
-        _ => char_display_width(ch),
-    }
+    UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
 fn display_width_str(s: &str) -> usize {
-    s.chars().map(display_width_char).sum()
+    UnicodeWidthStr::width(s)
 }
 
 fn break_long_word(word: &str, max_width: usize) -> Vec<String> {
@@ -465,12 +456,11 @@ fn break_long_word(word: &str, max_width: usize) -> Vec<String> {
 
     for ch in word.chars() {
         let ch_width = display_width_char(ch);
-        if !current.is_empty() && current_width + ch_width > max_width {
+        if !current.is_empty() && ch_width > 0 && current_width + ch_width > max_width {
             chunks.push(std::mem::take(&mut current));
-            current_width = 0;
         }
         current.push(ch);
-        current_width += ch_width;
+        current_width = display_width_str(&current);
     }
 
     if !current.is_empty() {
@@ -548,23 +538,10 @@ fn wrap_line_to_width(line: &str, max_width: usize) -> Vec<String> {
 }
 
 fn visible_width_ansi(s: &str) -> usize {
-    let mut width = 0usize;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                for esc in chars.by_ref() {
-                    if esc.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        width += display_width_char(c);
+    if !s.contains('\x1b') {
+        return display_width_str(s);
     }
-    width
+    display_width_str(&strip_ansi(s))
 }
 
 fn scan_sgr_state(s: &str, active_sgr: &mut Option<String>) {
@@ -626,7 +603,7 @@ fn break_long_ansi_word(
         }
 
         let ch_width = display_width_char(ch);
-        if current_width > 0 && current_width + ch_width > max_width {
+        if current_width > 0 && ch_width > 0 && current_width + ch_width > max_width {
             if active_sgr.is_some() {
                 current.push_str("\x1b[0m");
             }
@@ -634,10 +611,9 @@ fn break_long_ansi_word(
             if let Some(ref sgr) = *active_sgr {
                 current.push_str(sgr);
             }
-            current_width = 0;
         }
         current.push(ch);
-        current_width += ch_width;
+        current_width = visible_width_ansi(&current);
     }
 
     if current_width > 0 || chunks.is_empty() {
@@ -2712,5 +2688,62 @@ mod tests {
         assert_eq!(format_humantime_ms(60_000), "1m");
         assert_eq!(format_humantime_ms(72_000), "1m 12s");
         assert_eq!(format_humantime_ms(72_500), "1m 13s");
+    }
+
+    #[test]
+    fn unicode_width_handles_cjk_combining_marks_and_bmp_emoji() {
+        assert_eq!(display_width_str("中文测试"), 8);
+        assert_eq!(display_width_str("cafe\u{0301}"), 4);
+        assert_eq!(display_width_str("✅"), 2);
+        assert_eq!(display_width_str("⚠️"), 2);
+        assert_eq!(display_width_str("⏳"), 2);
+        assert_eq!(display_width_str("✨"), 2);
+        assert_eq!(display_width_str("✅ ⚠️ ⏳ ✨"), 11);
+    }
+
+    #[test]
+    fn terminal_box_borders_align_with_cjk_combining_marks_and_bmp_emoji() {
+        let fmt = DisplayFormat::default();
+        let body = "中文测试 cafe\u{0301} ✅ ⚠️ ⏳ ✨ status ok";
+        for color in [false, true] {
+            let rendered = format_message_with_style_and_width(
+                &fmt.outbound_prefix,
+                "peer-日本語",
+                Some("✨ release"),
+                7,
+                body,
+                &fmt,
+                RenderTarget::Terminal { color },
+                Some(44),
+            );
+            let lines: Vec<&str> = rendered.lines().collect();
+            assert!(lines.len() >= 5, "expected bordered card: {rendered:?}");
+            let expected_width = visible_width_ansi(lines[0]);
+            assert_eq!(expected_width, 44);
+            for line in &lines {
+                assert_eq!(
+                    visible_width_ansi(line),
+                    expected_width,
+                    "misaligned terminal card row (color={color}): {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_width_helpers_strip_csi_and_osc_sequences_consistently() {
+        let with_csi_and_osc = concat!(
+            "\x1b[1;36m`peer`\x1b[0m ",
+            "\x1b]8;;https://example.com\x1b\\✅\x1b]8;;\x1b\\ ",
+            "\x1b]0;title\x07中文 cafe\u{0301} ⚠️ ⏳ ✨",
+        );
+        assert_eq!(
+            visible_width_ansi(with_csi_and_osc),
+            display_width_str("`peer` ✅ 中文 cafe\u{0301} ⚠️ ⏳ ✨")
+        );
+        assert_eq!(
+            strip_ansi_and_backticks_width(with_csi_and_osc),
+            display_width_str("peer ✅ 中文 cafe\u{0301} ⚠️ ⏳ ✨")
+        );
     }
 }

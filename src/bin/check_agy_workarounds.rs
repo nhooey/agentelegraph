@@ -218,47 +218,7 @@ fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
 }
 
 fn strip_ansi(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == 0x1b && idx + 1 < bytes.len() {
-            match bytes[idx + 1] {
-                b'[' => {
-                    idx += 2;
-                    while idx < bytes.len() && !(0x40..=0x7e).contains(&bytes[idx]) {
-                        idx += 1;
-                    }
-                    if idx < bytes.len() {
-                        idx += 1;
-                    }
-                }
-                b']' => {
-                    idx += 2;
-                    while idx < bytes.len() {
-                        if bytes[idx] == 0x07 {
-                            idx += 1;
-                            break;
-                        }
-                        if bytes[idx] == 0x1b && idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
-                            idx += 2;
-                            break;
-                        }
-                        idx += 1;
-                    }
-                }
-                _ => {
-                    idx += 2;
-                }
-            }
-        } else if bytes[idx] == b'\r' {
-            idx += 1;
-        } else {
-            out.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    agentelegraph::util::ansi::strip_ansi(raw).replace('\r', "")
 }
 
 fn detect_exit_banner(screen_text: &str) -> bool {
@@ -1554,5 +1514,16 @@ mod tests {
         assert!(server.state.ping_tool_called.load(Ordering::SeqCst));
 
         server.stop().await;
+    }
+
+    #[test]
+    fn strip_ansi_strips_csi_osc_charset_and_cr_consistently() {
+        let raw = concat!(
+            "\x1b[2K\x1b[38;5;245m",
+            "Resume \x1b(Bwith -c \x1b]0;title\x07(or ",
+            "\x1b]2;other\x1b\\command below):\x1b[0m\r\n",
+        );
+        assert_eq!(strip_ansi(raw), "Resume with -c (or command below):\n");
+        assert!(detect_exit_banner(raw));
     }
 }
