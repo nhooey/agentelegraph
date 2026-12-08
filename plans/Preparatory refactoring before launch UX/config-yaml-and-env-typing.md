@@ -1,11 +1,11 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - src/config/mod.rs
   - config/defaults.yaml
   - config/schema.yaml
-observed-commit: 3f9764e
+observed-commit: e9926d8
 ---
 
 # Config YAML nesting and environment typing

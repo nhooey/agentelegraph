@@ -1,6 +1,14 @@
 //! Shipped-defaults YAML configuration loader with auto-generated JSON Schema
 //! (serialized in YAML), sparse user overrides, environment variables,
 //! CLI flags, strict unknown-key checking, and per-key provenance.
+//!
+//! # Configuration format boundary
+//!
+//! All `agentelegraph`-owned configuration files use YAML:
+//! `config/defaults.yaml`, `config/schema.yaml`, and the user override file at
+//! `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (with `.yml` fallback).
+//! External harness manifests, hook stdin/stdout envelopes, and machine-written
+//! state or cache files remain JSON by protocol boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -195,6 +203,15 @@ pub struct EffectiveConfig {
     pub warnings: Vec<String>,
 }
 
+/// Underlying parse error preserved by [`ConfigError::InvalidValue`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigParseError {
+    #[error(transparent)]
+    Addr(#[from] std::net::AddrParseError),
+    #[error(transparent)]
+    Int(#[from] std::num::ParseIntError),
+}
+
 /// Typed errors returned when loading or validating configuration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -217,6 +234,8 @@ pub enum ConfigError {
         value: String,
         source_label: String,
         reason: String,
+        #[source]
+        source: Option<ConfigParseError>,
     },
     #[error("merged config does not match schema: {message}")]
     Schema { message: String },
@@ -241,79 +260,95 @@ impl AppConfig {
             .server
             .host
             .parse()
-            .map_err(|_| ConfigError::InvalidValue {
+            .map_err(|err| ConfigError::InvalidValue {
                 key: "server.host".to_owned(),
                 value: self.server.host.clone(),
                 source_label: "effective".to_owned(),
                 reason: "must be a valid IPv4 or IPv6 address".to_owned(),
+                source: Some(ConfigParseError::Addr(err)),
             })?;
         Ok(std::net::SocketAddr::new(ip, self.server.port))
     }
 }
 
 impl EffectiveConfig {
-    /// Renders the effective configuration with inline provenance comments.
+    /// Renders the effective configuration as nested YAML with inline provenance comments.
     pub fn render_with_provenance(&self) -> String {
         let Ok(serde_yaml_ng::Value::Mapping(root)) = serde_yaml_ng::to_value(&self.config) else {
             return String::new();
         };
 
-        let mut lines = Vec::new();
-        collect_rendered_provenance_lines(&root, "", &self.provenance, &mut lines);
-        lines.join("\n")
+        render_provenance_lines(&root, "", 0, &self.provenance).join("\n")
     }
 }
 
-fn collect_rendered_provenance_lines(
+fn render_provenance_lines(
     mapping: &serde_yaml_ng::Mapping,
     prefix: &str,
+    depth: usize,
     provenance: &BTreeMap<String, ConfigSource>,
-    out: &mut Vec<String>,
-) {
-    for (key, value) in mapping {
-        let Some(key_str) = key.as_str() else {
-            continue;
-        };
-        let dotted = if prefix.is_empty() {
-            key_str.to_owned()
-        } else {
-            format!("{prefix}.{key_str}")
-        };
-        match value {
-            serde_yaml_ng::Value::Mapping(sub) => {
-                collect_rendered_provenance_lines(sub, &dotted, provenance, out);
+) -> Vec<String> {
+    let indent = "  ".repeat(depth);
+    mapping
+        .iter()
+        .filter_map(|(key, value)| key.as_str().map(|key_str| (key_str, value)))
+        .flat_map(|(key_str, value)| {
+            let dotted = if prefix.is_empty() {
+                key_str.to_owned()
+            } else {
+                format!("{prefix}.{key_str}")
+            };
+            match value {
+                serde_yaml_ng::Value::Mapping(sub) if sub.is_empty() => {
+                    vec![format!("{indent}{key_str}: {{}}")]
+                }
+                serde_yaml_ng::Value::Mapping(sub) => {
+                    let mut section_lines = vec![format!("{indent}{key_str}:")];
+                    section_lines.extend(render_provenance_lines(
+                        sub,
+                        &dotted,
+                        depth + 1,
+                        provenance,
+                    ));
+                    section_lines
+                }
+                serde_yaml_ng::Value::String(_)
+                | serde_yaml_ng::Value::Number(_)
+                | serde_yaml_ng::Value::Bool(_)
+                | serde_yaml_ng::Value::Null
+                | serde_yaml_ng::Value::Sequence(_)
+                | serde_yaml_ng::Value::Tagged(_) => {
+                    let rendered = render_yaml_leaf(value);
+                    let source = provenance
+                        .get(&dotted)
+                        .map_or_else(|| "defaults".to_owned(), ToString::to_string)
+                        .replace(['\r', '\n'], " ");
+                    vec![format!("{indent}{key_str}: {rendered}  # {source}")]
+                }
             }
-            serde_yaml_ng::Value::String(s) => {
-                let source = provenance
-                    .get(&dotted)
-                    .map_or_else(|| "defaults".to_owned(), ToString::to_string);
-                out.push(format!("{dotted}: {s:?}  # {source}"));
-            }
-            serde_yaml_ng::Value::Number(n) => {
-                let source = provenance
-                    .get(&dotted)
-                    .map_or_else(|| "defaults".to_owned(), ToString::to_string);
-                out.push(format!("{dotted}: {n}  # {source}"));
-            }
-            serde_yaml_ng::Value::Bool(b) => {
-                let source = provenance
-                    .get(&dotted)
-                    .map_or_else(|| "defaults".to_owned(), ToString::to_string);
-                out.push(format!("{dotted}: {b}  # {source}"));
-            }
-            serde_yaml_ng::Value::Null => {
-                let source = provenance
-                    .get(&dotted)
-                    .map_or_else(|| "defaults".to_owned(), ToString::to_string);
-                out.push(format!("{dotted}: null  # {source}"));
-            }
-            serde_yaml_ng::Value::Sequence(_) | serde_yaml_ng::Value::Tagged(_) => {
-                let rendered = serde_yaml_ng::to_string(value).unwrap_or_default();
-                let source = provenance
-                    .get(&dotted)
-                    .map_or_else(|| "defaults".to_owned(), ToString::to_string);
-                out.push(format!("{dotted}: {}  # {source}", rendered.trim()));
-            }
+        })
+        .collect()
+}
+
+fn render_yaml_leaf(value: &serde_yaml_ng::Value) -> String {
+    match value {
+        serde_yaml_ng::Value::String(s) => {
+            serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
+        }
+        serde_yaml_ng::Value::Number(n) => n.to_string(),
+        serde_yaml_ng::Value::Bool(b) => b.to_string(),
+        serde_yaml_ng::Value::Null => "null".to_owned(),
+        serde_yaml_ng::Value::Sequence(_) => serde_json::to_string(value).unwrap_or_else(|_| {
+            serde_yaml_ng::to_string(value)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        }),
+        serde_yaml_ng::Value::Mapping(_) | serde_yaml_ng::Value::Tagged(_) => {
+            serde_yaml_ng::to_string(value)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
         }
     }
 }
@@ -621,71 +656,141 @@ fn record_leaf_sources(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvValueKind {
+    String,
+    U64,
+    #[allow(dead_code)]
+    Bool,
+}
+
+fn build_nested_value(segments: &[&str], value: serde_yaml_ng::Value) -> serde_yaml_ng::Value {
+    match segments {
+        [] => value,
+        [head, rest @ ..] => {
+            let mut mapping = serde_yaml_ng::Mapping::new();
+            mapping.insert(
+                serde_yaml_ng::Value::String((*head).to_owned()),
+                build_nested_value(rest, value),
+            );
+            serde_yaml_ng::Value::Mapping(mapping)
+        }
+    }
+}
+
 fn set_dotted_key(
     root: serde_yaml_ng::Value,
     dotted_key: &str,
     value: serde_yaml_ng::Value,
 ) -> serde_yaml_ng::Value {
-    let mut parts = dotted_key.split('.');
-    let (Some(section), Some(leaf)) = (parts.next(), parts.next()) else {
+    let segments: Vec<&str> = dotted_key.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
         return root;
-    };
-    let mut leaf_map = serde_yaml_ng::Mapping::new();
-    leaf_map.insert(serde_yaml_ng::Value::String(leaf.to_owned()), value);
-    let mut top = serde_yaml_ng::Mapping::new();
-    top.insert(
-        serde_yaml_ng::Value::String(section.to_owned()),
-        serde_yaml_ng::Value::Mapping(leaf_map),
-    );
-    merge_values(root, serde_yaml_ng::Value::Mapping(top))
+    }
+    let overlay = build_nested_value(&segments, value);
+    merge_values(root, overlay)
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_env_value(
+    kind: EnvValueKind,
+    key: &str,
+    var: &str,
+    raw: &str,
+) -> Result<serde_yaml_ng::Value, ConfigError> {
+    match kind {
+        EnvValueKind::String => Ok(serde_yaml_ng::Value::String(raw.to_owned())),
+        EnvValueKind::U64 => raw
+            .parse::<u64>()
+            .map(|n| serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(n)))
+            .map_err(|err| ConfigError::InvalidValue {
+                key: key.to_owned(),
+                value: raw.to_owned(),
+                source_label: format!("env: {var}"),
+                reason: "must be a non-negative integer".to_owned(),
+                source: Some(ConfigParseError::Int(err)),
+            }),
+        EnvValueKind::Bool => parse_env_bool(raw)
+            .map(serde_yaml_ng::Value::Bool)
+            .ok_or_else(|| ConfigError::InvalidValue {
+                key: key.to_owned(),
+                value: raw.to_owned(),
+                source_label: format!("env: {var}"),
+                reason: "must be a boolean (true, false, 1, or 0)".to_owned(),
+                source: None,
+            }),
+    }
+}
+
+fn collect_env_overrides_with_mapping(
+    env_vars: &BTreeMap<String, String>,
+    mapping: &[(&str, &str, EnvValueKind)],
+) -> Result<Vec<(String, serde_yaml_ng::Value, String)>, ConfigError> {
+    mapping
+        .iter()
+        .filter_map(|(var, key, kind)| {
+            env_vars.get(*var).map(|raw| {
+                let parsed = parse_env_value(*kind, key, var, raw)?;
+                Ok(((*key).to_owned(), parsed, (*var).to_owned()))
+            })
+        })
+        .collect()
 }
 
 fn collect_env_overrides(
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, serde_yaml_ng::Value, String)>, ConfigError> {
-    let mapping: [(&str, &str, bool); 8] = [
-        ("AGENTELEGRAPH_SERVER_HOST", "server.host", false),
-        ("AGENTELEGRAPH_SERVER_PORT", "server.port", true),
-        ("AGENTELEGRAPH_SERVER_MCP_PATH", "server.mcp_path", false),
-        ("AGENTELEGRAPH_STORAGE_DB_PATH", "storage.db_path", false),
+    let mapping: [(&str, &str, EnvValueKind); 8] = [
+        (
+            "AGENTELEGRAPH_SERVER_HOST",
+            "server.host",
+            EnvValueKind::String,
+        ),
+        (
+            "AGENTELEGRAPH_SERVER_PORT",
+            "server.port",
+            EnvValueKind::U64,
+        ),
+        (
+            "AGENTELEGRAPH_SERVER_MCP_PATH",
+            "server.mcp_path",
+            EnvValueKind::String,
+        ),
+        (
+            "AGENTELEGRAPH_STORAGE_DB_PATH",
+            "storage.db_path",
+            EnvValueKind::String,
+        ),
         (
             "AGENTELEGRAPH_STORAGE_BUSY_TIMEOUT_MS",
             "storage.busy_timeout_ms",
-            true,
+            EnvValueKind::U64,
         ),
         (
             "AGENTELEGRAPH_SESSIONS_TTL_SECONDS",
             "sessions.ttl_seconds",
-            true,
+            EnvValueKind::U64,
         ),
         (
             "AGENTELEGRAPH_SESSIONS_MAX_WAIT_SECONDS",
             "sessions.max_wait_seconds",
-            true,
+            EnvValueKind::U64,
         ),
-        ("AGENTELEGRAPH_LOGGING_LEVEL", "logging.level", false),
+        (
+            "AGENTELEGRAPH_LOGGING_LEVEL",
+            "logging.level",
+            EnvValueKind::String,
+        ),
     ];
 
-    mapping
-        .into_iter()
-        .filter_map(|(var, key, is_int)| {
-            env_vars.get(var).map(|raw| {
-                let parsed = if is_int {
-                    raw.parse::<u64>()
-                        .map(|n| serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(n)))
-                        .map_err(|_| ConfigError::InvalidValue {
-                            key: key.to_owned(),
-                            value: raw.clone(),
-                            source_label: format!("env: {var}"),
-                            reason: "must be a non-negative integer".to_owned(),
-                        })?
-                } else {
-                    serde_yaml_ng::Value::String(raw.clone())
-                };
-                Ok((key.to_owned(), parsed, var.to_owned()))
-            })
-        })
-        .collect()
+    collect_env_overrides_with_mapping(env_vars, &mapping)
 }
 
 fn collect_flag_overrides(flags: &FlagOverrides) -> Vec<(String, serde_yaml_ng::Value, String)> {
@@ -751,12 +856,13 @@ fn validate_config(
             .map_or_else(|| "defaults".to_owned(), ToString::to_string)
     };
 
-    if config.server.host.parse::<IpAddr>().is_err() {
+    if let Err(err) = config.server.host.parse::<IpAddr>() {
         return Err(ConfigError::InvalidValue {
             key: "server.host".to_owned(),
             value: config.server.host.clone(),
             source_label: source_of("server.host"),
             reason: "must be a valid IPv4 or IPv6 address".to_owned(),
+            source: Some(ConfigParseError::Addr(err)),
         });
     }
     if config.server.port == 0 {
@@ -765,6 +871,7 @@ fn validate_config(
             value: config.server.port.to_string(),
             source_label: source_of("server.port"),
             reason: "must be in 1..=65535".to_owned(),
+            source: None,
         });
     }
     if !config.server.mcp_path.starts_with('/') || config.server.mcp_path.len() < 2 {
@@ -773,6 +880,7 @@ fn validate_config(
             value: config.server.mcp_path.clone(),
             source_label: source_of("server.mcp_path"),
             reason: "must start with \"/\" and be non-empty".to_owned(),
+            source: None,
         });
     }
     if config.storage.db_path.trim().is_empty() {
@@ -781,6 +889,7 @@ fn validate_config(
             value: config.storage.db_path.clone(),
             source_label: source_of("storage.db_path"),
             reason: "must not be empty".to_owned(),
+            source: None,
         });
     }
     if config.storage.busy_timeout_ms == 0 {
@@ -789,6 +898,7 @@ fn validate_config(
             value: config.storage.busy_timeout_ms.to_string(),
             source_label: source_of("storage.busy_timeout_ms"),
             reason: "must be >= 1".to_owned(),
+            source: None,
         });
     }
     if config.sessions.ttl_seconds == 0 {
@@ -797,6 +907,7 @@ fn validate_config(
             value: config.sessions.ttl_seconds.to_string(),
             source_label: source_of("sessions.ttl_seconds"),
             reason: "must be >= 1".to_owned(),
+            source: None,
         });
     }
     for (key, value) in [
@@ -811,6 +922,7 @@ fn validate_config(
                 value: value.clone(),
                 source_label: source_of(key),
                 reason: "must not be empty".to_owned(),
+                source: None,
             });
         }
     }
@@ -822,6 +934,7 @@ fn validate_config(
             value: config.display.underline_char.clone(),
             source_label: source_of("display.underline_char"),
             reason: "must be a single character when display.underline_headers or display.frame_body is true".to_owned(),
+            source: None,
         });
     }
     if config.display.rule_max_width < 20 {
@@ -830,6 +943,7 @@ fn validate_config(
             value: config.display.rule_max_width.to_string(),
             source_label: source_of("display.rule_max_width"),
             reason: "must be >= 20".to_owned(),
+            source: None,
         });
     }
     if config.display.rule_fallback_width < 20 {
@@ -838,6 +952,7 @@ fn validate_config(
             value: config.display.rule_fallback_width.to_string(),
             source_label: source_of("display.rule_fallback_width"),
             reason: "must be >= 20".to_owned(),
+            source: None,
         });
     }
     Ok(())
@@ -971,10 +1086,207 @@ mod tests {
         );
 
         let rendered = effective.render_with_provenance();
-        assert!(rendered.contains("server.host: \"::1\"  # flag: --host"));
-        assert!(rendered.contains("server.port: 8111  # user: /tmp/user.yaml"));
-        assert!(rendered.contains("logging.level: \"debug\"  # env: AGENTELEGRAPH_LOGGING_LEVEL"));
-        assert!(rendered.contains("server.mcp_path: \"/mcp\"  # defaults"));
+        assert!(rendered.contains("server:\n"), "got:\n{rendered}");
+        assert!(
+            rendered.contains("  host: \"::1\"  # flag: --host"),
+            "got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  port: 8111  # user: /tmp/user.yaml"),
+            "got:\n{rendered}"
+        );
+        assert!(rendered.contains("logging:\n"), "got:\n{rendered}");
+        assert!(
+            rendered.contains("  level: \"debug\"  # env: AGENTELEGRAPH_LOGGING_LEVEL"),
+            "got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  mcp_path: \"/mcp\"  # defaults"),
+            "got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_with_provenance_round_trips_through_load_config() {
+        let user_yaml = "server:\n  port: 8111\ndisplay:\n  quote_thread: false\n";
+        let env = BTreeMap::from([("AGENTELEGRAPH_LOGGING_LEVEL".to_owned(), "debug".to_owned())]);
+        let flags = FlagOverrides {
+            host: Some("::1".to_owned()),
+            ..FlagOverrides::default()
+        };
+
+        let effective =
+            load_config(Some((Path::new("/tmp/user.yaml"), user_yaml)), &env, &flags).unwrap();
+        let rendered = effective.render_with_provenance();
+
+        let reloaded = load_config(
+            Some((Path::new("/tmp/rendered.yaml"), &rendered)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.config, effective.config);
+    }
+
+    #[test]
+    fn env_value_kind_bool_parses_valid_and_rejects_invalid_values() {
+        let mapping = [(
+            "AGENTELEGRAPH_LAUNCH_AUTO_REGISTER",
+            "launch.auto_register",
+            EnvValueKind::Bool,
+        )];
+
+        for (raw, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            (" True ", true),
+            ("1", true),
+            (" 1 ", true),
+            ("false", false),
+            ("FALSE", false),
+            (" False ", false),
+            ("0", false),
+            (" 0 ", false),
+        ] {
+            let env = BTreeMap::from([(
+                "AGENTELEGRAPH_LAUNCH_AUTO_REGISTER".to_owned(),
+                raw.to_owned(),
+            )]);
+            let entries = collect_env_overrides_with_mapping(&env, &mapping).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, "launch.auto_register");
+            assert_eq!(entries[0].1, serde_yaml_ng::Value::Bool(expected));
+            assert_eq!(entries[0].2, "AGENTELEGRAPH_LAUNCH_AUTO_REGISTER");
+        }
+
+        for invalid in ["", "yes", "no", "2", "on", "off", "truthy"] {
+            let env = BTreeMap::from([(
+                "AGENTELEGRAPH_LAUNCH_AUTO_REGISTER".to_owned(),
+                invalid.to_owned(),
+            )]);
+            let err = collect_env_overrides_with_mapping(&env, &mapping).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidValue {
+                        ref key,
+                        ref value,
+                        ref source_label,
+                        source: None,
+                        ..
+                    } if key == "launch.auto_register"
+                        && value == invalid
+                        && source_label == "env: AGENTELEGRAPH_LAUNCH_AUTO_REGISTER"
+                ),
+                "unexpected error for {invalid:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_dotted_key_handles_two_and_three_level_nested_keys() {
+        let base = parse_yaml_mapping("server:\n  host: \"127.0.0.1\"\n", "test").unwrap();
+        let root = serde_yaml_ng::Value::Mapping(base);
+
+        let two_level = set_dotted_key(
+            root,
+            "server.port",
+            serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(8123_u64)),
+        );
+        let three_level = set_dotted_key(
+            two_level,
+            "launch.claude.auto_register",
+            serde_yaml_ng::Value::Bool(true),
+        );
+        let sibling_three_level = set_dotted_key(
+            three_level,
+            "launch.claude.check_broker",
+            serde_yaml_ng::Value::Bool(false),
+        );
+
+        let root_map = sibling_three_level.as_mapping().unwrap();
+        let server_map = root_map
+            .get(serde_yaml_ng::Value::String("server".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping)
+            .unwrap();
+        assert_eq!(
+            server_map.get(serde_yaml_ng::Value::String("host".to_owned())),
+            Some(&serde_yaml_ng::Value::String("127.0.0.1".to_owned()))
+        );
+        assert_eq!(
+            server_map.get(serde_yaml_ng::Value::String("port".to_owned())),
+            Some(&serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(
+                8123_u64
+            )))
+        );
+
+        let claude_map = root_map
+            .get(serde_yaml_ng::Value::String("launch".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_mapping)
+            .and_then(|launch| launch.get(serde_yaml_ng::Value::String("claude".to_owned())))
+            .and_then(serde_yaml_ng::Value::as_mapping)
+            .unwrap();
+        assert_eq!(
+            claude_map.get(serde_yaml_ng::Value::String("auto_register".to_owned())),
+            Some(&serde_yaml_ng::Value::Bool(true))
+        );
+        assert_eq!(
+            claude_map.get(serde_yaml_ng::Value::String("check_broker".to_owned())),
+            Some(&serde_yaml_ng::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn invalid_value_preserves_addr_and_int_parse_error_causes() {
+        use std::error::Error as _;
+
+        let mut cfg = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        cfg.server.host = "not-an-ip".to_owned();
+        let bind_err = cfg.bind_addr().unwrap_err();
+        let bind_cause = bind_err
+            .source()
+            .expect("bind_addr should preserve AddrParseError cause");
+        assert!(
+            matches!(
+                bind_cause.downcast_ref::<ConfigParseError>(),
+                Some(ConfigParseError::Addr(_))
+            ),
+            "expected ConfigParseError::Addr, got: {bind_cause:?}"
+        );
+        assert!(!bind_cause.to_string().is_empty());
+
+        let validate_err = load_config(
+            Some((Path::new("user.yaml"), "server:\n  host: \"not-an-ip\"\n")),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        let validate_cause = validate_err
+            .source()
+            .expect("validate_config should preserve AddrParseError cause");
+        assert!(
+            matches!(
+                validate_cause.downcast_ref::<ConfigParseError>(),
+                Some(ConfigParseError::Addr(_))
+            ),
+            "expected ConfigParseError::Addr, got: {validate_cause:?}"
+        );
+
+        let env = BTreeMap::from([("AGENTELEGRAPH_SERVER_PORT".to_owned(), "abc".to_owned())]);
+        let int_err = load_config(None, &env, &FlagOverrides::default()).unwrap_err();
+        let int_cause = int_err
+            .source()
+            .expect("collect_env_overrides should preserve ParseIntError cause");
+        assert!(
+            matches!(
+                int_cause.downcast_ref::<ConfigParseError>(),
+                Some(ConfigParseError::Int(_))
+            ),
+            "expected ConfigParseError::Int, got: {int_cause:?}"
+        );
+        assert!(!int_cause.to_string().is_empty());
     }
 
     #[test]
