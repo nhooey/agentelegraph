@@ -22,8 +22,30 @@ fn broker_bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
 }
 
+/// Multiplexer environment variables scrubbed from spawned test processes so
+/// running `cargo test` inside a live `cmux` or `tmux` session never renames
+/// or mutates the developer's active tab or window.
+const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
+    "CMUX_SURFACE_ID",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_TAB_ID",
+    "CMUX_SOCKET_PATH",
+    "TMUX",
+    "TMUX_PANE",
+];
+
+const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE";
+
+fn scrub_mux_env(cmd: &mut Command) -> &mut Command {
+    for key in SCRUBBED_MUX_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false")
+}
+
 fn run_driver(args: &[&str]) -> Output {
-    Command::new(driver_path())
+    let mut cmd = Command::new(driver_path());
+    scrub_mux_env(&mut cmd)
         .args(args)
         .output()
         .expect("failed to execute tools/agentelegraph-mux-e2e")
@@ -316,7 +338,8 @@ fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
     let lib_dir = repo_root().join("tools").join("lib");
     let test_script = fixtures_dir().join("test_cmux_adapter.sh");
 
-    let out = Command::new("bash")
+    let mut cmd = Command::new("bash");
+    let out = scrub_mux_env(&mut cmd)
         .arg(&test_script)
         .env("FAKE_BIN", &fake_bin)
         .env("LIB_DIR", &lib_dir)
@@ -365,7 +388,8 @@ struct MuxRunGuard {
 impl Drop for MuxRunGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = Command::new(driver_path())
+            let mut cmd = Command::new(driver_path());
+            let _ = scrub_mux_env(&mut cmd)
                 .args([
                     "teardown",
                     "--backend",
@@ -899,7 +923,8 @@ struct TmuxServerGuard {
 
 impl Drop for TmuxServerGuard {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        let mut cmd = Command::new("tmux");
+        let _ = scrub_mux_env(&mut cmd)
             .args(["-L", &self.socket, "kill-server"])
             .output();
         if let Some(ref mut child) = self.broker_child {
@@ -964,7 +989,8 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     let port = probe_listener.local_addr().unwrap().port();
     drop(probe_listener);
 
-    let broker_child = Command::new(broker_bin_path())
+    let mut broker_cmd = Command::new(broker_bin_path());
+    let broker_child = scrub_mux_env(&mut broker_cmd)
         .args([
             "serve",
             "--host",
@@ -1108,7 +1134,8 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     }
 
     // Boot an isolated tmux session for real-TTY pane tests.
-    let tmux_init = Command::new("tmux")
+    let mut tmux_init_cmd = Command::new("tmux");
+    let tmux_init = scrub_mux_env(&mut tmux_init_cmd)
         .args([
             "-L",
             &socket,
@@ -1132,8 +1159,12 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
 
     // Helper: run a shell command in a dedicated real tmux pane and wait for its exit code.
     let run_in_tmux_pane = |label: &str, cmd_str: &str, exit_file: &Path| {
-        let wrapped = format!("{cmd_str}; printf '%s\\n' \"$?\" > {}", exit_file.display());
-        let out = Command::new("tmux")
+        let wrapped = format!(
+            "unset CMUX_SURFACE_ID CMUX_WORKSPACE_ID CMUX_TAB_ID CMUX_SOCKET_PATH; export {ENV_LAUNCH_SYNC_MUX_TITLE}=false; {cmd_str}; printf '%s\\n' \"$?\" > {}",
+            exit_file.display()
+        );
+        let mut pane_cmd = Command::new("tmux");
+        let out = scrub_mux_env(&mut pane_cmd)
             .args([
                 "-L",
                 &socket,

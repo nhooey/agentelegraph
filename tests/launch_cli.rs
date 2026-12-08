@@ -16,6 +16,46 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
 }
 
+/// Multiplexer environment variables scrubbed from spawned `agentelegraph` test
+/// processes so running `cargo test` inside a live `cmux` or `tmux` session never
+/// renames the developer's active tab or window via `sync_mux_title`.
+const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
+    "CMUX_SURFACE_ID",
+    "CMUX_WORKSPACE_ID",
+    "CMUX_TAB_ID",
+    "CMUX_SOCKET_PATH",
+    "TMUX",
+    "TMUX_PANE",
+];
+
+const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE";
+
+/// Builds an isolated `agentelegraph` `Command` that scrubs live multiplexer
+/// environment variables (`CMUX_*`, `TMUX*`) and sets
+/// `AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE=false` so integration tests never mutate
+/// the developer's live terminal tab or window title.
+fn agentelegraph_cmd() -> Command {
+    let mut cmd = Command::new(bin_path());
+    for key in SCRUBBED_MUX_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false");
+    cmd
+}
+
+/// Builds an isolated `agentelegraph` PTY `CommandBuilder` that scrubs live
+/// multiplexer environment variables (`CMUX_*`, `TMUX*`) and sets
+/// `AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE=false`.
+#[cfg(unix)]
+fn agentelegraph_pty_cmd() -> portable_pty::CommandBuilder {
+    let mut cmd = portable_pty::CommandBuilder::new(bin_path());
+    for key in SCRUBBED_MUX_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false");
+    cmd
+}
+
 #[cfg(unix)]
 fn copy_executable_fixture(
     dir: &std::path::Path,
@@ -41,7 +81,7 @@ fn copy_executable_fixture(
 
 #[test]
 fn launch_dry_run_with_bin_override_prints_exact_path_and_harness_flags() {
-    let output = Command::new(bin_path())
+    let output = agentelegraph_cmd()
         .args([
             "launch",
             "agy",
@@ -72,7 +112,7 @@ fn launch_dry_run_with_bin_override_prints_exact_path_and_harness_flags() {
 #[test]
 fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     // 1. `--session-title` before `--` works identically to `--name`.
-    let before_dash = Command::new(bin_path())
+    let before_dash = agentelegraph_cmd()
         .args([
             "launch",
             "agy",
@@ -95,7 +135,7 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     );
 
     // 2. `--session-title` after `--` is intercepted and stripped from `agy`'s argv.
-    let agy_after_dash = Command::new(bin_path())
+    let agy_after_dash = agentelegraph_cmd()
         .args([
             "launch",
             "--dry-run",
@@ -117,7 +157,7 @@ fn launch_dry_run_supports_universal_session_title_and_claude_native_name() {
     );
 
     // 3. Claude native `--name` after `--` is adopted and emitted once.
-    let claude_native_name = Command::new(bin_path())
+    let claude_native_name = agentelegraph_cmd()
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .args(["launch", "--dry-run", "claude", "--", "--name", "My Task"])
@@ -140,7 +180,7 @@ fn launch_dry_run_wrapper_reentry_preserves_env_name_and_avoids_duplicate_prompt
     let worktree = temp.path().join("add-c-flag");
     std::fs::create_dir_all(&worktree).unwrap();
 
-    let output = Command::new(bin_path())
+    let output = agentelegraph_cmd()
         .current_dir(&worktree)
         .env(ENV_LAUNCH_NAME, "git-marshal")
         .env(ENV_LAUNCH_MODE, "listen")
@@ -193,7 +233,7 @@ fn launch_bin_override_bypasses_path_and_prevents_wrapper_recursion() {
     // Explicit target binary passed via `--bin` that prints its argv and succeeds.
     let target_bin = copy_executable_fixture(&target_dir, "agy-env", "launch_target_ok.sh");
 
-    let output = Command::new(bin_path())
+    let output = agentelegraph_cmd()
         .env("PATH", &trap_dir)
         .args([
             "launch",
@@ -230,7 +270,7 @@ async fn launch_check_broker_fails_with_exit_69_when_unreachable_or_timed_out() 
     let closed_port = closed_listener.local_addr().unwrap().port();
     drop(closed_listener);
 
-    let unreachable = Command::new(bin_path())
+    let unreachable = agentelegraph_cmd()
         .args([
             "launch",
             "agy",
@@ -276,7 +316,7 @@ async fn launch_check_broker_fails_with_exit_69_when_unreachable_or_timed_out() 
 
     let started = Instant::now();
     let timed_out = tokio::task::spawn_blocking(move || {
-        Command::new(bin_path())
+        agentelegraph_cmd()
             .args([
                 "launch",
                 "agy",
@@ -337,7 +377,7 @@ async fn launch_check_broker_execs_bin_when_broker_is_healthy() {
 
     let target_str = target_bin.to_string_lossy().into_owned();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin_path())
+        agentelegraph_cmd()
             .args([
                 "launch",
                 "agy",
@@ -377,7 +417,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     use std::io::Read;
     use std::path::PathBuf;
 
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{PtySize, native_pty_system};
     use tokio_util::sync::CancellationToken;
 
     use agentelegraph::broker::BrokerService;
@@ -540,7 +580,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                         pixel_height: 0,
                     })
                     .unwrap();
-                let mut cmd = CommandBuilder::new(bin_path());
+                let mut cmd = agentelegraph_pty_cmd();
                 cmd.args(&args);
                 cmd.cwd(cwd);
                 cmd.env("MOCK_AGY_RELEASE_FILE", release_path);
@@ -646,7 +686,7 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
     use std::io::Read;
     use std::path::PathBuf;
 
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{PtySize, native_pty_system};
 
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
@@ -695,7 +735,7 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
                     pixel_height: 0,
                 })
                 .unwrap();
-            let mut cmd = CommandBuilder::new(bin_path());
+            let mut cmd = agentelegraph_pty_cmd();
             cmd.env_remove(ENV_LAUNCH_NAME);
             cmd.env_remove(ENV_LAUNCH_MODE);
             cmd.args([
@@ -796,7 +836,7 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     use std::io::Read;
     use std::path::PathBuf;
 
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{PtySize, native_pty_system};
 
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
@@ -842,7 +882,7 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
                     pixel_height: 0,
                 })
                 .unwrap();
-            let mut cmd = CommandBuilder::new(bin_path());
+            let mut cmd = agentelegraph_pty_cmd();
             cmd.env_remove(ENV_LAUNCH_NAME);
             cmd.env_remove(ENV_LAUNCH_MODE);
             cmd.args([
@@ -905,4 +945,27 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     );
 
     server.abort();
+}
+
+#[test]
+fn launch_cli_test_helper_scrubs_live_mux_env_and_disables_title_sync() {
+    use std::ffi::OsStr;
+
+    let cmd = agentelegraph_cmd();
+    let env_ops: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+
+    for key in SCRUBBED_MUX_ENV_VARS {
+        assert!(
+            env_ops.contains(&(OsStr::new(key), None)),
+            "agentelegraph_cmd() must scrub {key} so cargo test never mutates a live cmux/tmux session; env_ops={env_ops:?}"
+        );
+    }
+
+    assert!(
+        env_ops.contains(&(
+            OsStr::new(ENV_LAUNCH_SYNC_MUX_TITLE),
+            Some(OsStr::new("false"))
+        )),
+        "agentelegraph_cmd() must disable launch.sync_mux_title so tests never write OSC 2 or invoke cmux/tmux; env_ops={env_ops:?}"
+    );
 }
