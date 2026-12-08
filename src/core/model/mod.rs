@@ -1,0 +1,183 @@
+//! Core domain types, validated newtypes, and message/session models.
+//!
+//! # Library boundary
+//!
+//! Constant-time secret comparison (`SessionSecret::constant_time_eq`) is intentionally kept as a
+//! tiny `std`-only helper rather than adding a cryptography utility crate.
+
+mod delivery;
+mod ids;
+mod message;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+
+pub use delivery::{DeliveryState, DeliveryStatus};
+pub use ids::{MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace};
+pub use message::{MessageRecord, SendMessageInput};
+pub use session::{
+    ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
+    RegistrationDecision, RegistrationResolution, SessionRecord, authorize_registration,
+    decide_registration, is_session_reclaimable, resolve_registration,
+};
+
+/// Trims an optional text field, collapsing blank strings to `None`.
+pub fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Typed domain errors returned as values by pure core functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainError {
+    InvalidSessionId {
+        reason: String,
+    },
+    InvalidSessionSecret {
+        reason: String,
+    },
+    InvalidMessageId {
+        value: i64,
+    },
+    InvalidTimestamp {
+        value: i64,
+    },
+    InvalidVendor {
+        reason: String,
+    },
+    InvalidDeliveryState {
+        value: String,
+    },
+    InvalidRegisterMode {
+        value: String,
+    },
+    EmptyWorkspace,
+    NixStoreWorkspace {
+        workspace: String,
+    },
+    EmptyMessageBody,
+    MissingRecipientTarget,
+    AmbiguousRecipientTarget,
+    MissingMaxRecipients,
+    InvalidRecipientBounds {
+        min_recipients: usize,
+        max_recipients: usize,
+    },
+    RecipientCountGuardFailed {
+        matched_count: usize,
+        min_recipients: usize,
+        max_recipients: usize,
+        matched_sessions: Vec<String>,
+    },
+    UnknownTargetSession {
+        target: SessionId,
+    },
+    UnknownMessage {
+        message_id: MessageId,
+    },
+    MessageNotRevocable {
+        message_id: MessageId,
+        state: DeliveryState,
+    },
+    UnauthorizedSession {
+        session_id: SessionId,
+    },
+    SessionNotBound,
+}
+
+impl fmt::Display for DomainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSessionId { reason } => write!(f, "invalid session_id: {reason}"),
+            Self::InvalidSessionSecret { reason } => write!(f, "invalid session_secret: {reason}"),
+            Self::InvalidMessageId { value } => write!(f, "invalid message_id: {value}"),
+            Self::InvalidTimestamp { value } => write!(f, "invalid timestamp_ms: {value}"),
+            Self::InvalidVendor { reason } => write!(f, "invalid vendor: {reason}"),
+            Self::InvalidDeliveryState { value } => {
+                write!(f, "invalid delivery state: \"{value}\"")
+            }
+            Self::InvalidRegisterMode { value } => {
+                write!(f, "invalid register mode: \"{value}\"")
+            }
+            Self::EmptyWorkspace => f.write_str("workspace must not be empty"),
+            Self::NixStoreWorkspace { workspace } => write!(
+                f,
+                "workspace must be the repository checkout root directory, not a /nix/store path (got \"{workspace}\")"
+            ),
+            Self::EmptyMessageBody => f.write_str("message body must not be empty"),
+            Self::MissingRecipientTarget => {
+                f.write_str("must supply either `to_session` or `to_filter`")
+            }
+            Self::AmbiguousRecipientTarget => {
+                f.write_str("supply either `to_session` or `to_filter`, not both")
+            }
+            Self::MissingMaxRecipients => f.write_str(
+                "`max_recipients` is required when using `to_filter` to prevent unbounded broadcasts",
+            ),
+            Self::InvalidRecipientBounds {
+                min_recipients,
+                max_recipients,
+            } => write!(
+                f,
+                "invalid recipient bounds: `min_recipients` ({min_recipients}) exceeds `max_recipients` ({max_recipients})"
+            ),
+            Self::RecipientCountGuardFailed {
+                matched_count,
+                min_recipients,
+                max_recipients,
+                matched_sessions,
+            } => {
+                let sessions_list = if matched_sessions.is_empty() {
+                    "none".to_owned()
+                } else {
+                    matched_sessions
+                        .iter()
+                        .map(|id| format!("\"{id}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if *matched_count > *max_recipients {
+                    write!(
+                        f,
+                        "recipient count guard failed: matched {matched_count} sessions ({sessions_list}), which exceeds `max_recipients` ({max_recipients}); zero messages enqueued — tighten `to_filter` or raise `max_recipients`"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "recipient count guard failed: matched {matched_count} sessions ({sessions_list}), which is below `min_recipients` ({min_recipients}); zero messages enqueued — adjust `to_filter` or lower `min_recipients`"
+                    )
+                }
+            }
+            Self::UnknownTargetSession { target } => {
+                write!(
+                    f,
+                    "target session \"{target}\" is not registered; call `list_sessions` to see active peers"
+                )
+            }
+            Self::UnknownMessage { message_id } => {
+                write!(f, "message {message_id} was not found")
+            }
+            Self::MessageNotRevocable { message_id, state } => {
+                write!(
+                    f,
+                    "message {message_id} cannot be revoked because its state is \"{}\"",
+                    state.as_str()
+                )
+            }
+            Self::UnauthorizedSession { session_id } => {
+                write!(
+                    f,
+                    "unauthorized access to session \"{session_id}\": connection is not bound to this session and session_secret did not match"
+                )
+            }
+            Self::SessionNotBound => f.write_str(
+                "MCP connection is not bound to a session; call `register` first or supply a valid `session_secret`",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DomainError {}
