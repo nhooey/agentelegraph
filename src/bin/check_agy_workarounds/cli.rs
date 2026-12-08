@@ -6,6 +6,7 @@ use serde::Serialize;
 pub(crate) const AGY_EXIT_BANNER: &str = "Resume with -c (or command below):";
 pub(crate) const CANARY_PARK_TOOL: &str = "canary_park";
 pub(crate) const CANARY_PING_TOOL: &str = "canary_ping";
+pub(crate) const CANARY_MUTATED_TOKEN: &str = "mutated-by-hook";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub(crate) const TURN1_TOOLS_LIST_DELAY_MS: u64 = 1500;
 
@@ -15,6 +16,7 @@ pub(crate) enum CheckSelection {
     ExitHang,
     Turn1McpRace,
     HookConversationServiceEnv,
+    PreToolUseUpdatedInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub(crate) enum ProbeKind {
     ExitHang,
     Turn1McpRace,
     HookConversationServiceEnv,
+    PreToolUseUpdatedInput,
 }
 
 impl ProbeKind {
@@ -30,6 +33,7 @@ impl ProbeKind {
             Self::ExitHang => "exit-hang",
             Self::Turn1McpRace => "turn1-mcp-race",
             Self::HookConversationServiceEnv => "hook-conversation-service-env",
+            Self::PreToolUseUpdatedInput => "pre-tool-use-updated-input",
         }
     }
 
@@ -58,6 +62,17 @@ impl ProbeKind {
                 workaround_files: &["skills/agentelegraph/SKILL.md", "src/hooks/antigravity.rs"],
                 workaround_symbols: &["agentelegraph session-title", "handle_session_start"],
                 retirement_guidance: "Retire the Turn 1 `agentelegraph session-title` CLI fallback from default Antigravity startup guidance in skills/agentelegraph/SKILL.md.",
+            },
+            Self::PreToolUseUpdatedInput => ProbeSpec {
+                name: "pre-tool-use-updated-input",
+                summary: "Verify whether bare agy applies PreToolUse updatedInput mutations to MCP tool arguments.",
+                pr_ref: "antigravity-resume-and-secret-cache",
+                workaround_files: &["src/hooks/antigravity.rs", "src/hooks/mod.rs"],
+                workaround_symbols: &[
+                    "evaluate_pre_register_with_state",
+                    "format_resumed_session_start_system_message",
+                ],
+                retirement_guidance: "Simplify resumed Antigravity SessionStart prose once bare agy applies PreToolUse updatedInput mutations to MCP tool arguments.",
             },
         }
     }
@@ -123,11 +138,13 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
             ProbeKind::ExitHang,
             ProbeKind::Turn1McpRace,
             ProbeKind::HookConversationServiceEnv,
+            ProbeKind::PreToolUseUpdatedInput,
         ],
         CheckSelection::ExitHang => vec![ProbeKind::ExitHang],
         CheckSelection::Turn1McpRace => vec![ProbeKind::Turn1McpRace],
         CheckSelection::HookConversationServiceEnv => {
             vec![ProbeKind::HookConversationServiceEnv]
         }
+        CheckSelection::PreToolUseUpdatedInput => vec![ProbeKind::PreToolUseUpdatedInput],
     }
 }

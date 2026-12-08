@@ -1,23 +1,257 @@
-//! Antigravity `SessionStart`, `PreInvocation`, and `PreToolUse` hooks for `agentelegraph`.
+//! Antigravity `SessionStart`, `PreInvocation`, `PreToolUse`, and `PostToolUse` hooks for `agentelegraph`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::Client;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::hooks::timing::{RegisterTimingRecord, parse_register_prompt, record_register_timing};
-use crate::hooks::{HookDecision, HookError, is_register_tool_name, validate_session_name_parity};
+use crate::hooks::{
+    HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
+    validate_session_name_parity,
+};
 use crate::launch::ENV_LAUNCH_NAME;
-use crate::util::xdg::non_empty_trimmed;
+use crate::util::now_unix_ms;
+use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_component};
 
 const CONVERSATION_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
+const ANTIGRAVITY_RENAME_HINT: &str =
+    "run `agentelegraph session-title --ensure` or `/rename <name>`";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegisterHookInput<'a> {
-    NotRegisterTool,
-    Register { session_id: Option<&'a str> },
+static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves `$XDG_STATE_HOME/agentelegraph/antigravity`
+/// (falling back to `$HOME/.local/state/agentelegraph/antigravity`).
+pub fn default_state_dir() -> Option<PathBuf> {
+    app_state_dir().map(|dir| dir.join("antigravity"))
+}
+
+/// Per-conversation local state persisted under
+/// `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityConversationState {
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Partial update merged into an existing [`AntigravityConversationState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationStateUpdate<'a> {
+    pub title: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub session_secret: Option<&'a str>,
+}
+
+/// Resolves the sanitized per-conversation state file path under `state_dir`.
+pub fn conversation_state_path(state_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+    sanitize_filename_component(conversation_id).map(|stem| state_dir.join(format!("{stem}.json")))
+}
+
+/// Pure read-modify-write merge of a partial [`ConversationStateUpdate`] into an
+/// optional existing [`AntigravityConversationState`].
+pub fn merge_conversation_state(
+    existing: Option<AntigravityConversationState>,
+    conversation_id: &str,
+    update: ConversationStateUpdate<'_>,
+    now_ms: i64,
+) -> Option<AntigravityConversationState> {
+    let conv_id = non_empty_trimmed(Some(conversation_id))?;
+    let title = non_empty_trimmed(update.title)
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|s| s.title.clone()));
+    let session_id = non_empty_trimmed(update.session_id)
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|s| s.session_id.clone()));
+    let session_secret = non_empty_trimmed(update.session_secret)
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|s| s.session_secret.clone()));
+
+    Some(AntigravityConversationState {
+        conversation_id: conv_id.to_owned(),
+        title,
+        session_id,
+        session_secret,
+        updated_at_ms: now_ms,
+    })
+}
+
+/// Loads the cached [`AntigravityConversationState`] for `conversation_id`, if present and valid.
+pub fn load_conversation_state(
+    state_dir: &Path,
+    conversation_id: &str,
+) -> Option<AntigravityConversationState> {
+    let path = conversation_state_path(state_dir, conversation_id)?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<AntigravityConversationState>(&contents).ok()
+}
+
+/// Atomically merges `update` into `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`
+/// with owner-only (`0o600`) file permissions inside a `0o700` directory.
+pub fn update_conversation_state(
+    state_dir: &Path,
+    conversation_id: &str,
+    update: ConversationStateUpdate<'_>,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let Some(path) = conversation_state_path(state_dir, conversation_id) else {
+        return Ok(None);
+    };
+    let existing = load_conversation_state(state_dir, conversation_id);
+    let Some(merged) = merge_conversation_state(existing, conversation_id, update, now_ms) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(state_dir)?;
+    restrict_dir_permissions(state_dir)?;
+    let payload = serde_json::to_string_pretty(&merged)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    Ok(Some(merged))
+}
+
+/// Persists a resolved conversation `title` into the per-conversation state cache while
+/// preserving any cached `session_id` and `session_secret`.
+pub fn record_conversation_title(
+    state_dir: &Path,
+    conversation_id: &str,
+    title: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let Some(clean_title) = non_empty_trimmed(Some(title)) else {
+        return Ok(None);
+    };
+    update_conversation_state(
+        state_dir,
+        conversation_id,
+        ConversationStateUpdate {
+            title: Some(clean_title),
+            session_id: None,
+            session_secret: None,
+        },
+        now_ms,
+    )
+}
+
+/// Persists `session_id` and `session_secret` from a `register` response into the
+/// per-conversation state cache while preserving any cached `title`.
+pub fn record_registration_credentials(
+    state_dir: &Path,
+    conversation_id: &str,
+    session_id: &str,
+    session_secret: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let (Some(clean_sid), Some(clean_secret)) = (
+        non_empty_trimmed(Some(session_id)),
+        non_empty_trimmed(Some(session_secret)),
+    ) else {
+        return Ok(None);
+    };
+    update_conversation_state(
+        state_dir,
+        conversation_id,
+        ConversationStateUpdate {
+            title: None,
+            session_id: Some(clean_sid),
+            session_secret: Some(clean_secret),
+        },
+        now_ms,
+    )
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_owner_only_atomic(
+    state_dir: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp_path, final_path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[cfg(not(unix))]
+fn write_owner_only_atomic(
+    state_dir: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    let write_res =
+        std::fs::write(&tmp_path, bytes).and_then(|()| std::fs::rename(&tmp_path, final_path));
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolInputShape {
+    Direct(Map<String, Value>),
+    CallMcpTool(Map<String, Value>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrokerPreToolInput<'a> {
+    NotBrokerTool,
+    Register {
+        session_id: Option<&'a str>,
+        has_session_secret: bool,
+        shape: ToolInputShape,
+    },
+    WaitForMessage {
+        session_id: Option<&'a str>,
+        has_session_secret: bool,
+        shape: ToolInputShape,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +264,8 @@ struct AntigravityToolCall {
 
 #[derive(Debug, Deserialize)]
 struct AntigravityPreToolUsePayload {
+    #[serde(default, rename = "conversationId", alias = "conversation_id")]
+    conversation_id: Option<String>,
     #[serde(default, rename = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     #[serde(default)]
@@ -58,6 +294,7 @@ pub struct AntigravitySessionStartEnv {
     pub ls_address: Option<String>,
     pub csrf_token: Option<String>,
     pub conversation_id: Option<String>,
+    pub state_dir: Option<PathBuf>,
 }
 
 impl AntigravitySessionStartEnv {
@@ -75,12 +312,27 @@ impl AntigravitySessionStartEnv {
             ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
             csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
             conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
+            state_dir: None,
         }
     }
 
-    /// Reads `AGENTELEGRAPH_LAUNCH_NAME` and `ANTIGRAVITY_*` variables from the process environment.
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, and the XDG state directory
+    /// from the process environment.
     pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self {
+            state_dir: default_state_dir(),
+            ..Self::from_lookup(|key| std::env::var(key).ok())
+        }
+    }
+
+    /// Resolves the conversation ID, preferring stdin `conversationId` and falling back
+    /// to `ANTIGRAVITY_CONVERSATION_ID` from the environment.
+    pub fn resolve_conversation_id<'a>(
+        &'a self,
+        stdin_conversation_id: Option<&'a str>,
+    ) -> Option<&'a str> {
+        non_empty_trimmed(stdin_conversation_id)
+            .or_else(|| non_empty_trimmed(self.conversation_id.as_deref()))
     }
 
     /// Resolves `ConversationServiceEnv`, preferring stdin `conversationId` and falling back
@@ -89,8 +341,7 @@ impl AntigravitySessionStartEnv {
         &self,
         stdin_conversation_id: Option<&str>,
     ) -> Option<ConversationServiceEnv> {
-        let conversation_id = non_empty_trimmed(stdin_conversation_id)
-            .or_else(|| non_empty_trimmed(self.conversation_id.as_deref()));
+        let conversation_id = self.resolve_conversation_id(stdin_conversation_id);
         ConversationServiceEnv::from_parts(
             self.ls_address.as_deref(),
             self.csrf_token.as_deref(),
@@ -135,10 +386,58 @@ pub fn format_session_start_system_message(title: &str) -> Value {
     })
 }
 
+/// Builds the Antigravity `SessionStart` `injectSteps` payload for a resumed session
+/// (`AGENTELEGRAPH_LAUNCH_NAME` unset) from cached local conversation state.
+///
+/// Never exposes the raw `session_secret` value in visible prose; reports only whether a
+/// cached secret exists and how `PreToolUse` `updatedInput` (and its fallback while upstream
+/// `agy` does not yet apply `updatedInput`) handles reconnects.
+pub fn format_resumed_session_start_system_message(
+    state: &AntigravityConversationState,
+) -> Option<Value> {
+    let title = non_empty_trimmed(state.title.as_deref());
+    let session_id = non_empty_trimmed(state.session_id.as_deref());
+    let expected = title.or(session_id)?;
+    let has_secret = non_empty_trimmed(state.session_secret.as_deref()).is_some();
+
+    let identity_summary = match (title, session_id) {
+        (Some(t), Some(sid)) if t == sid => {
+            format!("cached conversation title and registered broker `session_id` are {t:?}")
+        }
+        (Some(t), Some(sid)) => format!(
+            "cached conversation title is {t:?} and last registered broker `session_id` is {sid:?}"
+        ),
+        (Some(t), None) => format!("cached conversation title is {t:?}"),
+        (None, Some(sid)) => format!("last registered broker `session_id` is {sid:?}"),
+        (None, None) => return None,
+    };
+
+    let secret_note = if has_secret {
+        " A cached `session_secret` is stored locally and injected automatically by `PreToolUse` `updatedInput` when supported by `agy`; if upstream `agy` does not yet apply `updatedInput` and `register` rejects a live duplicate, pass your retained `session_secret` or wait for TTL expiry."
+    } else {
+        ""
+    };
+
+    let message = format!(
+        "Resumed Antigravity session: {identity_summary}.{secret_note} Pass `session_id: {expected:?}` when calling `register` (or run `agentelegraph session-title --ensure` if you need to verify the live title)."
+    );
+
+    Some(json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": message
+                }
+            }
+        ]
+    }))
+}
+
 /// Outcome of handling an Antigravity `SessionStart` hook invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStartOutcome {
-    /// Session name to synchronize to the multiplexer tab title (when `AGENTELEGRAPH_LAUNCH_NAME` is set).
+    /// Session name to synchronize to the multiplexer tab title (when `AGENTELEGRAPH_LAUNCH_NAME`
+    /// is set or a resumed session has a cached title/session_id).
     pub mux_title: Option<String>,
     /// Whether `UpdateConversation` was called and succeeded.
     pub title_updated: bool,
@@ -146,22 +445,45 @@ pub struct SessionStartOutcome {
     pub hook_output: Value,
 }
 
-/// Handles an Antigravity `SessionStart` hook payload.
+/// Handles an Antigravity `SessionStart` hook payload at a caller-supplied timestamp `now_ms`.
 ///
-/// - When `AGENTELEGRAPH_LAUNCH_NAME` is absent or blank (e.g. resumed sessions without an
-///   explicit name), returns a clean no-op with `{}`.
+/// - When `AGENTELEGRAPH_LAUNCH_NAME` is absent or blank (e.g. resumed `agy --continue` sessions),
+///   checks the per-conversation state cache; if cached state exists, syncs `mux_title` and emits
+///   a concise `injectSteps` `systemMessage` without leaking raw `session_secret` values.
 /// - When `AGENTELEGRAPH_LAUNCH_NAME` is set, returns `mux_title = Some(name)` so the CLI
 ///   shell immediately syncs the multiplexer tab title before Turn 1.
 /// - When `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and a conversation ID (stdin
 ///   `conversationId`, falling back to `ANTIGRAVITY_CONVERSATION_ID`) are all present, queries
-///   `GetConversation` and calls `UpdateConversation` when needed, then emits an `injectSteps`
-///   `systemMessage` telling the model to skip `agentelegraph session-title`.
+///   `GetConversation`, calls `UpdateConversation` when needed, persists the confirmed title into
+///   the per-conversation state cache, and emits an `injectSteps` `systemMessage` telling the
+///   model to skip `agentelegraph session-title`.
 /// - Never fails or blocks startup; missing env vars or HTTP failures degrade cleanly to `{}`.
-pub async fn handle_session_start(
+pub async fn handle_session_start_at(
     raw_json: &str,
     env: &AntigravitySessionStartEnv,
+    now_ms: i64,
 ) -> SessionStartOutcome {
+    let payload =
+        serde_json::from_str::<AntigravitySessionStartPayload>(raw_json).unwrap_or_default();
+
     let Some(launch_name) = non_empty_trimmed(env.launch_name.as_deref()) else {
+        let cached = env
+            .state_dir
+            .as_deref()
+            .zip(env.resolve_conversation_id(payload.conversation_id.as_deref()))
+            .and_then(|(dir, conv_id)| load_conversation_state(dir, conv_id));
+        if let Some(state) = cached
+            && let Some(hook_output) = format_resumed_session_start_system_message(&state)
+        {
+            let mux_title = non_empty_trimmed(state.title.as_deref())
+                .or_else(|| non_empty_trimmed(state.session_id.as_deref()))
+                .map(ToOwned::to_owned);
+            return SessionStartOutcome {
+                mux_title,
+                title_updated: false,
+                hook_output,
+            };
+        }
         return SessionStartOutcome {
             mux_title: None,
             title_updated: false,
@@ -169,8 +491,6 @@ pub async fn handle_session_start(
         };
     };
 
-    let payload =
-        serde_json::from_str::<AntigravitySessionStartPayload>(raw_json).unwrap_or_default();
     let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
     else {
         return SessionStartOutcome {
@@ -214,11 +534,24 @@ pub async fn handle_session_start(
             }
         };
 
+    if let Some(state_dir) = env.state_dir.as_deref() {
+        let _ =
+            record_conversation_title(state_dir, &conv_env.conversation_id, launch_name, now_ms);
+    }
+
     SessionStartOutcome {
         mux_title: Some(launch_name.to_owned()),
         title_updated,
         hook_output: format_session_start_system_message(launch_name),
     }
+}
+
+/// Handles an Antigravity `SessionStart` hook payload using the current wall-clock timestamp.
+pub async fn handle_session_start(
+    raw_json: &str,
+    env: &AntigravitySessionStartEnv,
+) -> SessionStartOutcome {
+    handle_session_start_at(raw_json, env, now_unix_ms()).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -379,64 +712,190 @@ pub fn decide_title_sync_action(
     }
 }
 
-/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register`.
+/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register` or `wait_for_message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRegisterOutcome {
     pub decision: HookDecision,
     pub resolved_title: Option<String>,
 }
 
-/// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`,
-/// returning both the hook decision and the resolved session title (when allowed)
-/// so the CLI shell can synchronize multiplexer tab titles.
+/// Extracts `conversationId` (or `conversation_id`) from a raw Antigravity hook JSON payload.
+pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    parsed
+        .get("conversationId")
+        .or_else(|| parsed.get("conversation_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+        .map(ToOwned::to_owned)
+}
+
+/// Evaluates an Antigravity `PreToolUse` payload against live `ConversationService` and the
+/// local per-conversation state cache.
+///
+/// - For `register`:
+///   - When `env` is `Some`, live `ConversationService` takes precedence (auto-setting an unset
+///     title or validating parity, and persisting the confirmed title into `state_dir`).
+///   - When `env` is `None`, falls back to validating parity against any cached `title` for
+///     `conversationId` (blocking drifted/guessed `session_id`s after compaction), while still
+///     allowing brand-new conversations with no cached title yet.
+///   - When allowed and `session_secret` is omitted, injects the cached `session_secret` via
+///     `updatedInput` if a cached record exists with a matching `session_id`.
+/// - For `wait_for_message`:
+///   - When `session_secret` is omitted and a cached record exists for `conversationId` with a
+///     matching `session_id`, injects `session_secret` via `updatedInput`.
+pub async fn evaluate_pre_register_with_state(
+    raw_json: &str,
+    env: Option<&ConversationServiceEnv>,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+    now_ms: i64,
+) -> Result<PreRegisterOutcome, HookError> {
+    let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
+    let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
+        .or_else(|| env.map(|e| e.conversation_id.as_str()))
+        .or_else(|| non_empty_trimmed(fallback_conversation_id));
+    let cached = state_dir
+        .zip(conv_id)
+        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
+
+    match extract_broker_pre_tool_input(&payload) {
+        BrokerPreToolInput::NotBrokerTool => Ok(PreRegisterOutcome {
+            decision: HookDecision::Allow,
+            resolved_title: None,
+        }),
+        BrokerPreToolInput::WaitForMessage {
+            session_id,
+            has_session_secret,
+            shape,
+        } => Ok(PreRegisterOutcome {
+            decision: maybe_inject_cached_secret(
+                session_id,
+                has_session_secret,
+                cached.as_ref(),
+                shape,
+            ),
+            resolved_title: None,
+        }),
+        BrokerPreToolInput::Register {
+            session_id: requested,
+            has_session_secret,
+            shape,
+        } => {
+            if let Some(env) = env {
+                let client = conversation_service_client()?;
+                let current_title = get_conversation_title(&client, env).await?;
+
+                match decide_title_sync_action(current_title.as_deref(), requested) {
+                    TitleSyncAction::SetInitialTitle(title) => {
+                        update_conversation_title(&client, env, &title).await?;
+                        if let Some(dir) = state_dir {
+                            let _ = record_conversation_title(
+                                dir,
+                                &env.conversation_id,
+                                &title,
+                                now_ms,
+                            );
+                        }
+                        let decision = maybe_inject_cached_secret(
+                            Some(title.as_str()),
+                            has_session_secret,
+                            cached.as_ref(),
+                            shape,
+                        );
+                        Ok(PreRegisterOutcome {
+                            decision,
+                            resolved_title: Some(title),
+                        })
+                    }
+                    TitleSyncAction::ValidateParity => {
+                        let parity = validate_session_name_parity(
+                            requested,
+                            current_title.as_deref(),
+                            ANTIGRAVITY_RENAME_HINT,
+                        );
+                        match parity {
+                            HookDecision::Deny { reason } => Ok(PreRegisterOutcome {
+                                decision: HookDecision::Deny { reason },
+                                resolved_title: None,
+                            }),
+                            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                                if let (Some(dir), Some(title)) =
+                                    (state_dir, current_title.as_deref())
+                                {
+                                    let _ = record_conversation_title(
+                                        dir,
+                                        &env.conversation_id,
+                                        title,
+                                        now_ms,
+                                    );
+                                }
+                                let decision = maybe_inject_cached_secret(
+                                    requested,
+                                    has_session_secret,
+                                    cached.as_ref(),
+                                    shape,
+                                );
+                                Ok(PreRegisterOutcome {
+                                    decision,
+                                    resolved_title: current_title,
+                                })
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cached_title = cached
+                    .as_ref()
+                    .and_then(|state| non_empty_trimmed(state.title.as_deref()));
+                if let Some(expected_title) = cached_title {
+                    let parity = validate_session_name_parity(
+                        requested,
+                        Some(expected_title),
+                        ANTIGRAVITY_RENAME_HINT,
+                    );
+                    match parity {
+                        HookDecision::Deny { reason } => Ok(PreRegisterOutcome {
+                            decision: HookDecision::Deny { reason },
+                            resolved_title: None,
+                        }),
+                        HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                            let decision = maybe_inject_cached_secret(
+                                requested,
+                                has_session_secret,
+                                cached.as_ref(),
+                                shape,
+                            );
+                            Ok(PreRegisterOutcome {
+                                decision,
+                                resolved_title: Some(expected_title.to_owned()),
+                            })
+                        }
+                    }
+                } else {
+                    let decision = maybe_inject_cached_secret(
+                        requested,
+                        has_session_secret,
+                        cached.as_ref(),
+                        shape,
+                    );
+                    Ok(PreRegisterOutcome {
+                        decision,
+                        resolved_title: requested.map(ToOwned::to_owned),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates an Antigravity `PreToolUse` payload against `ConversationService` without
+/// touching local disk state (used by hermetic callers and unit tests).
 pub async fn evaluate_pre_register(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
 ) -> Result<PreRegisterOutcome, HookError> {
-    let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
-    let RegisterHookInput::Register {
-        session_id: requested,
-    } = extract_register_session_id(&payload)
-    else {
-        return Ok(PreRegisterOutcome {
-            decision: HookDecision::Allow,
-            resolved_title: None,
-        });
-    };
-    let Some(env) = env else {
-        return Ok(PreRegisterOutcome {
-            decision: HookDecision::Allow,
-            resolved_title: requested.map(ToOwned::to_owned),
-        });
-    };
-
-    let client = conversation_service_client()?;
-    let current_title = get_conversation_title(&client, env).await?;
-
-    match decide_title_sync_action(current_title.as_deref(), requested) {
-        TitleSyncAction::SetInitialTitle(title) => {
-            update_conversation_title(&client, env, &title).await?;
-            Ok(PreRegisterOutcome {
-                decision: HookDecision::Allow,
-                resolved_title: Some(title),
-            })
-        }
-        TitleSyncAction::ValidateParity => {
-            let decision = validate_session_name_parity(
-                requested,
-                current_title.as_deref(),
-                "run `/rename <name>`",
-            );
-            let resolved_title = match &decision {
-                HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => current_title,
-                HookDecision::Deny { .. } => None,
-            };
-            Ok(PreRegisterOutcome {
-                decision,
-                resolved_title,
-            })
-        }
-    }
+    evaluate_pre_register_with_state(raw_json, env, None, None, now_unix_ms()).await
 }
 
 /// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`.
@@ -452,8 +911,76 @@ pub async fn evaluate_payload(
     Ok(evaluate_pre_register(raw_json, env).await?.decision)
 }
 
-/// Extracts `session_id` if the hook payload targets `agentelegraph`'s `register` tool.
-fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> RegisterHookInput<'_> {
+fn maybe_inject_cached_secret(
+    requested_session_id: Option<&str>,
+    has_session_secret: bool,
+    cached: Option<&AntigravityConversationState>,
+    shape: ToolInputShape,
+) -> HookDecision {
+    if has_session_secret {
+        return HookDecision::Allow;
+    }
+    let Some(req) = non_empty_trimmed(requested_session_id) else {
+        return HookDecision::Allow;
+    };
+    let Some(state) = cached else {
+        return HookDecision::Allow;
+    };
+    if non_empty_trimmed(state.session_id.as_deref()) != Some(req) {
+        return HookDecision::Allow;
+    }
+    let Some(secret) = non_empty_trimmed(state.session_secret.as_deref()) else {
+        return HookDecision::Allow;
+    };
+    HookDecision::AllowWithUpdatedInput(inject_session_secret(shape, secret))
+}
+
+fn inject_session_secret(shape: ToolInputShape, secret: &str) -> Value {
+    match shape {
+        ToolInputShape::Direct(base) => {
+            let updated: Map<String, Value> = base
+                .into_iter()
+                .chain(std::iter::once((
+                    "session_secret".to_owned(),
+                    Value::String(secret.to_owned()),
+                )))
+                .collect();
+            Value::Object(updated)
+        }
+        ToolInputShape::CallMcpTool(base) => {
+            let inner_args: Map<String, Value> = base
+                .get("Arguments")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .chain(std::iter::once((
+                    "session_secret".to_owned(),
+                    Value::String(secret.to_owned()),
+                )))
+                .collect();
+            let updated: Map<String, Value> = base
+                .into_iter()
+                .chain(std::iter::once((
+                    "Arguments".to_owned(),
+                    Value::Object(inner_args),
+                )))
+                .collect();
+            Value::Object(updated)
+        }
+    }
+}
+
+fn has_non_empty_string_field(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+        .is_some()
+}
+
+/// Extracts `register` or `wait_for_message` arguments if the hook payload targets `agentelegraph`.
+fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> BrokerPreToolInput<'_> {
     let (name, args) = match &payload.tool_call {
         Some(tc) => (tc.name.as_str(), &tc.args),
         None => {
@@ -468,38 +995,220 @@ fn extract_register_session_id(payload: &AntigravityPreToolUsePayload) -> Regist
 
     if name == "call_mcp_tool" {
         let Some(server) = args.get("ServerName").and_then(Value::as_str) else {
-            return RegisterHookInput::NotRegisterTool;
+            return BrokerPreToolInput::NotBrokerTool;
         };
         let Some(tool) = args.get("ToolName").and_then(Value::as_str) else {
-            return RegisterHookInput::NotRegisterTool;
+            return BrokerPreToolInput::NotBrokerTool;
         };
-        if !is_broker_server_name(server) || tool != "register" {
-            return RegisterHookInput::NotRegisterTool;
+        if !is_broker_server_name(server) {
+            return BrokerPreToolInput::NotBrokerTool;
         }
-        let session_id = args
-            .get("Arguments")
+        let inner = args.get("Arguments");
+        let session_id = inner
             .and_then(|a| a.get("session_id"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        return RegisterHookInput::Register { session_id };
+            .and_then(|s| non_empty_trimmed(Some(s)));
+        let has_session_secret =
+            inner.is_some_and(|a| has_non_empty_string_field(a, "session_secret"));
+        let shape = ToolInputShape::CallMcpTool(args.as_object().cloned().unwrap_or_default());
+        return match tool {
+            "register" => BrokerPreToolInput::Register {
+                session_id,
+                has_session_secret,
+                shape,
+            },
+            "wait_for_message" => BrokerPreToolInput::WaitForMessage {
+                session_id,
+                has_session_secret,
+                shape,
+            },
+            _ => BrokerPreToolInput::NotBrokerTool,
+        };
     }
 
-    if !is_register_tool_name(name) {
-        return RegisterHookInput::NotRegisterTool;
+    let is_register = is_register_tool_name(name);
+    let is_wait = is_wait_for_message_tool_name(name);
+    if !is_register && !is_wait {
+        return BrokerPreToolInput::NotBrokerTool;
     }
 
     let session_id = args
         .get("session_id")
         .or_else(|| payload.arguments.get("session_id"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    RegisterHookInput::Register { session_id }
+        .and_then(|s| non_empty_trimmed(Some(s)));
+    let has_session_secret = has_non_empty_string_field(args, "session_secret")
+        || has_non_empty_string_field(&payload.arguments, "session_secret");
+    let base_map = args
+        .as_object()
+        .or_else(|| payload.arguments.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let shape = ToolInputShape::Direct(base_map);
+
+    if is_register {
+        BrokerPreToolInput::Register {
+            session_id,
+            has_session_secret,
+            shape,
+        }
+    } else {
+        BrokerPreToolInput::WaitForMessage {
+            session_id,
+            has_session_secret,
+            shape,
+        }
+    }
 }
 
 fn is_broker_server_name(server: &str) -> bool {
     server.contains("agentelegraph") || server == "broker" || server.ends_with("_broker")
+}
+
+#[derive(Debug, Deserialize)]
+struct AntigravityPostToolUsePayload {
+    #[serde(default, rename = "conversationId", alias = "conversation_id")]
+    conversation_id: Option<String>,
+    #[serde(default, rename = "toolCall")]
+    tool_call: Option<AntigravityToolCall>,
+    #[serde(default)]
+    tool_name: String,
+    #[serde(default, rename = "toolResponse", alias = "tool_response")]
+    tool_response: Value,
+    #[serde(default)]
+    result: Value,
+    #[serde(default, rename = "toolResult")]
+    tool_result: Value,
+}
+
+/// Outcome of evaluating an Antigravity `PostToolUse` payload for `register`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityPostRegisterOutcome {
+    pub registered_session_id: String,
+    pub cached: bool,
+    pub hook_output: Value,
+}
+
+/// Evaluates an Antigravity `PostToolUse` payload for `register` at timestamp `now_ms`,
+/// extracting `session.session_id` and `session_secret` and persisting them under
+/// `conversationId` (falling back to `fallback_conversation_id`).
+pub fn evaluate_post_register_with_state(
+    raw_json: &str,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+    now_ms: i64,
+) -> Option<AntigravityPostRegisterOutcome> {
+    let payload: AntigravityPostToolUsePayload = serde_json::from_str(raw_json).ok()?;
+    if !is_post_register_tool(&payload) {
+        return None;
+    }
+
+    let response_value = if !payload.tool_response.is_null() {
+        &payload.tool_response
+    } else if !payload.result.is_null() {
+        &payload.result
+    } else {
+        &payload.tool_result
+    };
+
+    let envelope = unwrap_register_response_json(response_value, 0)?;
+    let registered_id = envelope
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))?;
+    let session_secret = envelope
+        .get("session_secret")
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))?;
+
+    let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
+        .or_else(|| non_empty_trimmed(fallback_conversation_id));
+
+    let cached = match (state_dir, conv_id) {
+        (Some(dir), Some(cid)) => {
+            record_registration_credentials(dir, cid, registered_id, session_secret, now_ms)
+                .ok()
+                .flatten()
+                .is_some()
+        }
+        _ => false,
+    };
+
+    Some(AntigravityPostRegisterOutcome {
+        registered_session_id: registered_id.to_owned(),
+        cached,
+        hook_output: json!({}),
+    })
+}
+
+/// Evaluates an Antigravity `PostToolUse` payload for `register` using the current timestamp.
+pub fn evaluate_post_register(
+    raw_json: &str,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+) -> Option<AntigravityPostRegisterOutcome> {
+    evaluate_post_register_with_state(raw_json, state_dir, fallback_conversation_id, now_unix_ms())
+}
+
+fn is_post_register_tool(payload: &AntigravityPostToolUsePayload) -> bool {
+    if let Some(tc) = &payload.tool_call {
+        if tc.name == "call_mcp_tool" {
+            let server = tc
+                .args
+                .get("ServerName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tool = tc
+                .args
+                .get("ToolName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return is_broker_server_name(server) && tool == "register";
+        }
+        return is_register_tool_name(&tc.name);
+    }
+    payload.tool_name.is_empty() || is_register_tool_name(&payload.tool_name)
+}
+
+fn unwrap_register_response_json(value: &Value, depth: u8) -> Option<Value> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("session_secret") && map.contains_key("session") {
+                return Some(value.clone());
+            }
+            if let Some(Value::Array(blocks)) = map.get("content")
+                && let Some(found) = extract_register_from_blocks(blocks, depth + 1)
+            {
+                return Some(found);
+            }
+            for key in ["result", "output", "response", "text"] {
+                if let Some(inner) = map.get(key)
+                    && let Some(found) = unwrap_register_response_json(inner, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(blocks) => extract_register_from_blocks(blocks, depth + 1),
+        Value::String(raw) => {
+            let parsed = serde_json::from_str::<Value>(raw).ok()?;
+            unwrap_register_response_json(&parsed, depth + 1)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+fn extract_register_from_blocks(blocks: &[Value], depth: u8) -> Option<Value> {
+    blocks.iter().find_map(|block| {
+        let text = block.get("text").and_then(Value::as_str)?;
+        let parsed = serde_json::from_str::<Value>(text).ok()?;
+        unwrap_register_response_json(&parsed, depth)
+    })
 }
 
 /// Pure extraction of a conversation's title from a `GetConversation` JSON response.
@@ -1201,11 +1910,13 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
+        let state_dir = tempfile::tempdir().unwrap();
         let env = AntigravitySessionStartEnv {
             launch_name: Some("agy-launch".to_owned()),
             ls_address: Some(addr.to_string()),
             csrf_token: Some("test-token".to_owned()),
             conversation_id: None,
+            state_dir: Some(state_dir.path().to_path_buf()),
         };
         let stdin_json = json!({
             "conversationId": "conv-start",
@@ -1214,12 +1925,15 @@ mod tests {
         })
         .to_string();
 
-        // 1. Unset title triggers UpdateConversation and emits injectSteps systemMessage.
-        let outcome = handle_session_start(&stdin_json, &env).await;
+        // 1. Unset title triggers UpdateConversation, persists cache, and emits injectSteps systemMessage.
+        let outcome = handle_session_start_at(&stdin_json, &env, 10_000).await;
         assert_eq!(outcome.mux_title.as_deref(), Some("agy-launch"));
         assert!(outcome.title_updated);
         assert_eq!(state.title.lock().unwrap().as_deref(), Some("agy-launch"));
         assert_eq!(state.update_calls.load(Ordering::SeqCst), 1);
+        let cached = load_conversation_state(state_dir.path(), "conv-start").unwrap();
+        assert_eq!(cached.title.as_deref(), Some("agy-launch"));
+        assert_eq!(cached.updated_at_ms, 10_000);
         let msg = outcome.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .expect("injectSteps systemMessage must be a string");
@@ -1242,11 +1956,14 @@ mod tests {
             launch_name: Some("agy-renamed".to_owned()),
             ..env
         };
-        let renamed = handle_session_start(&stdin_json, &rename_env).await;
+        let renamed = handle_session_start_at(&stdin_json, &rename_env, 12_000).await;
         assert_eq!(renamed.mux_title.as_deref(), Some("agy-renamed"));
         assert!(renamed.title_updated);
         assert_eq!(state.title.lock().unwrap().as_deref(), Some("agy-renamed"));
         assert_eq!(state.update_calls.load(Ordering::SeqCst), 2);
+        let cached_renamed = load_conversation_state(state_dir.path(), "conv-start").unwrap();
+        assert_eq!(cached_renamed.title.as_deref(), Some("agy-renamed"));
+        assert_eq!(cached_renamed.updated_at_ms, 12_000);
     }
 
     #[tokio::test]
@@ -1263,6 +1980,7 @@ mod tests {
             ls_address: None,
             csrf_token: None,
             conversation_id: Some("conv-1".to_owned()),
+            state_dir: None,
         };
         let outcome = handle_session_start(&stdin_json, &env_missing).await;
         assert_eq!(
@@ -1289,6 +2007,7 @@ mod tests {
             ls_address: Some(addr.to_string()),
             csrf_token: Some("tok".to_owned()),
             conversation_id: None,
+            state_dir: None,
         };
         let failed = handle_session_start(&stdin_json, &env_failing).await;
         assert_eq!(
@@ -1308,6 +2027,7 @@ mod tests {
             ls_address: Some("127.0.0.1:9999".to_owned()),
             csrf_token: Some("tok".to_owned()),
             conversation_id: Some("conv-1".to_owned()),
+            state_dir: None,
         };
         let outcome = handle_session_start(r#"{"conversationId":"conv-1"}"#, &env).await;
         assert_eq!(
@@ -1327,6 +2047,574 @@ mod tests {
         let blank = handle_session_start("not-json", &blank_env).await;
         assert_eq!(
             blank,
+            SessionStartOutcome {
+                mux_title: None,
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        );
+    }
+
+    #[test]
+    fn conversation_state_atomic_write_permissions_and_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+
+        // 1. Initial title write creates 0o700 dir and 0o600 file atomically.
+        let first = record_conversation_title(&state_dir, "conv-abc-123", "agy-main", 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            AntigravityConversationState {
+                conversation_id: "conv-abc-123".to_owned(),
+                title: Some("agy-main".to_owned()),
+                session_id: None,
+                session_secret: None,
+                updated_at_ms: 1_000,
+            }
+        );
+
+        // 2. Credential update preserves cached title.
+        let second = record_registration_credentials(
+            &state_dir,
+            "conv-abc-123",
+            "agy-main",
+            "sec-top-secret",
+            2_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(second.title.as_deref(), Some("agy-main"));
+        assert_eq!(second.session_id.as_deref(), Some("agy-main"));
+        assert_eq!(second.session_secret.as_deref(), Some("sec-top-secret"));
+        assert_eq!(second.updated_at_ms, 2_000);
+
+        // 3. Subsequent title rename preserves cached session_id and session_secret.
+        let third = record_conversation_title(&state_dir, "conv-abc-123", "agy-renamed", 3_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.title.as_deref(), Some("agy-renamed"));
+        assert_eq!(third.session_id.as_deref(), Some("agy-main"));
+        assert_eq!(third.session_secret.as_deref(), Some("sec-top-secret"));
+        assert_eq!(third.updated_at_ms, 3_000);
+
+        // No temporary files remain after atomic rename.
+        let entries: Vec<String> = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["conv-abc-123.json".to_owned()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = std::fs::metadata(state_dir.join("conv-abc-123.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Unsafe characters in conversation_id are sanitized into a single filename inside state_dir.
+        let sanitized_path = conversation_state_path(&state_dir, "../conv/1:2").unwrap();
+        assert_eq!(sanitized_path.parent(), Some(state_dir.as_path()));
+        assert_eq!(
+            sanitized_path.file_name().and_then(|n| n.to_str()),
+            Some("___conv_1_2.json")
+        );
+    }
+
+    #[test]
+    fn antigravity_post_register_caches_credentials_and_preserves_title() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-post", "agy-worker", 1_000).unwrap();
+
+        // call_mcp_tool envelope with content-block JSON string.
+        let post_payload = json!({
+            "conversationId": "conv-post",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agy-worker" }
+                }
+            },
+            "toolResponse": {
+                "content": [{
+                    "type": "text",
+                    "text": json!({
+                        "session": { "session_id": "agy-worker" },
+                        "session_secret": "sec-post-123",
+                        "mode": "listen"
+                    }).to_string()
+                }]
+            }
+        })
+        .to_string();
+
+        let outcome =
+            evaluate_post_register_with_state(&post_payload, Some(state_dir.path()), None, 2_000)
+                .unwrap();
+        assert_eq!(outcome.registered_session_id, "agy-worker");
+        assert!(outcome.cached);
+        assert_eq!(outcome.hook_output, json!({}));
+
+        let cached = load_conversation_state(state_dir.path(), "conv-post").unwrap();
+        assert_eq!(cached.title.as_deref(), Some("agy-worker"));
+        assert_eq!(cached.session_id.as_deref(), Some("agy-worker"));
+        assert_eq!(cached.session_secret.as_deref(), Some("sec-post-123"));
+        assert_eq!(cached.updated_at_ms, 2_000);
+
+        // Falls back to ANTIGRAVITY_CONVERSATION_ID when stdin omits conversationId.
+        let fallback_payload = json!({
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_response": {
+                "session": { "session_id": "agy-fallback" },
+                "session_secret": "sec-fallback-456"
+            }
+        })
+        .to_string();
+        let fallback_out = evaluate_post_register_with_state(
+            &fallback_payload,
+            Some(state_dir.path()),
+            Some("conv-env-fallback"),
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(fallback_out.registered_session_id, "agy-fallback");
+        assert!(fallback_out.cached);
+        let cached_fallback =
+            load_conversation_state(state_dir.path(), "conv-env-fallback").unwrap();
+        assert_eq!(
+            cached_fallback.session_secret.as_deref(),
+            Some("sec-fallback-456")
+        );
+
+        // Non-register tools are ignored cleanly.
+        let other_payload = json!({
+            "conversationId": "conv-post",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "list_sessions",
+                    "Arguments": {}
+                }
+            },
+            "toolResponse": {
+                "session": { "session_id": "ignored" },
+                "session_secret": "ignored"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_post_register_with_state(&other_payload, Some(state_dir.path()), None, 4_000),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_register_enforces_cached_title_parity_when_env_absent_and_allows_brand_new() {
+        let state_dir = tempfile::tempdir().unwrap();
+
+        // Brand-new conversation (no cached state yet): allowed cleanly without false-blocking.
+        let new_conv_payload = json!({
+            "conversationId": "conv-brand-new",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "first-name" }
+                }
+            }
+        })
+        .to_string();
+        let new_out = evaluate_pre_register_with_state(
+            &new_conv_payload,
+            None,
+            Some(state_dir.path()),
+            None,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_out.decision, HookDecision::Allow);
+        assert_eq!(new_out.resolved_title.as_deref(), Some("first-name"));
+
+        // Persist cached title for conv-compacted, then verify drifted session_id is denied when env is None.
+        record_conversation_title(state_dir.path(), "conv-compacted", "agy-real", 1_500).unwrap();
+
+        let drifted_payload = json!({
+            "conversationId": "conv-compacted",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agy-guessed" }
+                }
+            }
+        })
+        .to_string();
+        let drifted = evaluate_pre_register_with_state(
+            &drifted_payload,
+            None,
+            Some(state_dir.path()),
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+        match drifted.decision {
+            HookDecision::Deny { reason } => {
+                assert!(reason.contains("agy-guessed"), "got: {reason}");
+                assert!(reason.contains("agy-real"), "got: {reason}");
+                assert!(
+                    reason.contains("agentelegraph session-title --ensure"),
+                    "got: {reason}"
+                );
+            }
+            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
+                panic!("expected Deny on drifted session_id against cached title");
+            }
+        }
+        assert_eq!(drifted.resolved_title, None);
+
+        // Matching session_id against cached title is allowed (also works via env conversation_id fallback).
+        let matching_payload = json!({
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": { "session_id": "agy-real" }
+        })
+        .to_string();
+        let matched = evaluate_pre_register_with_state(
+            &matching_payload,
+            None,
+            Some(state_dir.path()),
+            Some("conv-compacted"),
+            2_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched.decision, HookDecision::Allow);
+        assert_eq!(matched.resolved_title.as_deref(), Some("agy-real"));
+    }
+
+    #[tokio::test]
+    async fn pre_register_prefers_live_conversation_service_over_stale_cache() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-live", "stale-cached-title", 1_000)
+            .unwrap();
+
+        let app = Router::new().route(
+            "/product.v1.ConversationService/GetConversation",
+            post(|| async {
+                Json(json!({
+                    "id": "conv-live",
+                    "annotations": { "title": "live-renamed-title" },
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let env = ConversationServiceEnv {
+            ls_address: addr.to_string(),
+            csrf_token: "tok".to_owned(),
+            conversation_id: "conv-live".to_owned(),
+        };
+
+        // Stale cached name is rejected because live ConversationService has a newer title.
+        let stale_payload = json!({
+            "conversationId": "conv-live",
+            "tool_name": "agentelegraph:register",
+            "tool_input": { "session_id": "stale-cached-title" }
+        })
+        .to_string();
+        let stale_out = evaluate_pre_register_with_state(
+            &stale_payload,
+            Some(&env),
+            Some(state_dir.path()),
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(stale_out.decision, HookDecision::Deny { .. }));
+
+        // Live title is allowed and refreshes the cached title on disk.
+        let live_payload = json!({
+            "conversationId": "conv-live",
+            "tool_name": "agentelegraph:register",
+            "tool_input": { "session_id": "live-renamed-title" }
+        })
+        .to_string();
+        let live_out = evaluate_pre_register_with_state(
+            &live_payload,
+            Some(&env),
+            Some(state_dir.path()),
+            None,
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_out.decision, HookDecision::Allow);
+        assert_eq!(
+            live_out.resolved_title.as_deref(),
+            Some("live-renamed-title")
+        );
+        let refreshed = load_conversation_state(state_dir.path(), "conv-live").unwrap();
+        assert_eq!(refreshed.title.as_deref(), Some("live-renamed-title"));
+    }
+
+    #[tokio::test]
+    async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-sec", "agy-peer", 1_000).unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-sec",
+            "agy-peer",
+            "sec-cached-999",
+            1_500,
+        )
+        .unwrap();
+
+        // 1. Direct register call omitting session_secret gets updatedInput with session_secret.
+        let direct_register = json!({
+            "conversationId": "conv-sec",
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": {
+                "session_id": "agy-peer",
+                "vendor": "antigravity",
+                "workspace": "/work/repo"
+            }
+        })
+        .to_string();
+        let direct_out = evaluate_pre_register_with_state(
+            &direct_register,
+            None,
+            Some(state_dir.path()),
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_out.decision,
+            HookDecision::AllowWithUpdatedInput(json!({
+                "session_id": "agy-peer",
+                "vendor": "antigravity",
+                "workspace": "/work/repo",
+                "session_secret": "sec-cached-999",
+            }))
+        );
+        assert_eq!(
+            direct_out.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "updatedInput": {
+                    "session_id": "agy-peer",
+                    "vendor": "antigravity",
+                    "workspace": "/work/repo",
+                    "session_secret": "sec-cached-999",
+                }
+            })
+        );
+
+        // 2. call_mcp_tool register call injects session_secret inside Arguments.
+        let wrapped_register = json!({
+            "conversationId": "conv-sec",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agy-peer", "mode": "listen" }
+                }
+            }
+        })
+        .to_string();
+        let wrapped_out = evaluate_pre_register_with_state(
+            &wrapped_register,
+            None,
+            Some(state_dir.path()),
+            None,
+            2_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wrapped_out.decision,
+            HookDecision::AllowWithUpdatedInput(json!({
+                "ServerName": "agentelegraph_broker",
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agy-peer",
+                    "mode": "listen",
+                    "session_secret": "sec-cached-999",
+                }
+            }))
+        );
+
+        // 3. Explicit session_secret is not overwritten (returns plain Allow).
+        let explicit_secret = json!({
+            "conversationId": "conv-sec",
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": {
+                "session_id": "agy-peer",
+                "session_secret": "sec-explicit"
+            }
+        })
+        .to_string();
+        let explicit_out = evaluate_pre_register_with_state(
+            &explicit_secret,
+            None,
+            Some(state_dir.path()),
+            None,
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit_out.decision, HookDecision::Allow);
+
+        // 4. wait_for_message (direct and call_mcp_tool) injects session_secret when session_id matches.
+        let wait_direct = json!({
+            "conversationId": "conv-sec",
+            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_input": {
+                "session_id": "agy-peer",
+                "timeout_seconds": -1
+            }
+        })
+        .to_string();
+        let wait_direct_out = evaluate_pre_register_with_state(
+            &wait_direct,
+            None,
+            Some(state_dir.path()),
+            None,
+            3_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_direct_out.decision,
+            HookDecision::AllowWithUpdatedInput(json!({
+                "session_id": "agy-peer",
+                "timeout_seconds": -1,
+                "session_secret": "sec-cached-999",
+            }))
+        );
+        assert_eq!(wait_direct_out.resolved_title, None);
+
+        let wait_wrapped = json!({
+            "conversationId": "conv-sec",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "wait_for_message",
+                    "Arguments": {
+                        "session_id": "agy-peer",
+                        "timeout_seconds": 0
+                    }
+                }
+            }
+        })
+        .to_string();
+        let wait_wrapped_out = evaluate_pre_register_with_state(
+            &wait_wrapped,
+            None,
+            Some(state_dir.path()),
+            None,
+            4_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_wrapped_out.decision,
+            HookDecision::AllowWithUpdatedInput(json!({
+                "ServerName": "agentelegraph_broker",
+                "ToolName": "wait_for_message",
+                "Arguments": {
+                    "session_id": "agy-peer",
+                    "timeout_seconds": 0,
+                    "session_secret": "sec-cached-999",
+                }
+            }))
+        );
+
+        // 5. wait_for_message for a different session_id does NOT receive the cached secret.
+        let wait_other = json!({
+            "conversationId": "conv-sec",
+            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_input": { "session_id": "other-peer", "timeout_seconds": 0 }
+        })
+        .to_string();
+        let wait_other_out = evaluate_pre_register_with_state(
+            &wait_other,
+            None,
+            Some(state_dir.path()),
+            None,
+            4_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wait_other_out.decision, HookDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn session_start_resumed_emits_cached_state_without_leaking_secret_and_syncs_mux_title() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-resume", "agy-resumed", 1_000).unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-resume",
+            "agy-resumed",
+            "sec-must-never-appear-in-prose",
+            1_500,
+        )
+        .unwrap();
+
+        let env = AntigravitySessionStartEnv {
+            launch_name: None,
+            ls_address: None,
+            csrf_token: None,
+            conversation_id: None,
+            state_dir: Some(state_dir.path().to_path_buf()),
+        };
+        let stdin_json = json!({
+            "conversationId": "conv-resume",
+            "hookEventName": "SessionStart"
+        })
+        .to_string();
+
+        let outcome = handle_session_start_at(&stdin_json, &env, 2_000).await;
+        assert_eq!(outcome.mux_title.as_deref(), Some("agy-resumed"));
+        assert!(!outcome.title_updated);
+        let msg = outcome.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("resumed SessionStart must emit injectSteps systemMessage");
+        assert!(msg.contains("agy-resumed"), "got: {msg}");
+        assert!(msg.contains("updatedInput"), "got: {msg}");
+        assert!(
+            !msg.contains("sec-must-never-appear-in-prose"),
+            "raw session_secret must never be leaked into visible prose: {msg}"
+        );
+
+        // Resumed conversation with no cache file still degrades cleanly to {}.
+        let uncached =
+            handle_session_start_at(r#"{"conversationId":"conv-unknown"}"#, &env, 2_500).await;
+        assert_eq!(
+            uncached,
             SessionStartOutcome {
                 mux_title: None,
                 title_updated: false,

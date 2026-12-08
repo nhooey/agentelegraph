@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -36,6 +36,7 @@ pub(crate) struct MockMcpState {
     pub(crate) tools_list_requested: AtomicBool,
     pub(crate) parked_tool_called: AtomicBool,
     pub(crate) ping_tool_called: AtomicBool,
+    pub(crate) last_ping_token: Mutex<Option<String>>,
     pub(crate) cancel_notification_seen: AtomicBool,
     pub(crate) delete_mcp_seen: AtomicBool,
     pub(crate) stream_closed_by_client: AtomicBool,
@@ -51,6 +52,7 @@ impl MockMcpState {
             tools_list_requested: AtomicBool::new(false),
             parked_tool_called: AtomicBool::new(false),
             ping_tool_called: AtomicBool::new(false),
+            last_ping_token: Mutex::new(None),
             cancel_notification_seen: AtomicBool::new(false),
             delete_mcp_seen: AtomicBool::new(false),
             stream_closed_by_client: AtomicBool::new(false),
@@ -93,9 +95,9 @@ fn tool_definitions_json(mode: ProbeKind) -> Value {
                 }
             }
         }]),
-        ProbeKind::Turn1McpRace => json!([{
+        ProbeKind::Turn1McpRace | ProbeKind::PreToolUseUpdatedInput => json!([{
             "name": CANARY_PING_TOOL,
-            "description": "Canary ping tool used to verify turn-1 MCP tool availability after delayed tools/list.",
+            "description": "Canary ping tool used to verify turn-1 MCP tool availability and PreToolUse updatedInput mutations.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -221,6 +223,9 @@ async fn handle_mcp_post(
             }
 
             if tool_name == CANARY_PING_TOOL {
+                if let Ok(mut guard) = state.last_ping_token.lock() {
+                    *guard = Some(token.to_owned());
+                }
                 state.ping_tool_called.store(true, Ordering::SeqCst);
                 return (
                     StatusCode::OK,

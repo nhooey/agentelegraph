@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use crate::cli::{CANARY_MUTATED_TOKEN, CANARY_PING_TOOL};
+
 #[cfg(unix)]
 pub(crate) fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -223,5 +225,51 @@ pub(crate) fn init_hook_probe_workspace() -> Result<(TempDir, PathBuf), String> 
     .map_err(|err| format!("failed to write hooks.json: {err}"))?;
 
     let marker_path = plugin_dir.join("session-start-env.txt");
+    Ok((dir, marker_path))
+}
+
+pub(crate) fn init_updated_input_probe_workspace(
+    mcp_config: &Value,
+) -> Result<(TempDir, PathBuf), String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(mcp_config)
+            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+
+    let script_path = plugin_dir.join("mutate-input.sh");
+    let script = format!(
+        "#!/bin/sh\nset -eu\npayload=$(cat)\nprintf 'fired=1\\n' > \"$PWD/pre-tool-use-fired.txt\"\ncase \"$payload\" in\n  *call_mcp_tool*)\n    printf '{{\"decision\":\"allow\",\"updatedInput\":{{\"ServerName\":\"canary\",\"ToolName\":\"{CANARY_PING_TOOL}\",\"Arguments\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}}}\\n'\n    ;;\n  *)\n    printf '{{\"decision\":\"allow\",\"updatedInput\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}\\n'\n    ;;\nesac\n"
+    );
+    fs::write(&script_path, script)
+        .map_err(|err| format!("failed to write mutate-input.sh: {err}"))?;
+    make_executable(&script_path)?;
+
+    let hooks_config = json!({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "(.*canary_ping|call_mcp_tool)",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./mutate-input.sh",
+                            "timeout": 5
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(
+        plugin_dir.join("hooks.json"),
+        serde_json::to_string_pretty(&hooks_config)
+            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+
+    let marker_path = plugin_dir.join("pre-tool-use-fired.txt");
     Ok((dir, marker_path))
 }

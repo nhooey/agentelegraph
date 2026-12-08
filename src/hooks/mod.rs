@@ -41,7 +41,11 @@ impl HookDecision {
     /// Serializes an allow or deny decision in Antigravity's `PreToolUse` JSON schema.
     pub fn to_antigravity_pre_tool_use_json(&self) -> Value {
         match self {
-            Self::Allow | Self::AllowWithUpdatedInput(_) => json!({ "decision": "allow" }),
+            Self::Allow => json!({ "decision": "allow" }),
+            Self::AllowWithUpdatedInput(updated_input) => json!({
+                "decision": "allow",
+                "updatedInput": updated_input,
+            }),
             Self::Deny { reason } => json!({
                 "decision": "deny",
                 "reason": reason,
@@ -151,6 +155,13 @@ mod tests {
                     "updatedInput": { "session_id": "my-session" },
                 }
             }))
+        );
+        assert_eq!(
+            updated.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "updatedInput": { "session_id": "my-session" },
+            })
         );
     }
 }

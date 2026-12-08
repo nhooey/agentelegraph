@@ -337,8 +337,10 @@ pub enum HookCommand {
     AntigravitySessionStart,
     /// Record `/agentelegraph register` start timestamp on Antigravity PreInvocation (reads JSON from stdin).
     AntigravityPromptSubmit,
-    /// Enforce Antigravity conversation title parity on `register` via local ConversationService.
+    /// Enforce Antigravity conversation title parity and inject cached `session_secret` on `register` / `wait_for_message`.
     AntigravityPreRegister,
+    /// Cache `session_id` and `session_secret` after Antigravity `register` (reads PostToolUse JSON from stdin).
+    AntigravityPostRegister,
     /// Verify a Codex rollout JSONL file's title matches `session_id`.
     CodexCheckSession {
         /// Path to the Codex rollout JSONL file.
@@ -542,6 +544,9 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["agentelegraph", "hook", "antigravity-prompt-submit"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "hook", "antigravity-post-register"]).is_ok()
         );
         assert!(
             Cli::try_parse_from([

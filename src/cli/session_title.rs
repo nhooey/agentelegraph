@@ -1,13 +1,15 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
 
 use agentelegraph::hooks::HookError;
 use agentelegraph::hooks::antigravity::{
-    ConversationServiceEnv, conversation_service_client, get_conversation_title,
-    update_conversation_title,
+    ConversationServiceEnv, conversation_service_client, default_state_dir, get_conversation_title,
+    record_conversation_title, update_conversation_title,
 };
 use agentelegraph::launch::sync_mux_title_from_env;
+use agentelegraph::util::now_unix_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TitleAction<'a> {
@@ -25,38 +27,46 @@ struct SessionTitleOutput {
 async fn execute_title_action(
     env: &ConversationServiceEnv,
     action: TitleAction<'_>,
+    state_dir: Option<&Path>,
+    now_ms: i64,
 ) -> Result<SessionTitleOutput, HookError> {
     let client = conversation_service_client()?;
-    match action {
+    let output = match action {
         TitleAction::Get => {
             let title = get_conversation_title(&client, env).await?;
-            Ok(SessionTitleOutput {
+            SessionTitleOutput {
                 title,
                 updated: false,
-            })
+            }
         }
         TitleAction::Set(name) => {
             update_conversation_title(&client, env, name).await?;
-            Ok(SessionTitleOutput {
+            SessionTitleOutput {
                 title: Some(name.to_owned()),
                 updated: true,
-            })
+            }
         }
         TitleAction::Ensure(default_name) => {
             if let Some(existing) = get_conversation_title(&client, env).await? {
-                Ok(SessionTitleOutput {
+                SessionTitleOutput {
                     title: Some(existing),
                     updated: false,
-                })
+                }
             } else {
                 update_conversation_title(&client, env, default_name).await?;
-                Ok(SessionTitleOutput {
+                SessionTitleOutput {
                     title: Some(default_name.to_owned()),
                     updated: true,
-                })
+                }
             }
         }
+    };
+
+    if let (Some(dir), Some(title)) = (state_dir, output.title.as_deref()) {
+        let _ = record_conversation_title(dir, &env.conversation_id, title, now_ms);
     }
+
+    Ok(output)
 }
 
 pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> ExitCode {
@@ -91,7 +101,9 @@ pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> 
         return ExitCode::FAILURE;
     };
 
-    let result = match execute_title_action(&env, action).await {
+    let state_dir = default_state_dir();
+    let result = match execute_title_action(&env, action, state_dir.as_deref(), now_unix_ms()).await
+    {
         Ok(out) => out,
         Err(err) => {
             eprintln!("session-title error: {err}");
@@ -188,8 +200,11 @@ mod tests {
     #[tokio::test]
     async fn session_title_get_ensure_and_set_round_trip() {
         let (env, state) = start_mock_conversation_service(None).await;
+        let state_dir = tempfile::tempdir().unwrap();
 
-        let initial = execute_title_action(&env, TitleAction::Get).await.unwrap();
+        let initial = execute_title_action(&env, TitleAction::Get, Some(state_dir.path()), 1_000)
+            .await
+            .unwrap();
         assert_eq!(
             initial,
             SessionTitleOutput {
@@ -197,10 +212,19 @@ mod tests {
                 updated: false,
             }
         );
+        assert_eq!(
+            agentelegraph::hooks::antigravity::load_conversation_state(state_dir.path(), "conv-1"),
+            None
+        );
 
-        let ensured_first = execute_title_action(&env, TitleAction::Ensure("agentelegraph"))
-            .await
-            .unwrap();
+        let ensured_first = execute_title_action(
+            &env,
+            TitleAction::Ensure("agentelegraph"),
+            Some(state_dir.path()),
+            2_000,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             ensured_first,
             SessionTitleOutput {
@@ -209,10 +233,30 @@ mod tests {
             }
         );
         assert_eq!(state.lock().unwrap().as_deref(), Some("agentelegraph"));
+        let cached_after_ensure =
+            agentelegraph::hooks::antigravity::load_conversation_state(state_dir.path(), "conv-1")
+                .unwrap();
+        assert_eq!(cached_after_ensure.title.as_deref(), Some("agentelegraph"));
+        assert_eq!(cached_after_ensure.updated_at_ms, 2_000);
 
-        let ensured_second = execute_title_action(&env, TitleAction::Ensure("other-name"))
-            .await
-            .unwrap();
+        // Pre-populate registration credentials and verify --set preserves them while updating title.
+        agentelegraph::hooks::antigravity::record_registration_credentials(
+            state_dir.path(),
+            "conv-1",
+            "agentelegraph",
+            "sec-keep-me",
+            2_500,
+        )
+        .unwrap();
+
+        let ensured_second = execute_title_action(
+            &env,
+            TitleAction::Ensure("other-name"),
+            Some(state_dir.path()),
+            3_000,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             ensured_second,
             SessionTitleOutput {
@@ -221,9 +265,14 @@ mod tests {
             }
         );
 
-        let forced = execute_title_action(&env, TitleAction::Set("renamed-agy"))
-            .await
-            .unwrap();
+        let forced = execute_title_action(
+            &env,
+            TitleAction::Set("renamed-agy"),
+            Some(state_dir.path()),
+            4_000,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             forced,
             SessionTitleOutput {
@@ -232,5 +281,19 @@ mod tests {
             }
         );
         assert_eq!(state.lock().unwrap().as_deref(), Some("renamed-agy"));
+
+        let cached_after_set =
+            agentelegraph::hooks::antigravity::load_conversation_state(state_dir.path(), "conv-1")
+                .unwrap();
+        assert_eq!(cached_after_set.title.as_deref(), Some("renamed-agy"));
+        assert_eq!(
+            cached_after_set.session_id.as_deref(),
+            Some("agentelegraph")
+        );
+        assert_eq!(
+            cached_after_set.session_secret.as_deref(),
+            Some("sec-keep-me")
+        );
+        assert_eq!(cached_after_set.updated_at_ms, 4_000);
     }
 }

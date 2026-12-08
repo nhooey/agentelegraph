@@ -12,7 +12,8 @@ use clap::Parser;
 
 use crate::cli::{Cli, ProbeKind, expand_checks};
 use crate::probes::{
-    run_exit_hang_probe, run_hook_conversation_service_env_probe, run_turn1_mcp_race_probe,
+    run_exit_hang_probe, run_hook_conversation_service_env_probe,
+    run_pre_tool_use_updated_input_probe, run_turn1_mcp_race_probe,
 };
 use crate::report::{
     build_dry_run_report, build_final_report, emit_inconclusive, format_dry_run_human,
@@ -70,6 +71,9 @@ async fn main() -> ExitCode {
             }
             ProbeKind::HookConversationServiceEnv => {
                 run_hook_conversation_service_env_probe(&agy_path, cli.timeout_seconds).await
+            }
+            ProbeKind::PreToolUseUpdatedInput => {
+                run_pre_tool_use_updated_input_probe(&agy_path, cli.timeout_seconds).await
             }
         };
         match probe_res {

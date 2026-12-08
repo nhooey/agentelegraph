@@ -7,13 +7,18 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::cli::{AGY_EXIT_BANNER, CANARY_PING_TOOL, ProbeKind, TURN1_TOOLS_LIST_DELAY_MS};
+use crate::cli::{
+    AGY_EXIT_BANNER, CANARY_MUTATED_TOKEN, CANARY_PING_TOOL, ProbeKind, TURN1_TOOLS_LIST_DELAY_MS,
+};
 use crate::mock_server::{CancelSignals, RunningMockServer};
 use crate::report::{
-    ExitHangObservation, HookConversationServiceEnvObservation, ProbeResult, ProbeStatus,
-    Turn1RaceObservation, make_probe_result,
+    ExitHangObservation, HookConversationServiceEnvObservation, PreToolUseUpdatedInputObservation,
+    ProbeResult, ProbeStatus, Turn1RaceObservation, make_probe_result,
 };
-use crate::runtime::{TmuxServerGuard, init_hook_probe_workspace, init_probe_workspace};
+use crate::runtime::{
+    TmuxServerGuard, init_hook_probe_workspace, init_probe_workspace,
+    init_updated_input_probe_workspace,
+};
 
 pub(crate) fn strip_ansi(raw: &str) -> String {
     agentelegraph::util::ansi::strip_ansi(raw).replace('\r', "")
@@ -621,6 +626,56 @@ fn classify_hook_conversation_service_env(
     )
 }
 
+fn classify_pre_tool_use_updated_input(obs: &PreToolUseUpdatedInputObservation) -> ProbeResult {
+    let spec = ProbeKind::PreToolUseUpdatedInput.spec();
+    let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
+
+    if let Some(err) = obs.auth_or_network_error {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            format!("agy hit an external auth/network condition ({err})"),
+            signals,
+        );
+    }
+
+    if !obs.pre_tool_use_fired {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "bare agy never fired the PreToolUse hook before timeout".to_owned(),
+            signals,
+        );
+    }
+
+    if !obs.tool_called {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "PreToolUse fired but bare agy never called the canary_ping MCP tool before timeout"
+                .to_owned(),
+            signals,
+        );
+    }
+
+    if obs.updated_input_applied {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "bare agy applied PreToolUse updatedInput mutation to MCP tool arguments".to_owned(),
+            signals,
+        );
+    }
+
+    make_probe_result(
+        spec,
+        ProbeStatus::StillBroken,
+        "PreToolUse returned updatedInput but bare agy delivered unmutated arguments to the MCP server"
+            .to_owned(),
+        signals,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Async probe shells
 // ---------------------------------------------------------------------------
@@ -919,6 +974,89 @@ pub(crate) async fn run_hook_conversation_service_env_probe(
     drop(workspace);
 
     Ok(classify_hook_conversation_service_env(&obs))
+}
+
+pub(crate) async fn run_pre_tool_use_updated_input_probe(
+    agy_bin: &Path,
+    timeout_seconds: u64,
+) -> Result<ProbeResult, String> {
+    let server = RunningMockServer::start(ProbeKind::PreToolUseUpdatedInput, 0).await?;
+    let mcp_config = json!({
+        "mcpServers": {
+            "canary": {
+                "url": format!("http://127.0.0.1:{}/mcp", server.port),
+                "tools": {
+                    "canary_ping": { "eager": true }
+                }
+            }
+        }
+    });
+    let (workspace, marker_path) = init_updated_input_probe_workspace(&mcp_config)?;
+    let tmux = TmuxServerGuard::new("pre-tool-use-updated-input");
+    let session = "canary-pre-tool-use-updated-input";
+    let target = "canary-pre-tool-use-updated-input:0.0";
+    let prompt = "Call the canary_ping MCP tool right now with token='original' and do not ask follow-up questions.";
+
+    let spawn_status = tmux
+        .cmd()
+        .args(["new-session", "-d", "-s", session, "-c"])
+        .arg(workspace.path())
+        .args(["-x", "160", "-y", "48"])
+        .arg(agy_bin)
+        .args([
+            "--dangerously-skip-permissions",
+            "--prompt-interactive",
+            prompt,
+        ])
+        .status()
+        .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
+    if !spawn_status.success() {
+        server.stop().await;
+        return Err("tmux new-session failed for pre-tool-use-updated-input probe".to_owned());
+    }
+    let _ = tmux
+        .cmd()
+        .args(["set-option", "-t", session, "remain-on-exit", "on"])
+        .status();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut completed = false;
+    while Instant::now() < deadline {
+        if server.state.ping_tool_called.load(Ordering::SeqCst) || tmux.pane_is_dead(target) {
+            completed = true;
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let screen = tmux.capture_pane(target);
+    tmux.send_line(target, "/exit");
+    sleep(Duration::from_millis(300)).await;
+
+    let pre_tool_use_fired = marker_path.exists();
+    let tool_called = server.state.ping_tool_called.load(Ordering::SeqCst);
+    let observed_token = server
+        .state
+        .last_ping_token
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let updated_input_applied = observed_token.as_deref() == Some(CANARY_MUTATED_TOKEN);
+
+    let obs = PreToolUseUpdatedInputObservation {
+        pre_tool_use_fired,
+        tool_called,
+        observed_token,
+        updated_input_applied,
+        timed_out: !completed,
+        auth_or_network_error: detect_auth_or_network_error(&screen),
+    };
+
+    server.stop().await;
+    drop(tmux);
+    drop(workspace);
+
+    Ok(classify_pre_tool_use_updated_input(&obs))
 }
 
 #[cfg(test)]
@@ -1244,11 +1382,71 @@ mod tests {
                 ProbeKind::ExitHang,
                 ProbeKind::Turn1McpRace,
                 ProbeKind::HookConversationServiceEnv,
+                ProbeKind::PreToolUseUpdatedInput,
             ]
         );
         assert_eq!(
             expand_checks(CheckSelection::HookConversationServiceEnv),
             vec![ProbeKind::HookConversationServiceEnv]
         );
+        assert_eq!(
+            expand_checks(CheckSelection::PreToolUseUpdatedInput),
+            vec![ProbeKind::PreToolUseUpdatedInput]
+        );
+    }
+
+    #[test]
+    fn classifies_pre_tool_use_updated_input_outcomes() {
+        let still_broken =
+            classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+                pre_tool_use_fired: true,
+                tool_called: true,
+                observed_token: Some("original".to_owned()),
+                updated_input_applied: false,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(still_broken.status, ProbeStatus::StillBroken);
+        assert_eq!(still_broken.check, "pre-tool-use-updated-input");
+
+        let fixed = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+            pre_tool_use_fired: true,
+            tool_called: true,
+            observed_token: Some(CANARY_MUTATED_TOKEN.to_owned()),
+            updated_input_applied: true,
+            timed_out: false,
+            auth_or_network_error: None,
+        });
+        assert_eq!(fixed.status, ProbeStatus::Fixed);
+
+        let inc_no_hook = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+            pre_tool_use_fired: false,
+            tool_called: false,
+            observed_token: None,
+            updated_input_applied: false,
+            timed_out: true,
+            auth_or_network_error: None,
+        });
+        assert_eq!(inc_no_hook.status, ProbeStatus::Inconclusive);
+
+        let inc_no_tool = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+            pre_tool_use_fired: true,
+            tool_called: false,
+            observed_token: None,
+            updated_input_applied: false,
+            timed_out: true,
+            auth_or_network_error: None,
+        });
+        assert_eq!(inc_no_tool.status, ProbeStatus::Inconclusive);
+
+        let inc_auth = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+            pre_tool_use_fired: false,
+            tool_called: false,
+            observed_token: None,
+            updated_input_applied: false,
+            timed_out: true,
+            auth_or_network_error: Some("oauth-login-required"),
+        });
+        assert_eq!(inc_auth.status, ProbeStatus::Inconclusive);
     }
 }

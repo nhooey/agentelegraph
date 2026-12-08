@@ -6,6 +6,7 @@ use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex, timing};
 use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
+use agentelegraph::util::xdg::read_non_empty_env;
 
 use super::HookCommand;
 
@@ -16,6 +17,7 @@ enum SyncHookAction {
     ClaudePostRegister,
     ClaudePostWaitForMessage,
     AntigravityPromptSubmit,
+    AntigravityPostRegister,
     CodexCheckSession {
         rollout: PathBuf,
         session_id: String,
@@ -26,6 +28,7 @@ pub async fn run(action: HookCommand) -> ExitCode {
     match action {
         HookCommand::AntigravitySessionStart => run_antigravity_session_start().await,
         HookCommand::AntigravityPreRegister => run_antigravity_pre_register().await,
+        HookCommand::AntigravityPostRegister => run_sync(SyncHookAction::AntigravityPostRegister),
         HookCommand::ClaudeSessionStart => run_sync(SyncHookAction::ClaudeSessionStart),
         HookCommand::ClaudePromptSubmit => run_sync(SyncHookAction::ClaudePromptSubmit),
         HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister),
@@ -87,8 +90,21 @@ async fn run_antigravity_pre_register() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let env = antigravity::ConversationServiceEnv::from_env();
-    match antigravity::evaluate_pre_register(&input, env.as_ref()).await {
+    let stdin_conv_id = antigravity::extract_payload_conversation_id(&input);
+    let env = antigravity::ConversationServiceEnv::from_env_with_fallback_conversation_id(
+        stdin_conv_id.as_deref(),
+    );
+    let state_dir = antigravity::default_state_dir();
+    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    match antigravity::evaluate_pre_register_with_state(
+        &input,
+        env.as_ref(),
+        state_dir.as_deref(),
+        env_conv_id.as_deref(),
+        now_unix_ms(),
+    )
+    .await
+    {
         Ok(outcome) => {
             if let Some(title) = outcome.resolved_title.as_deref() {
                 sync_mux_title_from_env(title);
@@ -212,6 +228,29 @@ fn run_sync_with_io(
             let _ = writeln!(stdout, "{{}}");
             ExitCode::SUCCESS
         }
+        SyncHookAction::AntigravityPostRegister => {
+            let input = match read_stdin(reader) {
+                Ok(input) => input,
+                Err(err) => {
+                    let _ = writeln!(stderr, "hook error: failed to read stdin: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let state_dir = antigravity::default_state_dir();
+            let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+            if let Some(outcome) = antigravity::evaluate_post_register_with_state(
+                &input,
+                state_dir.as_deref(),
+                env_conv_id.as_deref(),
+                now_unix_ms(),
+            ) {
+                sync_mux_title_from_env(&outcome.registered_session_id);
+                let _ = writeln!(stdout, "{}", outcome.hook_output);
+            } else {
+                let _ = writeln!(stdout, "{{}}");
+            }
+            ExitCode::SUCCESS
+        }
         SyncHookAction::CodexCheckSession {
             rollout,
             session_id,
@@ -260,6 +299,7 @@ mod tests {
             SyncHookAction::ClaudePostRegister,
             SyncHookAction::ClaudePostWaitForMessage,
             SyncHookAction::AntigravityPromptSubmit,
+            SyncHookAction::AntigravityPostRegister,
         ];
 
         for action in actions {

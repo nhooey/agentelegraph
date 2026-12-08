@@ -14,6 +14,31 @@ pub fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Sanitizes an arbitrary identifier into a safe single-component filename stem.
+///
+/// Keeps ASCII alphanumerics, `-`, and `_`, replaces all other characters with `_`,
+/// and returns `None` when the trimmed input is empty or sanitizes to only underscores.
+pub fn sanitize_filename_component(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
+        return None;
+    }
+    Some(sanitized)
+}
+
 /// Reads an environment variable via `lookup`, returning `None` when absent or whitespace-only.
 pub fn read_non_empty_env_with<F>(name: &str, lookup: F) -> Option<String>
 where
@@ -212,5 +237,21 @@ mod tests {
             Some(PathBuf::from("/tmp/test-home/.local/state/agentelegraph"))
         );
         assert_eq!(resolve_app_state_dir(None, None), None);
+    }
+
+    #[test]
+    fn sanitize_filename_component_rejects_empty_and_sanitizes_unsafe_chars() {
+        assert_eq!(sanitize_filename_component(""), None);
+        assert_eq!(sanitize_filename_component("   "), None);
+        assert_eq!(sanitize_filename_component("../../../"), None);
+        assert_eq!(sanitize_filename_component("___"), None);
+        assert_eq!(
+            sanitize_filename_component("  conv-123_abc  ").as_deref(),
+            Some("conv-123_abc")
+        );
+        assert_eq!(
+            sanitize_filename_component("../conv/123:test").as_deref(),
+            Some("___conv_123_test")
+        );
     }
 }

@@ -16,11 +16,23 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "(.*(agentelegraph|broker).*register|call_mcp_tool)",
+        "matcher": "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)",
         "hooks": [
           {
             "type": "command",
             "command": "agentelegraph hook antigravity-pre-register",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "(.*(agentelegraph|broker).*register|call_mcp_tool)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentelegraph hook antigravity-post-register",
             "timeout": 10
           }
         ]
