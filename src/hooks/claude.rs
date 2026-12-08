@@ -441,12 +441,22 @@ struct ClaudePostToolUsePayload {
     tool_response: Value,
 }
 
+/// Outcome of evaluating a Claude Code `PostToolUse` payload for `register`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostRegisterOutcome {
+    pub registered_session_id: String,
+    pub hook_output: Option<Value>,
+}
+
 /// Evaluates a Claude Code `PostToolUse` JSON payload for `register`.
 ///
-/// Caches the returned `session_secret` keyed by Claude's internal `session_id` (when available)
-/// and returns `Some({"systemMessage": "..."})` when `unread_count > 0` so reconnecting sessions
-/// immediately see missed messages.
-pub fn evaluate_post_register_with_env(raw_json: &str, env: &ClaudeHookEnv) -> Option<Value> {
+/// Caches the returned `session_secret` keyed by Claude's internal `session_id` (when available),
+/// returns the resolved `registered_session_id` so the CLI shell can synchronize multiplexer
+/// tab titles, and populates `hook_output` with `{"systemMessage": "..."}` when `unread_count > 0`.
+pub fn evaluate_post_register_outcome(
+    raw_json: &str,
+    env: &ClaudeHookEnv,
+) -> Option<PostRegisterOutcome> {
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
     if !payload.tool_name.is_empty() && !is_register_tool_name(&payload.tool_name) {
         return None;
@@ -488,20 +498,34 @@ pub fn evaluate_post_register_with_env(raw_json: &str, env: &ClaudeHookEnv) -> O
         .get("unread_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if unread_count == 0 {
-        return None;
-    }
-
-    let noun = if unread_count == 1 {
-        "message"
+    let hook_output = if unread_count == 0 {
+        None
     } else {
-        "messages"
+        let noun = if unread_count == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        Some(json!({
+            "systemMessage": format!(
+                "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
+            )
+        }))
     };
-    Some(json!({
-        "systemMessage": format!(
-            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
-        )
-    }))
+
+    Some(PostRegisterOutcome {
+        registered_session_id: registered_id.to_owned(),
+        hook_output,
+    })
+}
+
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `register`.
+///
+/// Caches the returned `session_secret` keyed by Claude's internal `session_id` (when available)
+/// and returns `Some({"systemMessage": "..."})` when `unread_count > 0` so reconnecting sessions
+/// immediately see missed messages.
+pub fn evaluate_post_register_with_env(raw_json: &str, env: &ClaudeHookEnv) -> Option<Value> {
+    evaluate_post_register_outcome(raw_json, env).and_then(|outcome| outcome.hook_output)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1032,5 +1056,30 @@ mod tests {
                 ("vendor", Value::String("claude-code".to_owned())),
             ])
         );
+    }
+
+    #[test]
+    fn post_register_outcome_returns_registered_id_even_when_unread_is_zero() {
+        let env = ClaudeHookEnv::default();
+        let payload = serde_json::json!({
+            "session_id": "claude-uuid-456",
+            "tool_name": "mcp__agentelegraph__register",
+            "tool_response": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::json!({
+                        "session": { "session_id": "agentelegraph: renamed" },
+                        "session_secret": "sec-xyz",
+                        "mode": "listen",
+                        "unread_count": 0
+                    }).to_string()
+                }]
+            }
+        })
+        .to_string();
+
+        let outcome = evaluate_post_register_outcome(&payload, &env).unwrap();
+        assert_eq!(outcome.registered_session_id, "agentelegraph: renamed");
+        assert_eq!(outcome.hook_output, None);
     }
 }

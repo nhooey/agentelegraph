@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex, timing};
+use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
 
 use super::HookCommand;
@@ -47,8 +48,11 @@ pub async fn run(action: HookCommand) -> ExitCode {
             let mut input = String::new();
             if std::io::stdin().read_to_string(&mut input).is_ok() {
                 let env = claude::ClaudeHookEnv::from_env();
-                if let Some(json_out) = claude::evaluate_post_register_with_env(&input, &env) {
-                    println!("{json_out}");
+                if let Some(outcome) = claude::evaluate_post_register_outcome(&input, &env) {
+                    sync_mux_title_from_env(&outcome.registered_session_id);
+                    if let Some(json_out) = outcome.hook_output {
+                        println!("{json_out}");
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -87,9 +91,12 @@ pub async fn run(action: HookCommand) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let env = antigravity::ConversationServiceEnv::from_env();
-            match antigravity::evaluate_payload(&input, env.as_ref()).await {
-                Ok(decision) => {
-                    println!("{}", decision.to_antigravity_pre_tool_use_json());
+            match antigravity::evaluate_pre_register(&input, env.as_ref()).await {
+                Ok(outcome) => {
+                    if let Some(title) = outcome.resolved_title.as_deref() {
+                        sync_mux_title_from_env(title);
+                    }
+                    println!("{}", outcome.decision.to_antigravity_pre_tool_use_json());
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

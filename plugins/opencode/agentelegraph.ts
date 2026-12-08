@@ -119,6 +119,69 @@ function readEnv(key: string): string | undefined {
   }
 }
 
+function parseEnvBool(key: string, defaultValue: boolean): boolean {
+  const raw = readEnv(key)?.toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "no" || raw === "off") {
+    return false;
+  }
+  if (raw === "true" || raw === "1" || raw === "yes" || raw === "on") {
+    return true;
+  }
+  return defaultValue;
+}
+
+async function runBestEffortCommand(program: string, args: string[]): Promise<void> {
+  try {
+    const bun = (
+      globalThis as {
+        Bun?: {
+          spawn?: (
+            cmd: string[],
+            opts?: { stdin?: string; stdout?: string; stderr?: string },
+          ) => { exited?: Promise<unknown> };
+        };
+      }
+    ).Bun;
+    if (bun?.spawn) {
+      const proc = bun.spawn([program, ...args], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await proc.exited?.catch(() => undefined);
+      return;
+    }
+    const { execFile } = await import("node:child_process");
+    await new Promise<void>((resolve) => {
+      try {
+        execFile(program, args, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  } catch {
+    // Strictly best-effort: missing binaries or IPC failures never break tool execution.
+  }
+}
+
+async function syncMuxTitleBestEffort(title: string): Promise<void> {
+  const trimmed = title.trim();
+  if (!trimmed || !parseEnvBool("AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE", true)) {
+    return;
+  }
+  const cmuxSurfaceId = readEnv("CMUX_SURFACE_ID");
+  if (cmuxSurfaceId) {
+    await runBestEffortCommand("cmux", ["rename-tab", "--surface", cmuxSurfaceId, trimmed]);
+    if (parseEnvBool("AGENTELEGRAPH_LAUNCH_SYNC_CMUX_WORKSPACE", false)) {
+      await runBestEffortCommand("cmux", ["rename-workspace", trimmed]);
+    }
+    return;
+  }
+  if (readEnv("TMUX")) {
+    await runBestEffortCommand("tmux", ["rename-window", trimmed]);
+  }
+}
+
 function normalizeRegisterMode(raw: unknown): RegisterMode | undefined {
   if (raw === "listen" || raw === "on-demand" || raw === "send-only") {
     return raw;
@@ -637,6 +700,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
           return;
         }
         registrations.set(input.sessionID, reg);
+        await syncMuxTitleBestEffort(reg.session_id);
         if (reg.mode === "listen") {
           startListener(input.sessionID, reg);
         } else {

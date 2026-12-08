@@ -12,10 +12,10 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
-    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchInputs, NameSource, PromptDecision,
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchInputs, MuxTitleOptions, NameSource, PromptDecision,
     PromptEligibilityInput, ResolvedName, TtyPromptOutcome, build_launch_spec_from_inputs,
     exec_launch, is_tty_available, prompt_session_name_on_tty, resolve_launch_inputs,
-    should_prompt_for_name, should_query_broker_for_prompt,
+    should_prompt_for_name, should_query_broker_for_prompt, sync_mux_title,
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
@@ -263,6 +263,13 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         .iter()
         .find(|(k, _)| k == ENV_LAUNCH_NAME)
         .map(|(_, v)| v.clone());
+
+    if let Some(session_name) = launch_session_name.as_deref() {
+        sync_mux_title(
+            session_name,
+            MuxTitleOptions::from(&effective.config.launch),
+        );
+    }
 
     if let Some(timing_dir) = default_register_timing_dir() {
         let record = RegisterTimingRecord {

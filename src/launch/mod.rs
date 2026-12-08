@@ -2,6 +2,7 @@
 //! from `PATH` directly into a pre-named, ready-to-receive `agentelegraph` session.
 
 pub mod exit_banner;
+pub mod mux_title;
 pub mod prompt;
 #[cfg(unix)]
 pub mod pty;
@@ -12,6 +13,11 @@ pub use crate::core::{Harness, RegisterMode};
 pub use exit_banner::{
     AGY_EXIT_BANNER, AGY_PROMPT_READY_MARKERS, AnyNeedle, ExitBannerWatcher, PromptReadyWatcher,
     SingleNeedle, StreamMatcher, StreamPredicate,
+};
+pub use mux_title::{
+    ENV_CMUX_SURFACE_ID, ENV_TMUX, MuxCommand, MuxEnv, MuxTitleAction, MuxTitleOptions,
+    MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action, format_osc2_sequence,
+    plan_mux_title_sync, sync_mux_title, sync_mux_title_from_env, sync_mux_title_with,
 };
 pub use prompt::{
     PromptDecision, PromptEligibilityInput, TtyPromptOutcome, expand_name_shorthand,
