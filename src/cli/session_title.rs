@@ -7,6 +7,7 @@ use agentelegraph::hooks::antigravity::{
     ConversationServiceEnv, conversation_service_client, get_conversation_title,
     update_conversation_title,
 };
+use agentelegraph::launch::sync_mux_title_from_env;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TitleAction<'a> {
@@ -97,6 +98,12 @@ pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> 
             return ExitCode::FAILURE;
         }
     };
+
+    if result.updated
+        && let Some(title) = result.title.as_deref()
+    {
+        sync_mux_title_from_env(title);
+    }
 
     if json_output {
         match serde_json::to_string_pretty(&result) {

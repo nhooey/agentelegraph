@@ -1,0 +1,483 @@
+//! Best-effort multiplexer and terminal tab-title synchronization.
+//!
+//! Priority order:
+//! 1. `cmux` (`$CMUX_SURFACE_ID` set): `cmux rename-tab --surface <id> <title>`, plus
+//!    `cmux rename-workspace <title>` only when `sync_cmux_workspace` is explicitly enabled.
+//! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window <title>`.
+//! 3. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
+
+use crate::config::{FlagOverrides, LaunchConfig, load_from_environment};
+
+/// Environment variable identifying the active `cmux` surface (tab/pane).
+pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
+/// Environment variable set inside a `tmux` session.
+pub const ENV_TMUX: &str = "TMUX";
+
+/// Snapshot of multiplexer environment variables used to choose a title-sync target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MuxEnv {
+    pub cmux_surface_id: Option<String>,
+    pub tmux: Option<String>,
+}
+
+impl MuxEnv {
+    /// Captures multiplexer environment variables using an injectable lookup function.
+    #[must_use]
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let read = |key: &str| {
+            lookup(key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            cmux_surface_id: read(ENV_CMUX_SURFACE_ID),
+            tmux: read(ENV_TMUX),
+        }
+    }
+
+    /// Captures multiplexer environment variables from the current process environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+}
+
+/// Configuration knobs governing multiplexer title synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuxTitleOptions {
+    pub sync_mux_title: bool,
+    pub sync_cmux_workspace: bool,
+}
+
+impl Default for MuxTitleOptions {
+    fn default() -> Self {
+        Self {
+            sync_mux_title: true,
+            sync_cmux_workspace: false,
+        }
+    }
+}
+
+impl From<&LaunchConfig> for MuxTitleOptions {
+    fn from(config: &LaunchConfig) -> Self {
+        Self {
+            sync_mux_title: config.sync_mux_title,
+            sync_cmux_workspace: config.sync_cmux_workspace,
+        }
+    }
+}
+
+/// Concrete external command planned for a multiplexer title update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Pure title-sync action planned from a title, multiplexer environment, and options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxTitleAction {
+    /// Execute one or more multiplexer commands in order.
+    RunCommands(Vec<MuxCommand>),
+    /// Write an OSC 2 terminal title escape sequence (`\x1b]2;<title>\x07`) to `/dev/tty`.
+    WriteOsc2(String),
+}
+
+/// Formats an OSC 2 terminal title sequence (`\x1b]2;<title>\x07`), stripping control
+/// characters from `title` so untrusted text cannot inject escape sequences.
+#[must_use]
+pub fn format_osc2_sequence(title: &str) -> String {
+    let sanitized: String = title.chars().filter(|ch| !ch.is_control()).collect();
+    format!("\x1b]2;{sanitized}\x07")
+}
+
+/// Plans the multiplexer or terminal title update for `title` under `env` and `options`.
+///
+/// Returns `None` when `options.sync_mux_title` is `false` or when `title` is blank.
+#[must_use]
+pub fn plan_mux_title_sync(
+    title: &str,
+    env: &MuxEnv,
+    options: MuxTitleOptions,
+) -> Option<MuxTitleAction> {
+    if !options.sync_mux_title {
+        return None;
+    }
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(surface_id) = env
+        .cmux_surface_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let rename_tab = MuxCommand {
+            program: "cmux".to_owned(),
+            args: vec![
+                "rename-tab".to_owned(),
+                "--surface".to_owned(),
+                surface_id.to_owned(),
+                trimmed.to_owned(),
+            ],
+        };
+        let commands = if options.sync_cmux_workspace {
+            vec![
+                rename_tab,
+                MuxCommand {
+                    program: "cmux".to_owned(),
+                    args: vec!["rename-workspace".to_owned(), trimmed.to_owned()],
+                },
+            ]
+        } else {
+            vec![rename_tab]
+        };
+        return Some(MuxTitleAction::RunCommands(commands));
+    }
+
+    if env
+        .tmux
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+            program: "tmux".to_owned(),
+            args: vec!["rename-window".to_owned(), trimmed.to_owned()],
+        }]));
+    }
+
+    Some(MuxTitleAction::WriteOsc2(format_osc2_sequence(trimmed)))
+}
+
+/// Effect boundary for executing multiplexer title updates.
+pub trait MuxTitleSink {
+    fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error>;
+    fn write_osc2(&mut self, sequence: &str) -> Result<(), std::io::Error>;
+}
+
+/// Executes `action` against `sink`, ignoring all I/O or subprocess errors so title sync
+/// remains strictly best-effort.
+pub fn apply_mux_title_action<S: MuxTitleSink>(action: &MuxTitleAction, sink: &mut S) {
+    match action {
+        MuxTitleAction::RunCommands(commands) => {
+            for command in commands {
+                if let Err(err) = sink.run_command(command) {
+                    tracing::debug!(
+                        program = %command.program,
+                        error = %err,
+                        "best-effort mux title command failed"
+                    );
+                }
+            }
+        }
+        MuxTitleAction::WriteOsc2(sequence) => {
+            if let Err(err) = sink.write_osc2(sequence) {
+                tracing::debug!(error = %err, "best-effort OSC 2 title write failed");
+            }
+        }
+    }
+}
+
+/// Production [`MuxTitleSink`] that runs `cmux`/`tmux` with null stdio or writes
+/// OSC 2 sequences to `/dev/tty`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemMuxTitleSink;
+
+impl MuxTitleSink for SystemMuxTitleSink {
+    fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error> {
+        let status = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{} exited with status {status}",
+                command.program
+            )))
+        }
+    }
+
+    fn write_osc2(&mut self, sequence: &str) -> Result<(), std::io::Error> {
+        write_osc2_to_tty(sequence)
+    }
+}
+
+#[cfg(unix)]
+fn write_osc2_to_tty(sequence: &str) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
+    tty.write_all(sequence.as_bytes())?;
+    tty.flush()
+}
+
+#[cfg(not(unix))]
+fn write_osc2_to_tty(_sequence: &str) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+/// Plans and executes a best-effort multiplexer title update using an explicit
+/// environment snapshot, options, and sink.
+pub fn sync_mux_title_with<S: MuxTitleSink>(
+    title: &str,
+    env: &MuxEnv,
+    options: MuxTitleOptions,
+    sink: &mut S,
+) {
+    if let Some(action) = plan_mux_title_sync(title, env, options) {
+        apply_mux_title_action(&action, sink);
+    }
+}
+
+/// Best-effort multiplexer title sync using the process environment and explicit `options`.
+pub fn sync_mux_title(title: &str, options: MuxTitleOptions) {
+    let env = MuxEnv::from_env();
+    let mut sink = SystemMuxTitleSink;
+    sync_mux_title_with(title, &env, options, &mut sink);
+}
+
+/// Best-effort multiplexer title sync using the process environment and effective
+/// `launch` configuration (falling back to defaults if configuration loading fails).
+pub fn sync_mux_title_from_env(title: &str) {
+    let options = load_from_environment(None, &FlagOverrides::default())
+        .map(|effective| MuxTitleOptions::from(&effective.config.launch))
+        .unwrap_or_default();
+    sync_mux_title(title, options);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingSink {
+        commands: Vec<MuxCommand>,
+        osc2_writes: Vec<String>,
+        fail_commands: bool,
+        fail_osc2: bool,
+    }
+
+    impl MuxTitleSink for RecordingSink {
+        fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error> {
+            self.commands.push(command.clone());
+            if self.fail_commands {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "binary missing",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn write_osc2(&mut self, sequence: &str) -> Result<(), std::io::Error> {
+            self.osc2_writes.push(sequence.to_owned());
+            if self.fail_osc2 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "no controlling tty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn precedence_prefers_cmux_over_tmux_over_osc2() {
+        let both_env = MuxEnv {
+            cmux_surface_id: Some("surface-42".to_owned()),
+            tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+        };
+        assert_eq!(
+            plan_mux_title_sync("agentelegraph: ux", &both_env, MuxTitleOptions::default()),
+            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+                program: "cmux".to_owned(),
+                args: vec![
+                    "rename-tab".to_owned(),
+                    "--surface".to_owned(),
+                    "surface-42".to_owned(),
+                    "agentelegraph: ux".to_owned(),
+                ],
+            }]))
+        );
+
+        let tmux_only = MuxEnv {
+            cmux_surface_id: None,
+            tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+        };
+        assert_eq!(
+            plan_mux_title_sync("agentelegraph: ux", &tmux_only, MuxTitleOptions::default()),
+            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+                program: "tmux".to_owned(),
+                args: vec!["rename-window".to_owned(), "agentelegraph: ux".to_owned()],
+            }]))
+        );
+
+        let standalone = MuxEnv::default();
+        assert_eq!(
+            plan_mux_title_sync("agentelegraph: ux", &standalone, MuxTitleOptions::default()),
+            Some(MuxTitleAction::WriteOsc2(
+                "\x1b]2;agentelegraph: ux\x07".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn sync_mux_title_false_is_a_noop_across_all_environments() {
+        let disabled = MuxTitleOptions {
+            sync_mux_title: false,
+            sync_cmux_workspace: true,
+        };
+        for env in [
+            MuxEnv {
+                cmux_surface_id: Some("surface-1".to_owned()),
+                tmux: Some("/tmp/tmux".to_owned()),
+            },
+            MuxEnv {
+                cmux_surface_id: None,
+                tmux: Some("/tmp/tmux".to_owned()),
+            },
+            MuxEnv::default(),
+        ] {
+            let mut sink = RecordingSink::default();
+            sync_mux_title_with("my-session", &env, disabled, &mut sink);
+            assert!(sink.commands.is_empty());
+            assert!(sink.osc2_writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn cmux_workspace_rename_is_only_emitted_when_opted_in() {
+        let cmux_env = MuxEnv {
+            cmux_surface_id: Some("surf-7".to_owned()),
+            tmux: None,
+        };
+
+        let safe_default = plan_mux_title_sync(
+            "agentelegraph: naming",
+            &cmux_env,
+            MuxTitleOptions {
+                sync_mux_title: true,
+                sync_cmux_workspace: false,
+            },
+        );
+        assert_eq!(
+            safe_default,
+            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+                program: "cmux".to_owned(),
+                args: vec![
+                    "rename-tab".to_owned(),
+                    "--surface".to_owned(),
+                    "surf-7".to_owned(),
+                    "agentelegraph: naming".to_owned(),
+                ],
+            }]))
+        );
+
+        let opted_in = plan_mux_title_sync(
+            "agentelegraph: naming",
+            &cmux_env,
+            MuxTitleOptions {
+                sync_mux_title: true,
+                sync_cmux_workspace: true,
+            },
+        );
+        assert_eq!(
+            opted_in,
+            Some(MuxTitleAction::RunCommands(vec![
+                MuxCommand {
+                    program: "cmux".to_owned(),
+                    args: vec![
+                        "rename-tab".to_owned(),
+                        "--surface".to_owned(),
+                        "surf-7".to_owned(),
+                        "agentelegraph: naming".to_owned(),
+                    ],
+                },
+                MuxCommand {
+                    program: "cmux".to_owned(),
+                    args: vec![
+                        "rename-workspace".to_owned(),
+                        "agentelegraph: naming".to_owned(),
+                    ],
+                },
+            ]))
+        );
+    }
+
+    #[test]
+    fn best_effort_execution_ignores_command_and_tty_errors_and_continues_remaining_commands() {
+        let cmux_env = MuxEnv {
+            cmux_surface_id: Some("surf-9".to_owned()),
+            tmux: None,
+        };
+        let mut failing_cmd_sink = RecordingSink {
+            fail_commands: true,
+            ..RecordingSink::default()
+        };
+        sync_mux_title_with(
+            "peer-a",
+            &cmux_env,
+            MuxTitleOptions {
+                sync_mux_title: true,
+                sync_cmux_workspace: true,
+            },
+            &mut failing_cmd_sink,
+        );
+        assert_eq!(failing_cmd_sink.commands.len(), 2);
+
+        let mut failing_osc_sink = RecordingSink {
+            fail_osc2: true,
+            ..RecordingSink::default()
+        };
+        sync_mux_title_with(
+            "peer-a",
+            &MuxEnv::default(),
+            MuxTitleOptions::default(),
+            &mut failing_osc_sink,
+        );
+        assert_eq!(failing_osc_sink.osc2_writes, vec!["\x1b]2;peer-a\x07"]);
+    }
+
+    #[test]
+    fn blank_titles_and_control_characters_are_handled_safely() {
+        let standalone = MuxEnv::default();
+        assert_eq!(
+            plan_mux_title_sync("   \t\n ", &standalone, MuxTitleOptions::default()),
+            None
+        );
+        assert_eq!(
+            format_osc2_sequence("bad\x1b]0;injected\x07title\n"),
+            "\x1b]2;bad]0;injectedtitle\x07"
+        );
+    }
+
+    #[test]
+    fn mux_env_from_lookup_trims_and_ignores_blank_values() {
+        let vars = BTreeMap::from([
+            (ENV_CMUX_SURFACE_ID, "  surface-5  ".to_owned()),
+            (ENV_TMUX, "   ".to_owned()),
+        ]);
+        let env = MuxEnv::from_lookup(|key| vars.get(key).cloned());
+        assert_eq!(
+            env,
+            MuxEnv {
+                cmux_surface_id: Some("surface-5".to_owned()),
+                tmux: None,
+            }
+        );
+    }
+}

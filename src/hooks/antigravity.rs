@@ -197,6 +197,66 @@ pub fn decide_title_sync_action(
     }
 }
 
+/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreRegisterOutcome {
+    pub decision: HookDecision,
+    pub resolved_title: Option<String>,
+}
+
+/// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`,
+/// returning both the hook decision and the resolved session title (when allowed)
+/// so the CLI shell can synchronize multiplexer tab titles.
+pub async fn evaluate_pre_register(
+    raw_json: &str,
+    env: Option<&ConversationServiceEnv>,
+) -> Result<PreRegisterOutcome, HookError> {
+    let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
+    let RegisterHookInput::Register {
+        session_id: requested,
+    } = extract_register_session_id(&payload)
+    else {
+        return Ok(PreRegisterOutcome {
+            decision: HookDecision::Allow,
+            resolved_title: None,
+        });
+    };
+    let Some(env) = env else {
+        return Ok(PreRegisterOutcome {
+            decision: HookDecision::Allow,
+            resolved_title: requested.map(ToOwned::to_owned),
+        });
+    };
+
+    let client = conversation_service_client()?;
+    let current_title = get_conversation_title(&client, env).await?;
+
+    match decide_title_sync_action(current_title.as_deref(), requested) {
+        TitleSyncAction::SetInitialTitle(title) => {
+            update_conversation_title(&client, env, &title).await?;
+            Ok(PreRegisterOutcome {
+                decision: HookDecision::Allow,
+                resolved_title: Some(title),
+            })
+        }
+        TitleSyncAction::ValidateParity => {
+            let decision = validate_session_name_parity(
+                requested,
+                current_title.as_deref(),
+                "run `/rename <name>`",
+            );
+            let resolved_title = match &decision {
+                HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => current_title,
+                HookDecision::Deny { .. } => None,
+            };
+            Ok(PreRegisterOutcome {
+                decision,
+                resolved_title,
+            })
+        }
+    }
+}
+
 /// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`.
 ///
 /// When `env` is `None` (because `ANTIGRAVITY_*` variables are not injected into
@@ -207,31 +267,7 @@ pub async fn evaluate_payload(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
 ) -> Result<HookDecision, HookError> {
-    let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
-    let RegisterHookInput::Register {
-        session_id: requested,
-    } = extract_register_session_id(&payload)
-    else {
-        return Ok(HookDecision::Allow);
-    };
-    let Some(env) = env else {
-        return Ok(HookDecision::Allow);
-    };
-
-    let client = conversation_service_client()?;
-    let current_title = get_conversation_title(&client, env).await?;
-
-    match decide_title_sync_action(current_title.as_deref(), requested) {
-        TitleSyncAction::SetInitialTitle(title) => {
-            update_conversation_title(&client, env, &title).await?;
-            Ok(HookDecision::Allow)
-        }
-        TitleSyncAction::ValidateParity => Ok(validate_session_name_parity(
-            requested,
-            current_title.as_deref(),
-            "run `/rename <name>`",
-        )),
-    }
+    Ok(evaluate_pre_register(raw_json, env).await?.decision)
 }
 
 /// Extracts `session_id` if the hook payload targets `agentelegraph`'s `register` tool.
@@ -824,6 +860,55 @@ mod tests {
         assert_eq!(
             decide_title_sync_action(Some("existing"), Some("different")),
             TitleSyncAction::ValidateParity
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_pre_register_resolves_title_on_allow_and_omits_on_deny_or_other_tool() {
+        // Without ConversationServiceEnv, register still resolves the requested session_id.
+        let register_payload = json!({
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "register",
+                    "Arguments": { "session_id": "agentelegraph: renamed" }
+                }
+            }
+        })
+        .to_string();
+        let no_env = evaluate_pre_register(&register_payload, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            no_env,
+            PreRegisterOutcome {
+                decision: HookDecision::Allow,
+                resolved_title: Some("agentelegraph: renamed".to_owned()),
+            }
+        );
+
+        // Non-register tools yield no title to sync.
+        let other_payload = json!({
+            "toolCall": {
+                "id": "toolu_02",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "list_sessions",
+                    "Arguments": {}
+                }
+            }
+        })
+        .to_string();
+        let other = evaluate_pre_register(&other_payload, None).await.unwrap();
+        assert_eq!(
+            other,
+            PreRegisterOutcome {
+                decision: HookDecision::Allow,
+                resolved_title: None,
+            }
         );
     }
 }
