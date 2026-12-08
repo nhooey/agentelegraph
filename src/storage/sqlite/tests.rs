@@ -453,3 +453,52 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
         assert_eq!(read_versions(&store.conn), expected_versions);
     }
 }
+
+#[test]
+fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
+    use crate::storage::StoredMcpSession;
+
+    let mut store = SqliteStore::open(std::path::Path::new(":memory:"), 5000).unwrap();
+    let mcp_id = "mcp-session-abc123";
+    let t1 = TimestampMs::new(1_000).unwrap();
+    let t2 = TimestampMs::new(2_000).unwrap();
+    let t3 = TimestampMs::new(3_000).unwrap();
+
+    assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
+
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: mcp_id.to_owned(),
+            initialize_params_json: r#"{"protocolVersion":"2025-03-26"}"#.to_owned(),
+            bound_session_id: None,
+            updated_at_ms: t1,
+        })
+        .unwrap();
+    let loaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(loaded.mcp_session_id, mcp_id);
+    assert_eq!(loaded.bound_session_id, None);
+
+    let bound = SessionId::parse("agy-peer").unwrap();
+    store.bind_mcp_session(mcp_id, &bound, t2).unwrap();
+    let loaded_bound = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(loaded_bound.bound_session_id, Some(bound.clone()));
+
+    // Re-saving initialize params with bound_session_id=None must preserve the existing binding.
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: mcp_id.to_owned(),
+            initialize_params_json: r#"{"protocolVersion":"2025-06-18"}"#.to_owned(),
+            bound_session_id: None,
+            updated_at_ms: t3,
+        })
+        .unwrap();
+    let reloaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(reloaded.bound_session_id, Some(bound));
+    assert_eq!(
+        reloaded.initialize_params_json,
+        r#"{"protocolVersion":"2025-06-18"}"#
+    );
+
+    store.delete_mcp_session(mcp_id).unwrap();
+    assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
+}

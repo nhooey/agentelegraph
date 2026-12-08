@@ -15,7 +15,7 @@ use crate::core::{
 };
 use crate::hooks::timing::default_register_timing_dir;
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
-use crate::storage::{BrokerStore, StorageError};
+use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
 use crate::util::now_unix_ms;
 
 use super::hub::WakeupHub;
@@ -218,6 +218,41 @@ impl BrokerService {
 
     pub const fn session_ttl_seconds(&self) -> u64 {
         self.sessions_config.ttl_seconds
+    }
+
+    /// Loads persisted Streamable HTTP MCP transport session state for restart recovery.
+    pub async fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, BrokerError> {
+        let store = self.store.lock().await;
+        Ok(store.load_mcp_session(mcp_session_id)?)
+    }
+
+    /// Persists Streamable HTTP MCP transport session state for transparent restart recovery.
+    pub async fn save_mcp_session(&self, session: &StoredMcpSession) -> Result<(), BrokerError> {
+        let mut store = self.store.lock().await;
+        store.save_mcp_session(session)?;
+        Ok(())
+    }
+
+    /// Associates a persisted `Mcp-Session-Id` with its bound broker `SessionId`.
+    pub async fn bind_mcp_session(
+        &self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+    ) -> Result<(), BrokerError> {
+        let now = now_ms()?;
+        let mut store = self.store.lock().await;
+        store.bind_mcp_session(mcp_session_id, bound_session_id, now)?;
+        Ok(())
+    }
+
+    /// Removes a persisted `Mcp-Session-Id` (for example on explicit `DELETE /mcp`).
+    pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
+        let mut store = self.store.lock().await;
+        store.delete_mcp_session(mcp_session_id)?;
+        Ok(())
     }
 }
 

@@ -6,6 +6,7 @@
 //! to keep migration behavior minimal and preserve compatibility with existing user
 //! databases.
 
+mod mcp_sessions;
 mod messages;
 mod migrations;
 mod sessions;
@@ -22,7 +23,7 @@ use crate::core::{
     MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId,
     SessionRecord, SessionSecret, TimestampMs,
 };
-use crate::storage::{BrokerStore, StorageError, StoredRegistration};
+use crate::storage::{BrokerStore, StorageError, StoredMcpSession, StoredRegistration};
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -121,6 +122,30 @@ impl BrokerStore for SqliteStore {
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.prune_expired_sql(now, ttl_seconds)
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        self.load_mcp_session_sql(mcp_session_id)
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        self.save_mcp_session_sql(session)
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.bind_mcp_session_sql(mcp_session_id, bound_session_id, updated_at_ms)
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.delete_mcp_session_sql(mcp_session_id)
     }
 }
 
