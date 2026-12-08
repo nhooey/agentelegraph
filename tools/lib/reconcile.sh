@@ -130,9 +130,9 @@ op_ensure_config_peer() {
 			jq --null-input --arg name "agentelegraph-e2e" --arg version "0.1.0" \
 				'{name: $name, version: $version}' >"${pdir}/plugin.json"
 			jq --arg url "${mcp_url}" '.mcpServers.broker.url = $url' \
-				"${ASSETS_DIR}/plugins/antigravity/mcp_config.json" >"${pdir}/mcp_config.json"
+				"${ASSETS_DIR}/plugins/harnesses/antigravity/mcp_config.json" >"${pdir}/mcp_config.json"
 			rewrite_hooks_json_with_broker \
-				"${ASSETS_DIR}/plugins/antigravity/hooks.json" \
+				"${ASSETS_DIR}/plugins/harnesses/antigravity/hooks.json" \
 				"${pdir}/hooks.json"
 			cp --force "${skill_src}" "${pdir}/skills/agentelegraph/SKILL.md"
 			;;
@@ -143,24 +143,24 @@ op_ensure_config_peer() {
 			jq --null-input --arg url "${mcp_url}" \
 				'{mcpServers: {agentelegraph: {type: "http", url: $url}}}' \
 				>"${RUN_DIR}/config/claude-mcp-${role}.json"
-			cp --force "${ASSETS_DIR}/plugins/claude/.claude-plugin/plugin.json" "${cdir}/.claude-plugin/plugin.json"
+			cp --force "${ASSETS_DIR}/plugins/harnesses/claude/.claude-plugin/plugin.json" "${cdir}/.claude-plugin/plugin.json"
 			rewrite_hooks_json_with_broker \
-				"${ASSETS_DIR}/plugins/claude/hooks/hooks.json" \
+				"${ASSETS_DIR}/plugins/harnesses/claude/hooks/hooks.json" \
 				"${cdir}/hooks/hooks.json"
 			cp --force "${skill_src}" "${cdir}/skills/agentelegraph/SKILL.md"
 			;;
 		codex)
 			local xdir="${work_dir}/.codex/plugins/agentelegraph-e2e"
 			mkdir --parents "${xdir}/.codex-plugin" "${xdir}/skills/agentelegraph"
-			cp --force "${ASSETS_DIR}/plugins/codex/.codex-plugin/plugin.json" "${xdir}/.codex-plugin/plugin.json"
+			cp --force "${ASSETS_DIR}/plugins/harnesses/codex/.codex-plugin/plugin.json" "${xdir}/.codex-plugin/plugin.json"
 			jq --arg url "${mcp_url}" '.mcpServers.agentelegraph.url = $url' \
-				"${ASSETS_DIR}/plugins/codex/.mcp.json" >"${xdir}/.mcp.json"
+				"${ASSETS_DIR}/plugins/harnesses/codex/.mcp.json" >"${xdir}/.mcp.json"
 			cp --force "${skill_src}" "${xdir}/skills/agentelegraph/SKILL.md"
 			;;
 		opencode)
 			local odir="${work_dir}/.opencode"
 			mkdir --parents "${odir}/plugins" "${odir}/skills/agentelegraph"
-			cp --force "${ASSETS_DIR}/plugins/opencode/agentelegraph.ts" "${odir}/plugins/agentelegraph.ts"
+			cp --force "${ASSETS_DIR}/plugins/harnesses/opencode/agentelegraph.ts" "${odir}/plugins/agentelegraph.ts"
 			cp --force "${skill_src}" "${odir}/skills/agentelegraph/SKILL.md"
 			jq --null-input --arg url "${mcp_url}" \
 				'{mcp: {agentelegraph: {type: "remote", url: $url, enabled: true}}}' \
