@@ -125,7 +125,7 @@ Multiplexer title synchronization (`launch.sync_mux_title: true` by default) pre
 
 ## macOS launchd and Nix modules
 
-This flake exports both `homeManagerModules.default` (`homeManagerModules.agentelegraph`) and `darwinModules.default` (`darwinModules.agentelegraph`):
+This flake exports both `homeManagerModules.default` (`homeManagerModules.agentelegraph`, from `nix/modules/home-manager.nix`) and `darwinModules.default` (`darwinModules.agentelegraph`, from `nix/modules/darwin.nix`):
 
 ```nix
 {
@@ -136,7 +136,7 @@ This flake exports both `homeManagerModules.default` (`homeManagerModules.agente
 }
 ```
 
-A standalone `launchd` plist template is also installed at `$out/share/agentelegraph/launchd-agent.plist.in`.
+A standalone `launchd` plist template (`nix/modules/launchd-agent.plist.in`) is also installed at `$out/share/agentelegraph/launchd-agent.plist.in`.
 
 ## Agent plugins (Nix and non-Nix)
 
