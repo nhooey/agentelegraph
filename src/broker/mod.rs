@@ -252,11 +252,7 @@ pub struct BrokerService {
 }
 
 impl BrokerService {
-    pub fn new(store: Box<dyn BrokerStore>, sessions_config: SessionsConfig) -> Self {
-        Self::with_display_format(store, sessions_config, DisplayFormat::default())
-    }
-
-    pub fn with_display_format(
+    pub fn new(
         store: Box<dyn BrokerStore>,
         sessions_config: SessionsConfig,
         display_format: DisplayFormat,
@@ -271,6 +267,14 @@ impl BrokerService {
             mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
             shutdown_token: CancellationToken::new(),
         }
+    }
+
+    pub fn with_display_format(
+        store: Box<dyn BrokerStore>,
+        sessions_config: SessionsConfig,
+        display_format: DisplayFormat,
+    ) -> Self {
+        Self::new(store, sessions_config, display_format)
     }
 
     /// Increments and returns the monotonic count of completed MCP `tools/list` requests.
@@ -1146,10 +1150,15 @@ fn now_ms() -> Result<TimestampMs, DomainError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::config::load_shipped_defaults;
     use crate::core::{Harness, RegisterMode};
     use crate::storage::InMemoryStore;
 
     use super::*;
+
+    fn shipped_display_format() -> DisplayFormat {
+        load_shipped_defaults().unwrap().config.display
+    }
 
     fn test_broker() -> BrokerService {
         BrokerService::new(
@@ -1158,6 +1167,7 @@ mod tests {
                 ttl_seconds: 3600,
                 max_wait_seconds: 0,
             },
+            shipped_display_format(),
         )
     }
 
@@ -1666,6 +1676,7 @@ mod tests {
                 ttl_seconds: 1,
                 max_wait_seconds: 0,
             },
+            shipped_display_format(),
         );
         let reg = broker
             .register(
@@ -1739,7 +1750,7 @@ mod tests {
             underline_headers: false,
             frame_body: false,
             quote_thread: false,
-            ..DisplayFormat::default()
+            ..shipped_display_format()
         };
         let broker = BrokerService::with_display_format(
             Box::new(InMemoryStore::new()),
@@ -2513,6 +2524,7 @@ mod tests {
                 ttl_seconds: 60,
                 max_wait_seconds: 0,
             },
+            shipped_display_format(),
         );
 
         // 1. Live session strictly rejects duplicate registration without matching secret.
@@ -2656,6 +2668,7 @@ mod tests {
                 ttl_seconds: 60,
                 max_wait_seconds: 0,
             },
+            shipped_display_format(),
         );
 
         let (resolved_id, resp) = broker

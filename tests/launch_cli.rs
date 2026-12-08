@@ -403,7 +403,11 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
         .unwrap()
         .config;
-    let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
 
     let reg_named = broker
         .register(
@@ -668,7 +672,11 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
     let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
         .unwrap()
         .config;
-    let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = build_router(broker.clone(), &config);
@@ -815,7 +823,11 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
         .unwrap()
         .config;
-    let broker = BrokerService::new(Box::new(InMemoryStore::new()), config.sessions.clone());
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = build_router(broker.clone(), &config);

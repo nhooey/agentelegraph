@@ -332,9 +332,16 @@ mod tests {
 
     use super::*;
 
+    fn shipped_display_format() -> DisplayFormat {
+        crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display
+    }
+
     #[test]
     fn tool_schemas_are_flat_draft_2020_12_without_defs_or_polymorphic_refs() {
-        let tools = tool_definitions(&DisplayFormat::default());
+        let tools = tool_definitions(&shipped_display_format());
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(
             names,
@@ -558,7 +565,7 @@ mod tests {
 
     #[test]
     fn serialized_tool_catalog_stays_within_compact_byte_caps() {
-        let tools = tool_definitions(&DisplayFormat::default());
+        let tools = tool_definitions(&shipped_display_format());
         let sizes: BTreeMap<&str, usize> = tools
             .iter()
             .map(|tool| {
@@ -605,7 +612,7 @@ mod tests {
             inbound_prefix: "IN <".to_owned(),
             outbound_prefix: "OUT >".to_owned(),
             sessions_prefix: "LIST >".to_owned(),
-            ..DisplayFormat::default()
+            ..shipped_display_format()
         };
         let tools = tool_definitions(&display);
         let by_name: BTreeMap<&str, &str> = tools

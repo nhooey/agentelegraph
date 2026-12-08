@@ -13,7 +13,7 @@ use crate::core::{DisplayFormat, MessageRecord, SessionId, format_inbound_plain_
 pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
 
 /// Tracks live `Peer<RoleServer>` handles for registered Claude Code channel sessions.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct ChannelRegistry {
     peers: Arc<Mutex<BTreeMap<SessionId, Peer<RoleServer>>>>,
     display_format: Arc<DisplayFormat>,
@@ -147,7 +147,11 @@ mod tests {
             created_at: TimestampMs::new(12345).unwrap(),
         };
 
-        let notif = build_channel_notification_with_style(&message, &DisplayFormat::default());
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let notif = build_channel_notification_with_style(&message, &default_fmt);
         assert_eq!(notif.method, CLAUDE_CHANNEL_METHOD);
         let params = notif.params.unwrap();
         assert_eq!(
@@ -163,7 +167,7 @@ mod tests {
             field_connector: ":".to_owned(),
             group_separator: " | ".to_owned(),
             quote_thread: false,
-            ..DisplayFormat::default()
+            ..default_fmt
         };
         let custom_notif = build_channel_notification_with_style(&message, &custom_fmt);
         let custom_params = custom_notif.params.unwrap();

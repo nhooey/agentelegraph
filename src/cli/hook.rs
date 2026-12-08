@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use agentelegraph::hooks::{HookDecision, antigravity, claude, codex, timing};
 use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
@@ -166,9 +166,25 @@ fn run_sync_with_io(
                     return ExitCode::FAILURE;
                 }
             };
-            let display_fmt = load_from_environment(None, &FlagOverrides::default())
-                .map(|effective| effective.config.display)
-                .unwrap_or_default();
+            let display_fmt = match load_from_environment(None, &FlagOverrides::default()) {
+                Ok(effective) => effective.config.display,
+                Err(err) => {
+                    let _ = writeln!(
+                        stderr,
+                        "hook warning: failed to load config ({err}); using shipped defaults"
+                    );
+                    match load_shipped_defaults() {
+                        Ok(effective) => effective.config.display,
+                        Err(defaults_err) => {
+                            let _ = writeln!(
+                                stderr,
+                                "hook error: failed to load shipped defaults: {defaults_err}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            };
             if let Some(json_out) =
                 claude::evaluate_post_wait_for_message_with_style(&input, &display_fmt)
             {

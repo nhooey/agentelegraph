@@ -848,7 +848,10 @@ mod tests {
         })
         .to_string();
 
-        let default_fmt = DisplayFormat::default();
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
         let out = evaluate_post_wait_for_message_with_style(&payload, &default_fmt).unwrap();
         assert_eq!(
             out["systemMessage"],
@@ -860,7 +863,7 @@ mod tests {
             field_connector: ":".to_owned(),
             group_separator: " | ".to_owned(),
             quote_thread: false,
-            ..DisplayFormat::default()
+            ..default_fmt
         };
         let custom_out = evaluate_post_wait_for_message_with_style(&payload, &custom_fmt).unwrap();
         assert_eq!(
@@ -883,7 +886,10 @@ mod tests {
         })
         .to_string();
 
-        let default_fmt = DisplayFormat::default();
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
         let wrapped_object = serde_json::json!({
             "tool_name": "mcp__agentelegraph__wait_for_message",
             "tool_response": {
@@ -913,7 +919,10 @@ mod tests {
 
     #[test]
     fn post_wait_for_message_ignores_empty_timed_out_other_tools_and_invalid_json() {
-        let default_fmt = DisplayFormat::default();
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
         let timed_out = serde_json::json!({
             "tool_name": "mcp__agentelegraph__wait_for_message",
             "tool_response": {
