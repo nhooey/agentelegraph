@@ -29,6 +29,7 @@ def pane_title_for($role):
   db_path: ($run_dir + "/broker.sqlite3"),
   host: "127.0.0.1",
   timeout_seconds: $timeout_seconds,
+  checkpoints: $checkpoints,
   broker_bin: $broker_bin,
   mux: mux_section,
   broker: {

@@ -70,6 +70,7 @@ fn cli_help_and_usage_validation_follow_long_option_contract() {
         "--agents",
         "--run-id",
         "--timeout-seconds",
+        "--checkpoints",
         "--broker-bin",
         "--state-dir",
         "--keep-temp",
@@ -113,6 +114,15 @@ fn cli_help_and_usage_validation_follow_long_option_contract() {
         &["--agents", "peer-alpha"],
         &["--scenario", "live", "--agents", "agy,unknown-cli"],
         &["--run-id", "../escape"],
+        &["--checkpoints", "5m,1m"],
+        &["--checkpoints", "0s"],
+        &["--checkpoints", "abc"],
+        &["--checkpoints", "1s,1s"],
+        &["--checkpoints", "60s,1m"],
+        &["--checkpoints", "1s,"],
+        &["--checkpoints", ",1s"],
+        &["--checkpoints", "-5s"],
+        &["--checkpoints", "10"],
         &["unexpected-positional"],
     ];
 
@@ -168,6 +178,8 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
         "live",
         "--agents",
         "agy,claude",
+        "--checkpoints",
+        "10s,1m",
         "--run-id",
         "plan-cmux-01",
         "--state-dir",
@@ -178,9 +190,33 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
     assert_eq!(cmux_plan["backend"], "cmux");
     assert_eq!(cmux_plan["scenario"], "live");
     assert_eq!(
+        cmux_plan["checkpoints"],
+        serde_json::json!([
+            {"label": "10s", "seconds": 10},
+            {"label": "1m", "seconds": 60}
+        ])
+    );
+    assert_eq!(
         cmux_plan["operations"][1]["target"],
         "cmux:agentelegraph-e2e (plan-cmux-01)"
     );
+
+    // Default --scenario live without --agents plans all 4 supported harnesses (4 base + 4*2 peer ops = 12).
+    let live_default_plan_out = run_driver(&[
+        "plan",
+        "--backend",
+        "tmux",
+        "--scenario",
+        "live",
+        "--run-id",
+        "plan-live-all4",
+        "--state-dir",
+        state_dir,
+        "--json",
+    ]);
+    let live_default_plan =
+        parse_json_stdout(&live_default_plan_out, "live default 4-harness plan");
+    assert_eq!(live_default_plan["summary"]["total_ops"], 12);
 
     let dry_run_out = run_driver(&[
         "run",
@@ -614,6 +650,118 @@ fn tmux_mock_run_with_keep_temp_stops_mux_and_preserves_artifacts() {
     );
     assert_eq!(obs_after["mux"]["server_alive"], false);
     assert_eq!(obs_after["broker"]["pid_alive"], false);
+}
+
+#[test]
+fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
+    assert!(
+        required_tools_present(),
+        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().to_str().unwrap();
+    let run_id = "rust-e2e-soak";
+
+    let out = run_driver(&[
+        "run",
+        "--backend",
+        "tmux",
+        "--scenario",
+        "mock",
+        "--agents",
+        "peer-agy,peer-claude,peer-codex,peer-opencode",
+        "--checkpoints",
+        "1s,2s",
+        "--run-id",
+        run_id,
+        "--state-dir",
+        state_dir,
+        "--broker-bin",
+        broker_bin_path(),
+        "--timeout-seconds",
+        "30",
+        "--json",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "soak run failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+
+    let events: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|err| {
+                panic!("invalid NDJSON line ({err}): {line:?}\nstdout:\n{stdout}")
+            })
+        })
+        .collect();
+    assert_eq!(
+        events.len(),
+        4,
+        "expected 3 checkpoint events + 1 summary event; got {events:?}"
+    );
+
+    let expected_labels = ["0s", "1s", "2s"];
+    let mut nonces = std::collections::BTreeSet::new();
+    let mut prev_delivered = 0u64;
+    for (idx, label) in expected_labels.iter().enumerate() {
+        let ev = &events[idx];
+        assert_eq!(ev["event"], "checkpoint");
+        assert_eq!(ev["status"], "pass");
+        assert_eq!(ev["ok"], true);
+        assert_eq!(ev["checkpoint"], *label);
+        assert_eq!(ev["index"], idx as u64);
+        assert_eq!(ev["total"], 2);
+        assert_eq!(ev["peers_verified"], 4);
+        assert_eq!(ev["pairs_verified"], 4);
+
+        let nonce = ev["nonce"].as_str().unwrap();
+        assert!(!nonce.is_empty());
+        assert!(
+            nonces.insert(nonce.to_owned()),
+            "expected unique nonce per checkpoint; duplicate {nonce:?}"
+        );
+
+        let delivered = ev["message_counts"]["delivered"].as_u64().unwrap();
+        assert!(
+            delivered >= prev_delivered + 8,
+            "expected at least 8 new delivered ring messages at checkpoint {label}, got {delivered} (prev {prev_delivered})"
+        );
+        prev_delivered = delivered;
+    }
+
+    assert!(events[1]["elapsed_seconds"].as_u64().unwrap() >= 1);
+    assert!(events[2]["elapsed_seconds"].as_u64().unwrap() >= 2);
+
+    let summary = &events[3];
+    assert_eq!(summary["event"], "summary");
+    assert_eq!(summary["status"], "pass");
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["exit_code"], 0);
+    assert_eq!(summary["checkpoints_passed"], 3);
+    assert_eq!(summary["checkpoints_total"], 3);
+
+    let obs_after = parse_json_stdout(
+        &run_driver(&[
+            "observe",
+            "--backend",
+            "tmux",
+            "--run-id",
+            run_id,
+            "--state-dir",
+            state_dir,
+            "--json",
+        ]),
+        "observe after soak run",
+    );
+    assert_eq!(obs_after["workspace"]["run_dir_exists"], false);
+    assert_eq!(obs_after["mux"]["server_alive"], false);
 }
 
 #[test]
