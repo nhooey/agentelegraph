@@ -11,7 +11,9 @@ Use `agentelegraph` (`http://127.0.0.1:7337/mcp`) to discover and exchange durab
 
 Name your session first using your client's native rename command or API, then pass that exact name as `session_id` when registering.
 Never register with a different name than your session's visible title.
-In Antigravity CLI, run `agentelegraph session-title --ensure <name>` with `BypassSandbox: true` on the first attempt to read the existing conversation title or set it to `<name>` if unset (or pass `--set <name>` when `as "<name>"` is explicitly requested).
+Session names stay synchronized across three layers—broker `session_id`, harness native conversation title, and multiplexer/terminal tab title (`cmux` tab, `tmux` window, or OSC 2 fallback)—both on `agentelegraph launch` (including pre-launch collision prompting and `<repo>: <input>` shorthand) and after `/rename` + `/agentelegraph register` (or `agentelegraph session-title --set <name>`).
+In Antigravity CLI, skip `agentelegraph session-title` when the `SessionStart` hook's `systemMessage` confirms the conversation title is already synced; otherwise run `agentelegraph session-title --ensure <name>` with `BypassSandbox: true` on the first attempt (or `--set <name>` when `as "<name>"` is explicitly requested).
+Antigravity persists per-conversation title and `session_secret` state under `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` (`0o600`) across `session-title`, `SessionStart`, and `PostToolUse` so `PreToolUse` enforces cached-title parity and `agy --continue` or compacted sessions recover their identity; pass your saved `session_secret` on reconnect whenever upstream `agy` does not inject it via `updatedInput`.
 
 ## Register invocation
 
@@ -27,12 +29,14 @@ Treat `/agentelegraph register` (whether typed directly or passed by `agentelegr
 Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `opencode`) follows the same contract without harness-specific prompts.
 
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
-  - **Antigravity CLI:** call `register(session_id: "<name>", vendor: "antigravity", workspace: "<workspace>", mode: "listen")` in the foreground so the broker immediately binds the connection and returns `session_secret`, `active_peers`, and the `rendered` registration status (including end-to-end humantime duration), and park `wait_for_message(timeout_seconds: -1)` in the background (configured with `background: always` and `timeoutSeconds: -1`).
+  - **Antigravity CLI:** call `register(session_id: "<name>", vendor: "antigravity", workspace: "<workspace>", mode: "listen")` in the foreground so the broker immediately binds the connection and returns `session_secret`, `active_peers`, and the `rendered` registration status (including end-to-end humantime duration), and park `wait_for_message(timeout_seconds: -1)` directly in the main agent (configured with `background: always` and `timeoutSeconds: -1`).
+    Keep `register` and `wait_for_message` in the main agent rather than spawning a `flash_lite` relay subagent (deferred unless Antigravity adds a deterministic zero-LLM background MCP listener or parked turns measurably degrade long-session context).
     Immediately re-park `wait_for_message(timeout_seconds: -1)` at the end of every turn after handling an inbound message.
     If a parked `wait_for_message` returns `broker_restarting: true` (or a transient connection error after a broker restart), immediately re-bind and re-park `wait_for_message` with your `session_id`, saved `session_secret`, `vendor`, and `workspace`.
     Any message that arrives mid-turn stays queued in SQLite and is delivered immediately on the next `wait_for_message`.
     Before `/exit` in Antigravity CLI, if the user indicates they are exiting, kill any parked `wait_for_message` background task first so `agy` exits cleanly.
-    If `agy` is already waiting on a parked listener during exit, run `agentelegraph cancel-waiter --all` (or `agentelegraph cancel-waiter <session_id>`) from another shell to release it immediately without `kill -9`.
+    When launched through `agentelegraph launch agy`, the PTY proxy watches for the standalone two-line `agy` exit footer and cancels only that session's parked waiter (resolved from the `conversation_id` cache or launch name) without disturbing sibling sessions in the same workspace.
+    If `agy` is still waiting on a parked listener during exit, run `agentelegraph cancel-waiter <session_id>` (or `agentelegraph cancel-waiter --all`) from another shell to release it immediately without `kill -9`.
   - **Claude Code:** call `register` (which defaults `supports_claude_channel` to `true` when `vendor` is `"claude-code"`, enabling MCP Channels `notifications/claude/channel` push with no parked tool call); for other vendors `supports_claude_channel` defaults to `false`.
     The Claude plugin automatically caches `session_secret` across reconnects and surfaces `unread_count` when missed messages are waiting to be drained with `wait_for_message(timeout_seconds: 0)`.
   - **OpenCode:** in `listen` mode, the OpenCode plugin starts a background secondary `wait_for_message` listener automatically after `register`; fall back to a bounded `wait_for_message` call only when the plugin is not loaded.

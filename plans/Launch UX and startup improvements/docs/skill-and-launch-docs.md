@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - pre-launch-name-prompt
   - end-to-end-name-sync
@@ -9,7 +9,7 @@ needs:
 touches:
   - skills/agentelegraph/SKILL.md
   - README.md
-observed-commit: 3f9764e
+observed-commit: 114883f
 ---
 
 # Document launch prompting, title sync, and SessionStart behavior
