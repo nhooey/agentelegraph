@@ -9,7 +9,8 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
-    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, build_launch_spec_with_inherited, exec_launch,
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, build_launch_spec_from_inputs, exec_launch,
+    resolve_launch_inputs,
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
@@ -33,39 +34,33 @@ pub struct LaunchRequest<'a> {
 }
 
 pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
+    let flags = FlagOverrides::from(req.broker);
+    let effective = match load_from_environment(req.broker.config.as_deref(), &flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     #[cfg(unix)]
     let use_pty_proxy =
         req.harness == Harness::Antigravity && !req.dry_run && should_use_pty_proxy();
-    #[cfg(not(unix))]
-    let use_pty_proxy = false;
 
-    let broker_addr = if req.check_broker || use_pty_proxy {
-        let flags = FlagOverrides::from(req.broker);
-        let effective = match load_from_environment(req.broker.config.as_deref(), &flags) {
-            Ok(effective) => effective,
-            Err(err) => {
-                eprintln!("config error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let bind_addr = match effective.config.bind_addr() {
-            Ok(addr) => addr,
-            Err(err) => {
-                eprintln!("config error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-        if req.check_broker
-            && let Err(err) =
-                probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
-        {
-            eprintln!("launch error: {err}");
-            return ExitCode::from(EXIT_BROKER_UNAVAILABLE);
-        }
-        Some(bind_addr)
-    } else {
-        None
-    };
+    if req.check_broker
+        && let Err(err) =
+            probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
+    {
+        eprintln!("launch error: {err}");
+        return ExitCode::from(EXIT_BROKER_UNAVAILABLE);
+    }
 
     let workspace = match std::env::current_dir() {
         Ok(dir) => dir,
@@ -81,15 +76,15 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             .and_then(|raw| RegisterMode::parse(raw.trim()).ok())
             .unwrap_or(RegisterMode::Listen)
     });
-    let spec = build_launch_spec_with_inherited(
+    let inputs = resolve_launch_inputs(
         req.harness,
         req.name,
         inherited_name.as_deref(),
         &workspace,
-        effective_mode,
         req.extra_args,
-        req.bin,
     );
+    let final_name = inputs.initial_name.clone();
+    let spec = build_launch_spec_from_inputs(inputs, final_name, effective_mode, req.bin);
 
     if req.dry_run {
         println!(
@@ -116,7 +111,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
     }
 
     #[cfg(unix)]
-    if use_pty_proxy && let Some(bind_addr) = broker_addr {
+    if use_pty_proxy {
         let cancel_ctx = PtyCancelContext {
             broker_addr: bind_addr,
             workspace,
@@ -156,7 +151,6 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         };
     }
 
-    let _ = broker_addr;
     match exec_launch(&spec) {
         Ok(code) => code,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -278,5 +272,57 @@ mod tests {
         })
         .await;
         assert_eq!(unchecked_code, ExitCode::SUCCESS);
+    }
+
+    #[tokio::test]
+    async fn run_launch_loads_config_unconditionally_for_all_harnesses_without_check_broker() {
+        let invalid_host_broker = BrokerEndpointArgs {
+            config: None,
+            host: Some("not-an-ip-address".to_owned()),
+            port: None,
+        };
+        let valid_broker = BrokerEndpointArgs {
+            config: None,
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(1),
+        };
+
+        for harness in Harness::ALL {
+            let invalid_code = run(LaunchRequest {
+                harness,
+                broker: &invalid_host_broker,
+                bin: Some(Path::new("/opt/wrappers/harness-bin")),
+                name: Some("test-session"),
+                mode: Some(RegisterMode::Listen),
+                check_broker: false,
+                healthz_timeout_ms: 300,
+                dry_run: true,
+                extra_args: &[],
+            })
+            .await;
+            assert_eq!(
+                invalid_code,
+                ExitCode::FAILURE,
+                "expected config validation failure for {harness:?} when check_broker=false"
+            );
+
+            let valid_code = run(LaunchRequest {
+                harness,
+                broker: &valid_broker,
+                bin: Some(Path::new("/opt/wrappers/harness-bin")),
+                name: Some("test-session"),
+                mode: Some(RegisterMode::Listen),
+                check_broker: false,
+                healthz_timeout_ms: 300,
+                dry_run: true,
+                extra_args: &[],
+            })
+            .await;
+            assert_eq!(
+                valid_code,
+                ExitCode::SUCCESS,
+                "expected dry-run success for {harness:?} when check_broker=false"
+            );
+        }
     }
 }

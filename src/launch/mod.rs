@@ -63,6 +63,23 @@ pub enum NameSource {
     ResumedTitle,
 }
 
+/// Resolved session name and provenance computed before assembling a [`LaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedName {
+    pub session_name: Option<String>,
+    pub name_source: NameSource,
+}
+
+/// Parsed and normalized launch inputs produced before finalizing the session name
+/// and assembling a concrete [`LaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchInputs {
+    pub harness: Harness,
+    pub filtered_extra_args: Vec<String>,
+    pub is_resuming: bool,
+    pub initial_name: ResolvedName,
+}
+
 fn trim_non_empty(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then_some(trimmed)
@@ -162,7 +179,8 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
             format!("{REGISTER_CMD} as {name:?}"),
             format!("{mode_prefix}from --session-title; to change later, {RENAME_AND_RERUN}"),
         ),
-        (_, NameSource::ResumedTitle) | (None, _) => {
+        (Some(_) | None, NameSource::ResumedTitle)
+        | (None, NameSource::WorkspaceDefault | NameSource::Explicit) => {
             let cmd = match mode {
                 RegisterMode::Listen => REGISTER_CMD.to_owned(),
                 RegisterMode::OnDemand => format!("{REGISTER_CMD} on-demand"),
@@ -238,8 +256,8 @@ pub fn build_launch_spec(
     )
 }
 
-/// Variant of [`build_launch_spec`] that also accepts an `inherited_name` (for example from
-/// `AGENTELEGRAPH_LAUNCH_NAME` when a wrapper re-invokes `agentelegraph launch`).
+/// Resolves launch inputs (filtered arguments, resume detection, and initial session name)
+/// before assembling a concrete [`LaunchSpec`].
 ///
 /// Session title precedence:
 /// 1. Explicit `explicit_name` (`--session-title` / `--name` passed before `--`)
@@ -250,10 +268,130 @@ pub fn build_launch_spec(
 ///    (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
 ///    session keeps its existing native title
 /// 5. Otherwise, defaults to the workspace directory basename
+#[must_use]
+pub fn resolve_launch_inputs(
+    harness: Harness,
+    explicit_name: Option<&str>,
+    inherited_name: Option<&str>,
+    workspace: &Path,
+    extra_args: &[String],
+) -> LaunchInputs {
+    let (extracted_title, filtered_extra_args) =
+        extract_session_title_from_extra_args(harness, extra_args);
+    let is_resuming = is_resuming_session(&filtered_extra_args);
+    let trimmed_explicit = explicit_name
+        .and_then(trim_non_empty)
+        .or(extracted_title.as_deref())
+        .or_else(|| inherited_name.and_then(trim_non_empty));
+    let initial_name = match trimmed_explicit {
+        Some(name) => ResolvedName {
+            session_name: Some(name.to_owned()),
+            name_source: NameSource::Explicit,
+        },
+        None if is_resuming => ResolvedName {
+            session_name: None,
+            name_source: NameSource::ResumedTitle,
+        },
+        None => ResolvedName {
+            session_name: Some(default_session_name(workspace)),
+            name_source: NameSource::WorkspaceDefault,
+        },
+    };
+
+    LaunchInputs {
+        harness,
+        filtered_extra_args,
+        is_resuming,
+        initial_name,
+    }
+}
+
+/// Assembles a concrete [`LaunchSpec`] from previously resolved [`LaunchInputs`] and a
+/// finalized [`ResolvedName`].
+///
+/// Separating input resolution from spec assembly allows callers (such as collision checks
+/// or interactive prompts) to inspect or override `initial_name` before constructing harness
+/// arguments, environment variables, and startup prompts.
 ///
 /// For `Harness::Antigravity` (`--prompt-interactive` / `-i`) and `Harness::OpenCode`
-/// (`--prompt`), if `extra_args` already carries a prompt flag, no duplicate prompt flag
-/// is appended.
+/// (`--prompt`), if `inputs.filtered_extra_args` already carries a prompt flag, no duplicate
+/// prompt flag is appended.
+///
+/// When `bin_override` is `Some` and non-empty, `LaunchSpec.program` uses that exact path
+/// instead of resolving `inputs.harness.binary_name()` from `PATH`, preventing wrapper recursion.
+#[must_use]
+pub fn build_launch_spec_from_inputs(
+    inputs: LaunchInputs,
+    final_name: ResolvedName,
+    mode: RegisterMode,
+    bin_override: Option<&Path>,
+) -> LaunchSpec {
+    let prompt = build_prompt(
+        final_name.session_name.as_deref(),
+        final_name.name_source,
+        mode,
+    );
+    let env = std::iter::once((ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned()))
+        .chain(
+            final_name
+                .session_name
+                .as_ref()
+                .map(|name| (ENV_LAUNCH_NAME.to_owned(), name.clone())),
+        )
+        .collect();
+
+    let has_prompt = has_existing_prompt_arg(inputs.harness, &inputs.filtered_extra_args);
+    let args = match inputs.harness {
+        Harness::Antigravity => {
+            if has_prompt {
+                inputs.filtered_extra_args
+            } else {
+                inputs
+                    .filtered_extra_args
+                    .into_iter()
+                    .chain(["--prompt-interactive".to_owned(), prompt])
+                    .collect()
+            }
+        }
+        Harness::ClaudeCode => final_name
+            .session_name
+            .into_iter()
+            .flat_map(|name| ["--name".to_owned(), name])
+            .chain(inputs.filtered_extra_args)
+            .chain(std::iter::once(prompt))
+            .collect(),
+        Harness::OpenCode => {
+            if has_prompt {
+                inputs.filtered_extra_args
+            } else {
+                inputs
+                    .filtered_extra_args
+                    .into_iter()
+                    .chain(["--prompt".to_owned(), prompt])
+                    .collect()
+            }
+        }
+        Harness::Codex => inputs
+            .filtered_extra_args
+            .into_iter()
+            .chain(std::iter::once(prompt))
+            .collect(),
+    };
+
+    let program = bin_override
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(
+            || inputs.harness.binary_name().to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+
+    LaunchSpec { program, args, env }
+}
+
+/// Variant of [`build_launch_spec`] that also accepts an `inherited_name` (for example from
+/// `AGENTELEGRAPH_LAUNCH_NAME` when a wrapper re-invokes `agentelegraph launch`).
+///
+/// Thin wrapper around [`resolve_launch_inputs`] followed by [`build_launch_spec_from_inputs`].
 #[must_use]
 pub fn build_launch_spec_with_inherited(
     harness: Harness,
@@ -264,68 +402,15 @@ pub fn build_launch_spec_with_inherited(
     extra_args: &[String],
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
-    let (extracted_title, filtered_extra_args) =
-        extract_session_title_from_extra_args(harness, extra_args);
-    let trimmed_explicit = explicit_name
-        .and_then(trim_non_empty)
-        .or(extracted_title.as_deref())
-        .or_else(|| inherited_name.and_then(trim_non_empty));
-    let (session_name, name_source) = match trimmed_explicit {
-        Some(name) => (Some(name.to_owned()), NameSource::Explicit),
-        None if is_resuming_session(&filtered_extra_args) => (None, NameSource::ResumedTitle),
-        None => (
-            Some(default_session_name(workspace)),
-            NameSource::WorkspaceDefault,
-        ),
-    };
-    let prompt = build_prompt(session_name.as_deref(), name_source, mode);
-    let mut env = vec![(ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned())];
-    if let Some(ref name) = session_name {
-        env.push((ENV_LAUNCH_NAME.to_owned(), name.clone()));
-    }
-
-    let has_prompt = has_existing_prompt_arg(harness, &filtered_extra_args);
-    let args = match harness {
-        Harness::Antigravity => {
-            if has_prompt {
-                filtered_extra_args
-            } else {
-                filtered_extra_args
-                    .into_iter()
-                    .chain(["--prompt-interactive".to_owned(), prompt])
-                    .collect()
-            }
-        }
-        Harness::ClaudeCode => session_name
-            .into_iter()
-            .flat_map(|name| ["--name".to_owned(), name])
-            .chain(filtered_extra_args)
-            .chain(std::iter::once(prompt))
-            .collect(),
-        Harness::OpenCode => {
-            if has_prompt {
-                filtered_extra_args
-            } else {
-                filtered_extra_args
-                    .into_iter()
-                    .chain(["--prompt".to_owned(), prompt])
-                    .collect()
-            }
-        }
-        Harness::Codex => filtered_extra_args
-            .into_iter()
-            .chain(std::iter::once(prompt))
-            .collect(),
-    };
-
-    let program = bin_override
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(
-            || harness.binary_name().to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-
-    LaunchSpec { program, args, env }
+    let inputs = resolve_launch_inputs(
+        harness,
+        explicit_name,
+        inherited_name,
+        workspace,
+        extra_args,
+    );
+    let final_name = inputs.initial_name.clone();
+    build_launch_spec_from_inputs(inputs, final_name, mode, bin_override)
 }
 
 /// Executes `spec` by replacing the current process on Unix (preserving TTY and wrappers)
@@ -985,6 +1070,215 @@ mod tests {
                 (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
                 (ENV_LAUNCH_NAME.to_owned(), "inner-override".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_launch_inputs_extracts_flags_detects_resume_and_applies_precedence() {
+        let ws = Path::new("/tmp/my-repo");
+
+        // 1. Default workspace name when no explicit, inherited, or resume flags are present.
+        let defaulted = resolve_launch_inputs(
+            Harness::Antigravity,
+            None,
+            None,
+            ws,
+            &["--model".to_owned(), "fast".to_owned()],
+        );
+        assert_eq!(defaulted.harness, Harness::Antigravity);
+        assert_eq!(defaulted.filtered_extra_args, ["--model", "fast"]);
+        assert!(!defaulted.is_resuming);
+        assert_eq!(
+            defaulted.initial_name,
+            ResolvedName {
+                session_name: Some("my-repo".to_owned()),
+                name_source: NameSource::WorkspaceDefault,
+            }
+        );
+
+        // 2. Resuming without an explicit/inherited name sets `is_resuming` and `ResumedTitle`.
+        for flag in [
+            "--continue",
+            "--resume",
+            "-c",
+            "-r",
+            "--resume=abc123",
+            "--continue=xyz",
+        ] {
+            let resumed = resolve_launch_inputs(
+                Harness::ClaudeCode,
+                None,
+                None,
+                ws,
+                &[flag.to_owned(), "--verbose".to_owned()],
+            );
+            assert!(resumed.is_resuming, "expected is_resuming for {flag}");
+            assert_eq!(resumed.filtered_extra_args, [flag, "--verbose"]);
+            assert_eq!(
+                resumed.initial_name,
+                ResolvedName {
+                    session_name: None,
+                    name_source: NameSource::ResumedTitle,
+                }
+            );
+        }
+
+        // 3. Claude native `--name` and universal `--session-title` are extracted and stripped;
+        //    non-Claude harnesses leave `--name` untouched.
+        let claude_extracted = resolve_launch_inputs(
+            Harness::ClaudeCode,
+            None,
+            Some("inherited-name"),
+            ws,
+            &[
+                "--continue".to_owned(),
+                "--name".to_owned(),
+                "  claude-title  ".to_owned(),
+                "--verbose".to_owned(),
+            ],
+        );
+        assert!(claude_extracted.is_resuming);
+        assert_eq!(
+            claude_extracted.filtered_extra_args,
+            ["--continue", "--verbose"]
+        );
+        assert_eq!(
+            claude_extracted.initial_name,
+            ResolvedName {
+                session_name: Some("claude-title".to_owned()),
+                name_source: NameSource::Explicit,
+            }
+        );
+
+        let codex_untouched_name = resolve_launch_inputs(
+            Harness::Codex,
+            None,
+            Some("inherited-name"),
+            ws,
+            &["--name".to_owned(), "other-flag-val".to_owned()],
+        );
+        assert_eq!(
+            codex_untouched_name.filtered_extra_args,
+            ["--name", "other-flag-val"]
+        );
+        assert_eq!(
+            codex_untouched_name.initial_name,
+            ResolvedName {
+                session_name: Some("inherited-name".to_owned()),
+                name_source: NameSource::Explicit,
+            }
+        );
+
+        // 4. Explicit name before `--` beats extracted `--session-title`, inherited name, and resume.
+        let explicit_wins = resolve_launch_inputs(
+            Harness::OpenCode,
+            Some("  top-level  "),
+            Some("inherited-name"),
+            ws,
+            &[
+                "--resume".to_owned(),
+                "--session-title=from-extra".to_owned(),
+                "--model".to_owned(),
+                "pro".to_owned(),
+            ],
+        );
+        assert!(explicit_wins.is_resuming);
+        assert_eq!(
+            explicit_wins.filtered_extra_args,
+            ["--resume", "--model", "pro"]
+        );
+        assert_eq!(
+            explicit_wins.initial_name,
+            ResolvedName {
+                session_name: Some("top-level".to_owned()),
+                name_source: NameSource::Explicit,
+            }
+        );
+    }
+
+    #[test]
+    fn build_launch_spec_from_inputs_applies_overridden_final_name_for_all_harnesses() {
+        let ws = Path::new("/tmp/my-repo");
+        let extra = vec!["--model".to_owned(), "fast".to_owned()];
+        let confirmed_name = ResolvedName {
+            session_name: Some("confirmed-peer".to_owned()),
+            name_source: NameSource::Explicit,
+        };
+        let expected_prompt = explicit_prompt("confirmed-peer", RegisterMode::OnDemand);
+
+        for harness in Harness::ALL {
+            let inputs = resolve_launch_inputs(harness, None, None, ws, &extra);
+            assert_eq!(
+                inputs.initial_name,
+                ResolvedName {
+                    session_name: Some("my-repo".to_owned()),
+                    name_source: NameSource::WorkspaceDefault,
+                }
+            );
+
+            let spec = build_launch_spec_from_inputs(
+                inputs,
+                confirmed_name.clone(),
+                RegisterMode::OnDemand,
+                Some(Path::new("/opt/wrappers/custom-bin")),
+            );
+            assert_eq!(spec.program, "/opt/wrappers/custom-bin");
+            assert_eq!(
+                spec.env,
+                vec![
+                    (ENV_LAUNCH_MODE.to_owned(), "on-demand".to_owned()),
+                    (ENV_LAUNCH_NAME.to_owned(), "confirmed-peer".to_owned()),
+                ]
+            );
+            match harness {
+                Harness::Antigravity => assert_eq!(
+                    spec.args,
+                    ["--model", "fast", "--prompt-interactive", &expected_prompt]
+                ),
+                Harness::ClaudeCode => assert_eq!(
+                    spec.args,
+                    [
+                        "--name",
+                        "confirmed-peer",
+                        "--model",
+                        "fast",
+                        &expected_prompt,
+                    ]
+                ),
+                Harness::OpenCode => {
+                    assert_eq!(spec.args, ["--model", "fast", "--prompt", &expected_prompt])
+                }
+                Harness::Codex => {
+                    assert_eq!(spec.args, ["--model", "fast", &expected_prompt]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_launch_spec_from_inputs_supports_resumed_final_name_without_session_name() {
+        let ws = Path::new("/tmp/my-repo");
+        let extra = vec!["--continue".to_owned()];
+        let inputs = resolve_launch_inputs(Harness::ClaudeCode, None, None, ws, &extra);
+        assert!(inputs.is_resuming);
+        assert_eq!(
+            inputs.initial_name,
+            ResolvedName {
+                session_name: None,
+                name_source: NameSource::ResumedTitle,
+            }
+        );
+
+        let final_name = inputs.initial_name.clone();
+        let spec = build_launch_spec_from_inputs(inputs, final_name, RegisterMode::Listen, None);
+        assert_eq!(spec.program, "claude");
+        assert_eq!(
+            spec.env,
+            vec![(ENV_LAUNCH_MODE.to_owned(), "listen".to_owned())]
+        );
+        assert_eq!(
+            spec.args,
+            ["--continue", &resumed_prompt(RegisterMode::Listen)]
         );
     }
 }
