@@ -24,7 +24,7 @@ MCP tools (`register`, `list_sessions`, `send_message`, `revoke_message`, `wait_
 - Backwards-compatibility shims for removed or renamed endpoints (`GET /sessions`, `list_sessions`, `agentelegraph sessions`) are intentionally excluded so the broker converges on one clean, uniform surface without duplicate maintenance paths.
 - Free-text query DSLs or arbitrary SQL pass-through are out of scope; all predicates remain strongly typed algebraic data types in `src/core/query.rs`.
 - Asynchronous delayed notifications when a sender is idle belong to [Unread timeout alerts](../Unread%20timeout%20alerts/readme.md); this plan supplies the synchronous pre-timeout awareness layer on every command and exposes remaining alert countdowns when deadlines exist.
-- External storage plugin process supervision and wire framing belong to [Storage plugins](../Storage%20plugins/readme.md); this plan aligns the storage query boundary so external plugins implement one composable `query` plus `caller_awareness` contract.
+- External storage plugin process supervision and wire framing belong to [Plugins](../Plugins/README.md); this plan aligns the storage query boundary so external plugins implement one composable `query` plus `caller_awareness` contract.
 
 ## Rabbit holes
 

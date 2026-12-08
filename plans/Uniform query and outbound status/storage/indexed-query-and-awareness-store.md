@@ -27,7 +27,7 @@ observed-commit: 3f9764e
 - `BrokerStore` replaces `list_sessions` with two composable, strictly read-only (`&self`) methods implemented symmetrically in `InMemoryStore` (`BrokerState` in `src/core/state.rs`) and `SqliteStore`:
   - `query(&self, query: &Query, now: TimestampMs, default_ttl_seconds: u64) -> Result<StorageQueryResult, StorageError>` pushing state, sender/recipient exact filters, time/age bounds, ordering, and `LIMIT` into indexed SQL while never modifying `delivery_state` or `delivered_at_ms`.
   - `caller_awareness(&self, session_id: &SessionId, now: TimestampMs, min_age_seconds: u64, max_items: usize) -> Result<RawCallerAwareness, StorageError>` returning the caller's bounded pending outbound rows (oldest-first or newest-first per config), total pending outbound count, and caller's own `pending_inbound_count` in under `1 ms` with zero full-table scans.
-- The `query` and `caller_awareness` boundary aligns directly with `StorageBackend` in [Storage plugins](../../Storage%20plugins/readme.md) so external plugins (Datalevin, Datahike, CozoDB, Dolt, XTDB) implement one composable query primitive instead of separate `list_sessions`, `count_unread`, and `pending_*` RPCs.
+- The `query` and `caller_awareness` boundary aligns directly with `StorageBackend` in [Plugins](../../Plugins/README.md) so external plugins (Datalevin, Datahike, CozoDB, Dolt, XTDB) implement one composable query primitive instead of separate `list_sessions`, `count_unread`, and `pending_*` RPCs.
 
 ## Transition
 

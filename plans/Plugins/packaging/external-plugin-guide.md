@@ -2,22 +2,22 @@
 state: proposed
 needs:
   - wire-contract
-  - backend-definitions
-  - conformance-cli
-  - nix-module-storage
+  - plugin-config-definitions
+  - plugin-verify-cli
+  - nix-module-plugins
   - host-implementation-scenarios
 touches:
   - README.md
-  - docs/storage-plugin-protocol.md
-observed-commit: f78fe5c
+  - docs/plugin-protocol.md
+observed-commit: a92ea30
 ---
 
 # External plugin guide and backend landscape
 
 ## Observed state
 
-`README.md` documents SQLite defaults, CLI subcommands, Nix modules, and client plugins, with no guidance on configuring external storage backends or authoring an external storage plugin repository.
-Choosing among candidate external backends (such as Datalevin, Datahike, XTDB, CozoDB, Dolt, TerminusDB, or append-only SQLite) carries distinct trade-offs around temporal history, GraalVM `native-image` viability, and memory footprint:
+`README.md` documents SQLite defaults, CLI subcommands, Nix modules, and harness plugins, with no guidance on configuring external storage or multiplexer plugins or authoring an external plugin repository.
+Choosing among candidate external storage backends (such as Datalevin, Datahike, XTDB, CozoDB, Dolt, TerminusDB, or append-only SQLite) carries distinct trade-offs around temporal history, GraalVM `native-image` viability, and memory footprint:
 
 | Backend | Language / Engine | Temporal / Bitemporal Semantics | Native Binary Viability | Footprint / RSS Profile |
 | --- | --- | --- | --- | --- |
@@ -32,17 +32,18 @@ Choosing among candidate external backends (such as Datalevin, Datahike, XTDB, C
 
 ## Desired state
 
-- `README.md` includes a dedicated storage plugins section explaining:
-  - How `storage.backend` and `storage.backends.<alias>` select between built-in `sqlite` and external subprocess plugins via sparse `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
+- `README.md` includes a dedicated plugins section explaining:
+  - How `plugins.storage` and `plugins.multiplexer` configure built-in SQLite, external storage plugins, bundled `cmux`/`tmux` multiplexer plugins, and custom multiplexer plugins (such as Zellij, WezTerm, or Kitty) via sparse `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
   - A complete end-to-end GraalVM `native-image` Datalevin external repository example showing:
-    - The `hello` options map (`options: { db_path: "~/.local/share/agentelegraph/datalevin" }`).
-    - Declarative Nix flake wiring into `services.agentelegraph.storage` without manual `/nix/store` paths.
-    - Running `agentelegraph storage-conformance` in the external repository's `nix flake check`.
+    - The `initialize` options map (`options: { db_path: "~/.local/share/agentelegraph/datalevin" }`).
+    - Declarative Nix flake wiring into `services.agentelegraph.plugins.storage` without manual `/nix/store` paths.
+    - Running `agentelegraph plugin verify` in the external repository's `nix flake check`.
+  - A concise custom multiplexer plugin walkthrough (`detect` + `set_title` in one-shot mode, verified with `agentelegraph plugin verify --domain multiplexer`).
   - The storage backend capability and footprint summary so plugin authors choose an engine matching their temporal-history and resource requirements.
-  - A summary linking `docs/host-architecture.md` with crisp guidance for both the Rust host (SQLite default; Datahike `native-image`, CozoDB, or Dolt stdio plugins for temporal history) and Clojure or Babashka rewrite paths (JVM Clojure with in-process `defprotocol` Datahike/XTDB plus Babashka/`sh` hooks, or GraalVM `native-image` Clojure with in-process Datahike/Datalevin plus stdio XTDB).
-- `docs/storage-plugin-protocol.md` provides a minimal language-agnostic plugin skeleton checklist (stdio flushing, `stderr`-only logging, `hello` options validation, atomic `drain_unread`, and `SIGTERM` shutdown) suitable for Clojure/GraalVM, Rust, Go, or OCaml implementations.
+  - A summary linking `docs/host-architecture.md` with crisp guidance for both the Rust host (SQLite default; Datahike `native-image`, CozoDB, or Dolt stdio plugins for temporal history; one-shot stdio multiplexer plugins) and Clojure or Babashka rewrite paths (JVM Clojure with in-process `defprotocol` Datahike/XTDB plus Babashka/`sh` hooks and multiplexer plugins, or GraalVM `native-image` Clojure with in-process Datahike/Datalevin plus stdio XTDB).
+- `docs/plugin-protocol.md` provides a minimal language-agnostic plugin skeleton checklist (stdio flushing, `stderr`-only logging, `initialize` `options` validation, atomic `drain_unread` for storage, fast non-matching `detect` for multiplexers, and `SIGTERM` shutdown) suitable for Clojure/GraalVM, Babashka, Rust, TypeScript, Go, or POSIX `sh` implementations.
 
 ## Transition
 
-- Update `README.md` with the storage plugin configuration guide, GraalVM `native-image` Datalevin walkthrough (YAML config, Nix module snippet, and `agentelegraph storage-conformance` flake check snippet), and concise backend comparison summary.
-- Add the external plugin author checklist and minimal JSON-RPC session transcript example to `docs/storage-plugin-protocol.md`.
+- Update `README.md` with the unified plugins configuration guide, GraalVM `native-image` Datalevin walkthrough (YAML config, Nix module snippet, and `agentelegraph plugin verify` flake check snippet), custom multiplexer plugin walkthrough, and concise storage backend comparison summary.
+- Add the external plugin author checklist and minimal JSON-RPC session transcript examples (long-lived `storage` and one-shot `multiplexer`) to `docs/plugin-protocol.md`.
