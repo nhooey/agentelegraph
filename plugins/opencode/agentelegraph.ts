@@ -102,11 +102,138 @@ interface WaitEnvelope {
   session_secret?: string;
 }
 
+interface ListenerBackoff {
+  readonly consecutiveFailures: number;
+  readonly retryDelayMs: number;
+}
+
+type ListenerState =
+  | {
+      readonly kind: "disconnected";
+      readonly nextRpcId: number;
+      readonly backoff: ListenerBackoff;
+    }
+  | {
+      readonly kind: "connected";
+      readonly mcpSessionId: string;
+      readonly nextRpcId: number;
+      readonly backoff: ListenerBackoff;
+    }
+  | {
+      readonly kind: "backing_off";
+      readonly nextRpcId: number;
+      readonly delayMs: number;
+      readonly backoff: ListenerBackoff;
+    }
+  | {
+      readonly kind: "stopped";
+    };
+
+interface EnvelopeTransition {
+  readonly nextState: ListenerState;
+  readonly updatedSecret?: string;
+  readonly deliverMessages: boolean;
+}
+
 const DEFAULT_BROKER_URL = "http://127.0.0.1:7337/mcp";
 const LISTENER_POLL_TIMEOUT_SECONDS = 60;
 const LISTENER_INITIAL_RETRY_DELAY_MS = 500;
 const LISTENER_MAX_RETRY_DELAY_MS = 15_000;
 const LISTENER_MAX_CONSECUTIVE_FAILURES = 20;
+
+function initialBackoff(): ListenerBackoff {
+  return {
+    consecutiveFailures: 0,
+    retryDelayMs: LISTENER_INITIAL_RETRY_DELAY_MS,
+  };
+}
+
+function initialListenerState(): ListenerState {
+  return {
+    kind: "disconnected",
+    nextRpcId: 2,
+    backoff: initialBackoff(),
+  };
+}
+
+function onConnected(
+  state: Extract<ListenerState, { kind: "disconnected" }>,
+  mcpSessionId: string,
+): ListenerState {
+  return {
+    kind: "connected",
+    mcpSessionId,
+    nextRpcId: state.nextRpcId,
+    backoff: state.backoff,
+  };
+}
+
+function onFailure(state: ListenerState, aborted: boolean): ListenerState {
+  if (aborted || state.kind === "stopped") {
+    return { kind: "stopped" };
+  }
+  const nextFailures = state.backoff.consecutiveFailures + 1;
+  if (nextFailures > LISTENER_MAX_CONSECUTIVE_FAILURES) {
+    return { kind: "stopped" };
+  }
+  const delayMs = state.backoff.retryDelayMs;
+  const nextRetryDelayMs = Math.min(delayMs * 2, LISTENER_MAX_RETRY_DELAY_MS);
+  return {
+    kind: "backing_off",
+    nextRpcId: state.nextRpcId,
+    delayMs,
+    backoff: {
+      consecutiveFailures: nextFailures,
+      retryDelayMs: nextRetryDelayMs,
+    },
+  };
+}
+
+function onBackoffElapsed(
+  state: Extract<ListenerState, { kind: "backing_off" }>,
+  aborted: boolean,
+): ListenerState {
+  if (aborted) {
+    return { kind: "stopped" };
+  }
+  return {
+    kind: "disconnected",
+    nextRpcId: state.nextRpcId,
+    backoff: state.backoff,
+  };
+}
+
+function onEnvelope(
+  state: Extract<ListenerState, { kind: "connected" }>,
+  envelope: WaitEnvelope,
+  aborted: boolean,
+): EnvelopeTransition {
+  const updatedSecret = envelope.session_secret;
+  if (envelope.broker_restarting) {
+    return {
+      nextState: onFailure(state, aborted),
+      updatedSecret,
+      deliverMessages: false,
+    };
+  }
+  if (aborted || envelope.cancelled) {
+    return {
+      nextState: { kind: "stopped" },
+      updatedSecret,
+      deliverMessages: false,
+    };
+  }
+  return {
+    nextState: {
+      kind: "connected",
+      mcpSessionId: state.mcpSessionId,
+      nextRpcId: state.nextRpcId,
+      backoff: initialBackoff(),
+    },
+    updatedSecret,
+    deliverMessages: envelope.messages.length > 0,
+  };
+}
 
 function readEnv(key: string): string | undefined {
   try {
@@ -425,126 +552,105 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
     const brokerUrl = resolveBrokerUrl() || DEFAULT_BROKER_URL;
 
     void (async () => {
-      let mcpSessionId: string | undefined;
-      let nextRpcId = 2;
-      let retryDelayMs = LISTENER_INITIAL_RETRY_DELAY_MS;
-      let consecutiveFailures = 0;
+      let state: ListenerState = initialListenerState();
 
-      const waitBeforeRetry = async (): Promise<boolean> => {
-        consecutiveFailures += 1;
-        if (consecutiveFailures > LISTENER_MAX_CONSECUTIVE_FAILURES) {
-          return false;
-        }
-        await sleepWithAbort(retryDelayMs, signal);
-        retryDelayMs = Math.min(retryDelayMs * 2, LISTENER_MAX_RETRY_DELAY_MS);
-        return !signal.aborted;
-      };
+      while (state.kind !== "stopped" && !signal.aborted) {
+        switch (state.kind) {
+          case "disconnected": {
+            try {
+              const mcpSessionId = await openMcpListenerSession(brokerUrl, signal);
+              state = mcpSessionId
+                ? onConnected(state, mcpSessionId)
+                : onFailure(state, signal.aborted);
+            } catch {
+              state = onFailure(state, signal.aborted);
+            }
+            break;
+          }
 
-      while (!signal.aborted) {
-        try {
-          if (!mcpSessionId) {
-            mcpSessionId = await openMcpListenerSession(brokerUrl, signal);
-            if (!mcpSessionId) {
-              if (!(await waitBeforeRetry())) {
+          case "backing_off": {
+            await sleepWithAbort(state.delayMs, signal);
+            state = onBackoffElapsed(state, signal.aborted);
+            break;
+          }
+
+          case "connected": {
+            const rpcId = state.nextRpcId;
+            const nextConnected: Extract<ListenerState, { kind: "connected" }> = {
+              ...state,
+              nextRpcId: rpcId + 1,
+            };
+            try {
+              const waitArgs: Record<string, unknown> = {
+                session_id: reg.session_id,
+                session_secret: reg.session_secret,
+                timeout_seconds: LISTENER_POLL_TIMEOUT_SECONDS,
+                vendor: "opencode",
+                mode: reg.mode,
+              };
+              if (directory && directory.trim().length > 0) {
+                waitArgs.workspace = directory.trim();
+              }
+
+              const res = await fetch(brokerUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json, text/event-stream",
+                  "mcp-session-id": state.mcpSessionId,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpcId,
+                  method: "tools/call",
+                  params: {
+                    name: "wait_for_message",
+                    arguments: waitArgs,
+                  },
+                }),
+                signal,
+              });
+
+              if (!res.ok) {
+                state = onFailure(nextConnected, signal.aborted);
                 break;
               }
-              continue;
-            }
-          }
 
-          const rpcId = nextRpcId++;
-          const waitArgs: Record<string, unknown> = {
-            session_id: reg.session_id,
-            session_secret: reg.session_secret,
-            timeout_seconds: LISTENER_POLL_TIMEOUT_SECONDS,
-            vendor: "opencode",
-            mode: reg.mode,
-          };
-          if (directory && directory.trim().length > 0) {
-            waitArgs.workspace = directory.trim();
-          }
+              const body = await parseMcpResponseBody(res);
+              const envelope = extractWaitEnvelope(body);
+              if (!envelope) {
+                state = onFailure(nextConnected, signal.aborted);
+                break;
+              }
 
-          const res = await fetch(brokerUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json, text/event-stream",
-              "mcp-session-id": mcpSessionId,
-            },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: rpcId,
-              method: "tools/call",
-              params: {
-                name: "wait_for_message",
-                arguments: waitArgs,
-              },
-            }),
-            signal,
-          });
+              const transition = onEnvelope(nextConnected, envelope, signal.aborted);
+              if (transition.updatedSecret && transition.updatedSecret !== reg.session_secret) {
+                reg.session_secret = transition.updatedSecret;
+              }
+              state = transition.nextState;
 
-          if (!res.ok) {
-            mcpSessionId = undefined;
-            if (!(await waitBeforeRetry())) {
-              break;
-            }
-            continue;
-          }
-
-          const body = await parseMcpResponseBody(res);
-          const envelope = extractWaitEnvelope(body);
-          if (!envelope) {
-            mcpSessionId = undefined;
-            if (!(await waitBeforeRetry())) {
-              break;
-            }
-            continue;
-          }
-
-          if (envelope.session_secret && envelope.session_secret !== reg.session_secret) {
-            reg.session_secret = envelope.session_secret;
-          }
-
-          if (envelope.broker_restarting) {
-            mcpSessionId = undefined;
-            if (!(await waitBeforeRetry())) {
-              break;
-            }
-            continue;
-          }
-
-          retryDelayMs = LISTENER_INITIAL_RETRY_DELAY_MS;
-          consecutiveFailures = 0;
-
-          if (envelope.cancelled) {
-            break;
-          }
-
-          if (envelope.messages.length > 0) {
-            await showInboundToast(envelope);
-            const promptText = renderInboundForToast(envelope);
-            try {
-              await client.session?.promptAsync?.({
-                path: { id: openCodeSessionId },
-                body: {
-                  parts: [
-                    {
-                      type: "text",
-                      text: `Inbound agentelegraph message(s):\n\n${promptText}`,
+              if (transition.deliverMessages) {
+                await showInboundToast(envelope);
+                const promptText = renderInboundForToast(envelope);
+                try {
+                  await client.session?.promptAsync?.({
+                    path: { id: openCodeSessionId },
+                    body: {
+                      parts: [
+                        {
+                          type: "text",
+                          text: `Inbound agentelegraph message(s):\n\n${promptText}`,
+                        },
+                      ],
                     },
-                  ],
-                },
-              });
+                  });
+                } catch {
+                  // Ignore delivery errors if the session is closing or promptAsync is unavailable.
+                }
+              }
             } catch {
-              // Ignore delivery errors if the session is closing or promptAsync is unavailable.
+              state = onFailure(nextConnected, signal.aborted);
             }
-          }
-        } catch {
-          if (signal.aborted) {
-            break;
-          }
-          mcpSessionId = undefined;
-          if (!(await waitBeforeRetry())) {
             break;
           }
         }

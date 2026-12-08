@@ -19,7 +19,7 @@ path = "src/bin/live_agents_test.rs"
 
 [[bin]]
 name = "check-agy-workarounds"
-path = "src/bin/check_agy_workarounds.rs"
+path = "src/bin/check_agy_workarounds/main.rs"
 
 [features]
 default = ["bundled-sqlite"]

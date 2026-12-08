@@ -1,0 +1,180 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+#[cfg(unix)]
+pub(crate) fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn is_wrapper_script(candidate: &Path) -> bool {
+    if candidate.to_string_lossy().contains("cmux") {
+        return true;
+    }
+    let is_symlink = fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink());
+    if is_symlink {
+        return false;
+    }
+    if let Ok(bytes) = fs::read(candidate)
+        && bytes.starts_with(b"#!")
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("cmux") || text.contains("agentelegraph launch") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_bare_agy_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let dirs =
+        env::split_paths(&path_var).chain(std::iter::once(PathBuf::from("/opt/homebrew/bin")));
+
+    let mut first_fallback: Option<PathBuf> = None;
+    for dir in dirs {
+        let candidate = dir.join("agy");
+        if is_executable(&candidate) {
+            if first_fallback.is_none() {
+                first_fallback = Some(candidate.clone());
+            }
+            if !is_wrapper_script(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    first_fallback
+}
+
+pub(crate) fn read_agy_version(agy_bin: Option<&Path>) -> String {
+    let Some(path) = agy_bin else {
+        return "unknown".to_owned();
+    };
+    if !is_executable(path) {
+        return "unknown".to_owned();
+    }
+    Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.lines().next().map(str::trim).map(str::to_owned))
+        .filter(|line| !line.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+pub(crate) fn binary_on_path(name: &str) -> bool {
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path_var).any(|dir| is_executable(&dir.join(name)))
+}
+
+pub(crate) struct TmuxServerGuard {
+    socket: String,
+}
+
+impl TmuxServerGuard {
+    pub(crate) fn new(suffix: &str) -> Self {
+        Self {
+            socket: format!("agy-canary-{}-{suffix}", std::process::id()),
+        }
+    }
+
+    pub(crate) fn cmd(&self) -> Command {
+        let mut command = Command::new("tmux");
+        command.env_remove("TMUX").env_remove("TMUX_PANE").args([
+            "-L",
+            &self.socket,
+            "-f",
+            "/dev/null",
+        ]);
+        command
+    }
+
+    pub(crate) fn capture_pane(&self, target: &str) -> String {
+        self.cmd()
+            .args(["capture-pane", "-p", "-J", "-S", "-200", "-t", target])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pane_is_dead(&self, target: &str) -> bool {
+        self.cmd()
+            .args(["display-message", "-p", "-t", target, "#{pane_dead}"])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn send_line(&self, target: &str, text: &str) {
+        let _ = self
+            .cmd()
+            .args(["send-keys", "-t", target, "-l", text])
+            .status();
+        let _ = self
+            .cmd()
+            .args(["send-keys", "-t", target, "Enter"])
+            .status();
+    }
+}
+
+impl Drop for TmuxServerGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .cmd()
+            .arg("kill-server")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String> {
+    let dir = TempDir::with_prefix("agy-canary-")
+        .map_err(|err| format!("failed to create temp workspace: {err}"))?;
+    let plugin_dir = dir.path().join(".agents/plugins/agy-canary");
+    fs::create_dir_all(&plugin_dir)
+        .map_err(|err| format!("failed to create plugin directory: {err}"))?;
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&json!({ "name": "agy-canary", "version": "0.1.0" }))
+            .map_err(|err| format!("failed to serialize plugin.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write plugin.json: {err}"))?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(mcp_config)
+            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+
+    let git_status = Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["init", "--quiet"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("failed to run git init: {err}"))?;
+    if !git_status.success() {
+        return Err("git init failed in throwaway probe workspace".to_owned());
+    }
+    Ok(dir)
+}
