@@ -39,9 +39,10 @@ SUBCOMMANDS:
 OPTIONS (long options only; short flags are rejected):
   --backend <tmux|cmux>       Multiplexer backend adapter (default: tmux)
   --scenario <live|mock>      Test peer scenario: offline deterministic mock or real AI CLIs (default: mock)
-  --agents <list>             Comma-separated peer list (mock default: peer-alpha,peer-beta; live default: agy,claude)
+  --agents <list>             Comma-separated peer list (mock default: peer-alpha,peer-beta; live default: agy,claude,codex,opencode)
   --run-id <slug>             Unique descriptive run identifier (default: run-YYYYMMDD-HHMMSS-pid<pid>)
   --timeout-seconds <n>       Bounded wait timeout in seconds (mock default: 45; live default: 120)
+  --checkpoints <list>        Strictly increasing soak durations with s/m/h suffixes (e.g. 10s,1m,5m,30m)
   --broker-bin <path>         Path to agentelegraph binary (default: resolve agentelegraph on PATH)
   --state-dir <dir>           Parent directory for agentelegraph-e2e-<run-id> workspace (default: $TMPDIR or /tmp)
   --keep-temp                 Preserve run workspace, SQLite database, and logs on teardown
@@ -61,7 +62,8 @@ EXAMPLES:
   agentelegraph-mux-e2e apply --backend tmux --scenario mock --run-id demo-01
   agentelegraph-mux-e2e verify --backend tmux --scenario mock --run-id demo-01
   agentelegraph-mux-e2e teardown --backend tmux --run-id demo-01
-  agentelegraph-mux-e2e --backend cmux --scenario live --agents agy,claude --dry-run
+  agentelegraph-mux-e2e run --backend tmux --scenario mock --checkpoints 10s,1m --json
+  agentelegraph-mux-e2e --backend cmux --scenario live --agents agy,claude,codex,opencode --dry-run
 HELPEOF
 }
 
@@ -82,8 +84,8 @@ DESCRIPTION:
 
 OPTIONS:
   --backend <tmux|cmux>   --scenario <live|mock>   --agents <list>   --run-id <slug>
-  --timeout-seconds <n>   --broker-bin <path>      --state-dir <dir> --json
-  --help
+  --timeout-seconds <n>   --checkpoints <list>     --broker-bin <path>
+  --state-dir <dir>       --json                   --help
 
 EXAMPLE:
   agentelegraph-mux-e2e plan --backend tmux --scenario mock --json
@@ -143,8 +145,8 @@ DESCRIPTION:
 
 OPTIONS:
   --backend <tmux|cmux>   --scenario <live|mock>   --agents <list>   --run-id <slug>
-  --timeout-seconds <n>   --broker-bin <path>      --state-dir <dir> --json
-  --help
+  --timeout-seconds <n>   --checkpoints <list>     --broker-bin <path>
+  --state-dir <dir>       --json                   --help
 
 EXAMPLE:
   agentelegraph-mux-e2e verify --backend tmux --scenario mock --run-id demo-01 --json
@@ -185,8 +187,9 @@ DESCRIPTION:
 
 OPTIONS:
   --backend <tmux|cmux>   --scenario <live|mock>   --agents <list>   --run-id <slug>
-  --timeout-seconds <n>   --broker-bin <path>      --state-dir <dir> --keep-temp
-  --dry-run               --json                   --help
+  --timeout-seconds <n>   --checkpoints <list>     --broker-bin <path>
+  --state-dir <dir>       --keep-temp              --dry-run         --json
+  --help
 
 EXAMPLE:
   agentelegraph-mux-e2e run --backend tmux --scenario mock
@@ -215,6 +218,7 @@ OPT_SCENARIO="mock"
 OPT_AGENTS=""
 OPT_RUN_ID=""
 OPT_TIMEOUT_SECONDS=""
+OPT_CHECKPOINTS=""
 OPT_BROKER_BIN=""
 OPT_STATE_DIR=""
 OPT_KEEP_TEMP="false"
@@ -257,6 +261,11 @@ while [[ $# -gt 0 ]]; do
 	--timeout-seconds)
 		require_opt_value "$1" "$#" "${2:-}"
 		OPT_TIMEOUT_SECONDS="$2"
+		shift 2
+		;;
+	--checkpoints)
+		require_opt_value "$1" "$#" "${2:-}"
+		OPT_CHECKPOINTS="$2"
 		shift 2
 		;;
 	--broker-bin)
@@ -333,7 +342,7 @@ if [[ -z "${OPT_AGENTS}" ]]; then
 	if [[ "${OPT_SCENARIO}" == "mock" ]]; then
 		OPT_AGENTS="peer-alpha,peer-beta"
 	else
-		OPT_AGENTS="agy,claude"
+		OPT_AGENTS="agy,claude,codex,opencode"
 	fi
 fi
 
@@ -364,8 +373,9 @@ RUN_DIR="${STATE_DIR_REAL}/agentelegraph-e2e-${OPT_RUN_ID}"
 # shellcheck disable=SC2034
 RESOLVED_BROKER_BIN="$(resolve_broker_bin_optional)"
 
-# Validate --agents eagerly so bad inputs always exit 2.
+# Validate --agents and --checkpoints eagerly so bad inputs always exit 2.
 build_peers_spec_json "${OPT_AGENTS}" >/dev/null
+parse_checkpoints_json "${OPT_CHECKPOINTS}" >/dev/null
 load_mux_backend
 
 case "${OPT_SUBCOMMAND}" in

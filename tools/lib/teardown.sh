@@ -148,6 +148,22 @@ cmd_run() {
 	}
 	trap _run_cleanup_trap EXIT INT TERM
 
+	if [[ "${json_orig}" == "true" && -n "${OPT_CHECKPOINTS:-}" ]]; then
+		OPT_JSON="true"
+		cmd_plan >/dev/null || rc=$?
+		if [[ ${rc} -eq 0 ]]; then
+			cmd_apply >/dev/null || rc=$?
+		fi
+		if [[ ${rc} -eq 0 ]]; then
+			cmd_verify || rc=$?
+		else
+			emit_soak_summary "fail" 0 0 0 "${rc}"
+		fi
+		trap - EXIT INT TERM
+		cmd_teardown >/dev/null || true
+		return "${rc}"
+	fi
+
 	if [[ "${json_orig}" == "true" ]]; then
 		OPT_JSON="true"
 		plan_out="$(cmd_plan)" || rc=$?

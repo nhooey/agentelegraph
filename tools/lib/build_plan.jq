@@ -119,6 +119,7 @@ def peer_ops($desired; $obs):
     run_id: $desired.run_id,
     backend: $desired.backend,
     scenario: $desired.scenario,
+    checkpoints: $desired.checkpoints,
     operations: $ops,
     summary: {
       total_ops: ($ops | length),

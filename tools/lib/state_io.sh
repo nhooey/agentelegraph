@@ -182,9 +182,63 @@ build_peers_spec_json() {
 	printf '%s' "${peers_json}"
 }
 
+parse_checkpoints_json() {
+	local raw_checkpoints="${1:-}"
+	if [[ -z "${raw_checkpoints}" ]]; then
+		printf '[]'
+		return 0
+	fi
+	if [[ "${raw_checkpoints}" == ,* || "${raw_checkpoints}" == *, || "${raw_checkpoints}" == *,,* ]]; then
+		log_err "--checkpoints contains an empty entry: ${raw_checkpoints}"
+		return "${EXIT_USAGE}"
+	fi
+
+	local items=()
+	IFS=',' read -r -a items <<<"${raw_checkpoints}"
+	if [[ "${#items[@]}" -eq 0 ]]; then
+		log_err "--checkpoints must specify at least one duration"
+		return "${EXIT_USAGE}"
+	fi
+
+	local checkpoints_json="[]"
+	local prev_secs=0
+	local item num unit secs
+	for item in "${items[@]}"; do
+		item="${item#"${item%%[![:space:]]*}"}"
+		item="${item%"${item##*[![:space:]]}"}"
+		if [[ ! "${item}" =~ ^[1-9][0-9]*[smh]$ ]]; then
+			log_err "invalid --checkpoints duration '${item}' (expected positive integer with s, m, or h suffix, e.g. 10s,1m,5m)"
+			return "${EXIT_USAGE}"
+		fi
+		unit="${item: -1}"
+		num="${item%[smh]}"
+		case "${unit}" in
+		s) secs=$((num)) ;;
+		m) secs=$((num * 60)) ;;
+		h) secs=$((num * 3600)) ;;
+		*)
+			log_err "invalid --checkpoints duration unit '${unit}' in '${item}'"
+			return "${EXIT_USAGE}"
+			;;
+		esac
+		if [[ "${secs}" -le "${prev_secs}" ]]; then
+			log_err "--checkpoints durations must be strictly increasing (got '${item}' after ${prev_secs}s)"
+			return "${EXIT_USAGE}"
+		fi
+		prev_secs="${secs}"
+		checkpoints_json="$(jq \
+			--arg label "${item}" \
+			--argjson seconds "${secs}" \
+			'. + [{label: $label, seconds: $seconds}]' <<<"${checkpoints_json}")"
+	done
+
+	printf '%s' "${checkpoints_json}"
+}
+
 compute_desired_spec() {
-	local peers_json
+	local peers_json checkpoints_json
 	peers_json="$(build_peers_spec_json "${OPT_AGENTS}")"
+	checkpoints_json="$(parse_checkpoints_json "${OPT_CHECKPOINTS:-}")"
 
 	jq --null-input --sort-keys \
 		--arg run_id "${OPT_RUN_ID}" \
@@ -193,6 +247,7 @@ compute_desired_spec() {
 		--arg scenario "${OPT_SCENARIO}" \
 		--arg run_dir "${RUN_DIR}" \
 		--argjson timeout_seconds "${OPT_TIMEOUT_SECONDS}" \
+		--argjson checkpoints "${checkpoints_json}" \
 		--arg broker_bin "${RESOLVED_BROKER_BIN}" \
 		--argjson peers "${peers_json}" \
 		--from-file "${LIB_DIR}/desired_spec.jq"
@@ -436,6 +491,9 @@ render_plan_human() {
 
 	printf 'Plan: agentelegraph-e2e (run-id: %s, backend: %s, scenario: %s)\n' \
 		"${OPT_RUN_ID}" "${OPT_BACKEND}" "${OPT_SCENARIO}"
+	if [[ -n "${OPT_CHECKPOINTS:-}" ]]; then
+		printf 'Checkpoints: 0s (initial), %s\n' "${OPT_CHECKPOINTS}"
+	fi
 	printf 'Summary: total=%s satisfied=%s pending=%s converged=%s\n\n' \
 		"${total}" "${sat}" "${pend}" "${converged}"
 
