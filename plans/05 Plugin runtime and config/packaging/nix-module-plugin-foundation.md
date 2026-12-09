@@ -7,7 +7,7 @@ touches:
   - nix/modules/darwin.nix
   - nix/modules/home-manager.nix
   - nix/checks/modules.nix
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Base Nix module plugin wiring
@@ -26,6 +26,7 @@ Neither `nix/modules/darwin.nix` nor `nix/modules/home-manager.nix` provides str
   - `mkPluginPackages`: collects referenced plugin `package` derivations so `nix/modules/darwin.nix` and `nix/modules/home-manager.nix` include them in `environment.systemPackages` / `home.packages` alongside `cfg.package`.
   - `mkAssertions`: base assertion plumbing validating that each external plugin sets `package` or `command` consistently, ready for domain-specific alias assertions in [Multiplexer plugins](../../06%20Multiplexer%20plugins/_0-overview.md) and [Storage plugins](../../07%20Storage%20plugins/_0-overview.md).
 - `services.agentelegraph.plugins` remains agnostic to whether `cfg.package` is built from Rust, JVM Clojure, GraalVM `native-image` Clojure, or Babashka.
+- `flake.nix` keeps `devShells.default` free of `self.packages` and `craneLib.devShell { checks = self.checks.${system}; }` (exposing plugin packages in `packages.*`, `apps.*`, `checks.*`, and Nix module package lists rather than `devShells.default`), and recurring multi-repo flake-input bumps across external plugin flakes run through `nix-flake-bump-cascade`.
 - `nix/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with the `pkgs`-threaded options and `--system-config` scaffolding.
 
 ## Transition

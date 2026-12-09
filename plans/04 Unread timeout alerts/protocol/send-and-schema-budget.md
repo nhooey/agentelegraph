@@ -6,7 +6,7 @@ touches:
   - src/protocol/mcp.rs
   - src/core/model/
   - src/core/query.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Send parameter, alert fields, and MCP schema budget

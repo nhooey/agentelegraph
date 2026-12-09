@@ -6,7 +6,7 @@ touches:
   - config/defaults.yaml
   - config/schema.yaml
   - src/config/
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Unified plugin definitions in YAML config

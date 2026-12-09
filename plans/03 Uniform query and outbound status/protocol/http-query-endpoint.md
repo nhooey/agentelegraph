@@ -6,7 +6,7 @@ touches:
   - src/protocol/http.rs
   - src/server/http.rs
   - src/client/mod.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Uniform HTTP POST /query endpoint and client
@@ -18,10 +18,10 @@ observed-commit: 61fc760
 
 ## Desired state
 
-- **Breaking HTTP consolidation:** `src/server/http.rs` replaces `GET /sessions` with `POST /query` accepting the shared typed `Query` JSON payload and returning `200 OK` with `QueryResponse` (or `400 Bad Request` with `ApiErrorResponse` on invalid filter bounds / malformed JSON, and `503 Service Unavailable` on storage errors).
+- `src/server/http.rs` mounts `POST /query` (with zero legacy `GET /sessions` route), accepting the shared typed `Query` JSON payload and returning `200 OK` with `QueryResponse` (or `400 Bad Request` with `ApiErrorResponse` on invalid filter bounds / malformed JSON, and `503 Service Unavailable` on storage errors).
 - `GET /healthz` and `POST /waiters/cancel` remain mounted unchanged.
-- `src/protocol/http.rs` removes `SessionSummaryDto` and `SessionsResponse` and re-exports or wraps the shared `Query` / `QueryResponse` DTOs from `src/core/query.rs`.
-- `BrokerClient` in `src/client/mod.rs` replaces `client.sessions()` with `client.query(&Query)` sending `POST /query` with a JSON body and deserializing `QueryResponse`.
+- `src/protocol/http.rs` re-exports or wraps the shared `Query` / `QueryResponse` DTOs from `src/core/query.rs` with zero `SessionSummaryDto` or `SessionsResponse` types.
+- `BrokerClient` in `src/client/mod.rs` exposes `client.query(&Query)` sending `POST /query` with a JSON body and deserializing `QueryResponse`.
 
 ## Transition
 

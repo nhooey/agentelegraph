@@ -10,7 +10,7 @@ touches:
   - src/core/
   - src/lib.rs
   - flake.nix
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Extract pure-std core into Cargo workspace crate
@@ -25,7 +25,7 @@ Because every module shares the same `[dependencies]` table, nothing in the comp
 - The repository uses a Cargo workspace with `[workspace.package]`, `[workspace.dependencies]`, and `[workspace.lints]` (inheriting `unsafe_code = "forbid"` and Clippy deny lints) housing `crates/agentelegraph-core` alongside the root `agentelegraph` crate.
 - `crates/agentelegraph-core` owns pure-`std` domain types (`SessionId`, `MessageId`, `SessionRecord`, `MessageRecord`, `DeliveryState`, `RegisterMode`, `Harness`), `Query` ADTs and predicates (`SessionSelector`, `MessageFilter`), `CommandEnvelope` / `CallerAwareness`, and pure state machines (`BrokerState`, display formatting/wrapping helpers).
 - `crates/agentelegraph-core/Cargo.toml` has zero I/O or runtime dependencies (`tokio`, `axum`, `rmcp`, `rusqlite`, `reqwest`, `portable-pty`, `rustix`), making accidental I/O coupling a compile-time error.
-- `src/lib.rs` re-exports `agentelegraph_core` under `crate::core` (preserving ergonomic internal imports), and `flake.nix` (`craneLib.buildDepsOnly` / `buildPackage` / `nix/checks/rust.nix`) builds and tests the workspace cleanly.
+- `src/lib.rs` re-exports `agentelegraph_core` under `crate::core` (preserving ergonomic internal imports), and `flake.nix` (`craneLib.buildDepsOnly` / `buildPackage` / `nix/checks/rust.nix`) builds and tests the workspace cleanly while keeping `devShells.default` free of `self.packages` and `craneLib.devShell { checks = self.checks.${system}; }`.
 
 ## Transition
 

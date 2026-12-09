@@ -6,7 +6,7 @@ touches:
   - src/config/
   - src/cli/mod.rs
   - src/cli/config.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Layered merge and schema validation
@@ -25,7 +25,7 @@ observed-commit: 61fc760
 - `validate_config` verifies that `plugins.storage.backend` resolves to an entry present in `plugins.storage.backends` and that every alias in `plugins.multiplexer.order` resolves to an entry in `plugins.multiplexer.plugins`, rejecting unknown aliases with an error suggesting the closest defined alias.
 - Environment variables (`AGENTELEGRAPH_STORAGE_BACKEND`, `AGENTELEGRAPH_STORAGE_DB_PATH`, `AGENTELEGRAPH_STORAGE_BUSY_TIMEOUT_MS`) and CLI flags (`--storage-backend`, `--system-config`, `--db-path`) continue to work, with `--db-path` updating `plugins.storage.backends.sqlite.options.db_path`.
 - Legacy YAML keys (`storage.db_path`, `storage.busy_timeout_ms`, `launch.sync_mux_title`, and `launch.sync_cmux_workspace`) in user configs map onto their canonical `plugins.*` paths while emitting a deprecation warning naming the canonical path.
-- Existing config unit tests (`shipped_defaults_parse_and_cover_exact_schema_keys`, `shipped_defaults_document_every_key_with_a_comment`, `empty_user_config_matches_defaults`, unknown-key suggestions, and provenance checks) remain complete and green.
+- Config unit tests (`shipped_defaults_parse_and_cover_exact_schema_keys`, `shipped_defaults_document_every_key_with_a_comment`, `empty_user_config_matches_defaults`, unknown-key suggestions, and provenance checks) remain complete and green.
 
 ## Transition
 

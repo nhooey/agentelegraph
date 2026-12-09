@@ -8,7 +8,7 @@ touches:
   - src/util/xdg.rs
   - src/launch/stream_matcher.rs
   - src/launch/exit_banner.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Adopt anstyle-parse and etcetera
@@ -22,8 +22,8 @@ Two platform and terminal utility modules hand-roll logic covered by focused cra
 
 ## Desired state
 
-- `Cargo.toml` promotes `anstyle-parse` from a transitive lockfile dependency to a direct dependency and adds `etcetera` as a direct dependency.
-- `src/util/ansi.rs` replaces the hand-rolled `AnsiState` state machine with `anstyle_parse::Parser` (providing full VT100/CSI/OSC/DCS/charset coverage):
+- `Cargo.toml` declares `anstyle-parse` and `etcetera` as direct dependencies.
+- `src/util/ansi.rs` backs ANSI stripping with `anstyle_parse::Parser` (providing full VT100/CSI/OSC/DCS/charset coverage):
   - `AnsiStripper` wraps `anstyle_parse::Parser` with a minimal `Perform` sink that forwards printable text and control bytes (such as `\r`, `\n`, `\t`) while dropping escape sequences across arbitrary PTY read chunk boundaries.
   - `strip_ansi_bytes` and `strip_ansi` drive `AnsiStripper` over input slices with zero hand-rolled escape parsing.
   - `src/launch/stream_matcher.rs` and `src/launch/exit_banner.rs` consume stripped bytes from `AnsiStripper` cleanly across arbitrary chunk boundaries (including multi-byte UTF-8 sequences).

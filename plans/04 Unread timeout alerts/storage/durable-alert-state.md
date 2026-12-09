@@ -8,7 +8,7 @@ touches:
   - src/core/state.rs
   - src/storage/mod.rs
   - src/storage/sqlite/
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Durable alert state and atomic claim
@@ -20,9 +20,9 @@ observed-commit: 61fc760
 
 ## Desired state
 
-- SQLite migration `migrations/0007_unread_timeout_alerts.sql` applies idempotently in `SqliteStore::migrate` (version `7`) and makes two schema additions (reusing existing `sessions.mode` from `migrations/0004_session_mode.sql`):
-  - Adds nullable `unread_alert_at_ms INTEGER` and `unread_alert_sent_at_ms INTEGER` columns to `messages`.
-  - Creates partial index `idx_messages_due_unread_alerts` on `messages (unread_alert_at_ms, id) WHERE delivery_state = 'pending' AND unread_alert_at_ms IS NOT NULL AND unread_alert_sent_at_ms IS NULL` so due-alert scans stay O(due) regardless of historical message volume.
+- SQLite migration `migrations/0007_unread_timeout_alerts.sql` applies idempotently in `SqliteStore::migrate` (version `7`) alongside `sessions.mode` from `migrations/0004_session_mode.sql`:
+  - Defines nullable `unread_alert_at_ms INTEGER` and `unread_alert_sent_at_ms INTEGER` columns on `messages`.
+  - Defines partial index `idx_messages_due_unread_alerts` on `messages (unread_alert_at_ms, id) WHERE delivery_state = 'pending' AND unread_alert_at_ms IS NOT NULL AND unread_alert_sent_at_ms IS NULL` so due-alert scans stay O(due) regardless of historical message volume.
 - `BrokerStore` defines `claim_due_unread_alerts(&mut self, now: TimestampMs, limit: usize) -> Result<Vec<MessageRecord>, StorageError>` that atomically transitions eligible rows (`delivery_state = 'pending' AND unread_alert_at_ms IS NOT NULL AND unread_alert_at_ms <= now AND unread_alert_sent_at_ms IS NULL`) by setting `unread_alert_sent_at_ms = now` inside a single `Immediate` write transaction before returning the claimed records.
 - `BrokerStore::query` and `BrokerStore::caller_awareness` project `unread_alert_at` and `unread_alert_sent_at` on returned rows so pull-based delivery and alert-deadline inspection works through the uniform query surface with zero duplicate store methods.
 - `InMemoryStore` and `SqliteStore` behave identically on send, drain, revoke, query, claim, and restart-recovery scenarios.

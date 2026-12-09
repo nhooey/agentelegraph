@@ -6,7 +6,7 @@ needs:
   - plugin-config-definitions
   - layered-merge-validation
   - nix-module-plugin-foundation
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Plugin runtime and config

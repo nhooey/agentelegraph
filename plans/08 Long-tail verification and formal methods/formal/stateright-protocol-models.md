@@ -6,7 +6,7 @@ touches:
   - Cargo.toml
   - Cargo.lock
   - tests/formal_models.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Embedded stateright protocol model checks

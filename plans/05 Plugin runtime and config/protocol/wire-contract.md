@@ -6,7 +6,7 @@ touches:
   - src/plugins/protocol.rs
   - src/plugins/mod.rs
   - src/lib.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # General plugin wire contract

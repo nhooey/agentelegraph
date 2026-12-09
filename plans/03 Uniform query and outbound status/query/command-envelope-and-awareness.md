@@ -9,7 +9,7 @@ touches:
   - src/config/
   - config/defaults.yaml
   - config/schema.yaml
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Command envelope, caller awareness, and display config

@@ -4,7 +4,7 @@ needs:
   - indexed-query-and-awareness-store
 touches:
   - src/broker/
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Uniform broker query execution and piggybacked awareness
@@ -16,11 +16,11 @@ observed-commit: 61fc760
 
 ## Desired state
 
-- `BrokerService::query(&self, query: Query, caller_session: Option<&SessionId>) -> Result<CommandEnvelope<QueryResponse>, BrokerError>` replaces `BrokerService::list_sessions`:
+- `BrokerService::query(&self, query: Query, caller_session: Option<&SessionId>) -> Result<CommandEnvelope<QueryResponse>, BrokerError>` is the single broker read entry point:
   - Executes `store.query(...)` without mutating any message state or triggering `WakeupHub` / `ChannelRegistry`.
   - Joins live in-process liveness (`has_active_listener` from `WakeupHub` + `ChannelRegistry`) to classify `RecipientStatus` (`listening`, `idle`, `stale`) on every session row and on message `sender_status` / `recipient_status` facets before applying status filters and final `limit`.
   - Computes `threads` and `summary` aggregations consistently over the post-join rows.
-- `BrokerService::send` (replacing `send_message`) resolves `SendTarget::Filtered` through the exact same `SessionSelector` + live-liveness pipeline and enforces atomic `min_recipients` / `max_recipients` / `dry_run` count guards before enqueuing any message.
+- `BrokerService::send` resolves `SendTarget::Filtered` through the exact same `SessionSelector` + live-liveness pipeline and enforces atomic `min_recipients` / `max_recipients` / `dry_run` count guards before enqueuing any message.
 - Every authenticated or connection-bound broker command (`register`, `query`, `send`, `revoke`, `wait`) returns `CommandEnvelope<T>` populated by a shared `BrokerService::compute_caller_awareness(&self, caller: &SessionId, now: TimestampMs)` helper:
   - Fetches `RawCallerAwareness` via `store.caller_awareness(...)` using configured `outbound_unread_min_age_seconds` and `outbound_unread_max_items`.
   - Enriches each `PendingOutboundSummary` with the recipient's live `RecipientStatus` and optional `unread_alert_in_seconds` when an unread-timeout deadline from [Unread timeout alerts](../../04%20Unread%20timeout%20alerts/_0-overview.md) is set.

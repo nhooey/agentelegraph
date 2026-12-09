@@ -9,7 +9,7 @@ needs:
   - http-query-endpoint
   - uniform-query-cli
   - plugins-hooks-docs-and-tests
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Uniform query and outbound status
@@ -67,9 +67,9 @@ flowchart LR
 
 - A single pure-`std` `Query` ADT in `src/core/query.rs` spans `sessions`, `messages`, `threads`, and `summary` views with typed session predicates (`SessionSelector`), message predicates (`MessageFilter`), time intervals and age bounds, sender/recipient live `RecipientStatus` joins, group-by aggregations, sorting, limits, and `include_body` control.
 - `send` targeting reuses `SessionSelector` directly alongside atomic `min_recipients`, `max_recipients`, and `dry_run` count guards.
-- `migrations/0006_query_indexes.sql` adds composite indexes on `messages` (`(delivery_state, from_session, created_at_ms)`, `(delivery_state, to_session, created_at_ms)`, and `(created_at_ms)`) so both `Query` and per-command `caller_awareness` execute in under `1 ms` without full-table scans, with full `InMemoryStore` and `SqliteStore` parity behind a backend-agnostic `BrokerStore::query` and `BrokerStore::caller_awareness` contract.
+- `migrations/0006_query_indexes.sql` defines composite indexes on `messages` (`(delivery_state, from_session, created_at_ms)`, `(delivery_state, to_session, created_at_ms)`, and `(created_at_ms)`) so both `Query` and per-command `caller_awareness` execute in under `1 ms` without full-table scans, with full `InMemoryStore` and `SqliteStore` parity behind a backend-agnostic `BrokerStore::query` and `BrokerStore::caller_awareness` contract.
 - Every authenticated broker command (`register`, `query`, `send`, `revoke`, `wait`) returns a uniform `CommandEnvelope<T>` carrying optional `caller_awareness` (the caller's still-`pending` outbound messages with message ID, recipient, thread, age, live recipient status, and optional unread-alert countdown, plus `pending_inbound_count`) and appends a single compact footer line to `rendered` when non-empty, governed by `config/defaults.yaml` and `config/schema.yaml`.
-- One uniform `query` surface replaces fragmented read paths across MCP (`query` replacing `list_sessions` inside a 5-tool `<= 4,500 B` catalog), HTTP (`POST /query` replacing `GET /sessions`), and CLI (`agentelegraph query` plus `messages` and `unread` aliases replacing `agentelegraph sessions` and `list`).
+- One uniform `query` surface serves read operations across MCP (`query` inside a 5-tool `<= 4,500 B` catalog with quoted-metadata `toolSummary` templates), HTTP (`POST /query`), and CLI (`agentelegraph query` plus `messages` and `unread` aliases).
 - All harness plugins, hooks, `skills/agentelegraph/SKILL.md`, `README.md`, and integration/E2E tests reflect the breaking consolidation cleanly.
 
 ### Check

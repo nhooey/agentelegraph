@@ -8,7 +8,7 @@ touches:
   - src/storage/mod.rs
   - src/storage/sqlite/
   - src/core/state.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Indexed storage queries and awareness boundary
@@ -20,11 +20,11 @@ observed-commit: 61fc760
 
 ## Desired state
 
-- `migrations/0006_query_indexes.sql` adds three composite indexes on `messages` applied idempotently by `SqliteStore::migrate`:
+- `migrations/0006_query_indexes.sql` defines three composite indexes on `messages` applied idempotently by `SqliteStore::migrate`:
   - `idx_messages_state_from_created ON messages (delivery_state, from_session, created_at_ms)` for sub-millisecond per-command outbound-unread lookups and sender queries.
   - `idx_messages_state_to_created ON messages (delivery_state, to_session, created_at_ms)` for recipient pending counts and inbox peeks.
   - `idx_messages_created_at ON messages (created_at_ms)` for time-bounded message and thread queries.
-- `BrokerStore` replaces `list_sessions` with two composable, strictly read-only (`&self`) methods implemented symmetrically in `InMemoryStore` (`BrokerState` in `src/core/state.rs`) and `SqliteStore`:
+- `BrokerStore` exposes two composable, strictly read-only (`&self`) methods implemented symmetrically in `InMemoryStore` (`BrokerState` in `src/core/state.rs`) and `SqliteStore` (with zero legacy `list_sessions` method):
   - `query(&self, query: &Query, now: TimestampMs, default_ttl_seconds: u64) -> Result<StorageQueryResult, StorageError>` pushing state, sender/recipient exact filters, time/age bounds, ordering, and `LIMIT` into indexed SQL while never modifying `delivery_state` or `delivered_at_ms`.
   - `caller_awareness(&self, session_id: &SessionId, now: TimestampMs, min_age_seconds: u64, max_items: usize) -> Result<RawCallerAwareness, StorageError>` returning the caller's bounded pending outbound rows (oldest-first or newest-first per config), total pending outbound count, and caller's own `pending_inbound_count` in under `1 ms` with zero full-table scans.
 - The `query` and `caller_awareness` boundary aligns directly with `StorageBackend` in [Storage plugins](../../07%20Storage%20plugins/_0-overview.md) so external plugins (Datalevin, Datahike, CozoDB, Dolt, XTDB) implement one composable query primitive instead of separate `list_sessions`, `count_unread`, and `pending_*` RPCs.

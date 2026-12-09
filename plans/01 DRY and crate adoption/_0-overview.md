@@ -12,7 +12,7 @@ needs:
   - shared-hook-unwrapping-and-secret-cache
   - sqlite-row-mapping-dedup
   - dedup-bin-utilities
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # DRY and crate adoption
@@ -83,12 +83,12 @@ See [_1-decisions.md](_1-decisions.md) for the crate-adoption evaluation matrix 
 ## Desired state
 
 - All atomic and owner-only file writes in the workspace go through `crate::util::fs` (`tempfile::NamedTempFile::new_in` + `.persist()`), and `PATH` executable lookups go through `crate::util::path` backed by `which` (`which::which` / `which::which_in`).
-- `chrono` (`default-features = false, features = ["clock", "std"]`) is promoted from a transitive lockfile dependency to a direct dependency in `Cargo.toml`, replacing both hand-rolled Howard Hinnant UTC calendar implementations.
+- `chrono` (`default-features = false, features = ["clock", "std"]`) is a direct dependency in `Cargo.toml` and backs UTC calendar formatting in both `src/core/display/format.rs` and `src/bin/mux_e2e/cli.rs` with zero hand-rolled civil-from-days math.
 - `shlex` (promoted from `Cargo.lock`) backs `crate::util::shell_quote` / `format_shell_command` / `format_shell_command_with_env`, and `wildmatch` backs `crate::core::filter::glob_match`.
 - `anstyle-parse` (promoted from `Cargo.lock`) backs `crate::util::ansi` (`AnsiStripper`, `strip_ansi_bytes`, `strip_ansi`), and `etcetera::base_strategy::Xdg` backs process-environment XDG directory resolution in `crate::util::xdg`.
 - `humantime` backs checkpoint duration parsing in `src/bin/mux_e2e/cli.rs` and compact duration formatting in `src/core/display/format.rs`.
 - `textwrap` (with `unicode-width`) and `comfy-table` (`presets::UTF8_FULL`) back Unicode-aware message wrapping in `src/core/display/wrap.rs` and terminal session tables in `src/core/display/table.rs`.
-- `src/healthz.rs` is removed and all `/healthz` probing and exit-code constants live on `crate::client::BrokerClient` (`src/client/mod.rs`).
+- `src/healthz.rs` does not exist and all `/healthz` probing and exit-code constants live on `crate::client::BrokerClient` (`src/client/mod.rs`).
 - One shared `crate::client::mcp::McpHttpClient` serves `src/bin/mux_e2e/mock_peer.rs`, `tests/e2e_broker.rs`, `tests/mux_e2e_driver.rs`, and `tests/upstream_workaround_canaries.rs`.
 - Claude and Antigravity hooks share recursive tool-response unwrapping, prompt-submit timing recording, `util::xdg::sanitize_filename_component`, and `RegisterMode::parse`.
 - `src/storage/sqlite/sessions.rs` decodes `SessionRecord` columns through one shared helper across `list_sessions_sql` and `get_session_sql`.

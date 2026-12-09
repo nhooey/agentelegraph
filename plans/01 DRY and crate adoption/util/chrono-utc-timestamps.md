@@ -5,7 +5,7 @@ touches:
   - Cargo.toml
   - src/core/display/format.rs
   - src/bin/mux_e2e/cli.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Promote chrono for UTC timestamps
@@ -21,10 +21,10 @@ Meanwhile, `chrono` is already resolved and compiled in `Cargo.lock` as a transi
 
 ## Desired state
 
-- `Cargo.toml` declares `chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }` as a direct dependency without adding any new crates to `Cargo.lock`.
-- `src/core/display/format.rs::format_utc_timestamp` formats `TimestampMs` using `chrono::DateTime::from_timestamp_secs` (or `from_timestamp_millis` floored to whole seconds to preserve exact `div_euclid(1000)` semantics for pre-epoch timestamps) and `.format("%Y-%m-%d %H:%M:%S UTC")`, with no manual calendar math.
-- `src/bin/mux_e2e/cli.rs::generate_default_run_id` formats `chrono::Utc::now().format("%Y%m%d-%H%M%S")` directly, deleting `unix_secs_to_utc_ymd_hms`.
-- Output formatting for epoch, leap-day (`2024-02-29`), year-boundary, and negative/sub-second timestamps remains byte-for-byte identical to the previous implementation.
+- `Cargo.toml` declares `chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }` as a direct dependency without extra lockfile crates.
+- `src/core/display/format.rs::format_utc_timestamp` formats `TimestampMs` using `chrono::DateTime::from_timestamp_secs` (or `from_timestamp_millis` floored to whole seconds to preserve exact `div_euclid(1000)` semantics for pre-epoch timestamps) and `.format("%Y-%m-%d %H:%M:%S UTC")`, with zero manual calendar math.
+- `src/bin/mux_e2e/cli.rs::generate_default_run_id` formats `chrono::Utc::now().format("%Y%m%d-%H%M%S")` directly with zero local `unix_secs_to_utc_ymd_hms` helper.
+- Output formatting for epoch, leap-day (`2024-02-29`), year-boundary, and negative/sub-second timestamps matches the `YYYY-MM-DD HH:MM:SS UTC` contract byte-for-byte.
 
 ## Transition
 

@@ -9,7 +9,7 @@ touches:
   - src/core/display/tests.rs
   - src/config/tests.rs
   - src/protocol/mcp.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Insta golden snapshots and cargo-nextest inner loop
@@ -25,13 +25,13 @@ Display and schema regressions are currently guarded only by brittle substring a
 
 ## Desired state
 
-- `insta` (with `yaml` and `json` features) is added to `[dev-dependencies]` in `Cargo.toml` and `flake.nix` `extraAssetFilter` includes `.snap` files so `craneLib.cargoTest` runs snapshot assertions inside `nix flake check`.
+- `insta` (with `yaml` and `json` features) is declared in `[dev-dependencies]` in `Cargo.toml` and `flake.nix` `extraAssetFilter` includes `.snap` files so `craneLib.cargoTest` runs snapshot assertions inside `nix flake check`.
 - Deterministic `insta` golden snapshots cover:
   - Rendered Markdown cards (inbound message, outbound confirmation, revoke, error, and multi-line code blocks) in `src/core/display/tests.rs`.
   - Rendered terminal box tables (empty, ASCII, wide Unicode/CJK, and narrow-width wrapping) in `src/core/display/tests.rs`.
   - Normalized `config/schema.yaml` output in `src/config/tests.rs`.
   - Serialized MCP tool catalog JSON (alongside the `<= 4,500 B` byte-budget and zero-`$defs`/`$ref`/`oneOf`/`anyOf` assertions) in `src/protocol/mcp.rs`.
-- `flake.nix` `devshells.default` includes `pkgs.cargo-nextest` so developers and agents can run `cargo nextest run` for fast parallel per-test execution and clean failure isolation.
+- `flake.nix` `devshells.default.packages` includes `pkgs.cargo-nextest` (while keeping `devShells.default` free of `self.packages` and `craneLib.devShell { checks = self.checks.${system}; }`) so developers and agents can run `cargo nextest run` for fast parallel per-test execution and clean failure isolation.
 
 ## Transition
 

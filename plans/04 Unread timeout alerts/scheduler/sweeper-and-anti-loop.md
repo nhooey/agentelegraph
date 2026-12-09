@@ -8,7 +8,7 @@ touches:
   - src/channels/mod.rs
   - src/server/http.rs
   - src/cli/serve.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Background sweeper and anti-loop invariants
@@ -25,8 +25,8 @@ There is no mechanism to enqueue or deliver synthetic unread-timeout notificatio
 - Safety and anti-loop invariants hold unconditionally:
   - **No alert on alerts:** synthetic unread-timeout notifications are enqueued with `unread_alert_at: None` and tagged with metadata (`agentelegraph.kind = "unread_timeout_alert"`, `agentelegraph.original_message_id = "<id>"`), guaranteeing zero risk of infinite alert loops.
   - **Cancel on delivery or revoke:** messages that transitioned to `delivered` or `revoked` before the claim transaction are excluded by the storage predicate and never trigger an alert.
-  - **Suppress inactive or `send-only` senders:** if `from_session` is no longer registered, has exceeded `sessions.ttl_seconds` with no active listener, or registered with `RegisterMode::SendOnly` (persisted in `sessions.mode`), the claim still marks `unread_alert_sent_at` so it is never retried and no synthetic notification is enqueued.
-- Eligible alerts enqueue a synthetic notification addressed to `from_session` (reporting `to_session`, `original_message_id`, elapsed wait duration, and current `RecipientStatus`) and notify `from_session` through the existing `WakeupHub::notify` and `ChannelRegistry::push_message` delivery path.
+  - **Suppress inactive or `send-only` senders:** if `from_session` is unregistered, has exceeded `sessions.ttl_seconds` with no active listener, or registered with `RegisterMode::SendOnly` (persisted in `sessions.mode`), the claim still marks `unread_alert_sent_at` so it is never retried and no synthetic notification is enqueued.
+- Eligible alerts enqueue a synthetic notification addressed to `from_session` (reporting `to_session`, `original_message_id`, elapsed wait duration, and live `RecipientStatus`) and notify `from_session` through the `WakeupHub::notify` and `ChannelRegistry::push_message` delivery path.
 
 ## Transition
 

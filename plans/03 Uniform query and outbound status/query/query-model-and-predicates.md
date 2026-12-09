@@ -5,7 +5,7 @@ touches:
   - src/core/filter.rs
   - src/core/model/
   - src/core/mod.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Uniform query model and selector predicates
@@ -19,7 +19,7 @@ There is no typed `MessageFilter`, time-interval or age predicate, thread projec
 
 - `src/core/query.rs` defines a pure-`std` `Query` ADT unifying all read operations across CLI, HTTP, MCP, and storage without any free-text DSL:
   - `QueryView`: `Sessions`, `Messages`, `Threads`, and `Summary`.
-  - `SessionSelector` (replacing `SessionFilter`): `session_id` glob, `vendor: Vec<ClientVendor>`, `workspace` glob, `mode: Vec<RegisterMode>`, `status: Vec<RecipientStatus>`, `exclude_self: Option<bool>`, `exclude_sessions: Vec<String>`, `ttl_seconds: Option<u64>`, and `last_seen_within_seconds: Option<u64>`.
+  - `SessionSelector`: `session_id` glob, `vendor: Vec<ClientVendor>`, `workspace` glob, `mode: Vec<RegisterMode>`, `status: Vec<RecipientStatus>`, `exclude_self: Option<bool>`, `exclude_sessions: Vec<String>`, `ttl_seconds: Option<u64>`, and `last_seen_within_seconds: Option<u64>`.
   - `MessageFilter`: `from_session` glob, `to_session` glob, `thread_id` glob, `state: Vec<DeliveryState>` (`pending`, `delivered`, `revoked`), `created_after_ms: Option<TimestampMs>`, `created_before_ms: Option<TimestampMs>`, `delivered_after_ms: Option<TimestampMs>`, `delivered_before_ms: Option<TimestampMs>`, `min_age_seconds: Option<u64>`, `max_age_seconds: Option<u64>`, `sender_status: Vec<RecipientStatus>`, and `recipient_status: Vec<RecipientStatus>`.
   - `SummaryGroupBy`: `UnreadBySender`, `UnreadByRecipient`, `CountsByState`, and `CountsByVendor`.
   - `QuerySort`: `CreatedAsc`, `CreatedDesc`, `AgeDesc`, `SessionIdAsc`, and `LastSeenDesc`.

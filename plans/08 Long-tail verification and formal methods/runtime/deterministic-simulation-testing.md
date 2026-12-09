@@ -8,7 +8,7 @@ touches:
   - Cargo.lock
   - src/broker/service.rs
   - tests/dst_broker.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Seeded virtual-clock Deterministic Simulation Testing
