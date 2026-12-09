@@ -3,6 +3,8 @@ state: proposed
 needs:
   - atomic-fs-and-path-helpers
   - chrono-utc-timestamps
+  - adopt-shlex-and-wildmatch
+  - adopt-humantime
 touches:
   - src/util/mod.rs
   - src/bin/mux_e2e/cli.rs

@@ -2,6 +2,8 @@
 state: proposed
 needs: []
 touches:
+  - Cargo.toml
+  - Cargo.lock
   - src/util/mod.rs
   - src/util/fs.rs
   - src/util/path.rs
@@ -27,20 +29,23 @@ Separately, no shared `PATH` executable lookup helper exists in `src/util/`, cau
 
 ## Desired state
 
+- `Cargo.toml` declares `which` as a direct dependency.
 - `src/util/fs.rs` (exported from `src/util/mod.rs`) provides pure-`tempfile` atomic file helpers:
   - `ensure_owner_only_dir(dir: &Path) -> Result<(), std::io::Error>` creates `dir` recursively and enforces `0o700` permissions on Unix.
   - `write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` creates a sibling `tempfile::NamedTempFile::new_in(parent)`, writes `bytes`, syncs, and atomically replaces `path` via `.persist(path)` (mapping `PersistError` to `std::io::Error` and cleaning up automatically on drop).
   - `write_owner_only_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` writes via `NamedTempFile::new_in(parent)`, enforces `0o600` permissions on Unix before persisting, calls `sync_all()`, and atomically replaces `path` via `.persist(path)`.
-- `src/util/path.rs` (exported from `src/util/mod.rs`) provides `std`-only executable resolution helpers with zero new runtime dependencies:
-  - `is_executable_file(path: &Path) -> bool` checks that `path` is a regular file (and has any `0o111` mode bit on Unix).
-  - `find_on_path(binary: &str) -> Option<PathBuf>` and a pure testable `find_on_path_in(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf>` resolve executables across `std::env::split_paths`.
+- `src/util/path.rs` (exported from `src/util/mod.rs`) delegates `PATH` executable lookup to `which`:
+  - `is_executable_file(path: &Path) -> bool` checks that a direct file path is a regular executable file (for explicit binary override checks).
+  - `find_on_path(binary: &str) -> Option<PathBuf>` delegates to `which::which(binary).ok()`.
+  - `find_on_path_in(binary: &str, path_var: Option<&OsStr>, cwd: &Path) -> Option<PathBuf>` delegates to `which::which_in(binary, path_var, cwd).ok()` for deterministic `PATH` injection in tests.
 - `src/hooks/antigravity/state_cache.rs`, `src/hooks/claude/secrets.rs`, `src/hooks/timing.rs`, and `src/bin/mux_e2e/mux_cmux.rs` delegate to `crate::util::fs`, removing `STATE_TMP_COUNTER`, `FILE_COUNTER`, duplicate `restrict_dir_permissions`, and non-atomic `truncate(true)` secret writes.
 - `src/hooks/claude/secrets.rs` calls `crate::util::xdg::sanitize_filename_component` in `secret_cache_path` instead of duplicating character sanitization.
 
 ## Transition
 
+- Add `which` to `[dependencies]` in `Cargo.toml` and update `Cargo.lock`.
 - Create `src/util/fs.rs` with `ensure_owner_only_dir`, `write_atomic`, and `write_owner_only_atomic` backed by `tempfile::NamedTempFile::new_in` and `.persist()`, plus unit tests verifying atomic replacement, `0o700`/`0o600` Unix permissions, and zero leftover temp files.
-- Create `src/util/path.rs` with `is_executable_file`, `find_on_path_in`, and `find_on_path`, plus unit tests covering executable files, non-executable files, directories, and multi-entry `PATH` precedence.
+- Create `src/util/path.rs` wrapping `which::which` and `which::which_in` alongside `is_executable_file`, plus unit tests covering executable files, non-executable files, directories, and multi-entry `PATH` precedence via `find_on_path_in`.
 - Export `pub mod fs;` and `pub mod path;` from `src/util/mod.rs`.
 - Migrate `src/hooks/antigravity/state_cache.rs`, `src/hooks/claude/secrets.rs`, `src/hooks/timing.rs`, and `src/bin/mux_e2e/mux_cmux.rs` to `crate::util::fs`, and replace the inline sanitizer in `src/hooks/claude/secrets.rs` with `crate::util::xdg::sanitize_filename_component`.
 - Run `cargo test` and verify existing state-cache, secret-cache, timing, and `cmux` driver tests pass with owner-only atomic writes.
