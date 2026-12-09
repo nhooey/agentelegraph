@@ -1,0 +1,36 @@
+---
+state: proposed
+needs:
+  - durable-alert-state
+  - sweeper-and-anti-loop
+touches:
+  - src/core/display/
+  - src/broker/
+  - src/channels/mod.rs
+  - skills/agentelegraph/SKILL.md
+  - README.md
+observed-commit: 61fc760
+---
+
+# Alert card rendering and documentation
+
+## Observed state
+
+`src/core/display/` provides formatters for registration, inbound and outbound messages, revocations, session lists, send-time recipient warnings, and caller-awareness footers, but no dedicated formatter for delayed unread-timeout alert cards.
+`skills/agentelegraph/SKILL.md` and `README.md` do not document `notify_if_unread_after_seconds`, `messages.default_unread_alert_after_seconds`, or how unread-timeout deadlines surface in `query` and `caller_awareness`.
+
+## Desired state
+
+- `src/core/display/` provides a pure `format_unread_alert_with_style` formatter rendering delayed alerts cleanly in both Markdown and plain-text targets (for example `⏳ ❯ Unread after 5m: 🤖·<to_session>  🔖·<id> (still pending, <recipient_status>)`), using configured `DisplayFormat` tokens (`unread_alert_prefix`), honoring the 80-column fallback rule cap (`rule_fallback_width` / `rule_max_width`), and preserving newlines verbatim.
+- `WaitOutcome::into_response` (`src/broker/`) and `ChannelRegistry` (`src/channels/mod.rs`) detect synthetic unread-timeout alert records by metadata and render them with `format_unread_alert_with_style` instead of a generic peer-message header.
+- Pull-based inspection of `unread_alert_at` and `unread_alert_sent_at` works directly through the uniform `query` surface (`POST /query`, MCP `query`, `agentelegraph query messages`, `agentelegraph messages`, `agentelegraph unread`) and `caller_awareness` countdowns from [Uniform query and outbound status](../../03%20Uniform%20query%20and%20outbound%20status/_0-overview.md) with zero duplicate HTTP or CLI endpoints.
+- `skills/agentelegraph/SKILL.md` and `README.md` concisely document:
+  - `send` defaults to a delayed unread alert after `300` seconds (configurable via `messages.default_unread_alert_after_seconds`), accepts `notify_if_unread_after_seconds: 0` for fire-and-forget messages, and never triggers alert loops.
+  - When an unread-timeout alert arrives, the sender can inspect status via `query` / `agentelegraph unread`, follow up, or call `revoke` if the message is still pending.
+
+## Transition
+
+- Add `format_unread_alert_with_style` and duration-formatting helpers (such as `300s` -> `5m`) in `src/core/display/`, reusing existing rule-width clamping and newline preservation.
+- Route synthetic unread-timeout alert messages through `format_unread_alert_with_style` in `src/broker/` and `src/channels/mod.rs`.
+- Add concise unread-timeout alert guidance to `skills/agentelegraph/SKILL.md` and update `README.md` configuration tables with `messages.default_unread_alert_after_seconds`, `messages.unread_alert_poll_interval_ms`, and `display.unread_alert_prefix`.
+- Add snapshot and unit tests covering compact alert formatting, 80-column rule bounds, and alert-deadline rendering in `caller_awareness` footers, and verify one-sentence-per-line Markdown hygiene on modified docs.
