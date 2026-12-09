@@ -1,6 +1,6 @@
 //! Antigravity `SessionStart` hook handler.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use super::client::{
 };
 use super::state_cache::{
     AntigravityConversationState, default_state_dir, load_conversation_state,
-    record_conversation_title,
+    record_conversation_title, record_surface_conversation_state, resolve_surface_key_with,
 };
 
 /// Antigravity `SessionStart` hook payload received on stdin.
@@ -37,10 +37,13 @@ pub struct AntigravitySessionStartEnv {
     pub csrf_token: Option<String>,
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
+    pub surface_key: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl AntigravitySessionStartEnv {
-    /// Reads `AGENTELEGRAPH_LAUNCH_NAME` and `ANTIGRAVITY_*` variables via an injectable lookup.
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, and multiplexer surface variables
+    /// via an injectable lookup.
     pub fn from_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -49,20 +52,24 @@ impl AntigravitySessionStartEnv {
             let raw = lookup(key);
             non_empty_trimmed(raw.as_deref()).map(ToOwned::to_owned)
         };
+        let surface_key = resolve_surface_key_with(&lookup);
         Self {
             launch_name: clean(ENV_LAUNCH_NAME),
             ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
             csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
             conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
             state_dir: None,
+            surface_key,
+            cwd: None,
         }
     }
 
-    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, and the XDG state directory
-    /// from the process environment.
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, multiplexer surface variables,
+    /// the current working directory, and the XDG state directory from the process environment.
     pub fn from_env() -> Self {
         Self {
             state_dir: default_state_dir(),
+            cwd: std::env::current_dir().ok(),
             ..Self::from_lookup(|key| std::env::var(key).ok())
         }
     }
@@ -200,6 +207,39 @@ pub struct SessionStartOutcome {
 ///   the per-conversation state cache, and emits an `injectSteps` `systemMessage` telling the
 ///   model to skip `agentelegraph session-title`.
 /// - Never fails or blocks startup; missing env vars or HTTP failures degrade cleanly to `{}`.
+fn resolve_hook_workspace<'a>(
+    payload: &'a AntigravitySessionStartPayload,
+    fallback_cwd: Option<&'a Path>,
+) -> Option<&'a Path> {
+    non_empty_trimmed(payload.cwd.as_deref())
+        .or_else(|| {
+            payload
+                .workspace_paths
+                .iter()
+                .find_map(|p| non_empty_trimmed(Some(p.as_str())))
+        })
+        .map(Path::new)
+        .or(fallback_cwd)
+}
+
+fn record_session_start_surface(
+    env: &AntigravitySessionStartEnv,
+    payload: &AntigravitySessionStartPayload,
+    session_id: Option<&str>,
+    now_ms: i64,
+) {
+    let (Some(state_dir), Some(surface_key), Some(conv_id), Some(cwd)) = (
+        env.state_dir.as_deref(),
+        env.surface_key.as_deref(),
+        env.resolve_conversation_id(payload.conversation_id.as_deref()),
+        resolve_hook_workspace(payload, env.cwd.as_deref()),
+    ) else {
+        return;
+    };
+    let _ =
+        record_surface_conversation_state(state_dir, surface_key, cwd, conv_id, session_id, now_ms);
+}
+
 pub async fn handle_session_start_at(
     raw_json: &str,
     env: &AntigravitySessionStartEnv,
@@ -214,6 +254,10 @@ pub async fn handle_session_start_at(
             .as_deref()
             .zip(env.resolve_conversation_id(payload.conversation_id.as_deref()))
             .and_then(|(dir, conv_id)| load_conversation_state(dir, conv_id));
+        let cached_session_id = cached
+            .as_ref()
+            .and_then(|state| non_empty_trimmed(state.session_id.as_deref()));
+        record_session_start_surface(env, &payload, cached_session_id, now_ms);
         if let Some(state) = cached
             && let Some(hook_output) = format_resumed_session_start_system_message(&state)
         {
@@ -232,6 +276,8 @@ pub async fn handle_session_start_at(
             hook_output: json!({}),
         };
     };
+
+    record_session_start_surface(env, &payload, Some(launch_name), now_ms);
 
     let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
     else {
@@ -423,6 +469,8 @@ mod tests {
             csrf_token: Some("test-token".to_owned()),
             conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: None,
+            cwd: None,
         };
         let stdin_json = json!({
             "conversationId": "conv-start",
@@ -487,6 +535,8 @@ mod tests {
             csrf_token: None,
             conversation_id: Some("conv-1".to_owned()),
             state_dir: None,
+            surface_key: None,
+            cwd: None,
         };
         let outcome = handle_session_start(&stdin_json, &env_missing).await;
         assert_eq!(
@@ -514,6 +564,8 @@ mod tests {
             csrf_token: Some("tok".to_owned()),
             conversation_id: None,
             state_dir: None,
+            surface_key: None,
+            cwd: None,
         };
         let failed = handle_session_start(&stdin_json, &env_failing).await;
         assert_eq!(
@@ -534,6 +586,8 @@ mod tests {
             csrf_token: Some("tok".to_owned()),
             conversation_id: Some("conv-1".to_owned()),
             state_dir: None,
+            surface_key: None,
+            cwd: None,
         };
         let outcome = handle_session_start(r#"{"conversationId":"conv-1"}"#, &env).await;
         assert_eq!(
@@ -580,6 +634,8 @@ mod tests {
             csrf_token: None,
             conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: None,
+            cwd: None,
         };
         let stdin_json = json!({
             "conversationId": "conv-resume",
@@ -611,5 +667,64 @@ mod tests {
                 hook_output: json!({}),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn session_start_records_surface_mapping_for_fresh_and_resumed_sessions() {
+        use super::super::state_cache::load_surface_conversation_state;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        // Fresh launch with payload cwd and CMUX surface key.
+        let fresh_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-tab-1".to_owned()),
+            ls_address: None,
+            csrf_token: None,
+            conversation_id: None,
+            state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: Some("cmux:surface:11".to_owned()),
+            cwd: None,
+        };
+        let fresh_stdin = json!({
+            "conversationId": "conv-fresh-11",
+            "cwd": ws.path().to_string_lossy(),
+        })
+        .to_string();
+        let _ = handle_session_start_at(&fresh_stdin, &fresh_env, 10_000).await;
+        let fresh_surface =
+            load_surface_conversation_state(state_dir.path(), "cmux:surface:11", ws.path())
+                .unwrap();
+        assert_eq!(fresh_surface.conversation_id, "conv-fresh-11");
+        assert_eq!(fresh_surface.session_id.as_deref(), Some("agy-tab-1"));
+        assert_eq!(fresh_surface.updated_at_ms, 10_000);
+
+        // Resumed launch (no launch_name) with fallback env.cwd and cached session_id.
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-resumed-22",
+            "agy-resumed-22",
+            "sec-22",
+            11_000,
+        )
+        .unwrap();
+        let resumed_env = AntigravitySessionStartEnv {
+            launch_name: None,
+            ls_address: None,
+            csrf_token: None,
+            conversation_id: Some("conv-resumed-22".to_owned()),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: Some("tmux:%22".to_owned()),
+            cwd: Some(ws.path().to_path_buf()),
+        };
+        let _ = handle_session_start_at("{}", &resumed_env, 12_000).await;
+        let resumed_surface =
+            load_surface_conversation_state(state_dir.path(), "tmux:%22", ws.path()).unwrap();
+        assert_eq!(resumed_surface.conversation_id, "conv-resumed-22");
+        assert_eq!(
+            resumed_surface.session_id.as_deref(),
+            Some("agy-resumed-22")
+        );
+        assert_eq!(resumed_surface.updated_at_ms, 12_000);
     }
 }

@@ -5,9 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::launch::{ENV_CMUX_SURFACE_ID, ENV_TMUX_PANE};
 use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_component};
 
 static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const SURFACE_STATE_SUBDIR: &str = "surfaces";
+const MAX_SURFACE_PREFIX_LEN: usize = 64;
+const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/antigravity`
 /// (falling back to `$HOME/.local/state/agentelegraph/antigravity`).
@@ -153,6 +159,171 @@ pub fn record_registration_credentials(
     )
 }
 
+/// Per-surface, per-workspace last Antigravity conversation mapping persisted under
+/// `$XDG_STATE_HOME/agentelegraph/antigravity/surfaces/<sanitized-key>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravitySurfaceState {
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub cwd: String,
+    pub surface_key: String,
+    pub updated_at_ms: i64,
+}
+
+/// Resolves a namespaced multiplexer surface key via an injectable env lookup:
+/// - `cmux:<CMUX_SURFACE_ID>` when `CMUX_SURFACE_ID` is non-empty
+/// - else `tmux:<TMUX_PANE>` when `TMUX_PANE` is non-empty
+/// - else `None`
+#[must_use]
+pub fn resolve_surface_key_with<F>(lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(surface_id) = lookup(ENV_CMUX_SURFACE_ID)
+        .as_deref()
+        .and_then(|v| non_empty_trimmed(Some(v)))
+    {
+        return Some(format!("cmux:{surface_id}"));
+    }
+    if let Some(pane) = lookup(ENV_TMUX_PANE)
+        .as_deref()
+        .and_then(|v| non_empty_trimmed(Some(v)))
+    {
+        return Some(format!("tmux:{pane}"));
+    }
+    None
+}
+
+/// Resolves the active multiplexer surface key from the process environment.
+#[must_use]
+pub fn resolve_surface_key_from_env() -> Option<String> {
+    resolve_surface_key_with(|key| std::env::var(key).ok())
+}
+
+/// Normalizes a workspace path to its canonical form when it exists on disk,
+/// falling back to the trimmed path string otherwise.
+#[must_use]
+pub fn canonicalize_workspace_path(cwd: &Path) -> Option<String> {
+    if cwd.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(raw) = cwd.to_str()
+        && raw.trim().is_empty()
+    {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+fn fnv1a_128(parts: &[&[u8]]) -> u128 {
+    let mut hash = FNV1A_128_OFFSET_BASIS;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hash ^= 0u128;
+            hash = hash.wrapping_mul(FNV1A_128_PRIME);
+        }
+        for &byte in *part {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(FNV1A_128_PRIME);
+        }
+    }
+    hash
+}
+
+/// Resolves the deterministic, sanitized per-surface state file path under
+/// `<state_dir>/surfaces/<sanitized-surface>-<hash>.json`.
+#[must_use]
+pub fn surface_state_path(state_dir: &Path, surface_key: &str, cwd: &Path) -> Option<PathBuf> {
+    let clean_surface = non_empty_trimmed(Some(surface_key))?;
+    let canonical_cwd = canonicalize_workspace_path(cwd)?;
+    let prefix_full = sanitize_filename_component(clean_surface)?;
+    let prefix = if prefix_full.len() > MAX_SURFACE_PREFIX_LEN {
+        &prefix_full[..MAX_SURFACE_PREFIX_LEN]
+    } else {
+        prefix_full.as_str()
+    };
+    let digest = fnv1a_128(&[clean_surface.as_bytes(), canonical_cwd.as_bytes()]);
+    Some(
+        state_dir
+            .join(SURFACE_STATE_SUBDIR)
+            .join(format!("{prefix}-{digest:032x}.json")),
+    )
+}
+
+/// Loads the persisted [`AntigravitySurfaceState`] for `(surface_key, cwd)`, if present
+/// and matching the exact `(surface_key, canonical_cwd)` pair.
+#[must_use]
+pub fn load_surface_conversation_state(
+    state_dir: &Path,
+    surface_key: &str,
+    cwd: &Path,
+) -> Option<AntigravitySurfaceState> {
+    let clean_surface = non_empty_trimmed(Some(surface_key))?;
+    let canonical_cwd = canonicalize_workspace_path(cwd)?;
+    let path = surface_state_path(state_dir, clean_surface, cwd)?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let state = serde_json::from_str::<AntigravitySurfaceState>(&contents).ok()?;
+    if state.surface_key != clean_surface || state.cwd != canonical_cwd {
+        return None;
+    }
+    non_empty_trimmed(Some(state.conversation_id.as_str()))?;
+    Some(state)
+}
+
+/// Atomically persists the last Antigravity conversation ID for `(surface_key, cwd)` under
+/// `<state_dir>/surfaces/<sanitized-key>.json` with owner-only (`0o600`) file permissions
+/// inside a `0o700` directory.
+///
+/// When updating the same `conversation_id`, any previously recorded `session_id` is
+/// preserved if `session_id` is `None`. When switching to a different `conversation_id`,
+/// `session_id` is replaced with the new value.
+pub fn record_surface_conversation_state(
+    state_dir: &Path,
+    surface_key: &str,
+    cwd: &Path,
+    conversation_id: &str,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<AntigravitySurfaceState>, std::io::Error> {
+    let (Some(clean_surface), Some(canonical_cwd), Some(clean_conv_id)) = (
+        non_empty_trimmed(Some(surface_key)),
+        canonicalize_workspace_path(cwd),
+        non_empty_trimmed(Some(conversation_id)),
+    ) else {
+        return Ok(None);
+    };
+    let Some(path) = surface_state_path(state_dir, clean_surface, cwd) else {
+        return Ok(None);
+    };
+    let existing = load_surface_conversation_state(state_dir, clean_surface, cwd);
+    let merged_session_id = non_empty_trimmed(session_id)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            existing
+                .filter(|prev| prev.conversation_id == clean_conv_id)
+                .and_then(|prev| prev.session_id)
+        });
+
+    let record = AntigravitySurfaceState {
+        conversation_id: clean_conv_id.to_owned(),
+        session_id: merged_session_id,
+        cwd: canonical_cwd,
+        surface_key: clean_surface.to_owned(),
+        updated_at_ms: now_ms,
+    };
+
+    let surfaces_dir = state_dir.join(SURFACE_STATE_SUBDIR);
+    std::fs::create_dir_all(&surfaces_dir)?;
+    restrict_dir_permissions(state_dir)?;
+    restrict_dir_permissions(&surfaces_dir)?;
+    let payload = serde_json::to_string_pretty(&record)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_atomic(&surfaces_dir, &path, payload.as_bytes())?;
+    Ok(Some(record))
+}
+
 #[cfg(unix)]
 fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
@@ -296,5 +467,132 @@ mod tests {
             sanitized_path.file_name().and_then(|n| n.to_str()),
             Some("___conv_1_2.json")
         );
+    }
+
+    #[test]
+    fn resolve_surface_key_prefers_cmux_over_tmux_and_ignores_blank_values() {
+        use std::collections::BTreeMap;
+
+        let both = BTreeMap::from([
+            (ENV_CMUX_SURFACE_ID, "  surface:7  ".to_owned()),
+            (ENV_TMUX_PANE, "%42".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_surface_key_with(|k| both.get(k).cloned()).as_deref(),
+            Some("cmux:surface:7")
+        );
+
+        let tmux_only = BTreeMap::from([
+            (ENV_CMUX_SURFACE_ID, "   ".to_owned()),
+            (ENV_TMUX_PANE, " %42 ".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_surface_key_with(|k| tmux_only.get(k).cloned()).as_deref(),
+            Some("tmux:%42")
+        );
+
+        let none: BTreeMap<&str, String> = BTreeMap::new();
+        assert_eq!(resolve_surface_key_with(|k| none.get(k).cloned()), None);
+    }
+
+    #[test]
+    fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+        let ws_a = tempfile::tempdir().unwrap();
+        let ws_b = tempfile::tempdir().unwrap();
+
+        let rec_a = record_surface_conversation_state(
+            &state_dir,
+            "cmux:surface:1",
+            ws_a.path(),
+            "conv-a-1",
+            Some("sess-a"),
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rec_a.conversation_id, "conv-a-1");
+        assert_eq!(rec_a.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(rec_a.surface_key, "cmux:surface:1");
+        assert_eq!(
+            rec_a.cwd,
+            std::fs::canonicalize(ws_a.path())
+                .unwrap()
+                .to_string_lossy()
+        );
+        assert_eq!(rec_a.updated_at_ms, 1_000);
+
+        // Same surface + same cwd loads back; different cwd in same surface does NOT match;
+        // different surface in same cwd does NOT match.
+        assert_eq!(
+            load_surface_conversation_state(&state_dir, "cmux:surface:1", ws_a.path()),
+            Some(rec_a.clone())
+        );
+        assert_eq!(
+            load_surface_conversation_state(&state_dir, "cmux:surface:1", ws_b.path()),
+            None
+        );
+        assert_eq!(
+            load_surface_conversation_state(&state_dir, "tmux:%1", ws_a.path()),
+            None
+        );
+
+        // Updating the same conversation without a session_id preserves the previous session_id.
+        let updated_same = record_surface_conversation_state(
+            &state_dir,
+            "cmux:surface:1",
+            ws_a.path(),
+            "conv-a-1",
+            None,
+            2_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated_same.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(updated_same.updated_at_ms, 2_000);
+
+        // Switching to a new conversation clears stale session_id when none is provided.
+        let switched = record_surface_conversation_state(
+            &state_dir,
+            "cmux:surface:1",
+            ws_a.path(),
+            "conv-a-2",
+            None,
+            3_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched.conversation_id, "conv-a-2");
+        assert_eq!(switched.session_id, None);
+        assert_eq!(switched.updated_at_ms, 3_000);
+
+        // Verify directory layout, permissions, and absence of temp files.
+        let surfaces_dir = state_dir.join("surfaces");
+        let entries: Vec<String> = std::fs::read_dir(&surfaces_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].starts_with("cmux_surface_1-"));
+        assert!(entries[0].ends_with(".json"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&surfaces_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = std::fs::metadata(surfaces_dir.join(&entries[0]))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }

@@ -16,6 +16,7 @@ pub use client::{
 };
 pub use post_register::{
     AntigravityPostRegisterOutcome, evaluate_post_register, evaluate_post_register_with_state,
+    evaluate_post_register_with_surface,
 };
 pub use pre_register::{
     PreRegisterOutcome, TitleSyncAction, decide_title_sync_action, evaluate_payload,
@@ -29,9 +30,12 @@ pub use session_start::{
     handle_session_start, handle_session_start_at,
 };
 pub use state_cache::{
-    AntigravityConversationState, ConversationStateUpdate, conversation_state_path,
-    default_state_dir, load_conversation_state, merge_conversation_state,
-    record_conversation_title, record_registration_credentials, update_conversation_state,
+    AntigravityConversationState, AntigravitySurfaceState, ConversationStateUpdate,
+    canonicalize_workspace_path, conversation_state_path, default_state_dir,
+    load_conversation_state, load_surface_conversation_state, merge_conversation_state,
+    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
+    resolve_surface_key_from_env, resolve_surface_key_with, surface_state_path,
+    update_conversation_state,
 };
 
 #[derive(Debug, Deserialize)]

@@ -16,10 +16,14 @@ use tokio::sync::oneshot;
 
 use crate::client::BrokerClient;
 use crate::core::SessionId;
-use crate::hooks::antigravity::{default_state_dir, load_conversation_state};
+use crate::hooks::antigravity::{
+    default_state_dir, load_conversation_state, record_surface_conversation_state,
+    resolve_surface_key_from_env,
+};
 use crate::launch::LaunchSpec;
 use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
 use crate::protocol::http::CancelTarget;
+use crate::util::now_unix_ms;
 
 use super::state_machine::{
     CancelPhase, PromptPhase, PtyEffect, PtyEvent, format_pty_prompt_payload, step_pty,
@@ -173,6 +177,34 @@ pub async fn cancel_agy_session_waiters_with_state_dir(
         return 0;
     };
     resp.body.map_or(0, |payload| payload.cancelled)
+}
+
+/// Persists the `conversation_id` observed in `agy`'s two-line exit footer into the
+/// per-surface, per-workspace mapping under `state_dir` when `surface_key` is present.
+pub fn record_pty_exit_surface_mapping_with_state_dir(
+    ctx: &PtyCancelContext,
+    conversation_id: &str,
+    surface_key: Option<&str>,
+    state_dir: Option<&Path>,
+    now_ms: i64,
+) -> bool {
+    let (Some(skey), Some(dir)) = (surface_key, state_dir) else {
+        return false;
+    };
+    let resolved_session_id = load_conversation_state(dir, conversation_id)
+        .and_then(|state| state.session_id)
+        .or_else(|| ctx.session_name.clone());
+    record_surface_conversation_state(
+        dir,
+        skey,
+        &ctx.workspace,
+        conversation_id,
+        resolved_session_id.as_deref(),
+        now_ms,
+    )
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 fn spawn_cancel_waiters(ctx: &PtyCancelContext, conversation_id: Option<String>) {
@@ -389,6 +421,10 @@ pub async fn run_pty_launch(
             (DEFAULT_MCP_READY_FALLBACK_TIMEOUT, None)
         }
     };
+    let surface_key = resolve_surface_key_from_env();
+    let state_dir = default_state_dir();
+    let mut recorded_exit_banner_conv = false;
+
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut banner_open = true;
 
@@ -437,6 +473,16 @@ pub async fn run_pty_launch(
                     inject_prompt_into_pty(Arc::clone(&writer), prompt);
                 }
                 PtyEffect::TriggerCancel { conversation_id } => {
+                    if let Some(conv_id) = conversation_id.as_deref() {
+                        record_pty_exit_surface_mapping_with_state_dir(
+                            &cancel_ctx,
+                            conv_id,
+                            surface_key.as_deref(),
+                            state_dir.as_deref(),
+                            now_unix_ms(),
+                        );
+                        recorded_exit_banner_conv = true;
+                    }
                     spawn_cancel_waiters(&cancel_ctx, conversation_id);
                 }
                 PtyEffect::ForwardSignal(sig) => {
@@ -455,6 +501,15 @@ pub async fn run_pty_launch(
 
     // Give the reader thread a brief window to flush final output (e.g. exit banner).
     let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;
+    if !recorded_exit_banner_conv && let Ok(conv_id) = banner_rx.try_recv() {
+        record_pty_exit_surface_mapping_with_state_dir(
+            &cancel_ctx,
+            &conv_id,
+            surface_key.as_deref(),
+            state_dir.as_deref(),
+            now_unix_ms(),
+        );
+    }
     drop(pair.master);
     drop(_raw_mode_guard);
 
@@ -699,5 +754,64 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), agy_other_ws).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), codex_same_ws).await;
         server.abort();
+    }
+
+    #[test]
+    fn record_pty_exit_surface_mapping_persists_with_cached_or_fallback_session_id() {
+        use crate::hooks::antigravity::{
+            load_surface_conversation_state, record_registration_credentials,
+        };
+
+        let ws = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        // 1. No surface_key -> no-op.
+        let ctx_named = PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: Some("agy-initial".to_owned()),
+        };
+        assert!(!record_pty_exit_surface_mapping_with_state_dir(
+            &ctx_named,
+            "conv-exit-1",
+            None,
+            Some(state_dir.path()),
+            1_000,
+        ));
+
+        // 2. With surface_key and no conversation cache, falls back to ctx.session_name.
+        assert!(record_pty_exit_surface_mapping_with_state_dir(
+            &ctx_named,
+            "conv-exit-1",
+            Some("cmux:surface:77"),
+            Some(state_dir.path()),
+            2_000,
+        ));
+        let rec = load_surface_conversation_state(state_dir.path(), "cmux:surface:77", ws.path())
+            .unwrap();
+        assert_eq!(rec.conversation_id, "conv-exit-1");
+        assert_eq!(rec.session_id.as_deref(), Some("agy-initial"));
+
+        // 3. When conversation cache has a registered session_id (e.g. after /rename), it wins.
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-exit-2",
+            "agy-renamed",
+            "sec-2",
+            2_500,
+        )
+        .unwrap();
+        assert!(record_pty_exit_surface_mapping_with_state_dir(
+            &ctx_named,
+            "conv-exit-2",
+            Some("cmux:surface:77"),
+            Some(state_dir.path()),
+            3_000,
+        ));
+        let rec2 = load_surface_conversation_state(state_dir.path(), "cmux:surface:77", ws.path())
+            .unwrap();
+        assert_eq!(rec2.conversation_id, "conv-exit-2");
+        assert_eq!(rec2.session_id.as_deref(), Some("agy-renamed"));
     }
 }

@@ -9,13 +9,17 @@ use std::time::Duration;
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
+use agentelegraph::hooks::antigravity::{
+    default_state_dir, load_surface_conversation_state, resolve_surface_key_from_env,
+};
 use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
     ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, MuxTitleOptions, TtyPromptOutcome,
     build_launch_spec_from_inputs, exec_launch, is_tty_available, prompt_session_name_on_tty,
-    resolve_launch_inputs, should_query_broker_for_prompt, sync_mux_title,
+    resolve_launch_inputs, rewrite_agy_continue_arg, should_query_broker_for_prompt,
+    sync_mux_title,
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
@@ -86,13 +90,25 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             .and_then(|raw| RegisterMode::parse(raw.trim()).ok())
             .unwrap_or(RegisterMode::Listen)
     });
-    let inputs = resolve_launch_inputs(
+    let mut inputs = resolve_launch_inputs(
         req.harness,
         req.name,
         inherited_name.as_deref(),
         &workspace,
         req.extra_args,
     );
+    if inputs.harness == Harness::Antigravity {
+        let surface_conversation_id = resolve_surface_key_from_env().and_then(|surface_key| {
+            default_state_dir()
+                .and_then(|dir| load_surface_conversation_state(&dir, &surface_key, &workspace))
+                .map(|state| state.conversation_id)
+        });
+        inputs.filtered_extra_args = rewrite_agy_continue_arg(
+            inputs.harness,
+            &inputs.filtered_extra_args,
+            surface_conversation_id.as_deref(),
+        );
+    }
     let tty_available = should_query_broker_for_prompt(
         effective.config.launch.prompt_name,
         inputs.initial_name.name_source,

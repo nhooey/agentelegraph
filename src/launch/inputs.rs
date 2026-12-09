@@ -11,7 +11,7 @@ pub enum NameSource {
     Explicit,
     /// No explicit session title and not resuming: defaulted to `<cwd-basename>`.
     WorkspaceDefault,
-    /// No explicit session title and resuming (`--continue`/`--resume`/`-c`/`-r`): preserving existing title.
+    /// No explicit session title and resuming (`--continue`/`--resume`/`--conversation`/`-c`/`-r`): preserving existing title.
     ResumedTitle,
 }
 
@@ -100,13 +100,89 @@ pub fn default_session_name(workspace: &Path) -> String {
         .to_owned()
 }
 
-/// Returns true when `extra_args` includes a resume/continue flag (`--continue`, `--resume`, `-c`, `-r`).
+/// Returns true when `extra_args` includes a resume/continue flag
+/// (`--continue`, `--resume`, `--conversation`, `-c`, or `-r`, including `=<id>` forms).
+///
+/// Scanning stops at a literal `--` separator.
 pub fn is_resuming_session(extra_args: &[String]) -> bool {
-    extra_args.iter().any(|arg| {
-        matches!(arg.as_str(), "--continue" | "--resume" | "-c" | "-r")
-            || arg.starts_with("--resume=")
+    for arg in extra_args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--continue" | "--resume" | "--conversation" | "-c" | "-r"
+        ) || arg.starts_with("--resume=")
             || arg.starts_with("--continue=")
-    })
+            || arg.starts_with("--conversation=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_explicit_conversation_flag(arg: &str) -> bool {
+    matches!(arg, "--conversation" | "--resume" | "-r")
+        || arg.starts_with("--conversation=")
+        || arg.starts_with("--resume=")
+}
+
+fn is_bare_continue_flag(arg: &str) -> bool {
+    matches!(arg, "--continue" | "-c")
+}
+
+/// Rewrites bare `--continue` / `-c` flags in Antigravity `extra_args` to
+/// `--conversation=<conversation_id>` when a per-surface conversation mapping exists
+/// and no explicit `--conversation`, `--resume`, or `-r` flag is already present before `--`.
+///
+/// Returns `extra_args` unchanged when:
+/// - `harness != Harness::Antigravity`
+/// - `conversation_id` is `None` or blank
+/// - an explicit conversation/resume flag already appears before `--`
+/// - no bare `--continue` or `-c` appears before `--`
+#[must_use]
+pub fn rewrite_agy_continue_arg(
+    harness: Harness,
+    extra_args: &[String],
+    conversation_id: Option<&str>,
+) -> Vec<String> {
+    if harness != Harness::Antigravity {
+        return extra_args.to_vec();
+    }
+    let Some(conv_id) = conversation_id.and_then(trim_non_empty) else {
+        return extra_args.to_vec();
+    };
+
+    let scan_end = extra_args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(extra_args.len());
+    let before_dash = &extra_args[..scan_end];
+
+    if before_dash
+        .iter()
+        .any(|arg| is_explicit_conversation_flag(arg))
+        || !before_dash.iter().any(|arg| is_bare_continue_flag(arg))
+    {
+        return extra_args.to_vec();
+    }
+
+    let replacement = format!("--conversation={conv_id}");
+    let mut rewritten = Vec::with_capacity(extra_args.len());
+    let mut replaced = false;
+    for arg in before_dash {
+        if is_bare_continue_flag(arg) {
+            if !replaced {
+                rewritten.push(replacement.clone());
+                replaced = true;
+            }
+        } else {
+            rewritten.push(arg.clone());
+        }
+    }
+    rewritten.extend_from_slice(&extra_args[scan_end..]);
+    rewritten
 }
 
 /// Returns true when `extra_args` already carries a prompt flag for `harness`
@@ -147,7 +223,7 @@ pub fn has_existing_prompt_arg(harness: Harness, extra_args: &[String]) -> bool 
 ///    from `extra_args` (last non-empty wins; stripped from forwarded args)
 /// 3. Inherited `inherited_name` (e.g. `AGENTELEGRAPH_LAUNCH_NAME` on wrapper re-entry)
 /// 4. When none of the above are given and `extra_args` resumes an existing conversation
-///    (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
+///    (`--continue`, `--resume`, `--conversation`, `-c`, or `-r`), no session name is forced so the resumed
 ///    session keeps its existing native title
 /// 5. Otherwise, defaults to the workspace directory basename
 #[must_use]
@@ -248,10 +324,12 @@ mod tests {
         for flag in [
             "--continue",
             "--resume",
+            "--conversation",
             "-c",
             "-r",
             "--resume=abc123",
             "--continue=xyz",
+            "--conversation=conv-123",
         ] {
             let resumed = resolve_launch_inputs(
                 Harness::ClaudeCode,
@@ -270,6 +348,29 @@ mod tests {
                 }
             );
         }
+
+        // `--conversation <id>` (two-token form) also triggers resume mode.
+        let conv_two_token = resolve_launch_inputs(
+            Harness::Antigravity,
+            None,
+            None,
+            ws,
+            &["--conversation".to_owned(), "conv-456".to_owned()],
+        );
+        assert!(conv_two_token.is_resuming);
+        assert_eq!(
+            conv_two_token.initial_name,
+            ResolvedName {
+                session_name: None,
+                name_source: NameSource::ResumedTitle,
+            }
+        );
+
+        // Resume flags after `--` are treated as positional args, not resume flags.
+        assert!(!is_resuming_session(&[
+            "--".to_owned(),
+            "--conversation=conv-after-dash".to_owned(),
+        ]));
 
         // 3. Claude native `--name` and universal `--session-title` are extracted and stripped;
         //    non-Claude harnesses leave `--name` untouched.
@@ -341,6 +442,101 @@ mod tests {
                 session_name: Some("top-level".to_owned()),
                 name_source: NameSource::Explicit,
             }
+        );
+    }
+
+    #[test]
+    fn rewrite_agy_continue_arg_rewrites_bare_continue_and_respects_guards() {
+        // Rewrites `--continue` and `-c` for Antigravity when conversation_id is present.
+        assert_eq!(
+            rewrite_agy_continue_arg(
+                Harness::Antigravity,
+                &["--model".to_owned(), "fast".to_owned(), "-c".to_owned()],
+                Some("conv-surface-1"),
+            ),
+            vec!["--model", "fast", "--conversation=conv-surface-1"]
+        );
+        assert_eq!(
+            rewrite_agy_continue_arg(
+                Harness::Antigravity,
+                &[
+                    "--continue".to_owned(),
+                    "--model".to_owned(),
+                    "fast".to_owned()
+                ],
+                Some("  conv-surface-2  "),
+            ),
+            vec!["--conversation=conv-surface-2", "--model", "fast"]
+        );
+
+        // Collapses duplicate bare continue flags into a single `--conversation=<id>`.
+        assert_eq!(
+            rewrite_agy_continue_arg(
+                Harness::Antigravity,
+                &["-c".to_owned(), "--continue".to_owned()],
+                Some("conv-dedup"),
+            ),
+            vec!["--conversation=conv-dedup"]
+        );
+
+        // Passthrough when mapping is absent or blank.
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                rewrite_agy_continue_arg(Harness::Antigravity, &["-c".to_owned()], missing),
+                vec!["-c"]
+            );
+        }
+
+        // Passthrough for non-Antigravity harnesses.
+        for other_harness in [Harness::ClaudeCode, Harness::Codex, Harness::OpenCode] {
+            assert_eq!(
+                rewrite_agy_continue_arg(
+                    other_harness,
+                    &["--continue".to_owned()],
+                    Some("conv-ignored"),
+                ),
+                vec!["--continue"]
+            );
+        }
+
+        // No rewrite when explicit `--conversation` / `--resume` / `-r` is already present.
+        for explicit in [
+            vec!["-c".to_owned(), "--conversation=explicit-1".to_owned()],
+            vec![
+                "--continue".to_owned(),
+                "--conversation".to_owned(),
+                "explicit-2".to_owned(),
+            ],
+            vec![
+                "-c".to_owned(),
+                "--resume".to_owned(),
+                "explicit-3".to_owned(),
+            ],
+            vec!["-c".to_owned(), "--resume=explicit-4".to_owned()],
+            vec!["-c".to_owned(), "-r".to_owned(), "explicit-5".to_owned()],
+        ] {
+            assert_eq!(
+                rewrite_agy_continue_arg(Harness::Antigravity, &explicit, Some("conv-surface")),
+                explicit
+            );
+        }
+
+        // Never rewrites `-c` after `--`, and preserves args after `--` verbatim.
+        assert_eq!(
+            rewrite_agy_continue_arg(
+                Harness::Antigravity,
+                &["--".to_owned(), "-c".to_owned()],
+                Some("conv-surface"),
+            ),
+            vec!["--", "-c"]
+        );
+        assert_eq!(
+            rewrite_agy_continue_arg(
+                Harness::Antigravity,
+                &["-c".to_owned(), "--".to_owned(), "-c".to_owned()],
+                Some("conv-surface"),
+            ),
+            vec!["--conversation=conv-surface", "--", "-c"]
         );
     }
 }

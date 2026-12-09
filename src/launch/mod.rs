@@ -19,12 +19,13 @@ pub use exit_banner::{
 pub use inputs::{
     LaunchInputs, NameSource, ResolvedName, default_session_name,
     extract_session_title_from_extra_args, has_existing_prompt_arg, is_resuming_session,
-    resolve_launch_inputs,
+    resolve_launch_inputs, rewrite_agy_continue_arg,
 };
 pub use mux_title::{
-    ENV_CMUX_SURFACE_ID, ENV_TMUX, MuxCommand, MuxEnv, MuxTitleAction, MuxTitleOptions,
-    MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action, format_osc2_sequence,
-    plan_mux_title_sync, sync_mux_title, sync_mux_title_from_env, sync_mux_title_with,
+    ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv, MuxTitleAction,
+    MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
+    format_osc2_sequence, plan_mux_title_sync, sync_mux_title, sync_mux_title_from_env,
+    sync_mux_title_with,
 };
 pub use prompt::{
     PromptDecision, PromptEligibilityInput, TtyPromptOutcome, expand_name_shorthand,
@@ -119,7 +120,7 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
 /// 2. `--session-title` (all harnesses) or native `--name` (Claude Code only) intercepted
 ///    from `extra_args` (last non-empty wins; stripped from forwarded args)
 /// 3. When neither is given and `extra_args` resumes an existing conversation
-///    (`--continue`, `--resume`, `-c`, or `-r`), no session name is forced so the resumed
+///    (`--continue`, `--resume`, `--conversation`, `-c`, or `-r`), no session name is forced so the resumed
 ///    session keeps its existing native title
 /// 4. Otherwise, defaults to the workspace directory basename
 ///

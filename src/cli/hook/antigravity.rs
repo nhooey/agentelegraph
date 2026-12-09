@@ -80,10 +80,14 @@ pub(super) fn run_post_register(
     };
     let state_dir = antigravity::default_state_dir();
     let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    if let Some(outcome) = antigravity::evaluate_post_register_with_state(
+    let surface_key = antigravity::resolve_surface_key_from_env();
+    let cwd = std::env::current_dir().ok();
+    if let Some(outcome) = antigravity::evaluate_post_register_with_surface(
         &input,
         state_dir.as_deref(),
         env_conv_id.as_deref(),
+        surface_key.as_deref(),
+        cwd.as_deref(),
         now_unix_ms(),
     ) {
         sync_mux_title_from_env(&outcome.registered_session_id);
