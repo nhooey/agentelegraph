@@ -1,0 +1,34 @@
+---
+state: proposed
+needs:
+  - 02 Deterministic guardrails/goal
+touches:
+  - flake.nix
+  - mutants.toml
+  - tests/skill_and_hook_evals.rs
+  - tests/fixtures/evals/
+observed-commit: 61fc760
+---
+
+# Targeted mutation testing and skill/hook evals
+
+## Observed state
+
+Test coverage in `src/broker/` and `src/launch/exit_banner.rs` is measured only by passing assertions, with no mutation-testing signal showing whether assertions actually fail when boundary conditions, auth checks, or banner matchers are mutated.
+Similarly, `skills/agentelegraph/SKILL.md` and the harness hooks (`src/hooks/claude/`, `src/hooks/antigravity/`, `plugins/harnesses/`) have no automated fixture-based eval suite measuring whether documented workflows and hook behaviors catch real failure modes or whether prose rules should be pushed down into deterministic checks.
+
+## Desired state
+
+- `mutants.toml` (and optional `pkgs.cargo-mutants` in `flake.nix` `devshells.default`) configures fast, targeted mutation testing scoped to `src/broker/` and `src/launch/exit_banner.rs` (avoiding whole-workspace mutation slowness), with `cargo-nextest` wired as the test runner for parallel mutant evaluation.
+- Every surviving mutant in `src/broker/` (auth checks, TTL boundaries, wakeup notifications, revocation guards) and `src/launch/exit_banner.rs` (ANSI/banner matching, UUID extraction) is either killed by a new targeted test or explicitly documented as equivalent.
+- An automated, offline fixture-based eval suite (`tests/skill_and_hook_evals.rs` + `tests/fixtures/evals/`) validates `skills/agentelegraph/SKILL.md` and harness hooks empirically:
+  - Verifies every MCP tool name, CLI subcommand, config key, and workflow invariant referenced in `skills/agentelegraph/SKILL.md` matches the live binary and schema (zero stale skill prose).
+  - Replays realistic recorded harness hook transcripts (Claude Code, Antigravity, Codex) through `agentelegraph hook ...` and asserts expected session registration, secret caching, surface tracking, and exit-banner handling.
+  - Provides a repeatable regression baseline so mechanical rules discovered in skill/hook evals are promoted into deterministic Clippy, schema, or unit checks rather than left as prose.
+
+## Transition
+
+- Add `mutants.toml` targeting `src/broker/` and `src/launch/exit_banner.rs` and expose `pkgs.cargo-mutants` in `flake.nix` `devshells.default`.
+- Run a baseline `cargo mutants` pass over the targeted modules, add tests to kill non-equivalent surviving mutants, and document the command in developer docs.
+- Create fixture transcripts under `tests/fixtures/evals/` and implement `tests/skill_and_hook_evals.rs` validating `skills/agentelegraph/SKILL.md` consistency and end-to-end hook behavior across harnesses.
+- Run `cargo test --test skill_and_hook_evals` and `nix flake check` to verify the offline eval suite passes cleanly.
