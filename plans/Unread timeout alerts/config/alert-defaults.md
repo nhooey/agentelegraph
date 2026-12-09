@@ -1,20 +1,21 @@
 ---
 state: proposed
-needs: []
+needs:
+  - Uniform query and outbound status/goal
 touches:
   - config/defaults.yaml
   - config/schema.yaml
-  - src/config/mod.rs
+  - src/config/
   - src/cli/serve.rs
-observed-commit: 9b70a60
+observed-commit: 98a6b0c
 ---
 
 # Unread alert defaults in YAML config
 
 ## Observed state
 
-`config/defaults.yaml` and `AppConfig` (`src/config/mod.rs`) define `server`, `storage`, `sessions`, `logging`, and `display` sections, with no `messages` section and no default unread-alert timeout or sweeper interval setting.
-`KNOWN_KEYS` in `src/config/mod.rs` validates only those five top-level sections, and `config/schema.yaml` exposes no `messages` schema or unread-alert display prefix.
+`config/defaults.yaml` and `AppConfig` (`src/config/`) define `server`, `storage`, `sessions`, `logging`, `display`, and `launch` sections, with no `messages` section and no default unread-alert timeout or sweeper interval setting.
+`KNOWN_KEYS` in `src/config/validate.rs` validates no `messages` keys, and `config/schema.yaml` exposes no `messages` schema or unread-alert display prefix.
 
 ## Desired state
 
@@ -27,7 +28,7 @@ observed-commit: 9b70a60
 
 ## Transition
 
-- Add `MessagesConfig` with `schemars::JsonSchema` derives and `unread_alert_prefix` on `DisplayConfig` in `src/config/mod.rs`, updating `KNOWN_KEYS` and config validation.
+- Add `MessagesConfig` with `schemars::JsonSchema` derives and `unread_alert_prefix` on `DisplayConfig` in `src/config/`, updating `KNOWN_KEYS` and config validation.
 - Add the commented `messages` block and `display.unread_alert_prefix` entry to `config/defaults.yaml`.
 - Thread `config.messages` into `BrokerService` construction in `src/cli/serve.rs`.
 - Regenerate `config/schema.yaml` via `UPDATE_SCHEMA=1 cargo test shipped_schema_yaml_matches_generated_schema` and add config merge and validation tests.

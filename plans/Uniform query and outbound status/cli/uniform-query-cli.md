@@ -6,7 +6,7 @@ touches:
   - src/cli/mod.rs
   - src/cli/query.rs
   - src/cli/sessions.rs
-observed-commit: 3f9764e
+observed-commit: 98a6b0c
 ---
 
 # Uniform CLI query subcommand and ergonomic aliases

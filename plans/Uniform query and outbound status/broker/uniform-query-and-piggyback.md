@@ -3,15 +3,15 @@ state: proposed
 needs:
   - indexed-query-and-awareness-store
 touches:
-  - src/broker/mod.rs
-observed-commit: 3f9764e
+  - src/broker/
+observed-commit: 98a6b0c
 ---
 
 # Uniform broker query execution and piggybacked awareness
 
 ## Observed state
 
-`BrokerService` in `src/broker/mod.rs` exposes `register`, `list_sessions`, `send_message`, `revoke_message`, and `wait_for_message` returning distinct response structs without a shared envelope.
+`BrokerService` in `src/broker/` exposes `register`, `list_sessions`, `send_message`, `revoke_message`, and `wait_for_message` returning distinct response structs without a shared envelope.
 `BrokerService::health_metrics` scans all active sessions via `list_sessions`, `list_sessions` filters only `PeerSummary` rows, and no command attaches the caller's pending outbound messages or pending inbound count to its response.
 
 ## Desired state
@@ -23,13 +23,13 @@ observed-commit: 3f9764e
 - `BrokerService::send` (replacing `send_message`) resolves `SendTarget::Filtered` through the exact same `SessionSelector` + live-liveness pipeline and enforces atomic `min_recipients` / `max_recipients` / `dry_run` count guards before enqueuing any message.
 - Every authenticated or connection-bound broker command (`register`, `query`, `send`, `revoke`, `wait`) returns `CommandEnvelope<T>` populated by a shared `BrokerService::compute_caller_awareness(&self, caller: &SessionId, now: TimestampMs)` helper:
   - Fetches `RawCallerAwareness` via `store.caller_awareness(...)` using configured `outbound_unread_min_age_seconds` and `outbound_unread_max_items`.
-  - Enriches each `PendingOutboundSummary` with the recipient's live `RecipientStatus` and optional `unread_alert_in_seconds` when an unread-timeout deadline from [Unread timeout alerts](../../Unread%20timeout%20alerts/readme.md) is set.
+  - Enriches each `PendingOutboundSummary` with the recipient's live `RecipientStatus` and optional `unread_alert_in_seconds` when an unread-timeout deadline from [Unread timeout alerts](../../Unread%20timeout%20alerts/_0-overview.md) is set.
   - Appends the compact awareness footer to `rendered` via `append_awareness_footer` when `display.outbound_unread_footer` or `display.inbound_unread_footer` is enabled and awareness is non-empty, omitting `caller_awareness` cleanly when empty.
-- Piggybacked awareness acts as the synchronous pre-timeout feedback layer on every active command while [Unread timeout alerts](../../Unread%20timeout%20alerts/readme.md) handles asynchronous wakeup alerts when the sender is idle.
+- Piggybacked awareness acts as the synchronous pre-timeout feedback layer on every active command while [Unread timeout alerts](../../Unread%20timeout%20alerts/_0-overview.md) handles asynchronous wakeup alerts when the sender is idle.
 
 ## Transition
 
-- Replace `BrokerService::list_sessions` with `BrokerService::query` and unify `BrokerService::send` targeting onto the shared `SessionSelector` evaluator in `src/broker/mod.rs`.
+- Replace `BrokerService::list_sessions` with `BrokerService::query` and unify `BrokerService::send` targeting onto the shared `SessionSelector` evaluator in `src/broker/`.
 - Add `BrokerService::compute_caller_awareness` and wrap `register`, `query`, `send`, `revoke`, and `wait` responses in `CommandEnvelope<T>` with automatic footer attachment.
 - Update `BrokerService::health_metrics` to use an aggregated `QueryView::Summary` (or lightweight count query) instead of materializing full session lists.
-- Add broker integration tests verifying piggybacked outbound-unread items (with live `listening`/`idle`/`stale` classification and age), mid-turn `pending_inbound_count` visibility, zero footer noise when empty, non-destructive `query` peeks, and `send` count guards.
+- Add broker integration tests in `src/broker/tests/` verifying piggybacked outbound-unread items (with live `listening`/`idle`/`stale` classification and age), mid-turn `pending_inbound_count` visibility, zero footer noise when empty, non-destructive `query` peeks, and `send` count guards.
