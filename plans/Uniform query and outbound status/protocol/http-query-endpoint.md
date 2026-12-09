@@ -6,7 +6,7 @@ touches:
   - src/protocol/http.rs
   - src/server/http.rs
   - src/client/mod.rs
-observed-commit: 3f9764e
+observed-commit: 98a6b0c
 ---
 
 # Uniform HTTP POST /query endpoint and client

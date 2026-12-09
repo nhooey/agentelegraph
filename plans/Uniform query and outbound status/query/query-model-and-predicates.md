@@ -3,9 +3,9 @@ state: proposed
 touches:
   - src/core/query.rs
   - src/core/filter.rs
-  - src/core/model.rs
+  - src/core/model/
   - src/core/mod.rs
-observed-commit: 3f9764e
+observed-commit: 98a6b0c
 ---
 
 # Uniform query model and selector predicates
@@ -13,7 +13,7 @@ observed-commit: 3f9764e
 ## Observed state
 
 `src/core/filter.rs` implements `glob_match`, `SessionFilter`, `SendTarget`, `resolve_send_target`, and `check_recipient_count_guard` exclusively for session discovery in `list_sessions` and recipient selection in `send_message`.
-There is no typed `MessageFilter`, time-interval or age predicate, thread projection, summary aggregation type, or unified `Query` ADT in `src/core/`, and `DeliveryState` in `src/core/model.rs` does not derive `JsonSchema`.
+There is no typed `MessageFilter`, time-interval or age predicate, thread projection, summary aggregation type, or unified `Query` ADT in `src/core/`, and `DeliveryState` in `src/core/model/` does not derive `JsonSchema`.
 
 ## Desired state
 
@@ -30,7 +30,7 @@ There is no typed `MessageFilter`, time-interval or age predicate, thread projec
 
 ## Transition
 
-- Add `JsonSchema` derive to `DeliveryState` and add typed query validation variants to `DomainError` in `src/core/model.rs`.
+- Add `JsonSchema` derive to `DeliveryState` and add typed query validation variants to `DomainError` in `src/core/model/`.
 - Create `src/core/query.rs` implementing `Query`, `QueryView`, `SessionSelector`, `MessageFilter`, `SummaryGroupBy`, `QuerySort`, `QueryResponse`, and pure predicate/aggregation evaluators reusing `glob_match`.
 - Refactor `src/core/filter.rs` (or fold its remaining `SendTarget` and count-guard helpers into `src/core/query.rs`) so `SendTarget::Filtered` embeds `SessionSelector` directly and re-export the unified types from `src/core/mod.rs`.
 - Add comprehensive unit tests covering every facet combination, glob matching, time-interval and age bounds, summary groupings, contradictory-bound rejection, and `SendTarget` count guards.
