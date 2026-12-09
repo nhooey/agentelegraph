@@ -12,6 +12,8 @@ use crate::config::{FlagOverrides, LaunchConfig, load_from_environment};
 pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
 /// Environment variable set inside a `tmux` session.
 pub const ENV_TMUX: &str = "TMUX";
+/// Environment variable identifying the active `tmux` pane (e.g. `%0`).
+pub const ENV_TMUX_PANE: &str = "TMUX_PANE";
 
 /// Snapshot of multiplexer environment variables used to choose a title-sync target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

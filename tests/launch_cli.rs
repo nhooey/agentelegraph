@@ -1049,3 +1049,427 @@ fn launch_cli_test_helper_scrubs_live_mux_env_and_disables_title_sync() {
         "agentelegraph_cmd() must disable launch.sync_mux_title so tests never write OSC 2 or invoke cmux/tmux; env_ops={env_ops:?}"
     );
 }
+
+#[test]
+fn launch_agy_recognizes_conversation_flag_as_resume() {
+    for extra in [
+        vec!["--conversation=conv-direct-1"],
+        vec!["--conversation", "conv-direct-2"],
+    ] {
+        let mut args = vec!["launch", "--dry-run", "agy", "--"];
+        args.extend(extra);
+        let output = agentelegraph_cmd()
+            .env_remove(ENV_LAUNCH_NAME)
+            .env_remove(ENV_LAUNCH_MODE)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("AGENTELEGRAPH_LAUNCH_NAME="),
+            "resuming via --conversation must not force AGENTELEGRAPH_LAUNCH_NAME: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("preserving resumed session title"),
+            "resuming via --conversation must preserve resumed session title: {stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let state_root = tempfile::tempdir().unwrap();
+    let ws_a = tempfile::tempdir().unwrap();
+    let ws_b = tempfile::tempdir().unwrap();
+
+    // 1. Record surface mapping via `hook antigravity-session-start` for CMUX surface in ws_a.
+    let mut start_child = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .env(ENV_LAUNCH_NAME, "agy-tab-1")
+        .args(["hook", "antigravity-session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    start_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "conversationId": "conv-cmux-a",
+                "cwd": ws_a.path().to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let start_out = start_child.wait_with_output().unwrap();
+    assert!(
+        start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // 2. Launching `agy -- -c` and `agy -- --continue` in same surface + ws_a rewrites to
+    //    `--conversation=conv-cmux-a` while preserving resumed title.
+    for flag in ["-c", "--continue"] {
+        let out = agentelegraph_cmd()
+            .current_dir(ws_a.path())
+            .env_remove(ENV_LAUNCH_NAME)
+            .env_remove(ENV_LAUNCH_MODE)
+            .env("XDG_STATE_HOME", state_root.path())
+            .env("CMUX_SURFACE_ID", "surface:tab-1")
+            .args(["launch", "--dry-run", "agy", "--", flag])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("--conversation=conv-cmux-a"),
+            "expected {flag} to rewrite to --conversation=conv-cmux-a, got: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains(" -c ") && !stdout.contains(" --continue "),
+            "expected bare {flag} to be replaced, got: {stdout:?}"
+        );
+        assert!(
+            stdout.contains("preserving resumed session title"),
+            "expected resumed title preservation, got: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("AGENTELEGRAPH_LAUNCH_NAME="),
+            "expected no forced AGENTELEGRAPH_LAUNCH_NAME, got: {stdout:?}"
+        );
+    }
+
+    // 3. Different cwd (ws_b) in same surface does NOT match -> `-c` passes through unchanged.
+    let diff_cwd = agentelegraph_cmd()
+        .current_dir(ws_b.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .args(["launch", "--dry-run", "agy", "--", "-c"])
+        .output()
+        .unwrap();
+    let diff_cwd_stdout = String::from_utf8_lossy(&diff_cwd.stdout);
+    assert!(
+        diff_cwd_stdout.contains("agy -c --prompt-interactive"),
+        "different cwd must not match surface mapping: {diff_cwd_stdout:?}"
+    );
+
+    // 4. Different surface in same ws_a does NOT match -> `-c` passes through unchanged.
+    let diff_surface = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:tab-2")
+        .args(["launch", "--dry-run", "agy", "--", "-c"])
+        .output()
+        .unwrap();
+    let diff_surface_stdout = String::from_utf8_lossy(&diff_surface.stdout);
+    assert!(
+        diff_surface_stdout.contains("agy -c --prompt-interactive"),
+        "different surface must not match surface mapping: {diff_surface_stdout:?}"
+    );
+
+    // 5. No CMUX_SURFACE_ID / TMUX_PANE -> `-c` passes through unchanged.
+    let no_mux = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .args(["launch", "--dry-run", "agy", "--", "-c"])
+        .output()
+        .unwrap();
+    let no_mux_stdout = String::from_utf8_lossy(&no_mux.stdout);
+    assert!(
+        no_mux_stdout.contains("agy -c --prompt-interactive"),
+        "absent mux env must pass -c through unchanged: {no_mux_stdout:?}"
+    );
+
+    // 6. Explicit `--conversation=other` or `--resume other` suppresses rewrite.
+    let explicit_conv = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .args([
+            "launch",
+            "--dry-run",
+            "agy",
+            "--",
+            "-c",
+            "--conversation=explicit-other",
+        ])
+        .output()
+        .unwrap();
+    let explicit_conv_stdout = String::from_utf8_lossy(&explicit_conv.stdout);
+    assert!(
+        explicit_conv_stdout.contains("-c --conversation=explicit-other"),
+        "explicit --conversation must suppress rewrite: {explicit_conv_stdout:?}"
+    );
+    assert!(!explicit_conv_stdout.contains("conv-cmux-a"));
+
+    let explicit_resume = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .args([
+            "launch",
+            "--dry-run",
+            "agy",
+            "--",
+            "--continue",
+            "--resume",
+            "explicit-resume",
+        ])
+        .output()
+        .unwrap();
+    let explicit_resume_stdout = String::from_utf8_lossy(&explicit_resume.stdout);
+    assert!(
+        explicit_resume_stdout.contains("--continue --resume explicit-resume"),
+        "explicit --resume must suppress rewrite: {explicit_resume_stdout:?}"
+    );
+    assert!(!explicit_resume_stdout.contains("conv-cmux-a"));
+
+    // 7. `hook antigravity-post-register` records TMUX_PANE mapping when CMUX_SURFACE_ID is absent.
+    let mut post_child = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("TMUX_PANE", "%9")
+        .args(["hook", "antigravity-post-register"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    post_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "conversationId": "conv-tmux-9",
+                "tool_name": "mcp_agentelegraph_broker_register",
+                "tool_response": {
+                    "session": { "session_id": "agy-tmux-9" },
+                    "session_secret": "sec-tmux-9"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let post_out = post_child.wait_with_output().unwrap();
+    assert!(
+        post_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&post_out.stderr)
+    );
+
+    let tmux_launch = agentelegraph_cmd()
+        .current_dir(ws_a.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("TMUX_PANE", "%9")
+        .args(["launch", "--dry-run", "agy", "--", "-c"])
+        .output()
+        .unwrap();
+    let tmux_stdout = String::from_utf8_lossy(&tmux_launch.stdout);
+    assert!(
+        tmux_stdout.contains("--conversation=conv-tmux-9"),
+        "expected TMUX_PANE mapping to rewrite -c: {tmux_stdout:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_continue() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use portable_pty::{PtySize, native_pty_system};
+    use tokio_util::sync::CancellationToken;
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::protocol::mcp::{RegisterParams, WaitForMessageParams};
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_exit_hang.sh");
+    assert!(fixture.exists());
+
+    let state_root = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let release_file = ws.path().join("release.flag");
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("pty-surface-peer".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: ws.path().to_string_lossy().into_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let broker_for_wait = broker.clone();
+    let release_for_wait = release_file.clone();
+    let waiter = tokio::spawn(async move {
+        let (_, resp) = broker_for_wait
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("pty-surface-peer".to_owned()),
+                    session_secret: Some(reg.session_secret),
+                    timeout_seconds: Some(-1),
+                    vendor: None,
+                    workspace: None,
+                    description: None,
+                    mode: None,
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        std::fs::write(&release_for_wait, "cancelled\n").unwrap();
+        resp.cancelled
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_path = ws.path().to_path_buf();
+    let state_path = state_root.path().to_path_buf();
+    let release_str = release_file.to_string_lossy().into_owned();
+    let fixture_str = fixture.to_string_lossy().into_owned();
+    let port_str = addr.port().to_string();
+
+    let (exit_code, pty_output) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
+            cmd.env("XDG_STATE_HOME", state_path);
+            cmd.env("CMUX_SURFACE_ID", "surface:pty-exit-1");
+            cmd.env("MOCK_AGY_RELEASE_FILE", release_str);
+            cmd.env("MOCK_AGY_CONVERSATION_ID", "conv-from-pty-exit");
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_str,
+                "--name",
+                "pty-surface-peer",
+                "--port",
+                &port_str,
+            ]);
+            cmd.cwd(ws_path);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            let status = child.wait().unwrap();
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("PTY exit banner launch must complete promptly")
+    .unwrap();
+
+    assert_eq!(exit_code, 0, "unexpected exit; pty_output={pty_output:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    server.abort();
+
+    // Subsequent `launch agy --dry-run -- -c` in the same surface + workspace rewrites to
+    // the conversation ID observed in the PTY exit footer.
+    let dry_run = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:pty-exit-1")
+        .args(["launch", "--dry-run", "agy", "--", "-c"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(
+        stdout.contains("--conversation=conv-from-pty-exit"),
+        "expected PTY exit footer mapping to rewrite -c: {stdout:?}"
+    );
+}

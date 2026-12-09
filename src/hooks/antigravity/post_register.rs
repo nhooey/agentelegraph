@@ -9,13 +9,17 @@ use crate::hooks::is_register_tool_name;
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
-use super::state_cache::record_registration_credentials;
+use super::state_cache::{record_registration_credentials, record_surface_conversation_state};
 use super::{AntigravityToolCall, is_broker_server_name};
 
 #[derive(Debug, Deserialize)]
 struct AntigravityPostToolUsePayload {
     #[serde(default, rename = "conversationId", alias = "conversation_id")]
     conversation_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default, rename = "workspacePaths")]
+    workspace_paths: Vec<String>,
     #[serde(default, rename = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     #[serde(default)]
@@ -38,11 +42,14 @@ pub struct AntigravityPostRegisterOutcome {
 
 /// Evaluates an Antigravity `PostToolUse` payload for `register` at timestamp `now_ms`,
 /// extracting `session.session_id` and `session_secret` and persisting them under
-/// `conversationId` (falling back to `fallback_conversation_id`).
-pub fn evaluate_post_register_with_state(
+/// `conversationId` (falling back to `fallback_conversation_id`), and — when `surface_key`
+/// and a workspace path are present — updating the per-surface last-conversation mapping.
+pub fn evaluate_post_register_with_surface(
     raw_json: &str,
     state_dir: Option<&Path>,
     fallback_conversation_id: Option<&str>,
+    surface_key: Option<&str>,
+    fallback_cwd: Option<&Path>,
     now_ms: i64,
 ) -> Option<AntigravityPostRegisterOutcome> {
     let payload: AntigravityPostToolUsePayload = serde_json::from_str(raw_json).ok()?;
@@ -82,11 +89,46 @@ pub fn evaluate_post_register_with_state(
         _ => false,
     };
 
+    let effective_cwd = non_empty_trimmed(payload.cwd.as_deref())
+        .or_else(|| {
+            payload
+                .workspace_paths
+                .iter()
+                .find_map(|p| non_empty_trimmed(Some(p.as_str())))
+        })
+        .map(Path::new)
+        .or(fallback_cwd);
+
+    if let (Some(dir), Some(skey), Some(cwd), Some(cid)) =
+        (state_dir, surface_key, effective_cwd, conv_id)
+    {
+        let _ = record_surface_conversation_state(dir, skey, cwd, cid, Some(registered_id), now_ms);
+    }
+
     Some(AntigravityPostRegisterOutcome {
         registered_session_id: registered_id.to_owned(),
         cached,
         hook_output: json!({}),
     })
+}
+
+/// Evaluates an Antigravity `PostToolUse` payload for `register` at timestamp `now_ms`,
+/// extracting `session.session_id` and `session_secret` and persisting them under
+/// `conversationId` (falling back to `fallback_conversation_id`).
+pub fn evaluate_post_register_with_state(
+    raw_json: &str,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+    now_ms: i64,
+) -> Option<AntigravityPostRegisterOutcome> {
+    evaluate_post_register_with_surface(
+        raw_json,
+        state_dir,
+        fallback_conversation_id,
+        None,
+        None,
+        now_ms,
+    )
 }
 
 /// Evaluates an Antigravity `PostToolUse` payload for `register` using the current timestamp.
@@ -252,5 +294,41 @@ mod tests {
             evaluate_post_register_with_state(&other_payload, Some(state_dir.path()), None, 4_000),
             None
         );
+    }
+
+    #[test]
+    fn antigravity_post_register_records_surface_mapping() {
+        use super::super::state_cache::load_surface_conversation_state;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let payload = json!({
+            "conversationId": "conv-post-surf",
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_response": {
+                "session": { "session_id": "agy-surf-peer" },
+                "session_secret": "sec-surf-123"
+            }
+        })
+        .to_string();
+
+        let outcome = evaluate_post_register_with_surface(
+            &payload,
+            Some(state_dir.path()),
+            None,
+            Some("cmux:surface:99"),
+            Some(ws.path()),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(outcome.registered_session_id, "agy-surf-peer");
+        assert!(outcome.cached);
+
+        let surface =
+            load_surface_conversation_state(state_dir.path(), "cmux:surface:99", ws.path())
+                .unwrap();
+        assert_eq!(surface.conversation_id, "conv-post-surf");
+        assert_eq!(surface.session_id.as_deref(), Some("agy-surf-peer"));
+        assert_eq!(surface.updated_at_ms, 5_000);
     }
 }
