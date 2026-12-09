@@ -10,7 +10,7 @@ needs:
   - broker-backend-selection
   - storage-conformance-and-verify
   - nix-module-and-plugin-guide
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Storage plugins

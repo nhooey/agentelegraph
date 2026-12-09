@@ -8,7 +8,7 @@ touches:
   - README.md
   - docs/plugin-protocol.md
   - docs/host-architecture.md
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Nix module storage plugin wiring and external plugin guide
@@ -37,7 +37,7 @@ Choosing among candidate external storage backends (such as Datalevin, Datahike,
 - Module assertions validate that `plugins.storage.backend` (if non-null) names a known alias (`"sqlite"` or a key in `plugins.storage.backends`), and `nix/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with an external storage plugin package configured.
 - `README.md` includes a dedicated storage plugins section explaining:
   - How `plugins.storage` configures built-in SQLite and external storage plugins via sparse `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
-  - A complete end-to-end GraalVM `native-image` Datalevin external repository example showing the `initialize` options map (`options: { db_path: "~/.local/share/agentelegraph/datalevin" }`), declarative Nix flake wiring into `services.agentelegraph.plugins.storage`, and running `agentelegraph plugin verify --domain storage` in `nix flake check`.
+  - A complete end-to-end GraalVM `native-image` Datalevin external repository example showing the `initialize` options map (`options: { db_path: "~/.local/share/agentelegraph/datalevin" }`), declarative Nix flake wiring into `services.agentelegraph.plugins.storage`, keeping external plugin `devShells.default` free of their own compiled package, using `nix-flake-bump-cascade` for recurring or multi-repo flake-input bumps, and running `agentelegraph plugin verify --domain storage` in `nix flake check`.
   - The storage backend capability and footprint summary so plugin authors choose an engine matching their temporal-history and resource requirements.
   - A summary linking `docs/host-architecture.md` with crisp guidance for both the Rust host and Clojure/Babashka rewrite paths.
 - `docs/plugin-protocol.md` provides a minimal language-agnostic plugin skeleton checklist (stdio flushing, `stderr`-only logging, `initialize` `options` validation, atomic `drain_unread` and `claim_due_unread_alerts` for storage, and `SIGTERM` shutdown) plus JSON-RPC session transcript examples suitable for Clojure/GraalVM, Babashka, Rust, TypeScript, Go, or POSIX `sh` implementations.

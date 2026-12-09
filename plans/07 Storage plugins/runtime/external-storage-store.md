@@ -5,7 +5,7 @@ needs:
 touches:
   - src/storage/external.rs
   - src/storage/mod.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Supervised external storage plugin store

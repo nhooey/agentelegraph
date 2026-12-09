@@ -8,7 +8,7 @@ touches:
   - src/util/ansi.rs
   - src/launch/exit_banner.rs
   - tests/store_differential.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Proptest differential store parity and chunk-boundary fuzzing

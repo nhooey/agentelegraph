@@ -6,7 +6,7 @@ needs:
   - bundled-cmux-and-tmux-plugins
   - multiplexer-conformance-and-verify
   - nix-module-multiplexer-plugins
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Multiplexer plugins

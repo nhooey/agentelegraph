@@ -11,7 +11,7 @@ touches:
   - src/hooks/claude/secrets.rs
   - src/hooks/timing.rs
   - src/bin/mux_e2e/mux_cmux.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Atomic filesystem and PATH lookup helpers
@@ -32,13 +32,13 @@ Separately, no shared `PATH` executable lookup helper exists in `src/util/`, cau
 - `Cargo.toml` declares `which` as a direct dependency.
 - `src/util/fs.rs` (exported from `src/util/mod.rs`) provides pure-`tempfile` atomic file helpers:
   - `ensure_owner_only_dir(dir: &Path) -> Result<(), std::io::Error>` creates `dir` recursively and enforces `0o700` permissions on Unix.
-  - `write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` creates a sibling `tempfile::NamedTempFile::new_in(parent)`, writes `bytes`, syncs, and atomically replaces `path` via `.persist(path)` (mapping `PersistError` to `std::io::Error` and cleaning up automatically on drop).
-  - `write_owner_only_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` writes via `NamedTempFile::new_in(parent)`, enforces `0o600` permissions on Unix before persisting, calls `sync_all()`, and atomically replaces `path` via `.persist(path)`.
+  - `write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` creates a sibling `tempfile::NamedTempFile::new_in(parent)`, writes `bytes`, syncs, and atomically persists `path` via `.persist(path)` (mapping `PersistError` to `std::io::Error` and cleaning up automatically on drop).
+  - `write_owner_only_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error>` writes via `NamedTempFile::new_in(parent)`, enforces `0o600` permissions on Unix before persisting, calls `sync_all()`, and atomically persists `path` via `.persist(path)`.
 - `src/util/path.rs` (exported from `src/util/mod.rs`) delegates `PATH` executable lookup to `which`:
   - `is_executable_file(path: &Path) -> bool` checks that a direct file path is a regular executable file (for explicit binary override checks).
   - `find_on_path(binary: &str) -> Option<PathBuf>` delegates to `which::which(binary).ok()`.
   - `find_on_path_in(binary: &str, path_var: Option<&OsStr>, cwd: &Path) -> Option<PathBuf>` delegates to `which::which_in(binary, path_var, cwd).ok()` for deterministic `PATH` injection in tests.
-- `src/hooks/antigravity/state_cache.rs`, `src/hooks/claude/secrets.rs`, `src/hooks/timing.rs`, and `src/bin/mux_e2e/mux_cmux.rs` delegate to `crate::util::fs`, removing `STATE_TMP_COUNTER`, `FILE_COUNTER`, duplicate `restrict_dir_permissions`, and non-atomic `truncate(true)` secret writes.
+- `src/hooks/antigravity/state_cache.rs`, `src/hooks/claude/secrets.rs`, `src/hooks/timing.rs`, and `src/bin/mux_e2e/mux_cmux.rs` delegate to `crate::util::fs` with zero `STATE_TMP_COUNTER`, `FILE_COUNTER`, duplicate `restrict_dir_permissions`, or non-atomic `truncate(true)` secret writes.
 - `src/hooks/claude/secrets.rs` calls `crate::util::xdg::sanitize_filename_component` in `secret_cache_path` instead of duplicating character sanitization.
 
 ## Transition

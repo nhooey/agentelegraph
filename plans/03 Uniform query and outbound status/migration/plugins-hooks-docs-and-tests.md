@@ -11,10 +11,11 @@ touches:
   - src/hooks/claude/
   - src/hooks/antigravity/
   - src/cli/hook/
+  - src/core/display/table.rs
   - src/bin/mux_e2e/
   - skills/agentelegraph/SKILL.md
   - README.md
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Breaking refactor migration across plugins, hooks, docs, and E2E tests
@@ -36,13 +37,14 @@ Harness plugins, Rust hooks, documentation, and E2E drivers hardcode the legacy 
   - `plugins/harnesses/opencode/agentelegraph.ts` invokes and intercepts `wait` cleanly.
 - `skills/agentelegraph/SKILL.md` and `README.md` document:
   - The uniform `query` tool, `POST /query`, and `agentelegraph query` / `messages` / `unread` commands.
+  - Quoted-metadata `toolSummary` placeholder substitution in `skills/agentelegraph/SKILL.md` (`## Rendering broker output`), instructing callers to substitute `<placeholders>` with actual quoted field values and omit unset optional clauses.
   - Piggybacked `caller_awareness` footers (outbound-unread visibility before timeouts fire, plus mid-turn inbound unread counts) and their `config/defaults.yaml` knobs.
   - Explicit breaking-change migration table mapping legacy tools, HTTP routes, and CLI subcommands (`list_sessions` -> `query`, `send_message` -> `send`, `revoke_message` -> `revoke`, `wait_for_message` -> `wait`, `GET /sessions` -> `POST /query`, `agentelegraph sessions|list` -> `agentelegraph query`).
-- Unit, integration, and `src/bin/mux_e2e/` multiplexer E2E suites pass end to end against the unified surface.
+- `agentelegraph preview` (`src/core/display/table.rs`) renders example `toolSummary` lines using the quoted-metadata templates, and MCP, preview, unit, integration, and `src/bin/mux_e2e/` multiplexer E2E suites pass end to end against the unified surface.
 
 ## Transition
 
 - Update `plugins/harnesses/antigravity/mcp_config.json`, `plugins/harnesses/claude/hooks/hooks.json`, and `plugins/harnesses/opencode/agentelegraph.ts` to the five consolidated tool names.
 - Update `is_wait_for_message_tool_name` (to `is_wait_tool_name`) and all hook matchers and tests in `src/hooks/mod.rs`, `src/hooks/claude/`, `src/hooks/antigravity/`, and `src/cli/hook/`.
-- Update `skills/agentelegraph/SKILL.md`, `README.md`, and `src/bin/mux_e2e/` E2E drivers and fixtures to use `query`, `send`, `revoke`, `wait`, `POST /query`, and `agentelegraph query`.
+- Update `skills/agentelegraph/SKILL.md` (`## Rendering broker output` placeholder substitution with quoted values and omitted optional clauses, plus consolidated tool docs), `README.md`, `agentelegraph preview` (`src/core/display/table.rs`), MCP/preview tests, and `src/bin/mux_e2e/` E2E drivers and fixtures to use `query`, `send`, `revoke`, `wait`, `POST /query`, and `agentelegraph query`.
 - Run `cargo test`, `nix run .#mux-integration-test` (where applicable), and `nix flake check` to verify end-to-end parity across all harnesses.

@@ -12,7 +12,7 @@ touches:
   - src/hooks/antigravity/
   - plugins/harnesses/opencode/agentelegraph.ts
   - flake.nix
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Bundled cmux and tmux plugins and core extraction
@@ -24,7 +24,7 @@ Broker session registration carries no multiplexer coordinates (`mux`, `workspac
 
 ## Desired state
 
-- Bundled multiplexer plugins live under `plugins/multiplexers/cmux/` (`agentelegraph-mux-cmux`) and `plugins/multiplexers/tmux/` (`agentelegraph-mux-tmux`) and are packaged by `flake.nix`:
+- Bundled multiplexer plugins live under `plugins/multiplexers/cmux/` (`agentelegraph-mux-cmux`) and `plugins/multiplexers/tmux/` (`agentelegraph-mux-tmux`) and are packaged in `flake.nix` under `packages.*` and `checks.*` without pulling compiled workspace binaries into `devShells.default`:
   - **`cmux` plugin:** detects `$CMUX_SURFACE_ID` (and queries `cmux` for active workspace, group/pane, surface, and tab title when available), implements `multiplexer/detect` and `multiplexer/set_title` (`cmux rename-tab --surface <id> <title>`, plus `cmux rename-workspace <title>` only when `options.sync_workspace: true`), and optionally exposes `multiplexer/notify` and `multiplexer/status_badge` when supported by `cmux`.
   - **`tmux` plugin:** detects `$TMUX`, queries `tmux display-message -p` for session/workspace, window, pane/surface, and window title in `multiplexer/detect`, and implements `multiplexer/set_title` via `tmux rename-window <title>`.
 - `src/launch/mux_title.rs` (or its replacement caller in `src/launch/`) delegates title synchronization and multiplexer detection exclusively to `MultiplexerDispatcher` (`src/plugins/multiplexer.rs`), keeping only the minimal built-in OSC 2 `/dev/tty` fallback in core when no plugin matches.

@@ -1,6 +1,6 @@
 # Project plans
 
-This directory holds version-controlled declarative plan graphs under `plans/<plan>/`, numbered `01` through `08` in ideal implementation order.
+This directory holds version-controlled declarative plan graphs under `plans/<plan>/`, ordered with zero-padded prefixes in ideal implementation order.
 Each plan organizes work by domain rather than by task kind, keeping observed reality, timeless desired invariants, and concrete transition steps inside each node.
 
 ## Active plans
@@ -46,8 +46,8 @@ flowchart LR
 ## CLI commands
 
 ```bash
-plans check --plans plans --stale          # validate schema, links, lifecycle, order, cycles, and staleness
-plans ready --plans plans                  # group unblocked transitions into parallel waves
-plans status --plans plans                 # render portfolio totals and domain rollups
-plans graph --plans plans --format mermaid # export the cross-plan dependency DAG
+plans [-C <dir>] check  [plan] [--plans <dir>] [--json] [--stale]     # validate schema, links, lifecycle, order, cycles, and staleness
+plans [-C <dir>] ready  [plan] [--plans <dir>] [--json]               # group unblocked transitions into parallel waves
+plans [-C <dir>] status [plan] [--open] [--stale] [--plans <dir>] [--json] # render portfolio totals and domain rollups
+plans [-C <dir>] graph  [plan] [--plans <dir>] [--format mermaid|dot] # export the cross-plan dependency DAG
 ```

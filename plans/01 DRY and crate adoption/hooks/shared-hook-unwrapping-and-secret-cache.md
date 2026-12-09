@@ -10,7 +10,7 @@ touches:
   - src/hooks/claude/prompt_submit.rs
   - src/hooks/antigravity/post_register.rs
   - src/hooks/antigravity/prompt_submit.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Shared hook unwrapping and prompt timing
@@ -27,7 +27,7 @@ Claude Code and Antigravity hooks duplicate three pieces of pure hook-evaluation
 
 - `src/hooks/mod.rs` provides a single depth-bounded recursive `unwrap_tool_response_json_matching<F>(value: &Value, matches: F) -> Option<Value>` helper handling direct objects, `"content"` text blocks, nested wrapper keys (`"result"`, `"output"`, `"response"`, `"text"`), arrays, and JSON-encoded strings with bounded recursion depth.
 - `src/hooks/mod.rs` (or `src/hooks/timing.rs`) provides a shared `record_prompt_submit_timing(timing_dir: Option<&Path>, prompt: Option<&str>, workspace: Option<&str>, conversation_id: Option<String>, now_ms: i64, dedupe_conversation: bool) -> bool` helper used by both `claude::prompt_submit` and `antigravity::prompt_submit`.
-- `src/hooks/claude/mod.rs` removes `normalize_register_mode` and delegates to `RegisterMode::parse(raw).ok().map(RegisterMode::as_str)`.
+- `src/hooks/claude/mod.rs` delegates register-mode normalization to `RegisterMode::parse(raw).ok().map(RegisterMode::as_str)` with zero private `normalize_register_mode` copy.
 - Both Claude (`post_register`, `post_wait`) and Antigravity (`post_register`) call the shared `unwrap_tool_response_json_matching` helper with zero duplicate unwrapping code.
 
 ## Transition

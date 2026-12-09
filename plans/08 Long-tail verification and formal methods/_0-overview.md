@@ -5,7 +5,7 @@ needs:
   - stateright-protocol-models
   - deterministic-simulation-testing
   - mutation-testing-and-skill-evals
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Long-tail verification and formal methods
@@ -29,7 +29,7 @@ After [02 Deterministic guardrails](../02%20Deterministic%20guardrails/_0-overvi
 ## Rabbit holes
 
 > [!WARNING]
-> Treat the four leaves in this plan as independent, pick-and-choose investments; do not turn them into a monolithic prerequisite before shipping core features or let model state spaces explode past a few seconds per test.
+> Treat the leaves in this plan as independent, pick-and-choose investments; do not turn them into a monolithic prerequisite before shipping core features or let model state spaces explode past a few seconds per test.
 
 - Do not split `Cargo.toml` into a multi-crate workspace (`crates/agentelegraph-core`) before [03 Uniform query and outbound status](../03%20Uniform%20query%20and%20outbound%20status/_0-overview.md) stabilizes the `Query` ADT and domain model, or workspace moves will cause unnecessary churn.
 - Do not let `stateright` models mirror every field of `BrokerService`; abstract only the concurrency-critical state variables so exhaustive BFS completes in seconds.

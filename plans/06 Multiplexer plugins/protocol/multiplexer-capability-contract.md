@@ -6,7 +6,7 @@ touches:
   - docs/plugin-protocol.md
   - src/plugins/multiplexer.rs
   - src/plugins/mod.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Multiplexer capability wire contract

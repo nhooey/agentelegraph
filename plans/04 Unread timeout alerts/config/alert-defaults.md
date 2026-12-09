@@ -7,7 +7,7 @@ touches:
   - config/schema.yaml
   - src/config/
   - src/cli/serve.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Unread alert defaults in YAML config
@@ -23,7 +23,7 @@ observed-commit: 61fc760
   - `messages.default_unread_alert_after_seconds: 300` (`u64`; `0` disables default unread timeout alerts broker-wide, while `300` seconds avoids false alarms during normal 1–3 minute agent turns and still catches wedged or disconnected peers).
   - `messages.unread_alert_poll_interval_ms: 1000` (`u64`, `>= 100`; upper bound on how often the background sweeper polls storage for due deadlines).
 - `DisplayConfig` includes `display.unread_alert_prefix: "⏳ ❯"` so the unread-timeout alert banner prefix is configurable alongside `inbound_prefix` and `outbound_prefix`.
-- `KNOWN_KEYS`, provenance reporting (`agentelegraph config show --defaults`), and strict unknown-key rejection cover all new keys.
+- `KNOWN_KEYS`, provenance reporting (`agentelegraph config show --defaults`), and strict unknown-key rejection cover all `messages.*` and `display.unread_alert_prefix` keys.
 - `config/schema.yaml` is regenerated from `schemars::schema_for!(AppConfig)` so `shipped_schema_yaml_matches_generated_schema` and `yaml-language-server` validation pass cleanly.
 
 ## Transition

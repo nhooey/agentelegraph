@@ -3,7 +3,7 @@ state: proposed
 needs: []
 touches:
   - src/storage/sqlite/sessions.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Deduplicate SQLite session row mapping

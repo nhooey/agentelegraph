@@ -8,7 +8,7 @@ touches:
   - src/cli/mod.rs
   - src/cli/plugin.rs
   - tests/plugin_conformance.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Multiplexer conformance suite and plugin verify CLI

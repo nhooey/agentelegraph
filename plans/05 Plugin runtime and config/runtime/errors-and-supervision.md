@@ -7,7 +7,7 @@ touches:
   - src/plugins/protocol.rs
   - src/plugins/runtime.rs
   - src/plugins/mod.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Plugin errors, supervision, and execution modes

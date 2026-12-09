@@ -9,7 +9,7 @@ touches:
   - src/cli/status.rs
   - src/cli/launch/mod.rs
   - tests/launch_cli.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Unify healthz probing into BrokerClient
@@ -26,9 +26,9 @@ Only four call sites still import `agentelegraph::healthz`: `src/cli/mod.rs` (`D
 ## Desired state
 
 - `src/client/mod.rs` owns `DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS`, `DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS`, and `EXIT_BROKER_UNAVAILABLE`, plus a `BrokerClientError::Unhealthy { url, status_code, detail }` variant (or `probe_healthz()` method returning `Result<HealthzReply, BrokerClientError>`) that validates `reply.is_healthy()` using typed `HealthResponse` fields (`error` / `status`).
-- `BrokerClient::probe_healthz(&self) -> Result<HealthzReply, BrokerClientError>` (and a convenience `BrokerClient::probe_socket_healthz(bind_addr, timeout)` if ergonomic for `launch`) replaces `healthz::probe_healthz`, preserving exact timeout, unreachable, invalid-JSON, and `503`/non-`ok` unhealthy semantics.
+- `BrokerClient::probe_healthz(&self) -> Result<HealthzReply, BrokerClientError>` (and a convenience `BrokerClient::probe_socket_healthz(bind_addr, timeout)` if ergonomic for `launch`) is the single `/healthz` probe entry point, preserving exact timeout, unreachable, invalid-JSON, and `503`/non-`ok` unhealthy semantics.
 - `src/cli/mod.rs`, `src/cli/status.rs`, `src/cli/launch/mod.rs`, and `tests/launch_cli.rs` import the constants and probe method from `agentelegraph::client`.
-- `src/healthz.rs` is deleted and `pub mod healthz;` is removed from `src/lib.rs`, removing ~240–280 lines of duplicated HTTP client and test boilerplate while porting the `/healthz` validation and timeout unit tests into `src/client/mod.rs`.
+- `src/healthz.rs` and `pub mod healthz;` in `src/lib.rs` do not exist, and all `/healthz` validation and timeout unit tests live in `src/client/mod.rs`.
 
 ## Transition
 

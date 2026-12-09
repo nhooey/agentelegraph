@@ -15,7 +15,7 @@ touches:
   - src/bin/check_agy_workarounds/main.rs
   - src/bin/check_agy_workarounds/runtime.rs
   - src/bin/live_agents_test.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Deduplicate auxiliary binary utilities
@@ -31,10 +31,10 @@ Auxiliary binaries under `src/bin/` re-implement utilities that already exist (o
 
 ## Desired state
 
-- `src/bin/mux_e2e/cli.rs::canonical_live_harness` delegates directly to `agentelegraph::core::Harness::parse(raw).map(|h| (h.binary_name(), h.canonical_vendor_label()))` (or replaces call sites with `Harness`).
-- `src/bin/mux_e2e/mux_cmux.rs` and `src/bin/mux_e2e/reconcile.rs` call `agentelegraph::util::shell_quote` and `format_shell_command`, removing `shell_quote_one` and `shell_quote_cmd`.
-- `src/bin/mux_e2e/{state,mux_cmux,mux_tmux,reconcile}.rs` and `src/bin/check_agy_workarounds/{main,runtime}.rs` import `is_executable_file` and `find_on_path` from `agentelegraph::util::path`, deleting their local copies.
-- `agentelegraph::util::pick_ephemeral_loopback_port() -> Result<u16, std::io::Error>` (in `src/util/mod.rs`) replaces duplicated ephemeral port binding in `src/bin/live_agents_test.rs` and `src/bin/mux_e2e/reconcile.rs`.
+- `src/bin/mux_e2e/cli.rs::canonical_live_harness` delegates directly to `agentelegraph::core::Harness::parse(raw).map(|h| (h.binary_name(), h.canonical_vendor_label()))` (or call sites use `Harness` directly).
+- `src/bin/mux_e2e/mux_cmux.rs` and `src/bin/mux_e2e/reconcile.rs` call `agentelegraph::util::shell_quote` and `format_shell_command`, with zero local `shell_quote_one` or `shell_quote_cmd` helpers.
+- `src/bin/mux_e2e/{state,mux_cmux,mux_tmux,reconcile}.rs` and `src/bin/check_agy_workarounds/{main,runtime}.rs` import `is_executable_file` and `find_on_path` from `agentelegraph::util::path`, with zero duplicate local lookup helpers.
+- `agentelegraph::util::pick_ephemeral_loopback_port() -> Result<u16, std::io::Error>` (in `src/util/mod.rs`) serves ephemeral port binding across `src/bin/live_agents_test.rs` and `src/bin/mux_e2e/reconcile.rs`.
 
 ## Transition
 

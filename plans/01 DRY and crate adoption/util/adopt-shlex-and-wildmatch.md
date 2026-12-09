@@ -6,7 +6,7 @@ touches:
   - Cargo.lock
   - src/util/mod.rs
   - src/core/filter.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Adopt shlex and wildmatch
@@ -20,10 +20,10 @@ Two low-level string utilities are hand-rolled in core library modules:
 
 ## Desired state
 
-- `Cargo.toml` promotes `shlex` from a transitive lockfile dependency to a direct dependency and adds `wildmatch` as a zero-dependency direct dependency.
+- `Cargo.toml` declares `shlex` and `wildmatch` as direct dependencies.
 - `src/util/mod.rs` delegates `shell_quote`, `format_shell_command`, and `format_shell_command_with_env` to `shlex::try_quote` and `shlex::try_join` (handling `NulError` safely without `unwrap`/`expect`/`panic`, e.g., falling back cleanly or escaping NUL bytes while preserving exact POSIX shell output for valid arguments).
-- `src/core/filter.rs::glob_match` delegates directly to `wildmatch::WildMatch::new(pattern).matches(text)`, removing the hand-rolled character-index backtracking loop while preserving exact case-sensitive `*` and `?` semantics (including Unicode scalars and repeated-star stress cases).
-- Module doc comments in `src/util/mod.rs` and `src/core/filter.rs` no longer claim those helpers are hand-rolled to avoid external crates.
+- `src/core/filter.rs::glob_match` delegates directly to `wildmatch::WildMatch::new(pattern).matches(text)` with zero hand-rolled backtracking loops while preserving exact case-sensitive `*` and `?` semantics (including Unicode scalars and repeated-star stress cases).
+- Module doc comments in `src/util/mod.rs` and `src/core/filter.rs` accurately reflect the `shlex` and `wildmatch` implementations.
 
 ## Transition
 

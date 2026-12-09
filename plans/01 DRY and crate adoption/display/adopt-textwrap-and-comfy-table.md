@@ -7,7 +7,7 @@ touches:
   - src/core/display/wrap.rs
   - src/core/display/table.rs
   - src/core/display/tests.rs
-observed-commit: 61fc760
+observed-commit: b784864
 ---
 
 # Adopt textwrap and comfy-table for display rendering
@@ -22,7 +22,7 @@ Two display rendering modules hand-roll layout logic that mature crates handle w
 ## Desired state
 
 - `Cargo.toml` declares `textwrap` (with `unicode-width`) and `comfy-table` as direct dependencies.
-- `src/core/display/wrap.rs` replaces manual word-splitting and long-word breaking with `textwrap::wrap` (configured with `Options::new(max_width).break_words(true)`), retaining only a small SGR-carryover pass over wrapped lines so ANSI color escapes reset cleanly before card borders and reopen on continuation lines.
+- `src/core/display/wrap.rs` delegates word-splitting and long-word breaking to `textwrap::wrap` (configured with `Options::new(max_width).break_words(true)`), retaining only a small SGR-carryover pass over wrapped lines so ANSI color escapes reset cleanly before card borders and reopen on continuation lines.
 - `src/core/display/table.rs::format_sessions_with_style` uses `comfy_table::Table` with `comfy_table::presets::UTF8_FULL`, right-aligned `Unread` cells, and conditional ANSI bold/cyan cell styling for `RenderTarget::Plain` and `RenderTarget::Terminal`, while keeping the compact GFM pipe table for `RenderTarget::Markdown`.
 - Display width measurement uses Unicode column widths across both wrapped message cards and terminal session tables.
 
