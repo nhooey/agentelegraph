@@ -69,6 +69,13 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 - **Call `send_message` directly;** if `to_session` is not registered, the error message includes the currently active session IDs so you can retry immediately.
 - **Batch replies and listener re-parking:** when handling an inbound message in `listen` mode, invoke `send_message` (if replying) and re-park `wait_for_message(timeout_seconds: -1)` in the same turn rather than taking an extra turn just to re-park.
 
+## Worktree claim and handoff
+
+Coordinate branch and worktree ownership before editing shared repositories or handing work to a peer:
+
+- **Before starting or amending:** before starting a repo-wide rewrite, creating a branch, or amending an existing pull request, check active peers in the same workspace with `list_sessions` (filtering by `workspace`) and run `git-worktree-manager status` (`worktrees status`) so two sessions never amend the same branch concurrently.
+- **When handing off or pausing:** when handing off or pausing work on a branch or worktree over `agentelegraph`, announce the **worktree path**, **branch name**, **check state** (for example whether `nix flake check` passes or fails), and any **unpushed local amend** (or push with `git push --force-with-lease --force-if-includes` first) so the receiving session never encounters divergent local and remote heads.
+
 ## Rendering broker output
 
 Every MCP tool embeds the user-configured `toolSummary` hint in its tool description; pass that `toolSummary` verbatim when your client accepts it.
