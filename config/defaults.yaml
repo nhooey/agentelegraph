@@ -68,3 +68,69 @@ launch:
   sync_mux_title: true
   # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
   sync_cmux_workspace: false
+
+plugins:
+  # Storage backend selection and named storage backend definitions.
+  storage:
+    # Active storage backend alias selected from `plugins.storage.backends`.
+    backend: sqlite
+    # Named storage backend definitions keyed by alias.
+    backends:
+      # Built-in zero-IPC SQLite persistence backend.
+      sqlite:
+        # Storage backend kind (`sqlite` for built-in SQLite, `external` for stdio JSON-RPC plugins).
+        kind: sqlite
+        # Built-in SQLite backend options.
+        options:
+          # Path to the SQLite database file (WAL mode).
+          db_path: "~/.local/share/agentelegraph/broker.sqlite3"
+          # SQLite busy timeout in milliseconds when waiting for a write lock.
+          busy_timeout_ms: 5000
+  # Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
+  multiplexer:
+    # Synchronizes the terminal or multiplexer title with the resolved session name.
+    sync_title: true
+    # Fallback title mechanism when no configured multiplexer plugin matches (`osc2` or `none`).
+    fallback: osc2
+    # Ordered priority list of multiplexer plugin aliases tried during `detect`.
+    order: [cmux, tmux]
+    # Named multiplexer plugin definitions keyed by alias.
+    plugins:
+      # Bundled `cmux` multiplexer plugin.
+      cmux:
+        # Multiplexer plugin kind (`external` for stdio JSON-RPC plugins).
+        kind: external
+        # Executable name or path for the bundled `cmux` multiplexer plugin.
+        command: "agentelegraph-mux-cmux"
+        # Additional command-line arguments passed to the `cmux` plugin.
+        args: []
+        # Extra environment variables merged into the `cmux` plugin subprocess environment.
+        env: {}
+        # Per-invocation RPC timeout in milliseconds for one-shot `cmux` calls.
+        timeout_ms: 1000
+        # Startup policy (`eager` or `lazy`).
+        startup: lazy
+        # Restart policy (`on-failure` or `never`).
+        restart_policy: never
+        # Opaque plugin-specific options forwarded verbatim to `cmux` during `initialize`.
+        options:
+          # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
+          sync_workspace: false
+      # Bundled `tmux` multiplexer plugin.
+      tmux:
+        # Multiplexer plugin kind (`external` for stdio JSON-RPC plugins).
+        kind: external
+        # Executable name or path for the bundled `tmux` multiplexer plugin.
+        command: "agentelegraph-mux-tmux"
+        # Additional command-line arguments passed to the `tmux` plugin.
+        args: []
+        # Extra environment variables merged into the `tmux` plugin subprocess environment.
+        env: {}
+        # Per-invocation RPC timeout in milliseconds for one-shot `tmux` calls.
+        timeout_ms: 1000
+        # Startup policy (`eager` or `lazy`).
+        startup: lazy
+        # Restart policy (`on-failure` or `never`).
+        restart_policy: never
+        # Opaque plugin-specific options forwarded verbatim to `tmux` during `initialize`.
+        options: {}
