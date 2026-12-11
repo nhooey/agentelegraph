@@ -10,7 +10,7 @@ touches:
   - src/core/
   - src/lib.rs
   - flake.nix
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Extract pure-std core into Cargo workspace crate

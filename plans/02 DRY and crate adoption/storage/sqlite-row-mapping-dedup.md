@@ -3,14 +3,14 @@ state: proposed
 needs: []
 touches:
   - src/storage/sqlite/sessions.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Deduplicate SQLite session row mapping
 
 ## Observed state
 
-`src/storage/sqlite/sessions.rs` defines two near-identical local row structs (`RawPeerRow` in `list_sessions_sql` and `RawSessionRow` in `get_session_sql`) that extract the exact same eight `sessions` table columns (`session_id`, `vendor`, `workspace`, `description`, `supports_claude_channel`, `mode`, `registered_at_ms`, `last_seen_at_ms`) and repeat the same `SessionId::parse`, `ClientVendor::parse`, `RegisterMode::parse`, `TimestampMs::new`, and `supports_channel != 0` conversions.
+`src/storage/sqlite/sessions.rs` defines two near-identical local row structs (`RawPeerRow` in `list_sessions_sql` and `RawSessionRow` in `get_session_sql`) that extract the exact same eight core `sessions` table columns (`session_id`, `vendor`, `workspace`, `description`, `supports_claude_channel`, `mode`, `registered_at_ms`, `last_seen_at_ms`, with `get_session_sql` also reading `exited_at_ms`) and repeat the same `SessionId::parse`, `ClientVendor::parse`, `RegisterMode::parse`, `TimestampMs::new`, and `supports_channel != 0` conversions.
 
 ## Desired state
 

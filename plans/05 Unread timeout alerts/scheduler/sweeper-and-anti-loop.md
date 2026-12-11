@@ -8,7 +8,7 @@ touches:
   - src/channels/mod.rs
   - src/server/http.rs
   - src/cli/serve.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Background sweeper and anti-loop invariants

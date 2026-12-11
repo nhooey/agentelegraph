@@ -10,7 +10,7 @@ touches:
   - src/hooks/claude/prompt_submit.rs
   - src/hooks/antigravity/post_register.rs
   - src/hooks/antigravity/prompt_submit.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Shared hook unwrapping and prompt timing

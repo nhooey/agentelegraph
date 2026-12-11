@@ -10,7 +10,7 @@ touches:
   - src/server/http.rs
   - src/broker/
   - tests/e2e_broker.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Broker storage backend instantiation and lifecycle

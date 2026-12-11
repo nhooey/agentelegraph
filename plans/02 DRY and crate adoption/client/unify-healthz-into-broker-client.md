@@ -9,7 +9,7 @@ touches:
   - src/cli/status.rs
   - src/cli/launch/mod.rs
   - tests/launch_cli.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Unify healthz probing into BrokerClient

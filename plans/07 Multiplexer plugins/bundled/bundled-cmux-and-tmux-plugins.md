@@ -12,7 +12,7 @@ touches:
   - src/hooks/antigravity/
   - plugins/harnesses/opencode/agentelegraph.ts
   - flake.nix
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Bundled cmux and tmux plugins and core extraction

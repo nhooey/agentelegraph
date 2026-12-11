@@ -12,7 +12,9 @@ needs:
   - shared-hook-unwrapping-and-secret-cache
   - sqlite-row-mapping-dedup
   - dedup-bin-utilities
-observed-commit: b784864
+  - explicit-state-machines-and-typing
+  - harness-adapter-and-nested-modules
+observed-commit: d98b8ae
 ---
 
 # DRY and crate adoption
@@ -29,6 +31,7 @@ Core modules, display helpers, hook handlers, auxiliary binaries, and integratio
 - Claude and Antigravity hooks duplicate recursive MCP tool-response JSON unwrapping, prompt-submit timing recording, filename sanitization (`claude/secrets.rs` vs. `util::xdg::sanitize_filename_component`), and `RegisterMode` parsing (`normalize_register_mode` vs. `RegisterMode::parse`).
 - `src/storage/sqlite/sessions.rs` repeats identical 8-column SQLite row extraction and domain parsing in `list_sessions_sql` and `get_session_sql`.
 - Auxiliary binaries (`src/bin/mux_e2e/`, `src/bin/check_agy_workarounds/`, and `src/bin/live_agents_test.rs`) duplicate `Harness::parse`, `util::shell_quote`/`format_shell_command`, `PATH` executable lookup, and ephemeral port allocation.
+- Launch PTY orchestration, Antigravity hooks, `src/setup/mod.rs`, and `src/bin/mux_e2e/` still encode lifecycle states with scattered booleans, raw `String` IDs and surface keys, interleaved I/O in planning helpers, six-way `match harness` dispatch (including duplicated `EMBEDDED_*` assets), and large flat modules mixing production code with tests.
 
 ## Non-goals
 
@@ -55,6 +58,7 @@ This preparatory plan cleans up shared utilities, display rendering, client code
 - **Hooks:** centralize recursive tool-response unwrapping, prompt-submit timing recording, and `RegisterMode::parse` reuse across Claude and Antigravity hooks.
 - **Storage:** factor a shared `decode_session_record` helper in `src/storage/sqlite/sessions.rs`.
 - **Bins:** replace duplicated harness parsing, shell quoting, `PATH` resolution, and ephemeral port allocation across `src/bin/` with shared library helpers.
+- **Architecture:** replace implicit boolean state and raw string IDs/surface keys with explicit state-machine enums and typed domain wrappers (`CancelPhase::Triggered`, `PostExitDrainCtx`, `SessionStartMode`, `decide_pre_register`, `SurfaceKey`, `ENV_*`, pure `plan_setup`, and typed `mux_e2e` state/DTOs), unify six-way `match harness` dispatch behind an internal `HarnessAdapter` trait, and split large flat modules and inline test blocks into nested directory modules.
 
 ```mermaid
 flowchart LR
@@ -69,16 +73,22 @@ flowchart LR
   hooks["Hooks (shared unwrapping and secret cache)"]
   sqlite["Storage (SQLite row mapping dedup)"]
   bins["Bins (dedup bin utilities)"]
+  fsm["Architecture (explicit state machines and typing)"]
+  adapter["Architecture (HarnessAdapter and nested modules)"]
 
   fs --> hooks
   fs --> bins
+  fs --> fsm
+  mcp --> fsm
   chrono --> humantime
   chrono --> bins
   shlex --> bins
   humantime --> bins
+  fsm --> adapter
+  bins --> adapter
 ```
 
-See [_1-decisions.md](_1-decisions.md) for the crate-adoption evaluation matrix and the concrete constraints that reject other candidate crates.
+See [_1-decisions.md](_1-decisions.md) for the crate-adoption evaluation matrix, the concrete constraints that reject other candidate crates, and why harnesses remain an internal `HarnessAdapter` trait instead of an external plugin domain.
 
 ## Desired state
 
@@ -93,6 +103,8 @@ See [_1-decisions.md](_1-decisions.md) for the crate-adoption evaluation matrix 
 - Claude and Antigravity hooks share recursive tool-response unwrapping, prompt-submit timing recording, `util::xdg::sanitize_filename_component`, and `RegisterMode::parse`.
 - `src/storage/sqlite/sessions.rs` decodes `SessionRecord` columns through one shared helper across `list_sessions_sql` and `get_session_sql`.
 - Auxiliary binaries in `src/bin/` reuse `Harness::parse`, `util::shell_quote`, `util::format_shell_command`, `util::path::find_on_path`, and a shared ephemeral port helper with zero duplicate implementations.
+- Launch PTY orchestration, Antigravity hooks, canonical `ENV_*` definitions, `src/setup/mod.rs`, and `src/bin/mux_e2e/` express lifecycle states and payloads through explicit enums, pure decision cores, and typed wrappers (`CancelPhase::Triggered`, `PostExitDrainCtx`, `SessionStartMode`, `decide_pre_register`, `ConversationId`/`SessionId`/`SessionSecret`/`SurfaceKey`, pure `plan_setup`, `AckScreenState`/`AckWaitPhase`, `PaneLiveness`/`ProcessStatus`, `LoopControl`, and typed `DesiredSpec`).
+- One internal `HarnessAdapter` trait unifies harness-specific behavior across `core/harness.rs`, `launch/`, `setup/`, `hooks/`, `mux_e2e/reconcile.rs` (with zero duplicated `EMBEDDED_*` assets), and `live_agents_test`, and large flat modules plus inline test blocks are split into cohesive nested directory modules and sibling `tests.rs` files.
 
 ### Check
 

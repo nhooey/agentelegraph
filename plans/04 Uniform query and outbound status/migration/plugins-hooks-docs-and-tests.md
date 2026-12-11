@@ -15,7 +15,7 @@ touches:
   - src/bin/mux_e2e/
   - skills/agentelegraph/SKILL.md
   - README.md
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Breaking refactor migration across plugins, hooks, docs, and E2E tests

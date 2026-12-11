@@ -4,7 +4,7 @@ needs:
   - indexed-query-and-awareness-store
 touches:
   - src/broker/
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Uniform broker query execution and piggybacked awareness
