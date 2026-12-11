@@ -33,3 +33,12 @@ This document records the crate-adoption evaluation behind [DRY and crate adopti
 | `rmcp` (`client` feature) | Shared MCP HTTP client (`src/client/mcp.rs`) | Integration tests and mock peers need raw JSON-RPC request construction, intentional malformed-payload testing, explicit `notifications/cancelled` frames, `Mcp-Session-Id` header inspection, and raw SSE event verification that a high-level SDK abstracts away. |
 | `dialoguer` | Interactive CLI prompts | `agentelegraph` is a non-interactive CLI and daemon designed for scripts and agent harnesses; an interactive TUI prompt library introduces terminal state handling with no current use case. |
 | `figment` | Layered YAML/env/CLI config merging (`src/config/`) | `agentelegraph` requires per-leaf provenance tracking, strict schema parity against `config/schema.yaml`, and custom comment-preserving defaults (`config/defaults.yaml`); `figment` does not satisfy the strict schema and provenance contract planned in [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md). |
+
+## Internal `HarnessAdapter` trait vs. external harness plugins
+
+Harnesses (`claude-code`, `codex`, `opencode`, `antigravity`) stay an internal Rust `HarnessAdapter` trait in [DRY and crate adoption](_0-overview.md) rather than becoming an external stdio JSON-RPC plugin domain alongside [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [Storage plugins](../08%20Storage%20plugins/_0-overview.md):
+
+| Option | Concrete constraint |
+| --- | --- |
+| External stdio JSON-RPC harness plugins (`06`–`08`) | Rejected because hook invocations run on the interactive agent hot path with a `< 50 ms` latency budget where spawning or multiplexing a second external process adds avoidable overhead and failure modes, and Antigravity (`agy`) launch orchestration depends on tight in-process PTY quirks (exit-banner byte scanning, scoped cancel-phase transitions, single-shot prompt injection, and surface-aware resume caching) that do not serialize cleanly across a generic JSON-RPC boundary. |
+| Internal `HarnessAdapter` trait (`02`) | Adopted because it eliminates six-way `match harness` duplication and duplicated `EMBEDDED_*` assets across `core`, `launch`, `setup`, `hooks`, `mux_e2e`, and `live_agents_test` at zero runtime IPC cost while preserving full compile-time exhaustiveness and direct PTY access. |

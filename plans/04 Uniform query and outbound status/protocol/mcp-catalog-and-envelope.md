@@ -5,7 +5,7 @@ needs:
 touches:
   - src/protocol/mcp.rs
   - src/server/mcp.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Compact five-tool MCP catalog and uniform response envelope

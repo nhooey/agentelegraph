@@ -9,7 +9,7 @@ touches:
   - src/plugins/conformance.rs
   - src/cli/plugin.rs
   - tests/plugin_conformance.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Storage black-box conformance, differential suite, and verify CLI

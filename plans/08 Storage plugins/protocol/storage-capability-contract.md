@@ -8,7 +8,7 @@ touches:
   - docs/plugin-protocol.md
   - src/storage/protocol.rs
   - src/storage/mod.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Storage capability wire contract

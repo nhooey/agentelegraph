@@ -12,7 +12,7 @@ touches:
   - src/util/fs.rs
   - src/client/mod.rs
   - src/client/mcp.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Clippy disallowed APIs and dependency hygiene

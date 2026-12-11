@@ -9,7 +9,7 @@ touches:
   - src/channels/mod.rs
   - skills/agentelegraph/SKILL.md
   - README.md
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Alert card rendering and documentation

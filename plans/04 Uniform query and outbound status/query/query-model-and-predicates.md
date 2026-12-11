@@ -5,7 +5,7 @@ touches:
   - src/core/filter.rs
   - src/core/model/
   - src/core/mod.rs
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Uniform query model and selector predicates

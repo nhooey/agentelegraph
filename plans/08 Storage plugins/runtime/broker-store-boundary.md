@@ -7,7 +7,7 @@ touches:
   - src/storage/sqlite/
   - src/core/model/
   - src/broker/
-observed-commit: b784864
+observed-commit: d98b8ae
 ---
 
 # Unified async storage boundary and built-in SQLite
