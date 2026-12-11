@@ -161,19 +161,24 @@ fn format_terminal_box_lines(
         .collect()
 }
 
-/// Formats a single-peer message card using typed [`MessageCard`] and [`CardRenderContext`].
-pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) -> String {
-    let fmt = ctx.fmt;
-    let target = ctx.target;
+fn format_message_header_line(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    sent_age: Option<&str>,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
     let session_part = format_denoted_field(
         &fmt.session_emoji,
         &fmt.field_connector,
-        card.peer_session,
+        peer_session,
         true,
         false,
         target,
     );
-    let id_text = card.id.to_string();
+    let id_text = id.to_string();
     let seq_part = format_denoted_field(
         &fmt.sequence_emoji,
         &fmt.field_connector,
@@ -182,7 +187,7 @@ pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) 
         false,
         target,
     );
-    let thread_part = normalized_thread_id(card.thread_id).map(|thread| {
+    let thread_part = normalized_thread_id(thread_id).map(|thread| {
         format_denoted_field(
             &fmt.thread_emoji,
             &fmt.field_connector,
@@ -192,8 +197,7 @@ pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) 
             target,
         )
     });
-    let age_part = card
-        .sent_age
+    let age_part = sent_age
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|age| format_denoted_field(AGE_EMOJI, &fmt.field_connector, age, true, false, target));
@@ -203,7 +207,34 @@ pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) 
         .collect::<Vec<_>>()
         .join(&fmt.group_separator);
 
-    let header_line = format!("{} {meta}", card.prefix);
+    format!("{prefix} {meta}")
+}
+
+/// Formats a concise single-recipient outbound delivery confirmation header without echoing the body.
+pub fn format_outbound_confirmation_with_style(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    format_message_header_line(prefix, peer_session, thread_id, id, None, fmt, target)
+}
+
+/// Formats a single-peer message card using typed [`MessageCard`] and [`CardRenderContext`].
+pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) -> String {
+    let fmt = ctx.fmt;
+    let target = ctx.target;
+    let header_line = format_message_header_line(
+        card.prefix,
+        card.peer_session,
+        card.thread_id,
+        card.id,
+        card.sent_age,
+        fmt,
+        target,
+    );
     let body_lines = normalized_body_lines(card.body);
     if body_lines.is_empty() {
         return format_optional_underline(&header_line, fmt, target, ctx.terminal_width);

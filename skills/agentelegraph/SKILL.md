@@ -75,5 +75,5 @@ Every MCP tool embeds the user-configured `toolSummary` hint in its tool descrip
 For `wait_for_message`, use the `Listening for inbound messages` summary when parking a listener and the `Checking inbox` summary for a non-blocking drain.
 Display styles are configured under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and can be previewed with `agentelegraph preview [--format auto|terminal|markdown]`.
 
-- **`register`, `send_message`, `revoke_message`, and `list_sessions`:** print the returned `rendered` Markdown string **verbatim** in your reply without rewriting, summarizing, or paraphrasing message bodies.
-- **`wait_for_message`:** print the returned `rendered` Markdown string **verbatim** at the top of your reply if and only if `echo_rendered` is `true` (when `echo_rendered` is `false`, your harness displays inbound messages programmatically, so do not duplicate the full echo).
+- **`register`, `send_message`, `revoke_message`, and `list_sessions`:** print the returned `rendered` Markdown string **verbatim** in your reply (`send_message` returns a concise delivery confirmation header without echoing your outbound `body`).
+- **`wait_for_message`:** print the returned `rendered` Markdown string **verbatim** at the top of your reply if and only if `echo_rendered` is `true` (when `echo_rendered` is `false`, `rendered` is omitted and your harness displays `messages[].body` programmatically, so do not duplicate the full echo).

@@ -460,16 +460,17 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await;
     assert_eq!(send_to_agy["pushed_via_claude_channel"], false);
     assert_eq!(send_to_agy["message"]["from_session"], "claude-reviewer");
+    assert!(
+        send_to_agy["message"].get("body").is_none(),
+        "send_message must not echo outbound body in message"
+    );
     let send_id = send_to_agy["message"]["id"].as_i64().unwrap();
     let send_rendered = send_to_agy["rendered"]
         .as_str()
         .expect("send_message must return rendered Markdown");
-    let send_divider = "┄".repeat(34 + send_id.to_string().len());
     assert_eq!(
         send_rendered,
-        format!(
-            "> 📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`\n> {send_divider}\n> Please run nix flake check"
-        ),
+        format!("📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`"),
         "unexpected send_message rendered: {send_rendered:?}"
     );
 
@@ -479,13 +480,13 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .unwrap();
     assert_eq!(wait_result["timed_out"], false);
     assert_eq!(wait_result["echo_rendered"], true);
-    assert_eq!(
-        wait_result["messages"][0]["body"],
-        "Please run nix flake check"
+    assert!(
+        wait_result["messages"][0].get("body").is_none(),
+        "wait_for_message with echo_rendered=true must omit messages[].body"
     );
     let wait_rendered = wait_result["rendered"]
         .as_str()
-        .expect("wait_for_message must return rendered Markdown when messages arrive");
+        .expect("wait_for_message must return rendered Markdown when echo_rendered is true");
     let wait_divider = "┄".repeat(54 + send_id.to_string().len());
     assert_eq!(
         wait_rendered,
@@ -494,14 +495,9 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         ),
         "unexpected wait_for_message rendered: {wait_rendered:?}"
     );
-    assert_eq!(
-        wait_result["rendered_plain"].as_str(),
-        Some(
-            format!(
-                "📩 ❮❮❮ 🤖·claude-reviewer  🧵·\"pr-1\"  🔖·{send_id}  🕒·just now\nPlease run nix flake check"
-            )
-            .as_str()
-        )
+    assert!(
+        wait_result.get("rendered_plain").is_none(),
+        "wait_for_message must omit rendered_plain by default"
     );
 
     // 5. Send from Antigravity to Claude Code and verify live notifications/claude/channel SSE push.
@@ -740,9 +736,11 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         )
         .await;
     assert_eq!(drained_after_cancel["timed_out"], false);
-    assert_eq!(
-        drained_after_cancel["messages"][0]["body"],
-        "after mcp cancel"
+    assert!(
+        drained_after_cancel["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("after mcp cancel")
     );
 
     // 2. Supersede a stale parked waiter when a reconnected client starts a new wait_for_message.
@@ -802,9 +800,11 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         .expect("live waiter must receive the message")
         .unwrap();
     assert_eq!(live_payload["timed_out"], false);
-    assert_eq!(
-        live_payload["messages"][0]["body"],
-        "delivered to reconnected waiter"
+    assert!(
+        live_payload["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("delivered to reconnected waiter")
     );
 
     server.stop().await;
@@ -919,7 +919,12 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained["timed_out"], false);
-    assert_eq!(drained["messages"][0]["body"], "intact after delete mcp");
+    assert!(
+        drained["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("intact after delete mcp")
+    );
 
     server.stop().await;
 }
@@ -1022,7 +1027,12 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     assert_ne!(drained["cancelled"], true);
     assert_eq!(drained["timed_out"], false);
     assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(drained["messages"][0]["body"], "intact after http cancel");
+    assert!(
+        drained["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("intact after http cancel")
+    );
 
     // Park two waiters and cancel all with an empty POST body.
     let mut waiter_a = McpHttpClient::connect(&server.base_url, "agy-bg-a").await;
@@ -1204,9 +1214,11 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     let payload: Value = serde_json::from_str(payload_text).unwrap();
     assert_eq!(payload["timed_out"], false);
     assert!(payload.get("cancelled").is_none());
-    assert_eq!(
-        payload["messages"][0]["body"],
-        "arrived after keep-alive frames"
+    assert!(
+        payload["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("arrived after keep-alive frames")
     );
 
     server.stop().await;
@@ -1308,12 +1320,12 @@ display:
     let sent_rendered = sent["rendered"].as_str().unwrap();
     let sent_lines: Vec<&str> = sent_rendered.lines().collect();
     assert!(
-        sent_lines[0].starts_with("> OUT >> "),
-        "expected custom YAML outbound_prefix inside blockquote, got: {sent_rendered:?}"
+        sent_lines[0].starts_with("OUT >> "),
+        "expected custom YAML outbound_prefix in concise confirmation, got: {sent_rendered:?}"
     );
     assert!(
-        sent_lines[1].starts_with("> ┄"),
-        "expected inner divider inside blockquote, got: {sent_rendered:?}"
+        !sent_rendered.contains("yaml display override"),
+        "send_message must not echo outbound body, got: {sent_rendered:?}"
     );
 
     let received = receiver
@@ -1627,25 +1639,19 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
     let sent_rendered = sent["rendered"].as_str().unwrap();
     let sent_lines: Vec<&str> = sent_rendered.lines().collect();
     assert!(
-        sent_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`codex-receiver`"),
-        "expected outbound header inside blockquote on line 1, got: {:?}",
+        sent_lines[0].starts_with("📤 ❯❯❯ 🤖·`codex-receiver`"),
+        "expected concise outbound confirmation header on line 1, got: {:?}",
         sent_lines
     );
     assert!(
-        sent_lines[1].starts_with("> ┄"),
-        "expected inner divider inside blockquote on line 2, got: {:?}",
+        !sent_rendered.contains(long_sentence),
+        "send_message rendered must not echo outbound body: {:?}",
         sent_lines
     );
-    assert_eq!(sent_lines[2], format!("> {long_sentence}"));
-    assert_eq!(sent_lines[3], ">");
-    assert_eq!(
-        sent_lines[4],
-        "> - Second paragraph bullet preserved verbatim"
-    );
-    assert_eq!(sent_lines[5], "");
+    assert_eq!(sent_lines[1], "");
     assert!(
-        sent_lines[6].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
-        "expected idle warning on a separate paragraph outside blockquote, got: {:?}",
+        sent_lines[2].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
+        "expected idle warning on a separate paragraph, got: {:?}",
         sent_lines
     );
 
@@ -1867,18 +1873,23 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     let rendered = sent["rendered"].as_str().unwrap();
     let multi_lines: Vec<&str> = rendered.lines().collect();
     assert!(
-        multi_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`2 recipients`"),
-        "expected multi-recipient header inside blockquote: {rendered:?}"
+        multi_lines[0].starts_with("📤 ❯❯❯ 🤖·`2 recipients`"),
+        "expected concise multi-recipient confirmation header: {rendered:?}"
     );
     assert!(
-        multi_lines[2].starts_with("> ┄"),
-        "expected inner divider inside blockquote on multi-recipient message: {rendered:?}"
+        multi_lines[1].starts_with("Recipients: `worker-claude`"),
+        "expected recipients summary line: {rendered:?}"
     );
-    assert!(rendered.contains("\n> First line\n> Second line"));
+    assert!(
+        !rendered.contains("First line"),
+        "multi-recipient send_message must not echo outbound body: {rendered:?}"
+    );
 
     let claude_inbox = claude
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
+    assert_eq!(claude_inbox["echo_rendered"], false);
+    assert!(claude_inbox.get("rendered").is_none());
     assert_eq!(claude_inbox["messages"].as_array().unwrap().len(), 1);
     assert_eq!(
         claude_inbox["messages"][0]["body"],
@@ -1888,10 +1899,14 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     let codex_inbox = codex
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
+    assert_eq!(codex_inbox["echo_rendered"], true);
     assert_eq!(codex_inbox["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        codex_inbox["messages"][0]["body"],
-        "First line\nSecond line"
+    assert!(codex_inbox["messages"][0].get("body").is_none());
+    assert!(
+        codex_inbox["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("> First line\n> Second line")
     );
 
     let other_inbox = other
@@ -2158,7 +2173,12 @@ async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listen
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(inbox["messages"][0]["body"], "queued before expiry");
+    assert!(
+        inbox["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("queued before expiry")
+    );
 
     server.stop().await;
 }
@@ -2426,7 +2446,7 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
         .unwrap();
     let wait_payload: Value = serde_json::from_str(wait_text).unwrap();
     assert_eq!(wait_payload["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(wait_payload["messages"][0]["body"], "Ack!");
+    assert!(wait_payload["rendered"].as_str().unwrap().contains("Ack!"));
     assert!(
         wait_payload["session_secret"]
             .as_str()
@@ -2537,9 +2557,11 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
     assert_eq!(rebind_resp["timed_out"], false);
     assert!(rebind_resp.get("cancelled").is_none());
     assert!(rebind_resp.get("broker_restarting").is_none());
-    assert_eq!(
-        rebind_resp["messages"][0]["body"],
-        "Message queued after graceful restart"
+    assert!(
+        rebind_resp["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Message queued after graceful restart")
     );
 
     restarted.stop().await;
@@ -2637,9 +2659,11 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
         .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
         .await;
     assert_eq!(agy_wait["timed_out"], false);
-    assert_eq!(
-        agy_wait["messages"][0]["body"],
-        "Reply to restored listener"
+    assert!(
+        agy_wait["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Reply to restored listener")
     );
 
     // 4. Explicit DELETE /mcp removes the persisted MCP session so subsequent GET /mcp returns 404.

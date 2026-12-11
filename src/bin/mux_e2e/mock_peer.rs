@@ -760,8 +760,16 @@ async fn handle_command(
                         ));
                         return (next_state, false);
                     }
+                    let rendered = payload.get("rendered").and_then(Value::as_str);
                     for line in format_received_lines(&messages) {
                         emit_line(&line);
+                    }
+                    if let Some(rendered_text) = rendered
+                        && messages.iter().any(|m| m.get("body").is_none())
+                    {
+                        for line in rendered_text.lines() {
+                            emit_line(line);
+                        }
                     }
                 }
                 Ok(_) => emit_line("[ERR] wait_for_message failed: unexpected payload"),
