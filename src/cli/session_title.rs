@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
+use reqwest::Client;
 use serde::Serialize;
 
 use agentelegraph::hooks::HookError;
@@ -24,36 +26,36 @@ struct SessionTitleOutput {
     updated: bool,
 }
 
-async fn execute_title_action(
+async fn execute_title_action_with_client(
+    client: &Client,
     env: &ConversationServiceEnv,
     action: TitleAction<'_>,
     state_dir: Option<&Path>,
     now_ms: i64,
 ) -> Result<SessionTitleOutput, HookError> {
-    let client = conversation_service_client()?;
     let output = match action {
         TitleAction::Get => {
-            let title = get_conversation_title(&client, env).await?;
+            let title = get_conversation_title(client, env).await?;
             SessionTitleOutput {
                 title,
                 updated: false,
             }
         }
         TitleAction::Set(name) => {
-            update_conversation_title(&client, env, name).await?;
+            update_conversation_title(client, env, name).await?;
             SessionTitleOutput {
                 title: Some(name.to_owned()),
                 updated: true,
             }
         }
         TitleAction::Ensure(default_name) => {
-            if let Some(existing) = get_conversation_title(&client, env).await? {
+            if let Some(existing) = get_conversation_title(client, env).await? {
                 SessionTitleOutput {
                     title: Some(existing),
                     updated: false,
                 }
             } else {
-                update_conversation_title(&client, env, default_name).await?;
+                update_conversation_title(client, env, default_name).await?;
                 SessionTitleOutput {
                     title: Some(default_name.to_owned()),
                     updated: true,
@@ -67,6 +69,16 @@ async fn execute_title_action(
     }
 
     Ok(output)
+}
+
+async fn execute_title_action(
+    env: &ConversationServiceEnv,
+    action: TitleAction<'_>,
+    state_dir: Option<&Path>,
+    now_ms: i64,
+) -> Result<SessionTitleOutput, HookError> {
+    let client = conversation_service_client()?;
+    execute_title_action_with_client(&client, env, action, state_dir, now_ms).await
 }
 
 pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> ExitCode {
@@ -102,10 +114,23 @@ pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> 
     };
 
     let state_dir = default_state_dir();
+    let rpc_started = Instant::now();
     let result = match execute_title_action(&env, action, state_dir.as_deref(), now_unix_ms()).await
     {
-        Ok(out) => out,
+        Ok(out) => {
+            tracing::debug!(
+                elapsed_ms = rpc_started.elapsed().as_millis(),
+                updated = out.updated,
+                "ConversationService session-title action completed"
+            );
+            out
+        }
         Err(err) => {
+            tracing::debug!(
+                elapsed_ms = rpc_started.elapsed().as_millis(),
+                error = %err,
+                "ConversationService session-title action failed"
+            );
             eprintln!("session-title error: {err}");
             return ExitCode::FAILURE;
         }
@@ -114,7 +139,12 @@ pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> 
     if result.updated
         && let Some(title) = result.title.as_deref()
     {
+        let mux_started = Instant::now();
         sync_mux_title_from_env(title);
+        tracing::debug!(
+            elapsed_ms = mux_started.elapsed().as_millis(),
+            "mux title sync completed"
+        );
     }
 
     if json_output {
@@ -295,5 +325,58 @@ mod tests {
             Some("sec-keep-me")
         );
         assert_eq!(cached_after_set.updated_at_ms, 4_000);
+    }
+
+    #[tokio::test]
+    async fn session_title_set_fails_fast_on_stalled_conversation_service_without_writing_cache() {
+        use std::time::Duration;
+
+        use agentelegraph::hooks::antigravity::{
+            conversation_service_client_with_timeouts, load_conversation_state,
+        };
+
+        let app = Router::new().route(
+            "/product.v1.ConversationService/UpdateConversation",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Json(json!({}))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env = ConversationServiceEnv {
+            ls_address: addr.to_string(),
+            csrf_token: "test-csrf".to_owned(),
+            conversation_id: "conv-slow".to_owned(),
+        };
+        let state_dir = tempfile::tempdir().unwrap();
+        let client = conversation_service_client_with_timeouts(
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = execute_title_action_with_client(
+            &client,
+            &env,
+            TitleAction::Set("never-cached"),
+            Some(state_dir.path()),
+            5_000,
+        )
+        .await
+        .expect_err("stalled UpdateConversation must fail fast");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected bounded timeout, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, HookError::Http(_)), "got: {err:?}");
+        assert_eq!(load_conversation_state(state_dir.path(), "conv-slow"), None);
     }
 }

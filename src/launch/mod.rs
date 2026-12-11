@@ -22,8 +22,8 @@ pub use inputs::{
     resolve_launch_inputs, rewrite_agy_continue_arg,
 };
 pub use mux_title::{
-    ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv, MuxTitleAction,
-    MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
+    DEFAULT_MUX_COMMAND_TIMEOUT, ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv,
+    MuxTitleAction, MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
     format_osc2_sequence, plan_mux_title_sync, sync_mux_title, sync_mux_title_from_env,
     sync_mux_title_with,
 };

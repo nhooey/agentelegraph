@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - src/cli/session_title.rs

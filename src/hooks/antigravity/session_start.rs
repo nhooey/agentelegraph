@@ -14,8 +14,9 @@ use super::client::{
     update_conversation_title,
 };
 use super::state_cache::{
-    AntigravityConversationState, default_state_dir, load_conversation_state,
-    record_conversation_title, record_surface_conversation_state, resolve_surface_key_with,
+    AntigravityConversationState, ConversationStateUpdate, default_state_dir,
+    load_conversation_state, merge_conversation_state, record_conversation_title,
+    record_surface_conversation_state, resolve_surface_key_with,
 };
 
 /// Antigravity `SessionStart` hook payload received on stdin.
@@ -136,8 +137,10 @@ pub fn format_session_start_system_message(title: &str) -> Value {
 }
 
 /// Builds the Antigravity `SessionStart` `injectSteps` payload for a resumed session
-/// (`AGENTELEGRAPH_LAUNCH_NAME` unset) from cached local conversation state.
+/// (`AGENTELEGRAPH_LAUNCH_NAME` unset) from cached or live conversation state.
 ///
+/// Whenever `state.title` is present, explicitly confirms that the conversation title is
+/// already set and instructs the model to skip running `agentelegraph session-title`.
 /// Never exposes the raw `session_secret` value in visible prose; reports only whether a
 /// cached secret exists and how `PreToolUse` `updatedInput` (and its fallback while upstream
 /// `agy` does not yet apply `updatedInput`) handles reconnects.
@@ -151,12 +154,12 @@ pub fn format_resumed_session_start_system_message(
 
     let identity_summary = match (title, session_id) {
         (Some(t), Some(sid)) if t == sid => {
-            format!("cached conversation title and registered broker `session_id` are {t:?}")
+            format!("conversation title and registered broker `session_id` are {t:?}")
         }
         (Some(t), Some(sid)) => format!(
-            "cached conversation title is {t:?} and last registered broker `session_id` is {sid:?}"
+            "conversation title is {t:?} and last registered broker `session_id` is {sid:?}"
         ),
-        (Some(t), None) => format!("cached conversation title is {t:?}"),
+        (Some(t), None) => format!("conversation title is {t:?}"),
         (None, Some(sid)) => format!("last registered broker `session_id` is {sid:?}"),
         (None, None) => return None,
     };
@@ -167,9 +170,18 @@ pub fn format_resumed_session_start_system_message(
         ""
     };
 
-    let message = format!(
-        "Resumed Antigravity session: {identity_summary}.{secret_note} Pass `session_id: {expected:?}` when calling `register` (or run `agentelegraph session-title --ensure` if you need to verify the live title)."
-    );
+    let action_guidance = if title.is_some() {
+        format!(
+            "Antigravity conversation title is already set to {expected:?}; skip running `agentelegraph session-title` and proceed directly to `register` with `session_id: {expected:?}`."
+        )
+    } else {
+        format!(
+            "Pass `session_id: {expected:?}` when calling `register` (or run `agentelegraph session-title --ensure` if you need to verify the live title)."
+        )
+    };
+
+    let message =
+        format!("Resumed Antigravity session: {identity_summary}.{secret_note} {action_guidance}");
 
     Some(json!({
         "injectSteps": [
@@ -240,6 +252,73 @@ fn record_session_start_surface(
         record_surface_conversation_state(state_dir, surface_key, cwd, conv_id, session_id, now_ms);
 }
 
+async fn handle_resumed_session_start_at(
+    payload: &AntigravitySessionStartPayload,
+    env: &AntigravitySessionStartEnv,
+    now_ms: i64,
+) -> SessionStartOutcome {
+    let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
+    let mut state = env
+        .state_dir
+        .as_deref()
+        .zip(conv_id)
+        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
+
+    let has_cached_title = state
+        .as_ref()
+        .and_then(|s| non_empty_trimmed(s.title.as_deref()))
+        .is_some();
+
+    if !has_cached_title
+        && let Some(conv_env) =
+            env.resolve_conversation_service_env(payload.conversation_id.as_deref())
+        && let Ok(client) = conversation_service_client()
+        && let Ok(Some(live_title)) = get_conversation_title(&client, &conv_env).await
+    {
+        let persisted = env.state_dir.as_deref().and_then(|dir| {
+            record_conversation_title(dir, &conv_env.conversation_id, &live_title, now_ms)
+                .ok()
+                .flatten()
+        });
+        state = persisted.or_else(|| {
+            merge_conversation_state(
+                state.take(),
+                &conv_env.conversation_id,
+                ConversationStateUpdate {
+                    title: Some(&live_title),
+                    session_id: None,
+                    session_secret: None,
+                },
+                now_ms,
+            )
+        });
+    }
+
+    let cached_session_id = state.as_ref().and_then(|s| {
+        non_empty_trimmed(s.session_id.as_deref()).or_else(|| non_empty_trimmed(s.title.as_deref()))
+    });
+    record_session_start_surface(env, payload, cached_session_id, now_ms);
+
+    if let Some(state) = state
+        && let Some(hook_output) = format_resumed_session_start_system_message(&state)
+    {
+        let mux_title = non_empty_trimmed(state.title.as_deref())
+            .or_else(|| non_empty_trimmed(state.session_id.as_deref()))
+            .map(ToOwned::to_owned);
+        return SessionStartOutcome {
+            mux_title,
+            title_updated: false,
+            hook_output,
+        };
+    }
+
+    SessionStartOutcome {
+        mux_title: None,
+        title_updated: false,
+        hook_output: json!({}),
+    }
+}
+
 pub async fn handle_session_start_at(
     raw_json: &str,
     env: &AntigravitySessionStartEnv,
@@ -249,33 +328,7 @@ pub async fn handle_session_start_at(
         serde_json::from_str::<AntigravitySessionStartPayload>(raw_json).unwrap_or_default();
 
     let Some(launch_name) = non_empty_trimmed(env.launch_name.as_deref()) else {
-        let cached = env
-            .state_dir
-            .as_deref()
-            .zip(env.resolve_conversation_id(payload.conversation_id.as_deref()))
-            .and_then(|(dir, conv_id)| load_conversation_state(dir, conv_id));
-        let cached_session_id = cached.as_ref().and_then(|state| {
-            non_empty_trimmed(state.session_id.as_deref())
-                .or_else(|| non_empty_trimmed(state.title.as_deref()))
-        });
-        record_session_start_surface(env, &payload, cached_session_id, now_ms);
-        if let Some(state) = cached
-            && let Some(hook_output) = format_resumed_session_start_system_message(&state)
-        {
-            let mux_title = non_empty_trimmed(state.title.as_deref())
-                .or_else(|| non_empty_trimmed(state.session_id.as_deref()))
-                .map(ToOwned::to_owned);
-            return SessionStartOutcome {
-                mux_title,
-                title_updated: false,
-                hook_output,
-            };
-        }
-        return SessionStartOutcome {
-            mux_title: None,
-            title_updated: false,
-            hook_output: json!({}),
-        };
+        return handle_resumed_session_start_at(&payload, env, now_ms).await;
     };
 
     record_session_start_surface(env, &payload, Some(launch_name), now_ms);
@@ -651,6 +704,10 @@ mod tests {
             .as_str()
             .expect("resumed SessionStart must emit injectSteps systemMessage");
         assert!(msg.contains("agy-resumed"), "got: {msg}");
+        assert!(
+            msg.contains("skip running `agentelegraph session-title`"),
+            "resumed cached title should tell the model to skip session-title, got: {msg}"
+        );
         assert!(msg.contains("updatedInput"), "got: {msg}");
         assert!(
             !msg.contains("sec-must-never-appear-in-prose"),
@@ -667,6 +724,176 @@ mod tests {
                 title_updated: false,
                 hook_output: json!({}),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_resumed_uncached_queries_get_conversation_persists_cache_and_skips_repeat_rpc()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls_handler = get_calls.clone();
+        let app = Router::new().route(
+            "/product.v1.ConversationService/GetConversation",
+            post(move |Json(body): Json<Value>| {
+                let calls = get_calls_handler.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["conversationId"], "conv-live-resume");
+                    Json(json!({
+                        "id": "conv-live-resume",
+                        "annotations": { "title": "agy-live-resumed" },
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let env = AntigravitySessionStartEnv {
+            launch_name: None,
+            ls_address: Some(addr.to_string()),
+            csrf_token: Some("csrf-live".to_owned()),
+            conversation_id: None,
+            state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: None,
+            cwd: None,
+        };
+        let stdin_json = json!({
+            "conversationId": "conv-live-resume",
+            "hookEventName": "SessionStart"
+        })
+        .to_string();
+
+        // 1. Uncached resume queries GetConversation, seeds state cache, syncs mux_title,
+        // and confirms title sync so the model skips `agentelegraph session-title`.
+        let first = handle_session_start_at(&stdin_json, &env, 3_000).await;
+        assert_eq!(first.mux_title.as_deref(), Some("agy-live-resumed"));
+        assert!(!first.title_updated);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+        let msg = first.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("uncached resume with live title must emit injectSteps");
+        assert!(msg.contains("agy-live-resumed"), "got: {msg}");
+        assert!(
+            msg.contains("skip running `agentelegraph session-title`"),
+            "got: {msg}"
+        );
+
+        let cached = load_conversation_state(state_dir.path(), "conv-live-resume").unwrap();
+        assert_eq!(cached.title.as_deref(), Some("agy-live-resumed"));
+        assert_eq!(cached.updated_at_ms, 3_000);
+
+        // 2. Subsequent resume uses the seeded cache without another GetConversation round-trip.
+        let second = handle_session_start_at(&stdin_json, &env, 4_000).await;
+        assert_eq!(second.mux_title.as_deref(), Some("agy-live-resumed"));
+        assert!(!second.title_updated);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_start_resumed_backfills_missing_title_preserving_credentials_and_handles_missing_live_title()
+     {
+        let app = Router::new().route(
+            "/product.v1.ConversationService/GetConversation",
+            post(|Json(body): Json<Value>| async move {
+                let conv_id = body["conversationId"].as_str().unwrap_or_default();
+                let title = if conv_id == "conv-creds-only" {
+                    Some("agy-backfilled")
+                } else {
+                    None
+                };
+                Json(json!({
+                    "id": conv_id,
+                    "annotations": { "title": title },
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-creds-only",
+            "agy-backfilled",
+            "sec-keep-private",
+            1_000,
+        )
+        .unwrap();
+
+        let env = AntigravitySessionStartEnv {
+            launch_name: None,
+            ls_address: Some(addr.to_string()),
+            csrf_token: Some("csrf-live".to_owned()),
+            conversation_id: None,
+            state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: None,
+            cwd: None,
+        };
+
+        // 1. Cache has credentials but no title -> GetConversation backfills title while preserving secret.
+        let outcome =
+            handle_session_start_at(r#"{"conversationId":"conv-creds-only"}"#, &env, 2_000).await;
+        assert_eq!(outcome.mux_title.as_deref(), Some("agy-backfilled"));
+        assert!(!outcome.title_updated);
+        let msg = outcome.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            msg.contains("skip running `agentelegraph session-title`"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("updatedInput"), "got: {msg}");
+        assert!(!msg.contains("sec-keep-private"), "secret leaked: {msg}");
+
+        let persisted = load_conversation_state(state_dir.path(), "conv-creds-only").unwrap();
+        assert_eq!(persisted.title.as_deref(), Some("agy-backfilled"));
+        assert_eq!(persisted.session_id.as_deref(), Some("agy-backfilled"));
+        assert_eq!(
+            persisted.session_secret.as_deref(),
+            Some("sec-keep-private")
+        );
+
+        // 2. Uncached conversation whose live title is unset returns {} cleanly.
+        let unset =
+            handle_session_start_at(r#"{"conversationId":"conv-no-title"}"#, &env, 3_000).await;
+        assert_eq!(
+            unset,
+            SessionStartOutcome {
+                mux_title: None,
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        );
+
+        // 3. Cached session_id without a known title keeps the --ensure fallback hint.
+        let sid_only_state = AntigravityConversationState {
+            conversation_id: "conv-sid-only".to_owned(),
+            title: None,
+            session_id: Some("agy-sid-only".to_owned()),
+            session_secret: None,
+            updated_at_ms: 4_000,
+        };
+        let sid_only_msg = format_resumed_session_start_system_message(&sid_only_state).unwrap();
+        let sid_only_text = sid_only_msg["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(
+            sid_only_text.contains("agentelegraph session-title --ensure"),
+            "got: {sid_only_text}"
+        );
+        assert!(
+            !sid_only_text.contains("skip running `agentelegraph session-title`"),
+            "got: {sid_only_text}"
         );
     }
 
