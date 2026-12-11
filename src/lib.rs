@@ -10,6 +10,7 @@ pub mod config;
 pub mod core;
 pub mod hooks;
 pub mod launch;
+pub mod plugins;
 pub mod protocol;
 pub mod server;
 pub mod setup;

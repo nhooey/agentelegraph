@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - docs/plugin-protocol.md
