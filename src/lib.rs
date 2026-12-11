@@ -8,7 +8,6 @@ pub mod channels;
 pub mod client;
 pub mod config;
 pub mod core;
-pub mod healthz;
 pub mod hooks;
 pub mod launch;
 pub mod protocol;

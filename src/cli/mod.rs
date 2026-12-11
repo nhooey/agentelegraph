@@ -16,9 +16,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use agentelegraph::client::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy};
 use agentelegraph::core::{Harness, PreviewMode, RegisterMode};
-use agentelegraph::healthz::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 
 #[derive(Debug, Parser)]
 #[command(name = "agentelegraph", version, about)]
