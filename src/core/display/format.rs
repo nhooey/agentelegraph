@@ -247,28 +247,12 @@ pub fn format_relative_age(now: TimestampMs, then: TimestampMs) -> String {
     }
 }
 
-/// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's
-/// pure civil-from-days algorithm (zero external date crates).
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn format_utc_timestamp(ts: TimestampMs) -> String {
     let total_secs = ts.as_i64().div_euclid(1000);
-    let days = total_secs.div_euclid(86_400);
-    let sec_of_day = total_secs.rem_euclid(86_400);
-    let hour = sec_of_day / 3600;
-    let minute = (sec_of_day % 3600) / 60;
-    let second = sec_of_day % 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    chrono::DateTime::from_timestamp_secs(total_secs)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| format!("{total_secs}s UTC"))
 }
 
 /// Formats a millisecond duration into a compact human-readable string (pure `std`).
