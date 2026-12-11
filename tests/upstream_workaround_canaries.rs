@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use agentelegraph::client::mcp::{McpClientError, McpHttpClient};
 use axum::Router;
 use futures_util::StreamExt;
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
@@ -158,63 +159,6 @@ impl BareRmcpServer {
     }
 }
 
-async fn initialize_session(http: &Client, mcp_url: &str) -> String {
-    let init_resp = http
-        .post(mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "canary-client",
-                    "version": "1.0.0"
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        init_resp.status().is_success(),
-        "initialize failed with HTTP {}",
-        init_resp.status()
-    );
-
-    let session_id = init_resp
-        .headers()
-        .get("mcp-session-id")
-        .expect("rmcp must return Mcp-Session-Id on initialize")
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let _ = init_resp.text().await.unwrap();
-
-    let notif_resp = http
-        .post(mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &session_id)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        notif_resp.status().is_success(),
-        "notifications/initialized failed with HTTP {}",
-        notif_resp.status()
-    );
-
-    session_id
-}
-
 /// Canary for `rmcp` 2.1.0 (`modelcontextprotocol/rust-sdk#1584`):
 /// `LocalSessionWorker` fires `WorkerQuitReason::IdleTimeout` after
 /// `SessionConfig::keep_alive` even while an active `GET /mcp` SSE stream is
@@ -241,16 +185,15 @@ async fn canary_rmcp_local_session_idle_timeout_kills_active_get_sse_stream() {
     )
     .await;
 
-    let http = Client::builder().no_proxy().build().unwrap();
-    let session_id = initialize_session(&http, &server.mcp_url).await;
-
-    let sse_resp = http
-        .get(&server.mcp_url)
-        .header("Accept", "text/event-stream")
-        .header("Mcp-Session-Id", &session_id)
-        .send()
+    let (client, _) = McpHttpClient::connect(&server.mcp_url, "canary-client")
         .await
         .unwrap();
+    let session_id = client
+        .session_id()
+        .expect("rmcp must return Mcp-Session-Id on initialize")
+        .to_owned();
+
+    let sse_resp = client.open_sse_stream().await.unwrap();
     assert_eq!(sse_resp.status(), StatusCode::OK);
 
     let mut stream = sse_resp.bytes_stream();
@@ -285,8 +228,9 @@ async fn canary_rmcp_local_session_idle_timeout_kills_active_get_sse_stream() {
     // Poll until `spawn_session_worker` finishes removing the evicted session from the map.
     let evict_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let reconnect_status = loop {
-        let reconnect = http
-            .get(&server.mcp_url)
+        let reconnect = client
+            .http_client()
+            .get(client.mcp_url())
             .header("Accept", "text/event-stream")
             .header("Mcp-Session-Id", &session_id)
             .send()
@@ -343,25 +287,14 @@ async fn canary_rmcp_local_session_idle_timeout_kills_inflight_post_call_tool() 
     )
     .await;
 
-    let http = Client::builder().no_proxy().build().unwrap();
-    let session_id = initialize_session(&http, &server.mcp_url).await;
+    let (mut client, _) = McpHttpClient::connect(&server.mcp_url, "canary-client")
+        .await
+        .unwrap();
 
     let entered_wait = entered.notified();
-    let call_resp = http
-        .post(&server.mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &session_id)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "park",
-                "arguments": {}
-            }
-        }))
-        .send()
+    let call_id = client.next_request_id();
+    let call_resp = client
+        .post_tool_call_stream(call_id, "park", json!({}))
         .await
         .unwrap();
     assert_eq!(call_resp.status(), StatusCode::OK);
@@ -408,30 +341,31 @@ async fn canary_rmcp_local_session_idle_timeout_kills_inflight_post_call_tool() 
          (`build_session_manager`)."
     );
 
-    let follow_up = http
-        .post(&server.mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &session_id)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/list",
-            "params": {}
-        }))
-        .send()
-        .await
-        .unwrap();
+    let follow_up_err = client.list_tools().await.expect_err(
+        "UPSTREAM FIX DETECTED (modelcontextprotocol/rust-sdk#1535/#1584): expected tools/list \
+         to fail after IdleTimeout. Check whether `session_config.keep_alive = None` in \
+         `src/server/http.rs` (`build_session_manager`) can be retired.",
+    );
+    let follow_up_status = match follow_up_err {
+        McpClientError::HttpStatus { status_code, .. } => status_code,
+        other @ (McpClientError::ClientBuild { .. }
+        | McpClientError::Transport { .. }
+        | McpClientError::InvalidResponse { .. }
+        | McpClientError::ProtocolError { .. }
+        | McpClientError::ToolError { .. }) => {
+            panic!("expected HTTP 404 or 500 after IdleTimeout, got {other}")
+        }
+    };
     assert!(
         matches!(
-            follow_up.status(),
-            StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR
+            follow_up_status,
+            code if code == StatusCode::NOT_FOUND.as_u16()
+                || code == StatusCode::INTERNAL_SERVER_ERROR.as_u16()
         ),
         "UPSTREAM FIX DETECTED (modelcontextprotocol/rust-sdk#1535/#1584): expected 404 Not Found \
-         or 500 Internal Server Error after IdleTimeout, got HTTP {}. Check whether \
+         or 500 Internal Server Error after IdleTimeout, got HTTP {follow_up_status}. Check whether \
          `session_config.keep_alive = None` in `src/server/http.rs` (`build_session_manager`) \
-         can be retired.",
-        follow_up.status()
+         can be retired."
     );
 
     release.cancel();
@@ -460,29 +394,16 @@ async fn canary_rmcp_delete_mcp_does_not_cancel_inflight_call_tool_token() {
     );
     let server = BareRmcpServer::start(handler, None, Some(Duration::from_millis(50))).await;
 
-    let http = Client::builder().no_proxy().build().unwrap();
-    let session_id = initialize_session(&http, &server.mcp_url).await;
+    let (mut client, _) = McpHttpClient::connect(&server.mcp_url, "canary-client")
+        .await
+        .unwrap();
 
     let entered_wait = entered.notified();
-    let call_http = http.clone();
-    let call_url = server.mcp_url.clone();
-    let call_sid = session_id.clone();
+    let call_id = client.next_request_id();
+    let call_client = client.clone();
     let call_task = tokio::spawn(async move {
-        let _ = call_http
-            .post(&call_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &call_sid)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "park",
-                    "arguments": {}
-                }
-            }))
-            .send()
+        let _ = call_client
+            .post_tool_call_stream(call_id, "park", json!({}))
             .await;
     });
 
@@ -490,16 +411,10 @@ async fn canary_rmcp_delete_mcp_does_not_cancel_inflight_call_tool_token() {
         .await
         .expect("park tool handler must enter before DELETE /mcp");
 
-    let delete_resp = http
-        .delete(&server.mcp_url)
-        .header("Mcp-Session-Id", &session_id)
-        .send()
-        .await
-        .unwrap();
+    let delete_status = client.delete_session().await.unwrap();
     assert!(
-        delete_resp.status().is_success(),
-        "DELETE /mcp failed with HTTP {}",
-        delete_resp.status()
+        delete_status.is_success(),
+        "DELETE /mcp failed with HTTP {delete_status}"
     );
 
     let cancel_observed =

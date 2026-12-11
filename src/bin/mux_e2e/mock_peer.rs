@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use agentelegraph::client::mcp::McpHttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -15,13 +16,6 @@ pub(crate) const EXPECTED_MCP_TOOLS: [&str; 5] = [
     "send_message",
     "wait_for_message",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct McpConnection {
-    pub(crate) mcp_url: String,
-    pub(crate) session_id: Option<String>,
-    pub(crate) next_id: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProbeOutcome {
@@ -50,54 +44,6 @@ pub(crate) enum PeerCommand {
     Send { target: String, body: String },
     Revoke { arg: String },
     Error(String),
-}
-
-pub(crate) fn parse_sse_data_lines(raw_text: &str) -> Vec<Value> {
-    raw_text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .filter_map(|item| serde_json::from_str::<Value>(item).ok())
-        .collect()
-}
-
-pub(crate) fn parse_mcp_response_body(
-    raw_text: &str,
-    content_type: &str,
-) -> Result<Option<Map<String, Value>>, String> {
-    let stripped = raw_text.trim();
-    if stripped.is_empty() {
-        return Ok(None);
-    }
-    if content_type.contains("text/event-stream")
-        || stripped.starts_with("data:")
-        || stripped.starts_with(':')
-    {
-        let events = parse_sse_data_lines(stripped);
-        let Some(last) = events.into_iter().last() else {
-            let preview: String = stripped.chars().take(200).collect();
-            return Err(format!("no JSON-RPC data frame in SSE body: {preview:?}"));
-        };
-        return match last {
-            Value::Object(map) => Ok(Some(map)),
-            other @ (Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_)) => Err(format!("expected JSON object in SSE frame, got {other}")),
-        };
-    }
-
-    match serde_json::from_str::<Value>(stripped) {
-        Ok(Value::Object(map)) => Ok(Some(map)),
-        _ => {
-            let preview: String = stripped.chars().take(200).collect();
-            Err(format!(
-                "expected JSON object in MCP response, got {preview:?}"
-            ))
-        }
-    }
 }
 
 pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
@@ -171,251 +117,20 @@ pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
     }
 }
 
-pub(crate) fn unwrap_tool_call_result(rpc_envelope: &Map<String, Value>) -> Result<Value, String> {
-    if let Some(err) = rpc_envelope.get("error")
-        && !err.is_null()
-    {
-        return Err(format!("JSON-RPC error: {err}"));
-    }
-    let Some(result) = rpc_envelope.get("result").and_then(Value::as_object) else {
-        return Err(format!(
-            "missing result object in JSON-RPC response: {rpc_envelope:?}"
-        ));
-    };
-    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
-    let text_blocks: Vec<&str> = result
-        .get("content")
+fn extract_tools_list(result: &Value) -> Result<Vec<Value>, String> {
+    result
+        .get("tools")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .collect();
-    let joined_text = text_blocks.join("\n");
-    if is_error {
-        return Err(if joined_text.is_empty() {
-            "MCP tool returned isError=true".to_owned()
-        } else {
-            joined_text
-        });
-    }
-    if let Ok(parsed) = serde_json::from_str::<Value>(&joined_text) {
-        Ok(parsed)
-    } else {
-        Ok(Value::String(joined_text))
-    }
-}
-
-fn build_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|err| format!("failed to build HTTP client: {err}"))
-}
-
-async fn post_jsonrpc(
-    client: &reqwest::Client,
-    mcp_url: &str,
-    payload: &Value,
-    session_id: Option<&str>,
-    timeout: Duration,
-) -> (Option<String>, Result<Option<Map<String, Value>>, String>) {
-    let mut req = client
-        .post(mcp_url)
-        .timeout(timeout)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .json(payload);
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            return (
-                session_id.map(str::to_owned),
-                Err(format!("connection error to {mcp_url}: {err}")),
-            );
-        }
-    };
-
-    let status = resp.status();
-    let returned_sid = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| session_id.map(str::to_owned));
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let raw_body = match resp.text().await {
-        Ok(text) => text,
-        Err(err) => {
-            return (
-                returned_sid,
-                Err(format!("I/O error talking to {mcp_url}: {err}")),
-            );
-        }
-    };
-
-    if !status.is_success() {
-        let preview: String = raw_body.chars().take(200).collect();
-        return (
-            returned_sid,
-            Err(format!(
-                "HTTP {} from {mcp_url}: {preview}",
-                status.as_u16()
-            )),
-        );
-    }
-
-    (
-        returned_sid,
-        parse_mcp_response_body(&raw_body, &content_type),
-    )
-}
-
-pub(crate) async fn connect_mcp(
-    client: &reqwest::Client,
-    mcp_url: &str,
-    client_name: &str,
-    timeout: Duration,
-) -> Result<(McpConnection, Map<String, Value>), String> {
-    let init_payload = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {
-                "name": client_name,
-                "version": "0.1.0"
-            }
-        }
-    });
-    let (sid, init_res) = post_jsonrpc(client, mcp_url, &init_payload, None, timeout).await;
-    let init_map = init_res?.ok_or_else(|| "empty initialize response".to_owned())?;
-    let init_result = init_map
-        .get("result")
-        .and_then(Value::as_object)
         .cloned()
-        .ok_or_else(|| format!("invalid initialize response: {init_map:?}"))?;
-
-    let notif_payload = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let (sid2, notif_res) =
-        post_jsonrpc(client, mcp_url, &notif_payload, sid.as_deref(), timeout).await;
-    let _ = notif_res?;
-
-    Ok((
-        McpConnection {
-            mcp_url: mcp_url.to_owned(),
-            session_id: sid2,
-            next_id: 2,
-        },
-        init_result,
-    ))
-}
-
-pub(crate) async fn list_mcp_tools(
-    client: &reqwest::Client,
-    conn: McpConnection,
-    timeout: Duration,
-) -> (McpConnection, Result<Vec<Value>, String>) {
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": conn.next_id,
-        "method": "tools/list",
-        "params": {}
-    });
-    let next_conn = McpConnection {
-        next_id: conn.next_id + 1,
-        ..conn
-    };
-    let (_, resp_res) = post_jsonrpc(
-        client,
-        &next_conn.mcp_url,
-        &payload,
-        next_conn.session_id.as_deref(),
-        timeout,
-    )
-    .await;
-    let res = match resp_res {
-        Ok(Some(map)) => match map
-            .get("result")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("tools"))
-            .and_then(Value::as_array)
-        {
-            Some(tools) => Ok(tools.clone()),
-            None => Err(format!("tools/list missing tools array: {map:?}")),
-        },
-        Ok(None) => Err("empty response from tools/list".to_owned()),
-        Err(err) => Err(err),
-    };
-    (next_conn, res)
-}
-
-pub(crate) async fn call_mcp_tool(
-    client: &reqwest::Client,
-    conn: McpConnection,
-    tool_name: &str,
-    arguments: Value,
-    timeout: Duration,
-) -> (McpConnection, Result<Value, String>) {
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": conn.next_id,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
-        }
-    });
-    let next_conn = McpConnection {
-        next_id: conn.next_id + 1,
-        ..conn
-    };
-    let (_, resp_res) = post_jsonrpc(
-        client,
-        &next_conn.mcp_url,
-        &payload,
-        next_conn.session_id.as_deref(),
-        timeout,
-    )
-    .await;
-    let res = match resp_res {
-        Ok(Some(map)) => unwrap_tool_call_result(&map),
-        Ok(None) => Err("empty response from tools/call".to_owned()),
-        Err(err) => Err(err),
-    };
-    (next_conn, res)
+        .ok_or_else(|| format!("tools/list missing tools array: {result:?}"))
 }
 
 pub(crate) async fn probe_mcp_endpoint(mcp_url: &str, timeout: Duration) -> ProbeOutcome {
     let expected_all: Vec<String> = EXPECTED_MCP_TOOLS.iter().map(|s| (*s).to_owned()).collect();
-    let client = match build_http_client() {
-        Ok(c) => c,
-        Err(err) => {
-            return ProbeOutcome {
-                ok: false,
-                server_name: String::new(),
-                tools: Vec::new(),
-                missing_tools: expected_all,
-                error: Some(err),
-            };
-        }
-    };
-
-    let (conn, init_result) =
-        match connect_mcp(&client, mcp_url, "agentelegraph-mux-e2e-probe", timeout).await {
+    let (mut mcp, init_result) =
+        match McpHttpClient::connect_with_timeout(mcp_url, "agentelegraph-mux-e2e-probe", timeout)
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 return ProbeOutcome {
@@ -423,7 +138,7 @@ pub(crate) async fn probe_mcp_endpoint(mcp_url: &str, timeout: Duration) -> Prob
                     server_name: String::new(),
                     tools: Vec::new(),
                     missing_tools: expected_all,
-                    error: Some(err),
+                    error: Some(err.to_string()),
                 };
             }
         };
@@ -436,7 +151,11 @@ pub(crate) async fn probe_mcp_endpoint(mcp_url: &str, timeout: Duration) -> Prob
         .unwrap_or("")
         .to_owned();
 
-    let (_, tools_res) = list_mcp_tools(&client, conn, timeout).await;
+    let tools_res = mcp
+        .list_tools()
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|res| extract_tools_list(&res));
     let tools = match tools_res {
         Ok(t) => t,
         Err(err) => {
@@ -543,17 +262,13 @@ fn emit_line(text: &str) {
 }
 
 struct PeerState {
-    conn: McpConnection,
+    mcp: McpHttpClient,
     session_id: String,
     session_secret: String,
     last_sent_id: Option<i64>,
 }
 
-async fn handle_command(
-    client: &reqwest::Client,
-    state: PeerState,
-    cmd: PeerCommand,
-) -> (PeerState, bool) {
+async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, bool) {
     match cmd {
         PeerCommand::Noop => (state, false),
         PeerCommand::Quit => {
@@ -569,18 +284,7 @@ async fn handle_command(
             (state, false)
         }
         PeerCommand::List => {
-            let (next_conn, res) = call_mcp_tool(
-                client,
-                state.conn,
-                "list_sessions",
-                json!({}),
-                Duration::from_secs(15),
-            )
-            .await;
-            let next_state = PeerState {
-                conn: next_conn,
-                ..state
-            };
+            let res = state.mcp.call_tool("list_sessions", json!({})).await;
             match res {
                 Ok(Value::Object(payload)) => {
                     let mut ids: Vec<String> = payload
@@ -604,21 +308,20 @@ async fn handle_command(
                 Ok(_) => emit_line("[ERR] list_sessions failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] list_sessions failed: {err}")),
             }
-            (next_state, false)
+            (state, false)
         }
         PeerCommand::Send { target, body } => {
-            let (next_conn, res) = call_mcp_tool(
-                client,
-                state.conn,
-                "send_message",
-                json!({
-                    "from_session": state.session_id,
-                    "to_session": target,
-                    "body": body,
-                }),
-                Duration::from_secs(15),
-            )
-            .await;
+            let res = state
+                .mcp
+                .call_tool(
+                    "send_message",
+                    json!({
+                        "from_session": state.session_id,
+                        "to_session": target,
+                        "body": body,
+                    }),
+                )
+                .await;
             match res {
                 Ok(Value::Object(payload)) => {
                     let msg = payload.get("message").and_then(Value::as_object);
@@ -635,35 +338,16 @@ async fn handle_command(
                     emit_line(&format!(
                         "[SENT] id={id_str} to={target} state={msg_state} status={recipient_status}"
                     ));
-                    let next_last = msg_id.or(state.last_sent_id);
-                    (
-                        PeerState {
-                            conn: next_conn,
-                            last_sent_id: next_last,
-                            ..state
-                        },
-                        false,
-                    )
+                    state.last_sent_id = msg_id.or(state.last_sent_id);
+                    (state, false)
                 }
                 Ok(_) => {
                     emit_line("[ERR] send_message failed: unexpected payload");
-                    (
-                        PeerState {
-                            conn: next_conn,
-                            ..state
-                        },
-                        false,
-                    )
+                    (state, false)
                 }
                 Err(err) => {
                     emit_line(&format!("[ERR] send_message failed: {err}"));
-                    (
-                        PeerState {
-                            conn: next_conn,
-                            ..state
-                        },
-                        false,
-                    )
+                    (state, false)
                 }
             }
         }
@@ -672,21 +356,16 @@ async fn handle_command(
                 emit_line(&format!("[ERR] invalid message id for revoke: {arg}"));
                 return (state, false);
             };
-            let (next_conn, res) = call_mcp_tool(
-                client,
-                state.conn,
-                "revoke_message",
-                json!({
-                    "from_session": state.session_id,
-                    "message_id": resolved_id,
-                }),
-                Duration::from_secs(15),
-            )
-            .await;
-            let next_state = PeerState {
-                conn: next_conn,
-                ..state
-            };
+            let res = state
+                .mcp
+                .call_tool(
+                    "revoke_message",
+                    json!({
+                        "from_session": state.session_id,
+                        "message_id": resolved_id,
+                    }),
+                )
+                .await;
             match res {
                 Ok(Value::Object(payload)) => {
                     let msg_state = payload
@@ -700,7 +379,7 @@ async fn handle_command(
                 Ok(_) => emit_line("[ERR] revoke_message failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] revoke_message failed: {err}")),
             }
-            (next_state, false)
+            (state, false)
         }
         PeerCommand::Wait { timeout_arg, tag } => {
             let Ok(wait_seconds) = timeout_arg.parse::<i64>() else {
@@ -721,30 +400,23 @@ async fn handle_command(
             } else {
                 Duration::from_secs(u64::try_from(wait_seconds).unwrap_or(0) + 15)
             };
-            let (next_conn, res) = call_mcp_tool(
-                client,
-                state.conn,
-                "wait_for_message",
-                json!({
-                    "session_id": state.session_id,
-                    "session_secret": state.session_secret,
-                    "timeout_seconds": wait_seconds,
-                }),
-                http_timeout,
-            )
-            .await;
-            let next_state = PeerState {
-                conn: next_conn,
-                ..state
-            };
+            let res = state
+                .mcp
+                .call_tool_with_timeout(
+                    "wait_for_message",
+                    json!({
+                        "session_id": state.session_id,
+                        "session_secret": state.session_secret,
+                        "timeout_seconds": wait_seconds,
+                    }),
+                    Some(http_timeout),
+                )
+                .await;
             match res {
                 Ok(Value::Object(payload)) => {
                     if payload.get("cancelled").and_then(Value::as_bool) == Some(true) {
-                        emit_line(&format!(
-                            "[WAIT_CANCELLED] session_id={}",
-                            next_state.session_id
-                        ));
-                        return (next_state, false);
+                        emit_line(&format!("[WAIT_CANCELLED] session_id={}", state.session_id));
+                        return (state, false);
                     }
                     let messages: Vec<Value> = payload
                         .get("messages")
@@ -754,11 +426,8 @@ async fn handle_command(
                     if payload.get("timed_out").and_then(Value::as_bool) == Some(true)
                         && messages.is_empty()
                     {
-                        emit_line(&format!(
-                            "[WAIT_TIMEOUT] session_id={}",
-                            next_state.session_id
-                        ));
-                        return (next_state, false);
+                        emit_line(&format!("[WAIT_TIMEOUT] session_id={}", state.session_id));
+                        return (state, false);
                     }
                     let rendered = payload.get("rendered").and_then(Value::as_str);
                     for line in format_received_lines(&messages) {
@@ -775,7 +444,7 @@ async fn handle_command(
                 Ok(_) => emit_line("[ERR] wait_for_message failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] wait_for_message failed: {err}")),
             }
-            (next_state, false)
+            (state, false)
         }
     }
 }
@@ -793,17 +462,8 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         args.run_id, args.role, args.session_id, args.mcp_url
     ));
 
-    let client = match build_http_client() {
-        Ok(c) => c,
-        Err(err) => {
-            emit_line(&format!("[FATAL] HTTP client setup failed: {err}"));
-            return EXIT_FAIL;
-        }
-    };
-
     let client_name = format!("agentelegraph-e2e-{}-{}", args.run_id, args.role);
-    let (conn_init, _) = match connect_mcp(
-        &client,
+    let (mut mcp, _) = match McpHttpClient::connect_with_timeout(
         &args.mcp_url,
         &client_name,
         Duration::from_secs(15),
@@ -817,8 +477,11 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         }
     };
 
-    let (conn_listed, tools_res) =
-        list_mcp_tools(&client, conn_init, Duration::from_secs(15)).await;
+    let tools_res = mcp
+        .list_tools()
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|res| extract_tools_list(&res));
     let tools = match tools_res {
         Ok(t) => t,
         Err(err) => {
@@ -837,20 +500,18 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     }
     emit_line(&format!("[TOOLS] {}", validation.present.join(",")));
 
-    let (conn_registered, reg_res) = call_mcp_tool(
-        &client,
-        conn_listed,
-        "register",
-        json!({
-            "session_id": args.session_id,
-            "vendor": args.vendor,
-            "workspace": args.workspace,
-            "mode": "listen",
-            "description": format!("agentelegraph-e2e {} {}", args.run_id, args.role),
-        }),
-        Duration::from_secs(15),
-    )
-    .await;
+    let reg_res = mcp
+        .call_tool(
+            "register",
+            json!({
+                "session_id": args.session_id,
+                "vendor": args.vendor,
+                "workspace": args.workspace,
+                "mode": "listen",
+                "description": format!("agentelegraph-e2e {} {}", args.run_id, args.role),
+            }),
+        )
+        .await;
 
     let reg_payload = match reg_res {
         Ok(Value::Object(map)) => map,
@@ -899,7 +560,7 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     emit_line(&format!("[READY] {}", args.session_id));
 
     let mut state = PeerState {
-        conn: conn_registered,
+        mcp,
         session_id: args.session_id,
         session_secret,
         last_sent_id: None,
@@ -967,7 +628,7 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         };
 
         let cmd = parse_peer_command(&raw_line);
-        let (next_state, should_quit) = handle_command(&client, state, cmd).await;
+        let (next_state, should_quit) = handle_command(state, cmd).await;
         state = next_state;
         if should_quit {
             return EXIT_OK;
@@ -979,22 +640,6 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_mcp_response_body_handles_json_and_sse() {
-        let plain = parse_mcp_response_body(r#"{"result":{"ok":true}}"#, "application/json")
-            .unwrap()
-            .unwrap();
-        assert_eq!(plain["result"]["ok"], true);
-
-        let sse = parse_mcp_response_body(
-            ": keepalive\n\nevent: message\ndata: {\"result\":{\"tools\":[]}}\n\n",
-            "text/event-stream",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(sse["result"]["tools"], json!([]));
-    }
 
     #[test]
     fn validate_tool_definitions_detects_missing_tools() {
