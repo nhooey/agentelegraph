@@ -822,7 +822,19 @@ fn format_relative_age_and_utc_timestamp_match_known_values() {
         "1970-01-01 00:00:00 UTC"
     );
     assert_eq!(
+        format_utc_timestamp(TimestampMs::new(1_704_067_199_999).unwrap()),
+        "2023-12-31 23:59:59 UTC"
+    );
+    assert_eq!(
+        format_utc_timestamp(TimestampMs::new(1_704_067_200_000).unwrap()),
+        "2024-01-01 00:00:00 UTC"
+    );
+    assert_eq!(
         format_utc_timestamp(TimestampMs::new(1_709_251_199_000).unwrap()),
+        "2024-02-29 23:59:59 UTC"
+    );
+    assert_eq!(
+        format_utc_timestamp(TimestampMs::new(1_709_251_199_999).unwrap()),
         "2024-02-29 23:59:59 UTC"
     );
     assert_eq!(

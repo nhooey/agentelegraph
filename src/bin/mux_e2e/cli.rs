@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -598,34 +597,9 @@ pub(crate) fn parse_checkpoints(raw_checkpoints: &str) -> Result<Vec<CheckpointS
 }
 
 fn generate_default_run_id() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (year, month, day, hour, minute, second) = unix_secs_to_utc_ymd_hms(secs);
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let pid = std::process::id();
-    format!("run-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}-pid{pid}")
-}
-
-/// Howard Hinnant's civil-from-days conversion for UTC timestamps.
-fn unix_secs_to_utc_ymd_hms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = (rem / 3_600) as u32;
-    let minute = ((rem % 3_600) / 60) as u32;
-    let second = (rem % 60) as u32;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = y + i64::from(m <= 2);
-    (year, m, d, hour, minute, second)
+    format!("run-{stamp}-pid{pid}")
 }
 
 #[cfg(test)]
@@ -686,5 +660,21 @@ mod tests {
         assert!(validate_run_id("plan-tmux-01").is_ok());
         assert!(validate_run_id("../escape").is_err());
         assert!(validate_run_id("").is_err());
+    }
+
+    #[test]
+    fn generate_default_run_id_matches_expected_format() {
+        let id = generate_default_run_id();
+        assert!(validate_run_id(&id).is_ok(), "unexpected run_id: {id}");
+        let expected_suffix = format!("-pid{}", std::process::id());
+        let body = id
+            .strip_prefix("run-")
+            .and_then(|rest| rest.strip_suffix(&expected_suffix))
+            .expect("run_id must match run-YYYYMMDD-HHMMSS-pid<pid>");
+        let (date, time) = body.split_once('-').expect("timestamp must have '-'");
+        assert_eq!(date.len(), 8);
+        assert!(date.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(time.len(), 6);
+        assert!(time.bytes().all(|b| b.is_ascii_digit()));
     }
 }
