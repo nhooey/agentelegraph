@@ -18,6 +18,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (4, include_str!("../../../migrations/0004_session_mode.sql")),
     (5, include_str!("../../../migrations/0005_mcp_sessions.sql")),
+    (
+        6,
+        include_str!("../../../migrations/0006_session_exited_at.sql"),
+    ),
 ];
 
 impl SqliteStore {

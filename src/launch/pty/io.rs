@@ -23,7 +23,6 @@ use crate::hooks::antigravity::{
 };
 use crate::launch::LaunchSpec;
 use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
-use crate::protocol::http::CancelTarget;
 use crate::util::now_unix_ms;
 
 use super::state_machine::{
@@ -183,10 +182,7 @@ pub async fn cancel_agy_session_waiters_with_state_dir(
     let Ok(client) = BrokerClient::from_socket_addr(ctx.broker_addr, CANCEL_HTTP_TIMEOUT) else {
         return 0;
     };
-    let Ok(resp) = client
-        .cancel_waiters(&CancelTarget::Session(session_id))
-        .await
-    else {
+    let Ok(resp) = client.cancel_waiters_on_exit(&session_id).await else {
         return 0;
     };
     resp.body.map_or(0, |payload| payload.cancelled)

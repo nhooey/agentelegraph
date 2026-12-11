@@ -73,20 +73,37 @@ fn domain_validation_and_registration_authorization_helpers_enforce_invariants()
     assert!(!is_session_reclaimable(
         false,
         TimestampMs::new(1_000).unwrap(),
+        None,
         TimestampMs::new(61_000).unwrap(),
         60,
     ));
     assert!(is_session_reclaimable(
         false,
         TimestampMs::new(1_000).unwrap(),
+        None,
         TimestampMs::new(61_001).unwrap(),
         60,
     ));
     assert!(!is_session_reclaimable(
         true,
         TimestampMs::new(1_000).unwrap(),
+        None,
         TimestampMs::new(10_000_000).unwrap(),
         60,
+    ));
+    assert!(is_session_reclaimable(
+        false,
+        TimestampMs::new(1_000).unwrap(),
+        Some(TimestampMs::new(1_500).unwrap()),
+        TimestampMs::new(2_000).unwrap(),
+        3_600,
+    ));
+    assert!(!is_session_reclaimable(
+        true,
+        TimestampMs::new(1_000).unwrap(),
+        Some(TimestampMs::new(1_500).unwrap()),
+        TimestampMs::new(2_000).unwrap(),
+        3_600,
     ));
 }
 
@@ -406,6 +423,7 @@ mod prop_tests {
                     Some((registered_at, last_seen_at, secret)) => ExistingSession::Present {
                         registered_at: *registered_at,
                         last_seen_at: *last_seen_at,
+                        exited_at: None,
                         secret: secret.as_ref(),
                     },
                 };
@@ -431,6 +449,7 @@ mod prop_tests {
                         let reclaimable = is_session_reclaimable(
                             op.has_active_listener,
                             last_seen,
+                            None,
                             now,
                             op.ttl_seconds,
                         );
@@ -469,6 +488,7 @@ mod prop_tests {
                         let reclaimable = is_session_reclaimable(
                             op.has_active_listener,
                             last_seen,
+                            None,
                             now,
                             op.ttl_seconds,
                         );

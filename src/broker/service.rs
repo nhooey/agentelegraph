@@ -248,10 +248,23 @@ impl BrokerService {
         Ok(())
     }
 
-    /// Removes a persisted `Mcp-Session-Id` (for example on explicit `DELETE /mcp`).
+    /// Removes a persisted `Mcp-Session-Id` (for example on explicit `DELETE /mcp`),
+    /// cancelling any active waiter or Claude channel subscriber for its bound broker
+    /// session and marking that session cleanly exited when no other active listener remains.
     pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
+        let now = now_ms()?;
         let mut store = self.store.lock().await;
+        let bound_session_id = store
+            .load_mcp_session(mcp_session_id)?
+            .and_then(|stored| stored.bound_session_id);
         store.delete_mcp_session(mcp_session_id)?;
+        if let Some(session_id) = bound_session_id {
+            self.channels.unregister_peer(&session_id);
+            self.hub.cancel_waiter(&session_id);
+            if !self.has_active_listener(&session_id) {
+                store.mark_session_exited(&session_id, now)?;
+            }
+        }
         Ok(())
     }
 }

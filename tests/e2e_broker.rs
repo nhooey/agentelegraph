@@ -2695,3 +2695,179 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
 
     restarted.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_preserves_messages()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-clean-exit-reclaim.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+    let http = Client::new();
+
+    let mut coord = McpHttpClient::connect(&server.base_url, "codex").await;
+    coord
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "coord-reclaim",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+
+    // 1. Register worker-reclaim and verify live-duplicate hijack is rejected.
+    let mut worker_v1 = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let reg_v1 = worker_v1
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-reclaim",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    let secret_v1 = reg_v1["session_secret"].as_str().unwrap().to_owned();
+
+    let mut attacker = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let hijack_result = attacker
+        .call_tool_raw(
+            "register",
+            json!({
+                "session_id": "worker-reclaim",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    assert_eq!(hijack_result["isError"], true);
+    let hijack_err = hijack_result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        hijack_err.contains("session_secret"),
+        "expected UnauthorizedSession while live, got: {hijack_err}"
+    );
+
+    coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "worker-reclaim",
+                "body": "queued before DELETE /mcp"
+            }),
+        )
+        .await;
+
+    // 2. Clean exit via DELETE /mcp removes the session from GET /sessions while preserving unread messages.
+    let del_resp = http
+        .delete(&worker_v1.mcp_url)
+        .header("Mcp-Session-Id", &worker_v1.session_id)
+        .send()
+        .await
+        .unwrap();
+    assert!(del_resp.status().is_success());
+
+    let sessions_after_delete: serde_json::Value = http
+        .get(format!("{}/sessions", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids_after_delete: Vec<&str> = sessions_after_delete["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(
+        !ids_after_delete.contains(&"worker-reclaim"),
+        "exited session must not appear in GET /sessions: {ids_after_delete:?}"
+    );
+
+    // 3. Immediate relaunch under the same session_id without prior secret succeeds with rotated secret.
+    let mut worker_v2 = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let reg_v2 = worker_v2
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-reclaim",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    assert_eq!(reg_v2["created"], true);
+    let secret_v2 = reg_v2["session_secret"].as_str().unwrap().to_owned();
+    assert_ne!(secret_v2, secret_v1);
+    assert_eq!(reg_v2["unread_count"], 1);
+
+    let drained_v2 = worker_v2
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained_v2["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        drained_v2["rendered"]
+            .as_str()
+            .is_some_and(|text| text.contains("queued before DELETE /mcp")),
+        "expected rendered payload to contain queued message, got: {drained_v2}"
+    );
+
+    // 4. Clean exit via scoped POST /waiters/cancel with clean_exit: true (PTY /exit path).
+    let bad_cancel = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "all": true, "clean_exit": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cancel.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "worker-reclaim",
+                "body": "queued before PTY clean exit"
+            }),
+        )
+        .await;
+
+    let cancel_exit = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "session_id": "worker-reclaim", "clean_exit": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancel_exit.status().is_success());
+
+    let mut worker_v3 = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let reg_v3 = worker_v3
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-reclaim",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await;
+    assert_eq!(reg_v3["created"], true);
+    let secret_v3 = reg_v3["session_secret"].as_str().unwrap().to_owned();
+    assert_ne!(secret_v3, secret_v2);
+    assert_eq!(reg_v3["unread_count"], 1);
+
+    let drained_v3 = worker_v3
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained_v3["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        drained_v3["rendered"]
+            .as_str()
+            .is_some_and(|text| text.contains("queued before PTY clean exit")),
+        "expected rendered payload to contain queued message, got: {drained_v3}"
+    );
+
+    server.stop().await;
+}

@@ -125,7 +125,8 @@ impl SqliteStore {
 
         tx.execute(
             "UPDATE sessions
-             SET last_seen_at_ms = MAX(last_seen_at_ms, ?1)
+             SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
+                 exited_at_ms = NULL
              WHERE session_id = ?2",
             params![now.as_i64(), session_id.as_str()],
         )?;

@@ -191,11 +191,15 @@ fn build_router_with_shutdown(
         Arc::new(build_session_manager()),
         mcp_server_config,
     );
+    let delete_state = McpDeleteState {
+        cancellations: session_cancellations,
+        broker: broker.clone(),
+    };
     let mcp_router =
         Router::new()
             .fallback_service(mcp_service)
             .layer(middleware::from_fn_with_state(
-                session_cancellations,
+                delete_state,
                 cancel_waiters_on_mcp_delete,
             ));
 
@@ -207,20 +211,40 @@ fn build_router_with_shutdown(
         .nest(&config.server.mcp_path, mcp_router)
 }
 
+#[derive(Clone)]
+struct McpDeleteState {
+    cancellations: McpSessionCancellations,
+    broker: BrokerService,
+}
+
 async fn cancel_waiters_on_mcp_delete(
-    State(cancellations): State<McpSessionCancellations>,
+    State(state): State<McpDeleteState>,
     request: Request,
     next: Next,
 ) -> Response {
-    if request.method() == Method::DELETE
-        && let Some(mcp_session_id) = request
+    let delete_mcp_session_id = if request.method() == Method::DELETE {
+        request
             .headers()
             .get("mcp-session-id")
             .and_then(|val| val.to_str().ok())
-    {
-        cancellations.cancel_session(mcp_session_id);
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    if let Some(ref mcp_session_id) = delete_mcp_session_id {
+        state.cancellations.cancel_session(mcp_session_id);
     }
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some(ref mcp_session_id) = delete_mcp_session_id
+        && let Err(err) = state.broker.delete_mcp_session(mcp_session_id).await
+    {
+        tracing::warn!(
+            mcp_session_id = mcp_session_id.as_str(),
+            error = %err,
+            "failed to clean up deleted MCP session"
+        );
+    }
+    response
 }
 
 /// Runs the HTTP server on `listener` until `shutdown` completes.
@@ -348,6 +372,7 @@ async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes
         }
     };
 
+    let clean_exit = request.clean_exit;
     let target = match request.into_target() {
         Ok(target) => target,
         Err(err) => {
@@ -364,6 +389,18 @@ async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes
     };
 
     let cancelled = match target {
+        CancelTarget::Session(session_id) if clean_exit => {
+            match broker.cancel_waiter_and_mark_exited(&session_id).await {
+                Ok(was_cancelled) => usize::from(was_cancelled),
+                Err(err) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(ApiErrorResponse::new(err.to_string())),
+                    )
+                        .into_response();
+                }
+            }
+        }
         CancelTarget::Session(session_id) => usize::from(broker.cancel_waiter(&session_id)),
         CancelTarget::All => broker.cancel_all_waiters(),
     };

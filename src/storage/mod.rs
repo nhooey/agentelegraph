@@ -62,6 +62,12 @@ pub trait BrokerStore: Send {
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError>;
 
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError>;
+
     fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError>;
 
     fn drain_unread(
@@ -145,6 +151,16 @@ impl BrokerStore for InMemoryStore {
             session_secret: outcome.session_secret,
             created: outcome.created,
         })
+    }
+
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        let (next_state, updated) = self.state.mark_session_exited(session_id, exited_at);
+        self.state = next_state;
+        Ok(updated)
     }
 
     fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {

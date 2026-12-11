@@ -99,6 +99,14 @@ impl BrokerStore for SqliteStore {
         self.register_sql(input)
     }
 
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        self.mark_session_exited_sql(session_id, exited_at)
+    }
+
     fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {
         self.send_message_sql(input)
     }

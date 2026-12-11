@@ -35,7 +35,8 @@ impl SqliteStore {
                       AND m.delivery_state = 'pending'
                 ) AS unread_count
              FROM sessions s
-             WHERE s.last_seen_at_ms >= ?1
+             WHERE s.exited_at_ms IS NULL
+               AND s.last_seen_at_ms >= ?1
              ORDER BY s.session_id ASC",
         )?;
 
@@ -95,6 +96,7 @@ impl SqliteStore {
             mode: String,
             registered_at: i64,
             last_seen_at: i64,
+            exited_at: Option<i64>,
         }
         let row = self
             .conn
@@ -107,7 +109,8 @@ impl SqliteStore {
                     supports_claude_channel,
                     mode,
                     registered_at_ms,
-                    last_seen_at_ms
+                    last_seen_at_ms,
+                    exited_at_ms
                  FROM sessions
                  WHERE session_id = ?1",
                 params![session_id.as_str()],
@@ -121,6 +124,7 @@ impl SqliteStore {
                         mode: row.get(5)?,
                         registered_at: row.get(6)?,
                         last_seen_at: row.get(7)?,
+                        exited_at: row.get(8)?,
                     })
                 },
             )
@@ -135,6 +139,7 @@ impl SqliteStore {
                 mode: RegisterMode::parse(&r.mode)?,
                 registered_at: TimestampMs::new(r.registered_at)?,
                 last_seen_at: TimestampMs::new(r.last_seen_at)?,
+                exited_at: r.exited_at.map(TimestampMs::new).transpose()?,
             })),
             None => Ok(None),
         }
@@ -173,23 +178,26 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing: Option<(i64, i64, Option<String>)> = tx
+        type ExistingRow = (i64, i64, Option<i64>, Option<String>);
+        let existing: Option<ExistingRow> = tx
             .query_row(
-                "SELECT registered_at_ms, last_seen_at_ms, session_secret FROM sessions WHERE session_id = ?1",
+                "SELECT registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret FROM sessions WHERE session_id = ?1",
                 params![input.session_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
         let existing_parsed = match existing {
-            Some((reg_ms, last_seen_ms, raw_secret)) => {
+            Some((reg_ms, last_seen_ms, exited_ms, raw_secret)) => {
                 let secret = raw_secret
                     .as_deref()
                     .map(SessionSecret::parse)
                     .transpose()?;
+                let exited_at = exited_ms.map(TimestampMs::new).transpose()?;
                 Some((
                     TimestampMs::new(reg_ms)?,
                     TimestampMs::new(last_seen_ms)?,
+                    exited_at,
                     secret,
                 ))
             }
@@ -197,9 +205,10 @@ impl SqliteStore {
         };
 
         let existing = match existing_parsed.as_ref() {
-            Some((registered_at, last_seen_at, secret)) => ExistingSession::Present {
+            Some((registered_at, last_seen_at, exited_at, secret)) => ExistingSession::Present {
                 registered_at: *registered_at,
                 last_seen_at: *last_seen_at,
+                exited_at: *exited_at,
                 secret: secret.as_ref(),
             },
             None => ExistingSession::Absent,
@@ -216,8 +225,9 @@ impl SqliteStore {
                 mode,
                 registered_at_ms,
                 last_seen_at_ms,
+                exited_at_ms,
                 session_secret
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
              ON CONFLICT(session_id) DO UPDATE SET
                 vendor = excluded.vendor,
                 workspace = excluded.workspace,
@@ -226,6 +236,7 @@ impl SqliteStore {
                 mode = excluded.mode,
                 registered_at_ms = excluded.registered_at_ms,
                 last_seen_at_ms = excluded.last_seen_at_ms,
+                exited_at_ms = NULL,
                 session_secret = excluded.session_secret",
             params![
                 input.session_id.as_str(),
@@ -252,10 +263,25 @@ impl SqliteStore {
                 mode: input.mode,
                 registered_at: resolution.registered_at,
                 last_seen_at: input.now,
+                exited_at: None,
             },
             session_secret: resolution.session_secret,
             created: resolution.created,
         })
+    }
+
+    pub(super) fn mark_session_exited_sql(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        let updated = self.conn.execute(
+            "UPDATE sessions
+             SET exited_at_ms = ?1
+             WHERE session_id = ?2",
+            params![exited_at.as_i64(), session_id.as_str()],
+        )?;
+        Ok(updated > 0)
     }
 
     pub(super) fn prune_expired_sql(

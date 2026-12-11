@@ -71,6 +71,7 @@ impl BrokerState {
             Some(record) => ExistingSession::Present {
                 registered_at: record.registered_at,
                 last_seen_at: record.last_seen_at,
+                exited_at: record.exited_at,
                 secret: self.session_secrets.get(&input.session_id),
             },
             None => ExistingSession::Absent,
@@ -86,6 +87,7 @@ impl BrokerState {
             mode: input.mode,
             registered_at: resolution.registered_at,
             last_seen_at: input.now,
+            exited_at: None,
         };
 
         let sessions = self
@@ -118,12 +120,49 @@ impl BrokerState {
         })
     }
 
+    /// Marks an existing session as cleanly exited at `exited_at` so it disappears from
+    /// active peer listings and can be reclaimed immediately on relaunch while preserving
+    /// any pending messages queued for it.
+    pub fn mark_session_exited(
+        &self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> (Self, bool) {
+        let mut found = false;
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(id, session)| {
+                let updated = if id == session_id {
+                    found = true;
+                    SessionRecord {
+                        exited_at: Some(exited_at),
+                        ..session.clone()
+                    }
+                } else {
+                    session.clone()
+                };
+                (id.clone(), updated)
+            })
+            .collect();
+
+        (
+            Self {
+                sessions,
+                session_secrets: self.session_secrets.clone(),
+                messages: self.messages.clone(),
+                next_message_id: self.next_message_id,
+            },
+            found,
+        )
+    }
+
     /// Lists active sessions within the TTL window, ordered deterministically by `SessionId`.
     pub fn list_sessions(&self, now: TimestampMs, ttl_seconds: u64) -> Vec<PeerSummary> {
         let cutoff = now.saturating_sub_secs(ttl_seconds);
         self.sessions
             .values()
-            .filter(|session| session.last_seen_at >= cutoff)
+            .filter(|session| session.exited_at.is_none() && session.last_seen_at >= cutoff)
             .map(|session| {
                 let unread_count = self
                     .messages
@@ -221,6 +260,7 @@ impl BrokerState {
                 let updated = if id == session_id {
                     SessionRecord {
                         last_seen_at: now.max(session.last_seen_at),
+                        exited_at: None,
                         ..session.clone()
                     }
                 } else {
@@ -914,5 +954,148 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ok.session.workspace, "/repo/nix-skills");
+    }
+
+    #[test]
+    fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_messages() {
+        let initial = BrokerState::new()
+            .register(RegisterInput {
+                session_id: sid("sender"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/a".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-sender"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("worker"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/a".to_owned(),
+                description: Some("before exit".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-old"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("worker"),
+                thread_id: Some("t1".to_owned()),
+                body: "queued before exit".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_200),
+            })
+            .unwrap()
+            .state;
+
+        // Mark worker cleanly exited; unknown session returns false.
+        let (exited_state, missing_updated) =
+            initial.mark_session_exited(&sid("does-not-exist"), ts(1_500));
+        assert!(!missing_updated);
+        let (exited_state, updated) = exited_state.mark_session_exited(&sid("worker"), ts(1_500));
+        assert!(updated);
+        assert_eq!(
+            exited_state.sessions.get(&sid("worker")).unwrap().exited_at,
+            Some(ts(1_500))
+        );
+
+        // Cleanly exited session is excluded from active list_sessions.
+        let active_peers = exited_state.list_sessions(ts(1_600), 3_600);
+        assert_eq!(active_peers.len(), 1);
+        assert_eq!(active_peers[0].session_id, sid("sender"));
+
+        // Messages sent during the restart window stay queued.
+        let exited_with_new_msg = exited_state
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("worker"),
+                thread_id: Some("t1".to_owned()),
+                body: "queued during relaunch".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_700),
+            })
+            .unwrap()
+            .state;
+
+        // Even if marked exited, an active listener still blocks unauthorized hijack.
+        let blocked = exited_with_new_msg.register(RegisterInput {
+            session_id: sid("worker"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/hijack".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: sec("secret-hijack"),
+            has_active_listener: true,
+            session_ttl_seconds: 3_600,
+            now: ts(1_800),
+        });
+        assert!(matches!(
+            blocked,
+            Err(DomainError::UnauthorizedSession { .. })
+        ));
+
+        // Immediate relaunch without the prior secret succeeds, rotates secret, clears exited_at.
+        let reclaimed = exited_with_new_msg
+            .register(RegisterInput {
+                session_id: sid("worker"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/reclaimed".to_owned(),
+                description: Some("after relaunch".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("secret-new"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: ts(1_900),
+            })
+            .unwrap();
+        assert!(reclaimed.created);
+        assert_eq!(reclaimed.session_secret, sec("secret-new"));
+        assert_eq!(reclaimed.session.registered_at, ts(1_900));
+        assert_eq!(reclaimed.session.last_seen_at, ts(1_900));
+        assert_eq!(reclaimed.session.exited_at, None);
+        assert_eq!(reclaimed.session.workspace, "/repo/reclaimed");
+        assert_eq!(reclaimed.session.mode, RegisterMode::OnDemand);
+        assert!(
+            !reclaimed
+                .state
+                .verify_session_secret(&sid("worker"), &sec("secret-old"))
+        );
+        assert!(
+            reclaimed
+                .state
+                .verify_session_secret(&sid("worker"), &sec("secret-new"))
+        );
+
+        // Reclaimed session is visible again with both queued messages intact in FIFO order.
+        let peers_after = reclaimed.state.list_sessions(ts(2_000), 3_600);
+        let worker_peer = peers_after
+            .iter()
+            .find(|p| p.session_id == sid("worker"))
+            .unwrap();
+        assert_eq!(worker_peer.unread_count, 2);
+
+        let drained = reclaimed.state.drain_unread(&sid("worker"), ts(2_100));
+        let bodies: Vec<&str> = drained.delivered.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, vec!["queued before exit", "queued during relaunch"]);
     }
 }
