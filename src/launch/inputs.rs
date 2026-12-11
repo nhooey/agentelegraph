@@ -199,6 +199,7 @@ pub fn has_existing_prompt_arg(harness: Harness, extra_args: &[String]) -> bool 
             Harness::Antigravity => {
                 if matches!(arg.as_str(), "--prompt-interactive" | "-i")
                     || arg.starts_with("--prompt-interactive=")
+                    || arg.starts_with("-i=")
                 {
                     return true;
                 }
@@ -538,5 +539,28 @@ mod tests {
             ),
             vec!["--conversation=conv-surface", "--", "-c"]
         );
+    }
+
+    #[test]
+    fn has_existing_prompt_arg_detects_all_agy_and_opencode_forms_before_double_dash() {
+        for flag_args in [
+            vec!["--prompt-interactive".to_owned(), "hi".to_owned()],
+            vec!["--prompt-interactive=hi".to_owned()],
+            vec!["-i".to_owned(), "hi".to_owned()],
+            vec!["-i=hi".to_owned()],
+        ] {
+            assert!(
+                has_existing_prompt_arg(Harness::Antigravity, &flag_args),
+                "expected existing prompt arg for {flag_args:?}"
+            );
+        }
+        assert!(!has_existing_prompt_arg(
+            Harness::Antigravity,
+            &["--".to_owned(), "-i=hi".to_owned()]
+        ));
+        assert!(has_existing_prompt_arg(
+            Harness::OpenCode,
+            &["--prompt=hi".to_owned()]
+        ));
     }
 }

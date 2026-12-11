@@ -58,20 +58,46 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
-    /// For `Harness::Antigravity` launches, removes the trailing
-    /// `["--prompt-interactive", prompt]` pair and returns `(spec_without_prompt, prompt)`
-    /// so the PTY proxy can inject `prompt` deterministically after MCP `tools/list`.
+    /// For `Harness::Antigravity` launches, strips any interactive prompt flag
+    /// (`--prompt-interactive <val>`, `--prompt-interactive=<val>`, `-i <val>`, or
+    /// `-i=<val>`) appearing before a literal `--` separator anywhere in `args`, and
+    /// returns `(spec_without_prompt, prompt)` so the PTY proxy can inject `prompt`
+    /// deterministically at most once after MCP `tools/list`.
+    ///
+    /// If multiple interactive prompt flags appear before `--`, all are stripped from
+    /// `spec_without_prompt` and the last extracted value wins.
     #[must_use]
     pub fn take_agy_interactive_prompt(&self) -> Option<(Self, String)> {
-        let len = self.args.len();
-        if len >= 2 && self.args[len - 2] == "--prompt-interactive" {
-            let prompt = self.args[len - 1].clone();
-            let mut stripped = self.clone();
-            stripped.args.truncate(len - 2);
-            Some((stripped, prompt))
-        } else {
-            None
+        let mut extracted: Option<String> = None;
+        let mut filtered = Vec::with_capacity(self.args.len());
+        let mut iter = self.args.iter();
+
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                filtered.push(arg.clone());
+                filtered.extend(iter.cloned());
+                break;
+            }
+            if arg == "--prompt-interactive" || arg == "-i" {
+                if let Some(value) = iter.next() {
+                    extracted = Some(value.clone());
+                }
+                continue;
+            }
+            if let Some(value) = arg
+                .strip_prefix("--prompt-interactive=")
+                .or_else(|| arg.strip_prefix("-i="))
+            {
+                extracted = Some(value.to_owned());
+                continue;
+            }
+            filtered.push(arg.clone());
         }
+
+        let prompt = extracted?;
+        let mut stripped = self.clone();
+        stripped.args = filtered;
+        Some((stripped, prompt))
     }
 }
 
@@ -970,5 +996,104 @@ mod tests {
             spec.args,
             ["--continue", &resumed_prompt(RegisterMode::Listen)]
         );
+    }
+
+    #[test]
+    fn take_agy_interactive_prompt_strips_all_forms_and_positions_before_double_dash() {
+        let base_spec = |args: &[&str]| LaunchSpec {
+            program: "agy".to_owned(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            env: vec![(ENV_LAUNCH_MODE.to_owned(), "listen".to_owned())],
+        };
+
+        // Non-trailing `--prompt-interactive <val>`, `--prompt-interactive=<val>`, `-i <val>`, `-i=<val>`.
+        let cases: &[(&[&str], &[&str], &str)] = &[
+            (
+                &[
+                    "--prompt-interactive",
+                    "/agentelegraph register as \"peer\"",
+                    "--model",
+                    "fast",
+                ],
+                &["--model", "fast"],
+                "/agentelegraph register as \"peer\"",
+            ),
+            (
+                &[
+                    "--model",
+                    "fast",
+                    "--prompt-interactive=/agentelegraph register as \"peer\"",
+                    "--verbose",
+                ],
+                &["--model", "fast", "--verbose"],
+                "/agentelegraph register as \"peer\"",
+            ),
+            (
+                &[
+                    "-i",
+                    "/agentelegraph register as \"peer\"",
+                    "--model",
+                    "fast",
+                ],
+                &["--model", "fast"],
+                "/agentelegraph register as \"peer\"",
+            ),
+            (
+                &["--model", "fast", "-i=/agentelegraph register as \"peer\""],
+                &["--model", "fast"],
+                "/agentelegraph register as \"peer\"",
+            ),
+            // Multiple prompt flags before `--`: all stripped, last value wins.
+            (
+                &[
+                    "-i",
+                    "first-prompt",
+                    "--model",
+                    "fast",
+                    "--prompt-interactive=second-prompt",
+                ],
+                &["--model", "fast"],
+                "second-prompt",
+            ),
+            // Flags after literal `--` are preserved verbatim.
+            (
+                &[
+                    "--prompt-interactive=real-prompt",
+                    "--",
+                    "-i",
+                    "positional-prompt",
+                ],
+                &["--", "-i", "positional-prompt"],
+                "real-prompt",
+            ),
+        ];
+
+        for &(input_args, expected_args, expected_prompt) in cases {
+            let spec = base_spec(input_args);
+            let (stripped, prompt) = spec
+                .take_agy_interactive_prompt()
+                .unwrap_or_else(|| panic!("expected prompt extraction for {input_args:?}"));
+            assert_eq!(stripped.args, expected_args, "input={input_args:?}");
+            assert_eq!(prompt, expected_prompt, "input={input_args:?}");
+            assert!(
+                stripped.take_agy_interactive_prompt().is_none(),
+                "second extraction must return None for {input_args:?}"
+            );
+        }
+
+        // Prompt flags only after `--`, or dangling flags without values, return None.
+        for no_prompt_args in [
+            &["--model", "fast"][..],
+            &["--", "--prompt-interactive", "literal"][..],
+            &["--model", "fast", "--prompt-interactive"][..],
+            &["--model", "fast", "-i"][..],
+        ] {
+            assert!(
+                base_spec(no_prompt_args)
+                    .take_agy_interactive_prompt()
+                    .is_none(),
+                "expected None for {no_prompt_args:?}"
+            );
+        }
     }
 }

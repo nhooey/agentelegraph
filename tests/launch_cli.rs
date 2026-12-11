@@ -1473,3 +1473,127 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
         "expected PTY exit footer mapping to rewrite -c: {stdout:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_pty_strips_non_trailing_interactive_prompt_and_injects_once() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use portable_pty::{PtySize, native_pty_system};
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+    use tokio::net::TcpListener;
+
+    let ws = tempfile::tempdir().unwrap();
+    let argv_file = ws.path().join("argv.txt");
+    let event_log = ws.path().join("events.log");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_path = ws.path().to_path_buf();
+    let argv_file_clone = argv_file.clone();
+    let event_log_clone = event_log.clone();
+    let broker_url = format!("http://{addr}");
+    let fixture_str = fixture.to_string_lossy().into_owned();
+    let port_str = addr.port().to_string();
+
+    let (exit_code, pty_output) = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_str,
+                "--name",
+                "single-shot-peer",
+                "--port",
+                &port_str,
+                "--",
+                "--prompt-interactive=/agentelegraph register as \"single-shot-peer\"",
+                "--model",
+                "fast",
+            ]);
+            cmd.cwd(ws_path);
+            cmd.env("MOCK_AGY_ARGV_FILE", argv_file_clone);
+            cmd.env("MOCK_AGY_EVENT_LOG", event_log_clone);
+            cmd.env("MOCK_AGY_BROKER_URL", broker_url);
+            cmd.env("MOCK_AGY_DO_MCP_DISCOVERY", "1");
+            cmd.env("MOCK_AGY_MCP_DELAY_SECS", "0.25");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            let status = child.wait().unwrap();
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("PTY launch with non-trailing --prompt-interactive must complete promptly")
+    .unwrap();
+
+    assert_eq!(exit_code, 0, "unexpected exit; pty_output={pty_output:?}");
+
+    // Non-trailing `--prompt-interactive=...` must be stripped from argv completely.
+    let argv_contents = std::fs::read_to_string(&argv_file).unwrap();
+    let argv_lines: Vec<&str> = argv_contents.lines().collect();
+    assert_eq!(
+        argv_lines,
+        vec!["--model", "fast"],
+        "expected non-trailing --prompt-interactive=... to be stripped from child argv"
+    );
+
+    // Exactly one prompt received over PTY.
+    let events_raw = std::fs::read_to_string(&event_log).unwrap();
+    let prompt_events: Vec<&str> = events_raw
+        .lines()
+        .filter(|line| line.starts_with("prompt_received:"))
+        .collect();
+    assert_eq!(
+        prompt_events,
+        vec!["prompt_received:/agentelegraph register as \"single-shot-peer\""],
+        "expected strictly one PTY prompt injection, events={events_raw:?}"
+    );
+
+    server.abort();
+}

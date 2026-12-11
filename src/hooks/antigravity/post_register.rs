@@ -18,18 +18,24 @@ struct AntigravityPostToolUsePayload {
     conversation_id: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default, rename = "workspacePaths")]
+    #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     workspace_paths: Vec<String>,
-    #[serde(default, rename = "toolCall")]
+    #[serde(default, rename = "toolCall", alias = "tool_call")]
     tool_call: Option<AntigravityToolCall>,
-    #[serde(default)]
+    #[serde(default, alias = "toolName")]
     tool_name: String,
     #[serde(default, rename = "toolResponse", alias = "tool_response")]
     tool_response: Value,
+    #[serde(default, rename = "toolOutput", alias = "tool_output")]
+    tool_output: Value,
     #[serde(default)]
     result: Value,
-    #[serde(default, rename = "toolResult")]
+    #[serde(default, rename = "toolResult", alias = "tool_result")]
     tool_result: Value,
+    #[serde(default)]
+    output: Value,
+    #[serde(default)]
+    response: Value,
 }
 
 /// Outcome of evaluating an Antigravity `PostToolUse` payload for `register`.
@@ -57,24 +63,18 @@ pub fn evaluate_post_register_with_surface(
         return None;
     }
 
-    let response_value = if !payload.tool_response.is_null() {
-        &payload.tool_response
-    } else if !payload.result.is_null() {
-        &payload.result
-    } else {
-        &payload.tool_result
-    };
-
-    let envelope = unwrap_register_response_json(response_value, 0)?;
-    let registered_id = envelope
-        .get("session")
-        .and_then(|s| s.get("session_id"))
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))?;
-    let session_secret = envelope
-        .get("session_secret")
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))?;
+    let envelope = [
+        &payload.tool_response,
+        &payload.tool_output,
+        &payload.result,
+        &payload.tool_result,
+        &payload.output,
+        &payload.response,
+    ]
+    .into_iter()
+    .find_map(|candidate| unwrap_register_response_json(candidate, 0))?;
+    let registered_id = extract_registered_session_id(&envelope)?;
+    let session_secret = extract_session_secret(&envelope)?;
 
     let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
         .or_else(|| non_empty_trimmed(fallback_conversation_id));
@@ -146,11 +146,15 @@ fn is_post_register_tool(payload: &AntigravityPostToolUsePayload) -> bool {
             let server = tc
                 .args
                 .get("ServerName")
+                .or_else(|| tc.args.get("serverName"))
+                .or_else(|| tc.args.get("server_name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let tool = tc
                 .args
                 .get("ToolName")
+                .or_else(|| tc.args.get("toolName"))
+                .or_else(|| tc.args.get("tool_name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             return is_broker_server_name(server) && tool == "register";
@@ -160,22 +164,56 @@ fn is_post_register_tool(payload: &AntigravityPostToolUsePayload) -> bool {
     payload.tool_name.is_empty() || is_register_tool_name(&payload.tool_name)
 }
 
+const MAX_UNWRAP_DEPTH: u8 = 6;
+const RESPONSE_WRAPPER_KEYS: &[&str] = &[
+    "structuredContent",
+    "structured_content",
+    "content",
+    "result",
+    "output",
+    "toolOutput",
+    "tool_output",
+    "toolResponse",
+    "tool_response",
+    "toolResult",
+    "tool_result",
+    "response",
+    "data",
+    "payload",
+    "text",
+    "value",
+    "body",
+];
+
+fn extract_registered_session_id(value: &Value) -> Option<&str> {
+    value
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .or_else(|| value.get("session_id"))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+}
+
+fn extract_session_secret(value: &Value) -> Option<&str> {
+    value
+        .get("session_secret")
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+}
+
 fn unwrap_register_response_json(value: &Value, depth: u8) -> Option<Value> {
-    if depth > 4 {
+    if depth > MAX_UNWRAP_DEPTH {
         return None;
     }
     match value {
         Value::Object(map) => {
-            if map.contains_key("session_secret") && map.contains_key("session") {
+            if extract_registered_session_id(value).is_some()
+                && extract_session_secret(value).is_some()
+            {
                 return Some(value.clone());
             }
-            if let Some(Value::Array(blocks)) = map.get("content")
-                && let Some(found) = extract_register_from_blocks(blocks, depth + 1)
-            {
-                return Some(found);
-            }
-            for key in ["result", "output", "response", "text"] {
-                if let Some(inner) = map.get(key)
+            for key in RESPONSE_WRAPPER_KEYS {
+                if let Some(inner) = map.get(*key)
                     && let Some(found) = unwrap_register_response_json(inner, depth + 1)
                 {
                     return Some(found);
@@ -183,21 +221,15 @@ fn unwrap_register_response_json(value: &Value, depth: u8) -> Option<Value> {
             }
             None
         }
-        Value::Array(blocks) => extract_register_from_blocks(blocks, depth + 1),
+        Value::Array(blocks) => blocks
+            .iter()
+            .find_map(|block| unwrap_register_response_json(block, depth + 1)),
         Value::String(raw) => {
             let parsed = serde_json::from_str::<Value>(raw).ok()?;
             unwrap_register_response_json(&parsed, depth + 1)
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => None,
     }
-}
-
-fn extract_register_from_blocks(blocks: &[Value], depth: u8) -> Option<Value> {
-    blocks.iter().find_map(|block| {
-        let text = block.get("text").and_then(Value::as_str)?;
-        let parsed = serde_json::from_str::<Value>(text).ok()?;
-        unwrap_register_response_json(&parsed, depth)
-    })
 }
 
 #[cfg(test)]
@@ -330,5 +362,104 @@ mod tests {
         assert_eq!(surface.conversation_id, "conv-post-surf");
         assert_eq!(surface.session_id.as_deref(), Some("agy-surf-peer"));
         assert_eq!(surface.updated_at_ms, 5_000);
+    }
+
+    #[test]
+    fn antigravity_post_register_unwraps_alternate_envelope_shapes_and_caches_with_0600() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-alt", "initial-title", 500).unwrap();
+
+        let inner_register = json!({
+            "session": { "session_id": "agy-alt-peer" },
+            "session_secret": "sec-alt-999"
+        });
+
+        let cases = [
+            // 1. `toolOutput` carrying a double-encoded JSON string with `content` blocks,
+            //    while `toolResponse` is an empty object that must fall through.
+            json!({
+                "conversationId": "conv-alt",
+                "toolName": "mcp_agentelegraph_broker_register",
+                "toolResponse": {},
+                "toolOutput": json!({
+                    "content": [{
+                        "type": "text",
+                        "text": inner_register.to_string()
+                    }]
+                }).to_string()
+            }),
+            // 2. `structuredContent` inside `tool_output` with camelCase `toolCall.args`.
+            json!({
+                "conversation_id": "conv-alt",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "serverName": "agentelegraph_broker",
+                        "toolName": "register"
+                    }
+                },
+                "tool_output": {
+                    "structuredContent": inner_register
+                }
+            }),
+            // 3. Top-level array of JSON strings in `tool_result`.
+            json!({
+                "conversationId": "conv-alt",
+                "tool_name": "mcp_agentelegraph_broker_register",
+                "tool_result": [inner_register.to_string()]
+            }),
+            // 4. Flat `{ session_id, session_secret }` inside `output.data`.
+            json!({
+                "conversationId": "conv-alt",
+                "tool_name": "mcp_agentelegraph_broker_register",
+                "output": {
+                    "data": {
+                        "session_id": "agy-alt-peer",
+                        "session_secret": "sec-alt-999"
+                    }
+                }
+            }),
+            // 5. `response` wrapper with nested `content` block containing object directly.
+            json!({
+                "conversationId": "conv-alt",
+                "tool_name": "mcp_agentelegraph_broker_register",
+                "response": {
+                    "content": [{
+                        "type": "text",
+                        "text": inner_register
+                    }]
+                }
+            }),
+        ];
+
+        for (idx, payload) in cases.iter().enumerate() {
+            let now_ms = 10_000 + i64::try_from(idx).unwrap();
+            let outcome = evaluate_post_register_with_state(
+                &payload.to_string(),
+                Some(state_dir.path()),
+                None,
+                now_ms,
+            )
+            .unwrap_or_else(|| panic!("case {idx} failed to unwrap register payload: {payload}"));
+            assert_eq!(outcome.registered_session_id, "agy-alt-peer");
+            assert!(outcome.cached);
+
+            let cached = load_conversation_state(state_dir.path(), "conv-alt").unwrap();
+            assert_eq!(cached.title.as_deref(), Some("initial-title"));
+            assert_eq!(cached.session_id.as_deref(), Some("agy-alt-peer"));
+            assert_eq!(cached.session_secret.as_deref(), Some("sec-alt-999"));
+            assert_eq!(cached.updated_at_ms, now_ms);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(state_dir.path().join("conv-alt.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }
