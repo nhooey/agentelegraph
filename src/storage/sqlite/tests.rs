@@ -502,3 +502,144 @@ fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
     store.delete_mcp_session(mcp_id).unwrap();
     assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
 }
+
+#[test]
+fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
+    use crate::storage::InMemoryStore;
+    use std::path::Path;
+
+    let mut mem = InMemoryStore::new();
+    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000).unwrap();
+
+    let sender_id = SessionId::parse("sender").unwrap();
+    let worker_id = SessionId::parse("worker").unwrap();
+    let old_secret = SessionSecret::parse("secret-old").unwrap();
+    let new_secret = SessionSecret::parse("secret-new").unwrap();
+
+    for store in [&mut mem as &mut dyn BrokerStore, &mut sql] {
+        store
+            .register(RegisterInput {
+                session_id: sender_id.clone(),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("secret-sender").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: TimestampMs::new(1_000).unwrap(),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: worker_id.clone(),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/old".to_owned(),
+                description: Some("initial".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: old_secret.clone(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: TimestampMs::new(1_000).unwrap(),
+            })
+            .unwrap();
+        store
+            .send_message(SendMessageInput {
+                from_session: sender_id.clone(),
+                to_session: worker_id.clone(),
+                thread_id: Some("reclaim".to_owned()),
+                body: "queued before clean exit".to_owned(),
+                metadata: BTreeMap::new(),
+                now: TimestampMs::new(1_100).unwrap(),
+            })
+            .unwrap();
+
+        assert!(
+            store
+                .mark_session_exited(&worker_id, TimestampMs::new(1_200).unwrap())
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_session(&worker_id).unwrap().unwrap().exited_at,
+            Some(TimestampMs::new(1_200).unwrap())
+        );
+
+        let listed_after_exit = store
+            .list_sessions(TimestampMs::new(1_300).unwrap(), 3_600)
+            .unwrap();
+        assert_eq!(listed_after_exit.len(), 1);
+        assert_eq!(listed_after_exit[0].session_id, sender_id);
+
+        // Active listener still blocks unauthorized reclaim.
+        let blocked = store.register(RegisterInput {
+            session_id: worker_id.clone(),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/hijack".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("secret-hijack").unwrap(),
+            has_active_listener: true,
+            session_ttl_seconds: 3_600,
+            now: TimestampMs::new(1_350).unwrap(),
+        });
+        assert!(matches!(
+            blocked,
+            Err(StorageError::Domain(
+                DomainError::UnauthorizedSession { .. }
+            ))
+        ));
+
+        // Fresh register without prior secret reclaims immediately and rotates secret.
+        let reclaimed = store
+            .register(RegisterInput {
+                session_id: worker_id.clone(),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/new".to_owned(),
+                description: Some("reclaimed".to_owned()),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: new_secret.clone(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                now: TimestampMs::new(1_400).unwrap(),
+            })
+            .unwrap();
+        assert!(reclaimed.created);
+        assert_eq!(reclaimed.session_secret, new_secret);
+        assert_eq!(reclaimed.session.exited_at, None);
+        assert!(
+            !store
+                .verify_session_secret(&worker_id, &old_secret)
+                .unwrap()
+        );
+        assert!(
+            store
+                .verify_session_secret(&worker_id, &new_secret)
+                .unwrap()
+        );
+
+        let delivered = store
+            .drain_unread(&worker_id, TimestampMs::new(1_500).unwrap())
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].body, "queued before clean exit");
+    }
+
+    assert_eq!(
+        mem.list_sessions(TimestampMs::new(1_600).unwrap(), 3_600)
+            .unwrap(),
+        sql.list_sessions(TimestampMs::new(1_600).unwrap(), 3_600)
+            .unwrap()
+    );
+}

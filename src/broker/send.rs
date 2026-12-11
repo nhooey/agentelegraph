@@ -94,7 +94,7 @@ impl BrokerService {
         metadata: std::collections::BTreeMap<String, String>,
         now: TimestampMs,
     ) -> Result<SendMessageResponse, BrokerError> {
-        let (message, recipient_last_seen_at) = {
+        let (message, recipient_last_seen_at, recipient_exited) = {
             let mut store = self.store.lock().await;
             let message = match store.send_message(SendMessageInput {
                 from_session,
@@ -117,10 +117,12 @@ impl BrokerService {
                 }
                 Err(err) => return Err(BrokerError::Storage(err)),
             };
-            let recipient_last_seen_at = store
+            let (recipient_last_seen_at, recipient_exited) = store
                 .get_session(&to_session)?
-                .map_or(now, |record| record.last_seen_at);
-            (message, recipient_last_seen_at)
+                .map_or((now, false), |record| {
+                    (record.last_seen_at, record.exited_at.is_some())
+                });
+            (message, recipient_last_seen_at, recipient_exited)
         };
 
         let had_waiter = self.hub.has_active_waiter(&to_session);
@@ -130,12 +132,16 @@ impl BrokerService {
         let pushed_via_claude_channel = self.channels.push_message(&message).await;
         let has_listener =
             had_waiter || pushed_via_claude_channel || self.channels.has_subscriber(&to_session);
-        let recipient_status = RecipientStatus::classify(
-            has_listener,
-            recipient_last_seen_at,
-            now,
-            self.sessions_config.ttl_seconds,
-        );
+        let recipient_status = if !has_listener && recipient_exited {
+            RecipientStatus::Stale
+        } else {
+            RecipientStatus::classify(
+                has_listener,
+                recipient_last_seen_at,
+                now,
+                self.sessions_config.ttl_seconds,
+            )
+        };
         let recipient_warning = format_recipient_warning(
             message.to_session.as_str(),
             recipient_status,

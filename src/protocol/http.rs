@@ -102,6 +102,10 @@ pub enum CancelTarget {
     All,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Request payload for `POST /waiters/cancel`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelWaitersRequest {
@@ -109,6 +113,8 @@ pub struct CancelWaitersRequest {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clean_exit: bool,
 }
 
 impl From<&CancelTarget> for CancelWaitersRequest {
@@ -117,10 +123,12 @@ impl From<&CancelTarget> for CancelWaitersRequest {
             CancelTarget::Session(id) => Self {
                 session_id: Some(id.as_str().to_owned()),
                 all: None,
+                clean_exit: false,
             },
             CancelTarget::All => Self {
                 session_id: None,
                 all: Some(true),
+                clean_exit: false,
             },
         }
     }
@@ -139,11 +147,22 @@ pub enum CancelTargetError {
     ConflictingTarget,
     #[error("specify session_id or all: true")]
     MissingTarget,
+    #[error("clean_exit requires an explicit session_id")]
+    CleanExitRequiresSession,
     #[error("invalid session_id")]
     InvalidSessionId(#[source] DomainError),
 }
 
 impl CancelWaitersRequest {
+    /// Builds a scoped `POST /waiters/cancel` request for a clean session exit.
+    pub fn for_session_exit(session_id: &SessionId) -> Self {
+        Self {
+            session_id: Some(session_id.as_str().to_owned()),
+            all: None,
+            clean_exit: true,
+        }
+    }
+
     /// Validates the wire request into a mutually exclusive [`CancelTarget`].
     pub fn into_target(self) -> Result<CancelTarget, CancelTargetError> {
         if self.session_id.is_some() && self.all == Some(true) {
@@ -151,6 +170,9 @@ impl CancelWaitersRequest {
         }
         if self.session_id.is_none() && self.all == Some(false) {
             return Err(CancelTargetError::MissingTarget);
+        }
+        if self.clean_exit && self.session_id.is_none() {
+            return Err(CancelTargetError::CleanExitRequiresSession);
         }
         match self.session_id {
             Some(raw_id) => SessionId::parse(&raw_id)
@@ -209,6 +231,7 @@ mod tests {
         let conflict = CancelWaitersRequest {
             session_id: Some("agy-main".to_owned()),
             all: Some(true),
+            clean_exit: false,
         }
         .into_target()
         .unwrap_err();
@@ -218,15 +241,34 @@ mod tests {
         let neither = CancelWaitersRequest {
             session_id: None,
             all: Some(false),
+            clean_exit: false,
         }
         .into_target()
         .unwrap_err();
         assert_eq!(neither, CancelTargetError::MissingTarget);
         assert!(std::error::Error::source(&neither).is_none());
 
+        let clean_exit_all = CancelWaitersRequest {
+            session_id: None,
+            all: Some(true),
+            clean_exit: true,
+        }
+        .into_target()
+        .unwrap_err();
+        assert_eq!(clean_exit_all, CancelTargetError::CleanExitRequiresSession);
+
+        let clean_exit_session =
+            CancelWaitersRequest::for_session_exit(&SessionId::parse("agy-main").unwrap());
+        assert!(clean_exit_session.clean_exit);
+        assert_eq!(
+            clean_exit_session.into_target().unwrap(),
+            CancelTarget::Session(SessionId::parse("agy-main").unwrap())
+        );
+
         let invalid_id = CancelWaitersRequest {
             session_id: Some("   ".to_owned()),
             all: None,
+            clean_exit: false,
         }
         .into_target()
         .unwrap_err();

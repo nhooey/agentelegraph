@@ -2,7 +2,7 @@
 
 use crate::core::SessionId;
 
-use super::service::BrokerService;
+use super::service::{BrokerError, BrokerService, now_ms};
 
 impl BrokerService {
     /// Signals graceful broker shutdown/restart, immediately unblocking all parked
@@ -22,6 +22,23 @@ impl BrokerService {
     /// Cancels the active `wait_for_message` listener for `session_id`, if any.
     pub fn cancel_waiter(&self, session_id: &SessionId) -> bool {
         self.hub.cancel_waiter(session_id)
+    }
+
+    /// Cancels any active `wait_for_message` listener and Claude channel subscriber for
+    /// `session_id`, then marks the session cleanly exited when no other active listener
+    /// remains so an immediate relaunch under the same `session_id` can reclaim it.
+    pub async fn cancel_waiter_and_mark_exited(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, BrokerError> {
+        let now = now_ms()?;
+        let mut store = self.store.lock().await;
+        self.channels.unregister_peer(session_id);
+        let cancelled = self.hub.cancel_waiter(session_id);
+        if !self.has_active_listener(session_id) {
+            store.mark_session_exited(session_id, now)?;
+        }
+        Ok(cancelled)
     }
 
     /// Cancels all active `wait_for_message` listeners across all sessions.

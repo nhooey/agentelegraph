@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - single-shot-prompt-and-resume-cancel
 touches:

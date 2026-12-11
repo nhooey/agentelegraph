@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
+use crate::core::SessionId;
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
     SessionsResponse,
@@ -148,12 +149,29 @@ impl BrokerClient {
         &self,
         target: &CancelTarget,
     ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
-        let url = format!("{}/waiters/cancel", self.base_url);
         let payload = CancelWaitersRequest::from(target);
+        self.send_cancel_waiters(&payload).await
+    }
+
+    /// Sends a scoped `POST /waiters/cancel` with `clean_exit: true` for `session_id`
+    /// so its parked waiter is cancelled and the session becomes immediately reclaimable.
+    pub async fn cancel_waiters_on_exit(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
+        let payload = CancelWaitersRequest::for_session_exit(session_id);
+        self.send_cancel_waiters(&payload).await
+    }
+
+    async fn send_cancel_waiters(
+        &self,
+        payload: &CancelWaitersRequest,
+    ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
+        let url = format!("{}/waiters/cancel", self.base_url);
         let resp = self
             .client
             .post(&url)
-            .json(&payload)
+            .json(payload)
             .send()
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;

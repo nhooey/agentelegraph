@@ -306,3 +306,209 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
         ))
     ));
 }
+
+#[tokio::test]
+async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allowing_live_hijack() {
+    use crate::protocol::mcp::{ListSessionsParams, SendMessageParams};
+    use crate::storage::StoredMcpSession;
+
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        SessionsConfig {
+            ttl_seconds: 3_600,
+            max_wait_seconds: 30,
+        },
+        shipped_display_format(),
+    );
+
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("coord".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let worker = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-1".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: Some("first boot".to_owned()),
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let worker_id = SessionId::parse("worker-1").unwrap();
+
+    // Live session rejects unauthorized hijack.
+    let hijack_err = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-1".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        hijack_err,
+        BrokerError::Storage(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Park a waiter, then trigger scoped clean-exit cancellation.
+    let broker_for_wait = broker.clone();
+    let secret_for_wait = worker.session_secret.clone();
+    let wait_task = tokio::spawn(async move {
+        broker_for_wait
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("worker-1".to_owned()),
+                    session_secret: Some(secret_for_wait),
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let cancelled = broker
+        .cancel_waiter_and_mark_exited(&worker_id)
+        .await
+        .unwrap();
+    assert!(cancelled);
+    let (_, wait_resp) = wait_task.await.unwrap();
+    assert!(wait_resp.cancelled);
+
+    // Cleanly exited worker does not appear in list_sessions.
+    let listed = broker
+        .list_sessions(ListSessionsParams::default(), None)
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .all(|p| p.session_id.as_str() != "worker-1")
+    );
+
+    // Enqueue a message before relaunch; it must survive reclaim.
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("coord".to_owned()),
+                session_secret: Some(sender.session_secret.clone()),
+                to_session: Some("worker-1".to_owned()),
+                body: "hello after cancel exit".to_owned(),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Immediate relaunch without secret reclaims with a rotated secret.
+    let reclaimed = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-1".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: Some("second boot".to_owned()),
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_ne!(reclaimed.session_secret, worker.session_secret);
+    assert_eq!(reclaimed.unread_count, 1);
+
+    // Now test clean exit via delete_mcp_session.
+    broker
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: "mcp-worker-1".to_owned(),
+            initialize_params_json: "{}".to_owned(),
+            bound_session_id: Some(worker_id.clone()),
+            updated_at_ms: TimestampMs::new(1_000).unwrap(),
+        })
+        .await
+        .unwrap();
+    broker.delete_mcp_session("mcp-worker-1").await.unwrap();
+
+    let reclaimed_again = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-1".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: Some("third boot".to_owned()),
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(reclaimed_again.created);
+    assert_ne!(reclaimed_again.session_secret, reclaimed.session_secret);
+
+    let (_, drained) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("worker-1".to_owned()),
+                session_secret: Some(reclaimed_again.session_secret),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained.messages.len(), 1);
+    assert!(
+        drained
+            .rendered
+            .as_deref()
+            .is_some_and(|text| text.contains("hello after cancel exit")),
+        "expected rendered payload to contain queued message body, got: {:?}",
+        drained.rendered
+    );
+}

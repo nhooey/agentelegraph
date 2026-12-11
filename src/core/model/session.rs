@@ -19,16 +19,22 @@ pub fn authorize_registration(
     caller_bound || provided_secret.is_some_and(|provided| stored_secret.constant_time_eq(provided))
 }
 
-/// Returns `true` when an existing session is expired (past `ttl_seconds` since `last_seen_at`
-/// with no active waiter or channel subscriber) and may be reclaimed by a fresh registration.
+/// Returns `true` when an existing session has no active waiter or channel subscriber
+/// and is either cleanly exited or expired (past `ttl_seconds` since `last_seen_at`),
+/// allowing immediate reclamation by a fresh registration.
 pub fn is_session_reclaimable(
     has_active_listener: bool,
     last_seen_at: TimestampMs,
+    exited_at: Option<TimestampMs>,
     now: TimestampMs,
     ttl_seconds: u64,
 ) -> bool {
-    RecipientStatus::classify(has_active_listener, last_seen_at, now, ttl_seconds)
-        == RecipientStatus::Stale
+    if has_active_listener {
+        return false;
+    }
+    exited_at.is_some()
+        || RecipientStatus::classify(false, last_seen_at, now, ttl_seconds)
+            == RecipientStatus::Stale
 }
 
 /// Existing persisted session state consulted during `register`.
@@ -38,6 +44,7 @@ pub enum ExistingSession<'a> {
     Present {
         registered_at: TimestampMs,
         last_seen_at: TimestampMs,
+        exited_at: Option<TimestampMs>,
         secret: Option<&'a SessionSecret>,
     },
 }
@@ -73,6 +80,7 @@ pub fn decide_registration(
         ExistingSession::Present {
             registered_at,
             last_seen_at,
+            exited_at,
             secret: Some(stored_secret),
         } => {
             if authorize_registration(
@@ -87,6 +95,7 @@ pub fn decide_registration(
             } else if is_session_reclaimable(
                 input.has_active_listener,
                 last_seen_at,
+                exited_at,
                 input.now,
                 input.session_ttl_seconds,
             ) {
@@ -100,11 +109,13 @@ pub fn decide_registration(
         ExistingSession::Present {
             registered_at,
             last_seen_at,
+            exited_at,
             secret: None,
         } => {
             if is_session_reclaimable(
                 input.has_active_listener,
                 last_seen_at,
+                exited_at,
                 input.now,
                 input.session_ttl_seconds,
             ) {
@@ -312,6 +323,8 @@ pub struct SessionRecord {
     pub mode: RegisterMode,
     pub registered_at: TimestampMs,
     pub last_seen_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_at: Option<TimestampMs>,
 }
 
 /// Summary row returned by `list_sessions`.
