@@ -11,6 +11,53 @@ use crate::storage::{StorageError, StoredRegistration};
 
 use super::SqliteStore;
 
+struct RawSessionRow {
+    session_id: String,
+    vendor: String,
+    workspace: String,
+    description: Option<String>,
+    supports_channel: i64,
+    mode: String,
+    registered_at: i64,
+    last_seen_at: i64,
+    exited_at: Option<i64>,
+}
+
+impl RawSessionRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let exited_at = match row.as_ref().column_index("exited_at_ms") {
+            Ok(idx) => row.get(idx)?,
+            Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            Err(err) => return Err(err),
+        };
+        Ok(Self {
+            session_id: row.get(0)?,
+            vendor: row.get(1)?,
+            workspace: row.get(2)?,
+            description: row.get(3)?,
+            supports_channel: row.get(4)?,
+            mode: row.get(5)?,
+            registered_at: row.get(6)?,
+            last_seen_at: row.get(7)?,
+            exited_at,
+        })
+    }
+}
+
+fn decode_session_record(raw: RawSessionRow) -> Result<SessionRecord, StorageError> {
+    Ok(SessionRecord {
+        session_id: SessionId::parse(&raw.session_id)?,
+        vendor: ClientVendor::parse(&raw.vendor)?,
+        workspace: raw.workspace,
+        description: raw.description,
+        supports_claude_channel: raw.supports_channel != 0,
+        mode: RegisterMode::parse(&raw.mode)?,
+        registered_at: TimestampMs::new(raw.registered_at)?,
+        last_seen_at: TimestampMs::new(raw.last_seen_at)?,
+        exited_at: raw.exited_at.map(TimestampMs::new).transpose()?,
+    })
+}
+
 impl SqliteStore {
     pub(super) fn list_sessions_sql(
         &self,
@@ -40,44 +87,25 @@ impl SqliteStore {
              ORDER BY s.session_id ASC",
         )?;
 
-        struct RawPeerRow {
-            session_id: String,
-            vendor: String,
-            workspace: String,
-            description: Option<String>,
-            supports_channel: i64,
-            mode: String,
-            registered_at: i64,
-            last_seen_at: i64,
-            unread_count: i64,
-        }
-
         let rows = stmt.query_map(params![cutoff], |row| {
-            Ok(RawPeerRow {
-                session_id: row.get(0)?,
-                vendor: row.get(1)?,
-                workspace: row.get(2)?,
-                description: row.get(3)?,
-                supports_channel: row.get(4)?,
-                mode: row.get(5)?,
-                registered_at: row.get(6)?,
-                last_seen_at: row.get(7)?,
-                unread_count: row.get(8)?,
-            })
+            let session = RawSessionRow::from_row(row)?;
+            let unread_count: i64 = row.get(8)?;
+            Ok((session, unread_count))
         })?;
 
         rows.map(|row_res| {
-            let row = row_res?;
+            let (raw, unread_count) = row_res?;
+            let session = decode_session_record(raw)?;
             Ok(PeerSummary {
-                session_id: SessionId::parse(&row.session_id)?,
-                vendor: ClientVendor::parse(&row.vendor)?,
-                workspace: row.workspace,
-                description: row.description,
-                supports_claude_channel: row.supports_channel != 0,
-                mode: RegisterMode::parse(&row.mode)?,
-                registered_at: TimestampMs::new(row.registered_at)?,
-                last_seen_at: TimestampMs::new(row.last_seen_at)?,
-                unread_count: usize::try_from(row.unread_count).unwrap_or(0),
+                session_id: session.session_id,
+                vendor: session.vendor,
+                workspace: session.workspace,
+                description: session.description,
+                supports_claude_channel: session.supports_claude_channel,
+                mode: session.mode,
+                registered_at: session.registered_at,
+                last_seen_at: session.last_seen_at,
+                unread_count: usize::try_from(unread_count).unwrap_or(0),
             })
         })
         .collect()
@@ -87,17 +115,6 @@ impl SqliteStore {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<SessionRecord>, StorageError> {
-        struct RawSessionRow {
-            id: String,
-            vendor: String,
-            workspace: String,
-            description: Option<String>,
-            supports_channel: i64,
-            mode: String,
-            registered_at: i64,
-            last_seen_at: i64,
-            exited_at: Option<i64>,
-        }
         let row = self
             .conn
             .query_row(
@@ -114,35 +131,10 @@ impl SqliteStore {
                  FROM sessions
                  WHERE session_id = ?1",
                 params![session_id.as_str()],
-                |row| {
-                    Ok(RawSessionRow {
-                        id: row.get(0)?,
-                        vendor: row.get(1)?,
-                        workspace: row.get(2)?,
-                        description: row.get(3)?,
-                        supports_channel: row.get(4)?,
-                        mode: row.get(5)?,
-                        registered_at: row.get(6)?,
-                        last_seen_at: row.get(7)?,
-                        exited_at: row.get(8)?,
-                    })
-                },
+                RawSessionRow::from_row,
             )
             .optional()?;
-        match row {
-            Some(r) => Ok(Some(SessionRecord {
-                session_id: SessionId::parse(&r.id)?,
-                vendor: ClientVendor::parse(&r.vendor)?,
-                workspace: r.workspace,
-                description: r.description,
-                supports_claude_channel: r.supports_channel != 0,
-                mode: RegisterMode::parse(&r.mode)?,
-                registered_at: TimestampMs::new(r.registered_at)?,
-                last_seen_at: TimestampMs::new(r.last_seen_at)?,
-                exited_at: r.exited_at.map(TimestampMs::new).transpose()?,
-            })),
-            None => Ok(None),
-        }
+        row.map(decode_session_record).transpose()
     }
 
     pub(super) fn verify_session_secret_sql(
