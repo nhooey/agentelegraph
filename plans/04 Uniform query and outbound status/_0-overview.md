@@ -9,7 +9,7 @@ needs:
   - http-query-endpoint
   - uniform-query-cli
   - plugins-hooks-docs-and-tests
-observed-commit: b784864
+observed-commit: f9da742
 ---
 
 # Uniform query and outbound status
@@ -38,7 +38,7 @@ MCP tools (`register`, `list_sessions`, `send_message`, `revoke_message`, `wait_
 ## Architecture and domain split
 
 - **Query:** pure-`std` typed `Query` ADT (`sessions`, `messages`, `threads`, and `summary` views), unified `SessionSelector` reused by both queries and `send` targeting, `CommandEnvelope<T>` and `CallerAwareness` domain models, display footer rendering, and shipped configuration defaults.
-- **Storage:** composite SQLite indexes in `migrations/0006_query_indexes.sql` guaranteeing sub-millisecond indexed reads with zero full-table scans, non-destructive peek semantics, and a single `query` plus `caller_awareness` storage boundary aligned with [Storage plugins](../08%20Storage%20plugins/_0-overview.md).
+- **Storage:** composite SQLite indexes in `migrations/0007_query_indexes.sql` guaranteeing sub-millisecond indexed reads with zero full-table scans, non-destructive peek semantics, and a single `query` plus `caller_awareness` storage boundary aligned with [Storage plugins](../08%20Storage%20plugins/_0-overview.md).
 - **Broker:** unified `BrokerService::query` joining in-process `WakeupHub` and `ChannelRegistry` liveness onto sessions and messages, `send` targeting consolidation, and automatic piggybacked `CallerAwareness` attachment on every authenticated command complementing [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md).
 - **Protocol:** breaking consolidation of the MCP tool catalog to five compact flat Draft 2020-12 tools (`register`, `query`, `send`, `revoke`, `wait`) within the Antigravity CLI token budget, plus replacement of `GET /sessions` with `POST /query` in HTTP and `BrokerClient`.
 - **CLI:** replacement of `agentelegraph sessions` and `list` with `agentelegraph query` (plus `messages` and `unread` aliases) supporting full typed filters, aggregations, JSON output, and aligned terminal tables.
@@ -67,7 +67,7 @@ flowchart LR
 
 - A single pure-`std` `Query` ADT in `src/core/query.rs` spans `sessions`, `messages`, `threads`, and `summary` views with typed session predicates (`SessionSelector`), message predicates (`MessageFilter`), time intervals and age bounds, sender/recipient live `RecipientStatus` joins, group-by aggregations, sorting, limits, and `include_body` control.
 - `send` targeting reuses `SessionSelector` directly alongside atomic `min_recipients`, `max_recipients`, and `dry_run` count guards.
-- `migrations/0006_query_indexes.sql` defines composite indexes on `messages` (`(delivery_state, from_session, created_at_ms)`, `(delivery_state, to_session, created_at_ms)`, and `(created_at_ms)`) so both `Query` and per-command `caller_awareness` execute in under `1 ms` without full-table scans, with full `InMemoryStore` and `SqliteStore` parity behind a backend-agnostic `BrokerStore::query` and `BrokerStore::caller_awareness` contract.
+- `migrations/0007_query_indexes.sql` defines composite indexes on `messages` (`(delivery_state, from_session, created_at_ms)`, `(delivery_state, to_session, created_at_ms)`, and `(created_at_ms)`) so both `Query` and per-command `caller_awareness` execute in under `1 ms` without full-table scans, with full `InMemoryStore` and `SqliteStore` parity behind a backend-agnostic `BrokerStore::query` and `BrokerStore::caller_awareness` contract.
 - Every authenticated broker command (`register`, `query`, `send`, `revoke`, `wait`) returns a uniform `CommandEnvelope<T>` carrying optional `caller_awareness` (the caller's still-`pending` outbound messages with message ID, recipient, thread, age, live recipient status, and optional unread-alert countdown, plus `pending_inbound_count`) and appends a single compact footer line to `rendered` when non-empty, governed by `config/defaults.yaml` and `config/schema.yaml`.
 - One uniform `query` surface serves read operations across MCP (`query` inside a 5-tool `<= 4,500 B` catalog with quoted-metadata `toolSummary` templates), HTTP (`POST /query`), and CLI (`agentelegraph query` plus `messages` and `unread` aliases).
 - All harness plugins, hooks, `skills/agentelegraph/SKILL.md`, `README.md`, and integration/E2E tests reflect the breaking consolidation cleanly.
