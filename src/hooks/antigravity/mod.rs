@@ -11,8 +11,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub use client::{
-    ConversationServiceEnv, conversation_service_client, extract_conversation_title,
-    get_conversation_title, update_conversation_title,
+    CONVERSATION_SERVICE_CONNECT_TIMEOUT, CONVERSATION_SERVICE_REQUEST_TIMEOUT,
+    ConversationServiceEnv, conversation_service_client, conversation_service_client_with_timeouts,
+    extract_conversation_title, get_conversation_title, normalize_loopback_address,
+    update_conversation_title,
 };
 pub use post_register::{
     AntigravityPostRegisterOutcome, evaluate_post_register, evaluate_post_register_with_state,

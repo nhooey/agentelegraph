@@ -6,6 +6,8 @@
 //! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window <title>`.
 //! 3. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
 
+use std::time::{Duration, Instant};
+
 use crate::config::{FlagOverrides, LaunchConfig, load_from_environment};
 
 /// Environment variable identifying the active `cmux` surface (tab/pane).
@@ -14,6 +16,9 @@ pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
 pub const ENV_TMUX: &str = "TMUX";
 /// Environment variable identifying the active `tmux` pane (e.g. `%0`).
 pub const ENV_TMUX_PANE: &str = "TMUX_PANE";
+/// Default wall-clock budget for each best-effort `cmux`/`tmux` title-sync subprocess.
+pub const DEFAULT_MUX_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+const MUX_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Snapshot of multiplexer environment variables used to choose a title-sync target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -169,43 +174,114 @@ pub fn apply_mux_title_action<S: MuxTitleSink>(action: &MuxTitleAction, sink: &m
     match action {
         MuxTitleAction::RunCommands(commands) => {
             for command in commands {
-                if let Err(err) = sink.run_command(command) {
-                    tracing::debug!(
-                        program = %command.program,
-                        error = %err,
-                        "best-effort mux title command failed"
-                    );
+                let started = Instant::now();
+                match sink.run_command(command) {
+                    Ok(()) => {
+                        tracing::debug!(
+                            program = %command.program,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "best-effort mux title command succeeded"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            program = %command.program,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            error = %err,
+                            "best-effort mux title command failed"
+                        );
+                    }
                 }
             }
         }
         MuxTitleAction::WriteOsc2(sequence) => {
-            if let Err(err) = sink.write_osc2(sequence) {
-                tracing::debug!(error = %err, "best-effort OSC 2 title write failed");
+            let started = Instant::now();
+            match sink.write_osc2(sequence) {
+                Ok(()) => {
+                    tracing::debug!(
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "best-effort OSC 2 title write succeeded"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        elapsed_ms = started.elapsed().as_millis(),
+                        error = %err,
+                        "best-effort OSC 2 title write failed"
+                    );
+                }
             }
         }
     }
 }
 
-/// Production [`MuxTitleSink`] that runs `cmux`/`tmux` with null stdio or writes
-/// OSC 2 sequences to `/dev/tty`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemMuxTitleSink;
+/// Production [`MuxTitleSink`] that runs `cmux`/`tmux` with null stdio under a bounded
+/// wall-clock timeout or writes OSC 2 sequences to `/dev/tty`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemMuxTitleSink {
+    command_timeout: Duration,
+}
+
+impl Default for SystemMuxTitleSink {
+    fn default() -> Self {
+        Self {
+            command_timeout: DEFAULT_MUX_COMMAND_TIMEOUT,
+        }
+    }
+}
+
+impl SystemMuxTitleSink {
+    /// Creates a [`SystemMuxTitleSink`] with a custom per-command timeout.
+    #[must_use]
+    pub const fn with_timeout(command_timeout: Duration) -> Self {
+        Self { command_timeout }
+    }
+
+    /// Returns the configured per-command timeout.
+    #[must_use]
+    pub const fn command_timeout(&self) -> Duration {
+        self.command_timeout
+    }
+}
 
 impl MuxTitleSink for SystemMuxTitleSink {
     fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error> {
-        let status = std::process::Command::new(&command.program)
+        let mut child = std::process::Command::new(&command.program)
             .args(&command.args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "{} exited with status {status}",
-                command.program
-            )))
+            .spawn()?;
+
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(format!(
+                        "{} exited with status {status}",
+                        command.program
+                    )))
+                };
+            }
+
+            let elapsed = started.elapsed();
+            if elapsed >= self.command_timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "{} timed out after {}ms",
+                        command.program,
+                        self.command_timeout.as_millis()
+                    ),
+                ));
+            }
+
+            let remaining = self.command_timeout.saturating_sub(elapsed);
+            std::thread::sleep(MUX_COMMAND_POLL_INTERVAL.min(remaining));
         }
     }
 
@@ -243,7 +319,7 @@ pub fn sync_mux_title_with<S: MuxTitleSink>(
 /// Best-effort multiplexer title sync using the process environment and explicit `options`.
 pub fn sync_mux_title(title: &str, options: MuxTitleOptions) {
     let env = MuxEnv::from_env();
-    let mut sink = SystemMuxTitleSink;
+    let mut sink = SystemMuxTitleSink::default();
     sync_mux_title_with(title, &env, options, &mut sink);
 }
 
@@ -480,6 +556,47 @@ mod tests {
                 cmux_surface_id: Some("surface-5".to_owned()),
                 tmux: None,
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_mux_title_sink_bounds_hanging_subprocesses_and_completes_fast_ones() {
+        let mut sink = SystemMuxTitleSink::with_timeout(Duration::from_millis(100));
+        assert_eq!(sink.command_timeout(), Duration::from_millis(100));
+
+        // Fast zero-exit command succeeds promptly.
+        let fast = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "exit 0".to_owned()],
+        };
+        sink.run_command(&fast)
+            .expect("fast command should succeed");
+
+        // Non-zero exit surfaces an error.
+        let failing = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "exit 7".to_owned()],
+        };
+        let fail_err = sink
+            .run_command(&failing)
+            .expect_err("non-zero exit should fail");
+        assert_eq!(fail_err.kind(), std::io::ErrorKind::Other);
+
+        // Hanging command is killed and reaped within the configured timeout.
+        let hanging = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+        };
+        let started = Instant::now();
+        let timeout_err = sink
+            .run_command(&hanging)
+            .expect_err("hanging command must time out");
+        let elapsed = started.elapsed();
+        assert_eq!(timeout_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected bounded timeout, took {elapsed:?}"
         );
     }
 }

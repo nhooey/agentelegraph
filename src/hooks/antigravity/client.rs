@@ -1,6 +1,6 @@
 //! Antigravity local `ConversationService` HTTP client and environment helpers.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use crate::hooks::HookError;
 use crate::util::xdg::non_empty_trimmed;
 
-const CONVERSATION_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded TCP connect timeout for Antigravity's local loopback `ConversationService`.
+pub const CONVERSATION_SERVICE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded end-to-end request timeout for Antigravity's local loopback `ConversationService`.
+pub const CONVERSATION_SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Environment context for querying Antigravity's local `ConversationService`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,12 +97,45 @@ pub fn extract_conversation_title(body: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Builds a loopback HTTP client configured for Antigravity's local `ConversationService`.
-pub fn conversation_service_client() -> Result<Client, HookError> {
+/// Normalizes a `localhost` loopback `ConversationService` address to IPv4 `127.0.0.1`
+/// to avoid dual-stack IPv6 (`::1`) connect stalls when the local language server listens
+/// only on IPv4 loopback.
+///
+/// Explicit IP addresses (including IPv4 `127.0.0.1:<port>` and bracketed IPv6
+/// `[::1]:<port>`) and non-`localhost` hostnames are preserved verbatim (modulo trimming).
+#[must_use]
+pub fn normalize_loopback_address(ls_address: &str) -> String {
+    let trimmed = ls_address.trim().trim_end_matches('/');
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost") {
+            return format!("127.0.0.1:{port}");
+        }
+    } else if trimmed.eq_ignore_ascii_case("localhost") {
+        return "127.0.0.1".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Builds a loopback HTTP/1.1 client configured with explicit connect and request timeouts
+/// and `no_proxy()` for Antigravity's local `ConversationService`.
+pub fn conversation_service_client_with_timeouts(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, HookError> {
     Ok(Client::builder()
-        .timeout(CONVERSATION_SERVICE_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .http1_only()
         .no_proxy()
         .build()?)
+}
+
+/// Builds a loopback HTTP client configured for Antigravity's local `ConversationService`.
+pub fn conversation_service_client() -> Result<Client, HookError> {
+    conversation_service_client_with_timeouts(
+        CONVERSATION_SERVICE_CONNECT_TIMEOUT,
+        CONVERSATION_SERVICE_REQUEST_TIMEOUT,
+    )
 }
 
 /// Reads the current conversation title from Antigravity's local `ConversationService`.
@@ -107,21 +143,31 @@ pub async fn get_conversation_title(
     client: &Client,
     env: &ConversationServiceEnv,
 ) -> Result<Option<String>, HookError> {
-    let url = format!(
-        "http://{}/product.v1.ConversationService/GetConversation",
-        env.ls_address
+    let started = Instant::now();
+    let address = normalize_loopback_address(&env.ls_address);
+    let url = format!("http://{address}/product.v1.ConversationService/GetConversation");
+    let result = async {
+        let resp = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", &env.csrf_token)
+            .json(&json!({ "conversationId": env.conversation_id }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: Value = resp.json().await?;
+        Ok::<Option<String>, HookError>(extract_conversation_title(&body))
+    }
+    .await;
+    tracing::debug!(
+        endpoint = "GetConversation",
+        address = %address,
+        elapsed_ms = started.elapsed().as_millis(),
+        ok = result.is_ok(),
+        "ConversationService request finished"
     );
-    let resp = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1")
-        .header("x-antigravity-csrf-token", &env.csrf_token)
-        .json(&json!({ "conversationId": env.conversation_id }))
-        .send()
-        .await?
-        .error_for_status()?;
-    let body: Value = resp.json().await?;
-    Ok(extract_conversation_title(&body))
+    result
 }
 
 /// Updates the conversation title via Antigravity's local `ConversationService`.
@@ -130,25 +176,35 @@ pub async fn update_conversation_title(
     env: &ConversationServiceEnv,
     title: &str,
 ) -> Result<(), HookError> {
-    let url = format!(
-        "http://{}/product.v1.ConversationService/UpdateConversation",
-        env.ls_address
+    let started = Instant::now();
+    let address = normalize_loopback_address(&env.ls_address);
+    let url = format!("http://{address}/product.v1.ConversationService/UpdateConversation");
+    let result = async {
+        let _ = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", &env.csrf_token)
+            .json(&json!({
+                "conversationId": env.conversation_id,
+                "annotations": {
+                    "title": title,
+                },
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok::<(), HookError>(())
+    }
+    .await;
+    tracing::debug!(
+        endpoint = "UpdateConversation",
+        address = %address,
+        elapsed_ms = started.elapsed().as_millis(),
+        ok = result.is_ok(),
+        "ConversationService request finished"
     );
-    let _ = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1")
-        .header("x-antigravity-csrf-token", &env.csrf_token)
-        .json(&json!({
-            "conversationId": env.conversation_id,
-            "annotations": {
-                "title": title,
-            },
-        }))
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -276,5 +332,94 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn normalize_loopback_address_rewrites_localhost_to_ipv4_and_preserves_explicit_hosts() {
+        assert_eq!(
+            normalize_loopback_address("localhost:4321"),
+            "127.0.0.1:4321"
+        );
+        assert_eq!(
+            normalize_loopback_address("  LOCALHOST:4321/  "),
+            "127.0.0.1:4321"
+        );
+        assert_eq!(normalize_loopback_address("localhost"), "127.0.0.1");
+        assert_eq!(
+            normalize_loopback_address("127.0.0.1:4321"),
+            "127.0.0.1:4321"
+        );
+        assert_eq!(normalize_loopback_address("[::1]:4321"), "[::1]:4321");
+        assert_eq!(
+            normalize_loopback_address("localhost.localdomain:4321"),
+            "localhost.localdomain:4321"
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_service_client_bounds_slow_responses_and_accepts_localhost_address() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/product.v1.ConversationService/GetConversation",
+                post(|| async {
+                    Json(json!({
+                        "id": "conv-localhost",
+                        "annotations": { "title": "fast-title" },
+                    }))
+                }),
+            )
+            .route(
+                "/product.v1.ConversationService/UpdateConversation",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Json(json!({}))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env = ConversationServiceEnv {
+            ls_address: format!("localhost:{port}"),
+            csrf_token: "csrf-test".to_owned(),
+            conversation_id: "conv-localhost".to_owned(),
+        };
+
+        let client = conversation_service_client_with_timeouts(
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+
+        // Fast GetConversation via `localhost:<port>` succeeds through IPv4 loopback normalization.
+        let title = get_conversation_title(&client, &env).await.unwrap();
+        assert_eq!(title.as_deref(), Some("fast-title"));
+
+        // Slow UpdateConversation fails fast within the bounded request timeout.
+        let started = Instant::now();
+        let err = update_conversation_title(&client, &env, "slow-title")
+            .await
+            .expect_err("slow UpdateConversation must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected fast timeout, took {:?}",
+            started.elapsed()
+        );
+        match err {
+            HookError::Http(reqwest_err) => {
+                assert!(
+                    reqwest_err.is_timeout(),
+                    "expected timeout error, got: {reqwest_err}"
+                );
+            }
+            other => panic!("expected HookError::Http timeout, got: {other:?}"),
+        }
     }
 }
