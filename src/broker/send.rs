@@ -3,12 +3,13 @@
 use crate::core::{
     DomainError, MessageBody, MessageId, MultiRecipientItem, RecipientStatus, RenderTarget,
     SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
-    check_recipient_count_guard, format_message_with_style, format_multi_message_with_style,
-    format_recipient_warning, format_revoke_with_style, resolve_send_target,
+    check_recipient_count_guard, format_multi_message_with_style,
+    format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
+    resolve_send_target,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
-    SendMessageResponse,
+    SendMessageResponse, SentMessageSummary,
 };
 use crate::storage::StorageError;
 
@@ -143,12 +144,11 @@ impl BrokerService {
             &self.display,
         );
 
-        let base_rendered = format_message_with_style(
+        let base_rendered = format_outbound_confirmation_with_style(
             &self.display.outbound_prefix,
             message.to_session.as_str(),
             message.thread_id.as_deref(),
             message.id.as_i64(),
-            &message.body,
             &self.display,
             RenderTarget::Markdown,
         );
@@ -158,7 +158,7 @@ impl BrokerService {
         };
 
         Ok(SendMessageResponse {
-            message: Some(message),
+            message: Some(SentMessageSummary::from(message)),
             pushed_via_claude_channel: Some(pushed_via_claude_channel),
             recipient_status: Some(recipient_status),
             recipient_last_seen_at: Some(recipient_last_seen_at),
@@ -248,7 +248,7 @@ impl BrokerService {
                 &self.display.outbound_prefix,
                 &items,
                 thread_id.as_deref(),
-                validated_body.as_str(),
+                "",
                 true,
                 &self.display,
                 RenderTarget::Markdown,
@@ -290,7 +290,7 @@ impl BrokerService {
                 warnings.push(warning.clone());
             }
             deliveries.push(RecipientDelivery {
-                message,
+                message: SentMessageSummary::from(message),
                 pushed_via_claude_channel,
                 recipient_status,
                 recipient_last_seen_at,
@@ -309,7 +309,7 @@ impl BrokerService {
             &self.display.outbound_prefix,
             &items,
             thread_id.as_deref(),
-            validated_body.as_str(),
+            "",
             false,
             &self.display,
             RenderTarget::Markdown,

@@ -87,7 +87,13 @@ async fn wait_for_message_wakes_immediately_on_send() {
     assert_eq!(resolved_id, agy_reg.session.session_id);
     assert!(!resp.timed_out);
     assert_eq!(resp.messages.len(), 1);
-    assert_eq!(resp.messages[0].body, "ping from codex");
+    assert_eq!(resp.messages[0].body, None);
+    assert!(
+        resp.rendered
+            .as_deref()
+            .unwrap()
+            .contains("ping from codex")
+    );
 }
 
 #[tokio::test]
@@ -224,7 +230,14 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
     assert!(!next_resp.cancelled);
     assert!(!next_resp.timed_out);
     assert_eq!(next_resp.messages.len(), 1);
-    assert_eq!(next_resp.messages[0].body, "delivered to live waiter");
+    assert_eq!(next_resp.messages[0].body, None);
+    assert!(
+        next_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("delivered to live waiter")
+    );
 }
 
 #[tokio::test]
@@ -331,7 +344,14 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
     assert!(!second_resp.cancelled);
     assert!(!second_resp.timed_out);
     assert_eq!(second_resp.messages.len(), 1);
-    assert_eq!(second_resp.messages[0].body, "only for live waiter");
+    assert_eq!(second_resp.messages[0].body, None);
+    assert!(
+        second_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("only for live waiter")
+    );
 }
 
 #[tokio::test]
@@ -427,7 +447,14 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
         .unwrap();
     assert!(!active_resp.cancelled);
     assert_eq!(active_resp.messages.len(), 1);
-    assert_eq!(active_resp.messages[0].body, "active waiter unaffected");
+    assert_eq!(active_resp.messages[0].body, None);
+    assert!(
+        active_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("active waiter unaffected")
+    );
 }
 
 #[test]
@@ -651,4 +678,184 @@ async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
     assert!(after.cancelled);
     assert!(after.broker_restarting);
     assert_eq!(broker.active_waiter_count(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batches() {
+    let broker = test_broker();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::SendOnly),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let agy = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-recv".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claude = broker
+        .register(
+            RegisterParams {
+                session_id: Some("claude-recv".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Single 8 KB message to Antigravity (echo_rendered == true): body appears once in `rendered`.
+    let single_body = format!("SINGLE_8K_START_{}_END", "x".repeat(8_172));
+    assert_eq!(single_body.len(), 8_192);
+    broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agy-recv".to_owned()),
+                thread_id: Some("Single 8K".to_owned()),
+                body: single_body.clone(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+
+    let (_, agy_single) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&agy.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(agy_single.echo_rendered);
+    assert_eq!(agy_single.messages.len(), 1);
+    assert_eq!(agy_single.messages[0].body, None);
+    let agy_single_json = serde_json::to_string(&agy_single).unwrap();
+    assert_eq!(
+        agy_single_json.matches("SINGLE_8K_START_").count(),
+        1,
+        "Antigravity wait_for_message must serialize 8 KB body exactly once"
+    );
+    assert!(!agy_single_json.contains("rendered_plain"));
+    assert!(
+        agy_single_json.len() < 10_000,
+        "8 KB wait_for_message JSON must stay well under truncation cap, got {} bytes",
+        agy_single_json.len()
+    );
+
+    // 2. Multi-message batch (3 x 4 KB) to Antigravity (echo_rendered == true) and Claude (echo_rendered == false).
+    for idx in 0..3 {
+        let marker = format!("BATCH_ITEM_{idx}_");
+        let body = format!("{marker}{}", "y".repeat(4_096 - marker.len()));
+        for target in ["agy-recv", "claude-recv"] {
+            broker
+                .send_message(
+                    SendMessageParams {
+                        to_session: Some(target.to_owned()),
+                        thread_id: Some(format!("Batch {idx}")),
+                        body: body.clone(),
+                        ..SendMessageParams::default()
+                    },
+                    Some(&sender.session.session_id),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let (_, agy_batch) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&agy.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agy_batch.messages.len(), 3);
+    assert!(agy_batch.messages.iter().all(|m| m.body.is_none()));
+    let agy_batch_json = serde_json::to_string(&agy_batch).unwrap();
+    for idx in 0..3 {
+        let marker = format!("BATCH_ITEM_{idx}_");
+        assert_eq!(
+            agy_batch_json.matches(&marker).count(),
+            1,
+            "Antigravity batch must serialize item {idx} exactly once"
+        );
+    }
+    assert!(!agy_batch_json.contains("rendered_plain"));
+    assert!(
+        agy_batch_json.len() < 15_000,
+        "12 KB batch for Antigravity must stay compact, got {} bytes",
+        agy_batch_json.len()
+    );
+
+    let (_, claude_batch) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&claude.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!claude_batch.echo_rendered);
+    assert_eq!(claude_batch.rendered, None);
+    assert_eq!(claude_batch.messages.len(), 3);
+    assert!(claude_batch.messages.iter().all(|m| m.body.is_some()));
+    let claude_batch_json = serde_json::to_string(&claude_batch).unwrap();
+    for idx in 0..3 {
+        let marker = format!("BATCH_ITEM_{idx}_");
+        assert_eq!(
+            claude_batch_json.matches(&marker).count(),
+            1,
+            "Claude batch must serialize item {idx} exactly once"
+        );
+    }
+    assert!(!claude_batch_json.contains("rendered_plain"));
+    assert!(!claude_batch_json.contains("\"rendered\""));
+    assert!(
+        claude_batch_json.len() < 15_000,
+        "12 KB batch for Claude must stay compact, got {} bytes",
+        claude_batch_json.len()
+    );
 }

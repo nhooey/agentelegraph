@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::core::{
-    DisplayFormat, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionFilter,
-    SessionId, SessionRecord, TimestampMs,
+    DeliveryState, DeliveryStatus, DisplayFormat, MessageId, MessageRecord, PeerSummary,
+    RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord, TimestampMs,
 };
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -95,10 +95,73 @@ pub struct SendMessageParams {
     pub session_secret: Option<String>,
 }
 
+/// Lean delivery metadata for an outbound message in [`SendMessageResponse`].
+///
+/// Omits `body` because the caller just supplied it in the `send_message` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentMessageSummary {
+    pub id: MessageId,
+    pub from_session: SessionId,
+    pub to_session: SessionId,
+    pub thread_id: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub status: DeliveryStatus,
+    pub created_at: TimestampMs,
+}
+
+impl From<MessageRecord> for SentMessageSummary {
+    fn from(msg: MessageRecord) -> Self {
+        Self {
+            id: msg.id,
+            from_session: msg.from_session,
+            to_session: msg.to_session,
+            thread_id: msg.thread_id,
+            metadata: msg.metadata,
+            status: msg.status,
+            created_at: msg.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SentMessageSummaryWireRef<'a> {
+    id: MessageId,
+    from_session: &'a SessionId,
+    to_session: &'a SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: &'a BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<TimestampMs>,
+}
+
+impl Serialize for SentMessageSummary {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (state, delivered_at, revoked_at) = self.status.to_parts();
+        SentMessageSummaryWireRef {
+            id: self.id,
+            from_session: &self.from_session,
+            to_session: &self.to_session,
+            thread_id: &self.thread_id,
+            metadata: &self.metadata,
+            state,
+            created_at: self.created_at,
+            delivered_at,
+            revoked_at,
+        }
+        .serialize(serializer)
+    }
+}
+
 /// Per-recipient delivery outcome included in multi-recipient `send_message` responses.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecipientDelivery {
-    pub message: MessageRecord,
+    pub message: SentMessageSummary,
     pub pushed_via_claude_channel: bool,
     pub recipient_status: RecipientStatus,
     pub recipient_last_seen_at: TimestampMs,
@@ -109,7 +172,7 @@ pub struct RecipientDelivery {
 #[derive(Debug, Clone, Serialize)]
 pub struct SendMessageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<MessageRecord>,
+    pub message: Option<SentMessageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_via_claude_channel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,9 +218,94 @@ pub struct WaitForMessageParams {
     pub mode: Option<RegisterMode>,
 }
 
+/// Wire representation of an inbound message in [`WaitForMessageResponse`].
+///
+/// Carries compact delivery metadata and includes `body` only when the response
+/// does not already carry a rendered Markdown card (`rendered: None`), ensuring
+/// each inbound message body is serialized at most once per response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitMessageItem {
+    pub id: MessageId,
+    pub from_session: SessionId,
+    pub to_session: SessionId,
+    pub thread_id: Option<String>,
+    pub body: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub status: DeliveryStatus,
+    pub created_at: TimestampMs,
+}
+
+impl WaitMessageItem {
+    /// Builds a wire item with `body` populated (used when `rendered` is omitted).
+    pub fn with_body(msg: MessageRecord) -> Self {
+        Self {
+            id: msg.id,
+            from_session: msg.from_session,
+            to_session: msg.to_session,
+            thread_id: msg.thread_id,
+            body: Some(msg.body),
+            metadata: msg.metadata,
+            status: msg.status,
+            created_at: msg.created_at,
+        }
+    }
+
+    /// Builds a metadata-only wire item omitting `body` (used when `rendered` carries the body).
+    pub fn metadata_only(msg: MessageRecord) -> Self {
+        Self {
+            id: msg.id,
+            from_session: msg.from_session,
+            to_session: msg.to_session,
+            thread_id: msg.thread_id,
+            body: None,
+            metadata: msg.metadata,
+            status: msg.status,
+            created_at: msg.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WaitMessageItemWireRef<'a> {
+    id: MessageId,
+    from_session: &'a SessionId,
+    to_session: &'a SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: &'a Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: &'a BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<TimestampMs>,
+}
+
+impl Serialize for WaitMessageItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (state, delivered_at, revoked_at) = self.status.to_parts();
+        WaitMessageItemWireRef {
+            id: self.id,
+            from_session: &self.from_session,
+            to_session: &self.to_session,
+            thread_id: &self.thread_id,
+            body: &self.body,
+            metadata: &self.metadata,
+            state,
+            created_at: self.created_at,
+            delivered_at,
+            revoked_at,
+        }
+        .serialize(serializer)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WaitForMessageResponse {
-    pub messages: Vec<MessageRecord>,
+    pub messages: Vec<WaitMessageItem>,
     pub timed_out: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
@@ -166,8 +314,6 @@ pub struct WaitForMessageResponse {
     pub echo_rendered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rendered_plain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
 }

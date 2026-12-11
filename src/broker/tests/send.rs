@@ -108,9 +108,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
     let sent_id = sent_msg.id.as_i64();
     assert_eq!(
         sent.rendered,
-        format!(
-            "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\nPlease run tests\n\n{warning}"
-        )
+        format!("OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\n{warning}")
     );
 
     let (_, received) = broker
@@ -127,21 +125,13 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         .await
         .unwrap();
     assert!(received.echo_rendered);
+    assert_eq!(received.messages.len(), 1);
+    assert_eq!(received.messages[0].body, None);
     assert_eq!(
         received.rendered.as_deref(),
         Some(
             format!(
                 "IN ❮ 🤖·`sender-1`  🧵·`CI check`  🔖·`{sent_id}`  🕒·`just now`\n\nPlease run tests"
-            )
-            .as_str()
-        )
-    );
-    assert_eq!(
-        received.rendered_plain.as_deref(),
-        Some(
-            format!(
-                "IN ❮ 🤖·sender-1  🧵·CI check  🔖·{}  🕒·just now\nPlease run tests",
-                sent_msg.id.as_i64()
             )
             .as_str()
         )
@@ -161,7 +151,6 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         .await
         .unwrap();
     assert_eq!(empty.rendered, None);
-    assert_eq!(empty.rendered_plain, None);
 }
 
 #[tokio::test]
@@ -281,7 +270,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
         .unwrap()
         .unwrap();
     assert_eq!(wait_resp.messages.len(), 1);
-    assert_eq!(wait_resp.messages[0].body, "live ping");
+    assert_eq!(wait_resp.messages[0].body, None);
+    assert!(wait_resp.rendered.as_deref().unwrap().contains("live ping"));
 }
 
 #[tokio::test]
@@ -584,23 +574,23 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
     assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
     let sent_lines: Vec<&str> = sent.rendered.lines().collect();
     assert!(
-        sent_lines[0].starts_with("> 📤 ❯❯❯ 🤖·`2 recipients`"),
-        "multi-recipient header must sit inside blockquote: {:?}",
+        sent_lines[0].starts_with("📤 ❯❯❯ 🤖·`2 recipients`"),
+        "multi-recipient header must be a concise confirmation line: {:?}",
         sent.rendered
     );
     assert!(
-        sent_lines[1].starts_with("> Recipients: `worker-1`"),
-        "multi-recipient recipients line must sit inside blockquote: {:?}",
+        sent_lines[1].starts_with("Recipients: `worker-1`"),
+        "multi-recipient recipients line must follow header: {:?}",
         sent.rendered
     );
     assert!(
-        sent_lines[2].starts_with("> ┄"),
-        "multi-recipient divider must sit inside blockquote: {:?}",
+        !sent.rendered.contains("Line one"),
+        "send_message rendered must not echo outbound body: {:?}",
         sent.rendered
     );
     assert!(
         sent.rendered
-            .contains("\n> Line one\n> Line two\n\nℹ️ 🤖·worker-2 is not currently listening"),
+            .contains("\n\nℹ️ 🤖·worker-2 is not currently listening"),
         "unexpected multi-recipient rendered: {:?}",
         sent.rendered
     );
@@ -609,8 +599,14 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         .await
         .unwrap()
         .unwrap();
+    // worker-1 is claude-code (echo_rendered == false): body is in messages[].body, rendered is None.
+    assert!(!w1_resp.echo_rendered);
+    assert_eq!(w1_resp.rendered, None);
     assert_eq!(w1_resp.messages.len(), 1);
-    assert_eq!(w1_resp.messages[0].body, "Line one\nLine two");
+    assert_eq!(
+        w1_resp.messages[0].body.as_deref(),
+        Some("Line one\nLine two")
+    );
 
     let (_, w2_resp) = broker
         .wait_for_message(
@@ -624,6 +620,142 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         )
         .await
         .unwrap();
+    // worker-2 is codex (echo_rendered == true): body is in rendered, messages[].body is None.
+    assert!(w2_resp.echo_rendered);
     assert_eq!(w2_resp.messages.len(), 1);
-    assert_eq!(w2_resp.messages[0].body, "Line one\nLine two");
+    assert_eq!(w2_resp.messages[0].body, None);
+    assert!(
+        w2_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("> Line one\n> Line two")
+    );
+}
+
+#[tokio::test]
+async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient_bodies() {
+    let broker = test_broker();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("coord".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::SendOnly),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for peer in ["peer-1", "peer-2", "peer-3"] {
+        broker
+            .register(
+                RegisterParams {
+                    session_id: Some(peer.to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let marker = "LARGE_OUTBOUND_PAYLOAD_SENTINEL_";
+    let large_body = marker.repeat(256); // 8,192 bytes
+    assert_eq!(large_body.len(), 8_192);
+
+    // 1. Single-recipient 8 KB send must not echo body anywhere in serialized JSON.
+    let single = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-1".to_owned()),
+                thread_id: Some("Large payload".to_owned()),
+                body: large_body.clone(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    let single_json = serde_json::to_string(&single).unwrap();
+    assert_eq!(
+        single_json.matches(marker).count(),
+        0,
+        "single send_message JSON must not echo outbound body"
+    );
+    assert!(
+        single_json.len() < 1_024,
+        "single send_message JSON must stay O(metadata), got {} bytes",
+        single_json.len()
+    );
+
+    // 2. Multi-recipient 8 KB dry-run must not echo body.
+    let dry = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("peer-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                dry_run: true,
+                thread_id: Some("Large broadcast".to_owned()),
+                body: large_body.clone(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    let dry_json = serde_json::to_string(&dry).unwrap();
+    assert_eq!(
+        dry_json.matches(marker).count(),
+        0,
+        "dry_run send_message JSON must not echo outbound body"
+    );
+    assert!(
+        dry_json.len() < 1_024,
+        "dry_run send_message JSON must stay O(metadata), got {} bytes",
+        dry_json.len()
+    );
+
+    // 3. Multi-recipient 8 KB real send (3 recipients) must not echo body in deliveries or rendered.
+    let multi = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("peer-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                thread_id: Some("Large broadcast".to_owned()),
+                body: large_body,
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    let multi_json = serde_json::to_string(&multi).unwrap();
+    assert_eq!(
+        multi_json.matches(marker).count(),
+        0,
+        "multi-recipient send_message JSON must not echo outbound body"
+    );
+    assert!(
+        multi_json.len() < 2_048,
+        "multi-recipient send_message JSON must stay O(metadata), got {} bytes",
+        multi_json.len()
+    );
 }

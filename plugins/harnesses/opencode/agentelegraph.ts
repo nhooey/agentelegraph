@@ -6,7 +6,7 @@
  *    and cached `session_secret`.
  * 2. `tool.execute.after`: caches registration credentials, runs a background secondary
  *    MCP `wait_for_message` listener in `listen` mode, and displays inbound messages
- *    programmatically via an OpenCode TUI toast (preferring broker `rendered_plain`).
+ *    programmatically via an OpenCode TUI toast (formatted locally from structured messages).
  * 3. `event`: cleans up background listeners when an OpenCode session is deleted.
  */
 

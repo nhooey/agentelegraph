@@ -7,9 +7,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::{
     DisplayFormat, DomainError, MessageRecord, RenderTarget, SessionId, TimestampMs,
-    format_inbound_batch_plain_with_style, format_inbound_message_with_style,
+    format_inbound_message_with_style,
 };
-use crate::protocol::mcp::{RegisterParams, WaitForMessageParams, WaitForMessageResponse};
+use crate::protocol::mcp::{
+    RegisterParams, WaitForMessageParams, WaitForMessageResponse, WaitMessageItem,
+};
 
 use super::auth::WaitAuthPlan;
 use super::service::{BrokerError, BrokerService, now_ms};
@@ -37,30 +39,48 @@ impl WaitOutcome {
         now: TimestampMs,
     ) -> WaitForMessageResponse {
         match self {
-            Self::Delivered(messages) => {
-                let rendered = messages
-                    .iter()
-                    .map(|msg| {
-                        format_inbound_message_with_style(
-                            msg,
-                            now,
-                            display,
-                            RenderTarget::Markdown,
-                            None,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let rendered_plain = format_inbound_batch_plain_with_style(&messages, display);
-                WaitForMessageResponse {
-                    messages,
-                    timed_out: false,
-                    cancelled: false,
-                    broker_restarting: false,
-                    echo_rendered,
-                    rendered: Some(rendered),
-                    rendered_plain,
-                    session_secret,
+            Self::Delivered(records) => {
+                if echo_rendered {
+                    let rendered = records
+                        .iter()
+                        .map(|msg| {
+                            format_inbound_message_with_style(
+                                msg,
+                                now,
+                                display,
+                                RenderTarget::Markdown,
+                                None,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let messages = records
+                        .into_iter()
+                        .map(WaitMessageItem::metadata_only)
+                        .collect();
+                    WaitForMessageResponse {
+                        messages,
+                        timed_out: false,
+                        cancelled: false,
+                        broker_restarting: false,
+                        echo_rendered,
+                        rendered: Some(rendered),
+                        session_secret,
+                    }
+                } else {
+                    let messages = records
+                        .into_iter()
+                        .map(WaitMessageItem::with_body)
+                        .collect();
+                    WaitForMessageResponse {
+                        messages,
+                        timed_out: false,
+                        cancelled: false,
+                        broker_restarting: false,
+                        echo_rendered,
+                        rendered: None,
+                        session_secret,
+                    }
                 }
             }
             Self::TimedOut => WaitForMessageResponse {
@@ -70,7 +90,6 @@ impl WaitOutcome {
                 broker_restarting: false,
                 echo_rendered,
                 rendered: None,
-                rendered_plain: None,
                 session_secret,
             },
             Self::Cancelled => WaitForMessageResponse {
@@ -80,7 +99,6 @@ impl WaitOutcome {
                 broker_restarting: false,
                 echo_rendered,
                 rendered: None,
-                rendered_plain: None,
                 session_secret,
             },
             Self::BrokerRestarting => WaitForMessageResponse {
@@ -90,7 +108,6 @@ impl WaitOutcome {
                 broker_restarting: true,
                 echo_rendered,
                 rendered: None,
-                rendered_plain: None,
                 session_secret,
             },
         }

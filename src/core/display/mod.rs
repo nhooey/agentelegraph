@@ -27,6 +27,7 @@ use self::format::format_denoted_field;
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, format_message_card,
     format_message_with_style, format_multi_message_card, format_multi_message_with_style,
+    format_outbound_confirmation_with_style,
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, RenderTarget, detect_render_target, format_humantime_ms,

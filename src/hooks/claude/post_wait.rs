@@ -204,4 +204,51 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn post_wait_for_message_handles_lean_broker_wait_response() {
+        use std::collections::BTreeMap;
+
+        use crate::broker::WaitOutcome;
+        use crate::core::{DeliveryStatus, MessageId, MessageRecord, SessionId};
+
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let now = TimestampMs::new(1_700_000_000_000).unwrap();
+        let record = MessageRecord {
+            id: MessageId::new(19).unwrap(),
+            from_session: SessionId::parse("agy-main").unwrap(),
+            to_session: SessionId::parse("claude-1").unwrap(),
+            thread_id: Some("Lean wire".to_owned()),
+            body: "Single copy body".to_owned(),
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Delivered { at: now },
+            created_at: now,
+        };
+
+        let response =
+            WaitOutcome::Delivered(vec![record]).into_response(&default_fmt, false, None, now);
+        let wire_json = serde_json::to_value(&response).unwrap();
+        assert!(wire_json.get("rendered").is_none());
+        assert!(wire_json.get("rendered_plain").is_none());
+        assert_eq!(wire_json["messages"][0]["body"], "Single copy body");
+
+        let payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_response": {
+                "content": [
+                    { "type": "text", "text": serde_json::to_string(&response).unwrap() }
+                ]
+            }
+        })
+        .to_string();
+
+        let out = evaluate_post_wait_for_message_with_style(&payload, &default_fmt).unwrap();
+        assert_eq!(
+            out["systemMessage"],
+            "📩 ❮❮❮ 🤖·agy-main  🧵·\"Lean wire\"  🔖·19  🕒·just now\nSingle copy body"
+        );
+    }
 }
