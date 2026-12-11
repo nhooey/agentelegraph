@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use agentelegraph::broker::BrokerService;
+use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp_envelope};
 use agentelegraph::config::{FlagOverrides, load_config};
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 use agentelegraph::storage::sqlite::SqliteStore;
@@ -88,184 +89,86 @@ impl TestServer {
     }
 }
 
-/// Minimal Streamable HTTP MCP client for exercising initialize, tools, and SSE notifications.
+/// Thin panic-on-error test wrapper around [`agentelegraph::client::mcp::McpHttpClient`].
+#[derive(Clone)]
 struct McpHttpClient {
-    http: Client,
-    mcp_url: String,
-    session_id: String,
-    next_id: i64,
+    inner: SharedMcpHttpClient,
 }
 
 impl McpHttpClient {
     async fn connect(base_url: &str, client_name: &str) -> Self {
-        let http = Client::new();
         let mcp_url = format!("{base_url}/mcp");
-
-        let init_resp = http
-            .post(&mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": client_name,
-                        "version": "1.0.0"
-                    }
-                }
-            }))
-            .send()
+        let (inner, init_result) = SharedMcpHttpClient::connect(mcp_url, client_name)
             .await
             .unwrap();
-        assert!(init_resp.status().is_success());
-
-        let session_id = init_resp
-            .headers()
-            .get("mcp-session-id")
-            .expect("server must return Mcp-Session-Id header")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let init_body = init_resp.text().await.unwrap();
-        let init_json = parse_mcp_response_body(&init_body);
-        assert_eq!(init_json["result"]["serverInfo"]["name"], "agentelegraph");
         assert!(
-            init_json["result"]["capabilities"]["experimental"]["claude/channel"].is_object(),
+            inner.session_id().is_some(),
+            "server must return Mcp-Session-Id header"
+        );
+        assert_eq!(init_result["serverInfo"]["name"], "agentelegraph");
+        assert!(
+            init_result["capabilities"]["experimental"]["claude/channel"].is_object(),
             "server must advertise claude/channel capability"
         );
+        Self { inner }
+    }
 
-        let notif_resp = http
-            .post(&mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(notif_resp.status().is_success());
+    fn mcp_url(&self) -> &str {
+        self.inner.mcp_url()
+    }
 
-        Self {
-            http,
-            mcp_url,
-            session_id,
-            next_id: 2,
-        }
+    fn set_mcp_url(&mut self, mcp_url: impl Into<String>) {
+        self.inner.set_mcp_url(mcp_url);
+    }
+
+    fn session_id(&self) -> &str {
+        self.inner
+            .session_id()
+            .expect("initialized MCP client must have a session_id")
+    }
+
+    fn http_client(&self) -> &Client {
+        self.inner.http_client()
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.inner.next_request_id()
     }
 
     async fn list_tools(&mut self) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let resp = self
-            .http
-            .post(&self.mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &self.session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/list",
-                "params": {}
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
-        let body = resp.text().await.unwrap();
-        let envelope = parse_mcp_response_body(&body);
-        assert!(
-            envelope.get("error").is_none(),
-            "unexpected MCP protocol error: {envelope}"
-        );
-        envelope["result"].clone()
+        self.inner.list_tools().await.unwrap()
     }
 
     async fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let resp = self
-            .http
-            .post(&self.mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &self.session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": {
-                    "name": name,
-                    "arguments": arguments,
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
-        let body = resp.text().await.unwrap();
-        let envelope = parse_mcp_response_body(&body);
-        assert!(
-            envelope.get("error").is_none(),
-            "unexpected MCP protocol error: {envelope}"
-        );
-        envelope["result"].clone()
-    }
-
-    async fn send_cancelled(&self, request_id: i64, reason: &str) {
-        let resp = self
-            .http
-            .post(&self.mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &self.session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {
-                    "requestId": request_id,
-                    "reason": reason,
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
+        self.inner.call_tool_raw(name, arguments).await.unwrap()
     }
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        let result = self.call_tool_raw(name, arguments).await;
-        assert_ne!(
-            result.get("isError").and_then(Value::as_bool),
-            Some(true),
-            "unexpected MCP tool error: {result}"
-        );
-        let text = result["content"][0]["text"]
-            .as_str()
-            .expect("tool result should contain text content");
-        serde_json::from_str(text).expect("tool result text should be JSON")
+        self.inner.call_tool(name, arguments).await.unwrap()
+    }
+
+    async fn send_cancelled(&self, request_id: u64, reason: &str) {
+        self.inner.send_cancelled(request_id, reason).await.unwrap();
+    }
+
+    async fn delete_session(&self) -> reqwest::StatusCode {
+        self.inner.delete_session().await.unwrap()
     }
 
     async fn open_sse_stream(&self) -> reqwest::Response {
-        let resp = self
-            .http
-            .get(&self.mcp_url)
-            .header("Accept", "text/event-stream")
-            .header("Mcp-Session-Id", &self.session_id)
-            .send()
+        self.inner.open_sse_stream().await.unwrap()
+    }
+
+    async fn post_tool_call_stream(
+        &self,
+        request_id: u64,
+        name: &str,
+        arguments: Value,
+    ) -> reqwest::Response {
+        self.inner
+            .post_tool_call_stream(request_id, name, arguments)
             .await
-            .unwrap();
-        assert!(resp.status().is_success());
-        resp
+            .unwrap()
     }
 
     async fn wait_for_session_status(
@@ -298,22 +201,6 @@ impl McpHttpClient {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-}
-
-fn parse_mcp_response_body(body: &str) -> Value {
-    let trimmed = body.trim();
-    if trimmed.starts_with('{') {
-        return serde_json::from_str(trimmed).unwrap();
-    }
-    for line in trimmed.lines() {
-        if let Some(data) = line.strip_prefix("data:") {
-            let candidate = data.trim();
-            if candidate.starts_with('{') {
-                return serde_json::from_str(candidate).unwrap();
-            }
-        }
-    }
-    panic!("no JSON-RPC payload found in response body: {body:?}");
 }
 
 #[tokio::test]
@@ -665,38 +552,21 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 
     // 1. Cancel a parked wait_for_message via MCP notifications/cancelled.
     let cancel_waiter_client = McpHttpClient::connect(&server.base_url, "agy-bg-1").await;
-    let cancel_notifier = McpHttpClient {
-        http: Client::new(),
-        mcp_url: cancel_waiter_client.mcp_url.clone(),
-        session_id: cancel_waiter_client.session_id.clone(),
-        next_id: 100,
-    };
+    let cancel_notifier = cancel_waiter_client.clone();
     let wait_request_id = 42;
     let secret_for_cancel = agy_secret.clone();
     let cancelled_wait_task = tokio::spawn(async move {
         let resp = cancel_waiter_client
-            .http
-            .post(&cancel_waiter_client.mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &cancel_waiter_client.session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": wait_request_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "wait_for_message",
-                    "arguments": {
-                        "session_id": "agy-cancel",
-                        "session_secret": secret_for_cancel,
-                        "timeout_seconds": -1
-                    }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
+            .post_tool_call_stream(
+                wait_request_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-cancel",
+                    "session_secret": secret_for_cancel,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
         resp.text().await.unwrap()
     });
 
@@ -845,33 +715,20 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
 
     // Park wait_for_message(timeout_seconds: -1) on a dedicated MCP HTTP session.
     let waiter_client = McpHttpClient::connect(&server.base_url, "agy-delete-bg").await;
-    let waiter_mcp_url = waiter_client.mcp_url.clone();
-    let waiter_mcp_session_id = waiter_client.session_id.clone();
+    let waiter_deleter = waiter_client.clone();
 
     let wait_task = tokio::spawn(async move {
         let resp = waiter_client
-            .http
-            .post(&waiter_client.mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &waiter_client.session_id)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "tools/call",
-                "params": {
-                    "name": "wait_for_message",
-                    "arguments": {
-                        "session_id": "agy-delete-mcp",
-                        "session_secret": agy_secret,
-                        "timeout_seconds": -1
-                    }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
+            .post_tool_call_stream(
+                99,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-delete-mcp",
+                    "session_secret": agy_secret,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
         resp.text().await.unwrap_or_default()
     });
 
@@ -881,16 +738,10 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         .await;
 
     // Send DELETE /mcp for the parked MCP session.
-    let delete_resp = Client::new()
-        .delete(&waiter_mcp_url)
-        .header("Mcp-Session-Id", &waiter_mcp_session_id)
-        .send()
-        .await
-        .unwrap();
+    let delete_status = waiter_deleter.delete_session().await;
     assert!(
-        delete_resp.status().is_success(),
-        "DELETE /mcp must succeed, got {}",
-        delete_resp.status()
+        delete_status.is_success(),
+        "DELETE /mcp must succeed, got {delete_status}"
     );
 
     // The parked wait_for_message HTTP stream must terminate promptly.
@@ -1148,28 +999,16 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     //    and remains open until a message arrives.
     let waiter = McpHttpClient::connect(&server.base_url, "agy-bg-keepalive").await;
     let resp = waiter
-        .http
-        .post(&waiter.mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &waiter.session_id)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "tools/call",
-            "params": {
-                "name": "wait_for_message",
-                "arguments": {
-                    "session_id": "agy-idle",
-                    "session_secret": agy_secret,
-                    "timeout_seconds": -1
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.status().is_success());
+        .post_tool_call_stream(
+            99,
+            "wait_for_message",
+            json!({
+                "session_id": "agy-idle",
+                "session_secret": agy_secret,
+                "timeout_seconds": -1
+            }),
+        )
+        .await;
 
     let mut post_stream = resp.bytes_stream();
     let mut buf = String::new();
@@ -1209,7 +1048,7 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     .await
     .expect("parked POST /mcp stream should complete once a message arrives");
 
-    let envelope = parse_mcp_response_body(&full_body);
+    let envelope = parse_mcp_envelope(&full_body).unwrap();
     let payload_text = envelope["result"]["content"][0]["text"].as_str().unwrap();
     let payload: Value = serde_json::from_str(payload_text).unwrap();
     assert_eq!(payload["timed_out"], false);
@@ -2346,38 +2185,24 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
     // 2. Open a fresh UNBOUND MCP connection and park `wait_for_message(timeout_seconds: -1)`
     //    with auto-register fields (`session_id`, `vendor`, `workspace`).
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
-    let wait_http = agy.http.clone();
-    let wait_url = agy.mcp_url.clone();
-    let wait_mcp_sid = agy.session_id.clone();
-    let wait_req_id = agy.next_id;
-    agy.next_id += 1;
+    let wait_req_id = agy.next_request_id();
+    let agy_wait = agy.clone();
 
     let parked_wait = tokio::spawn(async move {
-        let resp = wait_http
-            .post(&wait_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &wait_mcp_sid)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": wait_req_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "wait_for_message",
-                    "arguments": {
-                        "session_id": "agy-parked-auto",
-                        "vendor": "antigravity",
-                        "workspace": "/repo/agy-parked",
-                        "timeout_seconds": -1
-                    }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success());
+        let resp = agy_wait
+            .post_tool_call_stream(
+                wait_req_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-parked-auto",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agy-parked",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
         let body = resp.text().await.unwrap();
-        parse_mcp_response_body(&body)
+        parse_mcp_envelope(&body).unwrap()
     });
 
     // Wait briefly until `agy-parked-auto` appears in `list_sessions` (proving auto-register
@@ -2594,7 +2419,7 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
         }),
     )
     .await;
-    let persisted_mcp_session_id = agy.session_id.clone();
+    let persisted_mcp_session_id = agy.session_id().to_owned();
 
     // Stop the broker completely and start a fresh server instance against the same SQLite DB.
     server.stop().await;
@@ -2602,18 +2427,11 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
 
     // Re-point the existing MCP clients to the restarted server WITHOUT re-running `initialize`,
     // preserving their pre-restart `Mcp-Session-Id` headers (matching Antigravity's Go MCP SDK).
-    agy.mcp_url = format!("{}/mcp", restarted.base_url);
-    peer.mcp_url = format!("{}/mcp", restarted.base_url);
+    agy.set_mcp_url(format!("{}/mcp", restarted.base_url));
+    peer.set_mcp_url(format!("{}/mcp", restarted.base_url));
 
     // 1. Standalone GET /mcp SSE reconnect must transparently restore the session (HTTP 200, not 404).
-    let sse_resp = agy
-        .http
-        .get(&agy.mcp_url)
-        .header("Accept", "text/event-stream")
-        .header("Mcp-Session-Id", &persisted_mcp_session_id)
-        .send()
-        .await
-        .expect("standalone GET /mcp reconnect must succeed after restart");
+    let sse_resp = agy.open_sse_stream().await;
     assert_eq!(
         sse_resp.status(),
         reqwest::StatusCode::OK,
@@ -2667,21 +2485,14 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
     );
 
     // 4. Explicit DELETE /mcp removes the persisted MCP session so subsequent GET /mcp returns 404.
-    let del_resp = agy
-        .http
-        .delete(&agy.mcp_url)
-        .header("Mcp-Session-Id", &persisted_mcp_session_id)
-        .send()
-        .await
-        .expect("DELETE /mcp must succeed");
+    let del_status = agy.delete_session().await;
     assert!(
-        del_resp.status().is_success(),
-        "DELETE /mcp returned unexpected status {}",
-        del_resp.status()
+        del_status.is_success(),
+        "DELETE /mcp returned unexpected status {del_status}"
     );
     let after_delete = agy
-        .http
-        .get(&agy.mcp_url)
+        .http_client()
+        .get(agy.mcp_url())
         .header("Accept", "text/event-stream")
         .header("Mcp-Session-Id", &persisted_mcp_session_id)
         .send()
@@ -2760,13 +2571,8 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         .await;
 
     // 2. Clean exit via DELETE /mcp removes the session from GET /sessions while preserving unread messages.
-    let del_resp = http
-        .delete(&worker_v1.mcp_url)
-        .header("Mcp-Session-Id", &worker_v1.session_id)
-        .send()
-        .await
-        .unwrap();
-    assert!(del_resp.status().is_success());
+    let del_status = worker_v1.delete_session().await;
+    assert!(del_status.is_success());
 
     let sessions_after_delete: serde_json::Value = http
         .get(format!("{}/sessions", server.base_url))

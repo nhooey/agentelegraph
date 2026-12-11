@@ -897,24 +897,6 @@ impl Drop for TmuxServerGuard {
     }
 }
 
-fn parse_sse_or_json_rpc_result(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    let json_text = if trimmed.starts_with('{') {
-        trimmed.to_owned()
-    } else {
-        trimmed
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or(trimmed)
-            .to_owned()
-    };
-    let envelope: Value = serde_json::from_str(&json_text)
-        .unwrap_or_else(|err| panic!("invalid JSON-RPC/SSE payload ({err}): {raw:?}"));
-    envelope["result"].clone()
-}
-
 fn wait_for_file_content(path: &Path, timeout: std::time::Duration) -> String {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -937,6 +919,7 @@ fn wait_for_file_content(path: &Path, timeout: std::time::Duration) -> String {
 async fn tmux_regressions_cover_all_real_failure_modes() {
     use std::time::{Duration, Instant};
 
+    use agentelegraph::client::mcp::McpHttpClient;
     use agentelegraph::launch::ENV_MCP_READY_FALLBACK_MS;
 
     assert!(
@@ -993,78 +976,13 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Helper: open a Streamable HTTP MCP session against the live broker.
-    let open_mcp_session = |client_name: &str| {
-        let http = http.clone();
-        let mcp_url = mcp_url.clone();
-        let client_name = client_name.to_owned();
-        async move {
-            let init = http
-                .post(&mcp_url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("Content-Type", "application/json")
-                .json(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": { "name": client_name, "version": "1.0.0" }
-                    }
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert!(init.status().is_success());
-            let sid = init
-                .headers()
-                .get("mcp-session-id")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
-            let _ = init.text().await.unwrap();
-
-            let notif = http
-                .post(&mcp_url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("Content-Type", "application/json")
-                .header("Mcp-Session-Id", &sid)
-                .json(&serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized"
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert!(notif.status().is_success());
-            sid
-        }
-    };
-
     // -------------------------------------------------------------------------
     // 1. Dropped/bloated MCP tools (PR #39): all 5 tools with compact Draft 2020-12 schemas.
     // -------------------------------------------------------------------------
-    let schema_sid = open_mcp_session("schema-check").await;
-    let tools_raw = http
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &schema_sid)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
+    let (mut schema_client, _) = McpHttpClient::connect(&mcp_url, "schema-check")
         .await
         .unwrap();
-    let tools_result = parse_sse_or_json_rpc_result(&tools_raw);
+    let tools_result = schema_client.list_tools().await.unwrap();
     let tools = tools_result["tools"].as_array().unwrap();
     let mut tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     tool_names.sort_unstable();
@@ -1304,87 +1222,49 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     // -------------------------------------------------------------------------
     // 4. `DELETE /mcp` waiter cancellation (PR #49).
     // -------------------------------------------------------------------------
-    let del_sid = open_mcp_session("delete-mcp-peer").await;
-    let reg_del_raw = http
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &del_sid)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "register",
-                "arguments": {
-                    "session_id": "delete-mcp-peer",
-                    "vendor": "antigravity",
-                    "workspace": temp.path().to_string_lossy(),
-                    "supports_claude_channel": false
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
+    let (mut del_client, _) = McpHttpClient::connect(&mcp_url, "delete-mcp-peer")
         .await
         .unwrap();
-    let reg_del = parse_sse_or_json_rpc_result(&reg_del_raw);
+    let reg_del = del_client
+        .call_tool_raw(
+            "register",
+            serde_json::json!({
+                "session_id": "delete-mcp-peer",
+                "vendor": "antigravity",
+                "workspace": temp.path().to_string_lossy(),
+                "supports_claude_channel": false
+            }),
+        )
+        .await
+        .unwrap();
     assert_ne!(reg_del["isError"], true);
 
-    let http_wait = http.clone();
-    let mcp_url_wait = mcp_url.clone();
-    let del_sid_wait = del_sid.clone();
+    let del_wait_id = del_client.next_request_id();
+    let del_wait_client = del_client.clone();
     let parked_wait = tokio::spawn(async move {
-        http_wait
-            .post(&mcp_url_wait)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &del_sid_wait)
-            .json(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "wait_for_message",
-                    "arguments": { "timeout_seconds": -1 }
-                }
-            }))
-            .send()
+        del_wait_client
+            .post_tool_call_stream(
+                del_wait_id,
+                "wait_for_message",
+                serde_json::json!({ "timeout_seconds": -1 }),
+            )
             .await
     });
 
     let park_deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let list_raw = http
-            .post(&mcp_url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", &schema_sid)
-            .json(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "tools/call",
-                "params": {
-                    "name": "list_sessions",
-                    "arguments": {
-                        "filter": {
-                            "session_id": "delete-mcp-peer",
-                            "status": ["listening"]
-                        }
+        let list_payload = schema_client
+            .call_tool(
+                "list_sessions",
+                serde_json::json!({
+                    "filter": {
+                        "session_id": "delete-mcp-peer",
+                        "status": ["listening"]
                     }
-                }
-            }))
-            .send()
-            .await
-            .unwrap()
-            .text()
+                }),
+            )
             .await
             .unwrap();
-        let list_res = parse_sse_or_json_rpc_result(&list_raw);
-        let list_payload: Value =
-            serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
         if !list_payload["sessions"].as_array().unwrap().is_empty() {
             break;
         }
@@ -1394,17 +1274,8 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let del_resp = http
-        .delete(&mcp_url)
-        .header("Mcp-Session-Id", &del_sid)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        del_resp.status().is_success(),
-        "DELETE /mcp failed: {}",
-        del_resp.status()
-    );
+    let del_status = del_client.delete_session().await.unwrap();
+    assert!(del_status.is_success(), "DELETE /mcp failed: {del_status}");
     let parked_outcome = tokio::time::timeout(Duration::from_secs(2), parked_wait)
         .await
         .expect("DELETE /mcp must unblock parked wait_for_message within 2s")
@@ -1418,65 +1289,39 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     // -------------------------------------------------------------------------
     // 5. Expired-session reclaim vs. live duplicate rejection (PR #46).
     // -------------------------------------------------------------------------
-    let owner_sid = open_mcp_session("owner-peer").await;
-    let owner_reg_raw = http
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &owner_sid)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "register",
-                "arguments": {
-                    "session_id": "reclaim-peer",
-                    "vendor": "antigravity",
-                    "workspace": "/repo/old",
-                    "supports_claude_channel": false
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
+    let (mut owner_client, _) = McpHttpClient::connect(&mcp_url, "owner-peer")
         .await
         .unwrap();
-    let owner_reg_res = parse_sse_or_json_rpc_result(&owner_reg_raw);
-    let owner_payload: Value =
-        serde_json::from_str(owner_reg_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    let owner_payload = owner_client
+        .call_tool(
+            "register",
+            serde_json::json!({
+                "session_id": "reclaim-peer",
+                "vendor": "antigravity",
+                "workspace": "/repo/old",
+                "supports_claude_channel": false
+            }),
+        )
+        .await
+        .unwrap();
     let secret_1 = owner_payload["session_secret"].as_str().unwrap().to_owned();
 
     // Live duplicate without secret must be rejected.
-    let challenger_sid = open_mcp_session("challenger-peer").await;
-    let dup_raw = http
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &challenger_sid)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "register",
-                "arguments": {
-                    "session_id": "reclaim-peer",
-                    "vendor": "codex",
-                    "workspace": "/repo/new",
-                    "supports_claude_channel": false
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
+    let (mut challenger_client, _) = McpHttpClient::connect(&mcp_url, "challenger-peer")
         .await
         .unwrap();
-    let dup_res = parse_sse_or_json_rpc_result(&dup_raw);
+    let dup_res = challenger_client
+        .call_tool_raw(
+            "register",
+            serde_json::json!({
+                "session_id": "reclaim-peer",
+                "vendor": "codex",
+                "workspace": "/repo/new",
+                "supports_claude_channel": false
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         dup_res["isError"], true,
         "live duplicate registration without session_secret must be rejected"
@@ -1494,35 +1339,18 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         String::from_utf8_lossy(&sql_out.stderr)
     );
 
-    let reclaim_raw = http
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .header("Mcp-Session-Id", &challenger_sid)
-        .json(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "register",
-                "arguments": {
-                    "session_id": "reclaim-peer",
-                    "vendor": "codex",
-                    "workspace": "/repo/new",
-                    "supports_claude_channel": false
-                }
-            }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
+    let reclaim_payload = challenger_client
+        .call_tool(
+            "register",
+            serde_json::json!({
+                "session_id": "reclaim-peer",
+                "vendor": "codex",
+                "workspace": "/repo/new",
+                "supports_claude_channel": false
+            }),
+        )
         .await
         .unwrap();
-    let reclaim_res = parse_sse_or_json_rpc_result(&reclaim_raw);
-    assert_ne!(reclaim_res["isError"], true);
-    let reclaim_payload: Value =
-        serde_json::from_str(reclaim_res["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(reclaim_payload["created"], true);
     let secret_2 = reclaim_payload["session_secret"].as_str().unwrap();
     assert_ne!(

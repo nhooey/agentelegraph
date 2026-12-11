@@ -1,4 +1,7 @@
-//! Typed localhost HTTP client for broker management endpoints (`/healthz`, `/sessions`, `/waiters/cancel`).
+//! Typed localhost HTTP clients for broker management endpoints (`/healthz`, `/sessions`, `/waiters/cancel`)
+//! and Streamable HTTP MCP endpoints (`/mcp`).
+
+pub mod mcp;
 
 use std::net::SocketAddr;
 use std::time::Duration;
