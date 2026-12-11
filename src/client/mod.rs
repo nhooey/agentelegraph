@@ -15,6 +15,16 @@ use crate::protocol::http::{
 /// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Default `/healthz` preflight timeout in milliseconds for `agentelegraph launch --check-broker`.
+pub const DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS: u64 = 300;
+
+/// Default `/healthz` timeout in milliseconds for `agentelegraph status`.
+pub const DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS: u64 = 3_000;
+
+/// Process exit code returned when `--check-broker` detects an unreachable or unhealthy broker
+/// (`EX_UNAVAILABLE` from `<sysexits.h>`).
+pub const EXIT_BROKER_UNAVAILABLE: u8 = 69;
+
 /// Typed HTTP response envelope from a broker management endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerResponse<T> {
@@ -44,6 +54,27 @@ impl HealthzReply {
     pub fn is_healthy(&self) -> bool {
         (200..300).contains(&self.status_code) && self.body.is_ok()
     }
+
+    /// Validates that the reply represents a healthy broker, returning
+    /// [`BrokerClientError::Unhealthy`] otherwise.
+    pub fn into_healthy(self) -> Result<Self, BrokerClientError> {
+        if self.is_healthy() {
+            return Ok(self);
+        }
+
+        let detail = self
+            .body
+            .error
+            .filter(|error| !error.is_empty())
+            .or_else(|| (!self.body.status.is_empty()).then_some(self.body.status))
+            .unwrap_or_else(|| "unhealthy".to_owned());
+
+        Err(BrokerClientError::Unhealthy {
+            url: self.url,
+            status_code: self.status_code,
+            detail,
+        })
+    }
 }
 
 /// Errors returned by [`BrokerClient`].
@@ -58,6 +89,12 @@ pub enum BrokerClientError {
         url: String,
         status_code: u16,
         message: String,
+    },
+    #[error("broker unhealthy at {url} (HTTP {status_code}): {detail}")]
+    Unhealthy {
+        url: String,
+        status_code: u16,
+        detail: String,
     },
     #[error("broker did not become healthy at {url} within {timeout_ms}ms")]
     StartupTimedOut { url: String, timeout_ms: u64 },
@@ -130,6 +167,21 @@ impl BrokerClient {
             status_code,
             body,
         })
+    }
+
+    /// Fetches `GET /healthz` and validates that the broker is healthy.
+    pub async fn probe_healthz(&self) -> Result<HealthzReply, BrokerClientError> {
+        self.healthz().await?.into_healthy()
+    }
+
+    /// Connects to `http://<bind_addr>` with `timeout` and validates `GET /healthz`.
+    pub async fn probe_socket_healthz(
+        bind_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<HealthzReply, BrokerClientError> {
+        Self::from_socket_addr(bind_addr, timeout)?
+            .probe_healthz()
+            .await
     }
 
     /// Fetches `GET /sessions`.
@@ -345,6 +397,231 @@ mod tests {
         let cancel_all = client.cancel_waiters(&CancelTarget::All).await.unwrap();
         assert!(cancel_all.is_success());
         assert_eq!(cancel_all.body.unwrap().cancelled, 0);
+
+        server.abort();
+    }
+
+    #[test]
+    fn healthz_reply_into_healthy_accepts_ok_and_rejects_unhealthy() {
+        let ok = HealthzReply {
+            url: "http://127.0.0.1:7337/healthz".to_owned(),
+            status_code: 200,
+            body: HealthResponse::ok("0.1.0", 1, 0, 0, 0),
+        };
+        assert!(ok.into_healthy().is_ok());
+
+        let degraded = HealthzReply {
+            url: "http://127.0.0.1:7337/healthz".to_owned(),
+            status_code: 503,
+            body: HealthResponse::degraded("sqlite busy"),
+        };
+        assert_eq!(
+            degraded.into_healthy(),
+            Err(BrokerClientError::Unhealthy {
+                url: "http://127.0.0.1:7337/healthz".to_owned(),
+                status_code: 503,
+                detail: "sqlite busy".to_owned(),
+            })
+        );
+
+        let non_ok_200 = HealthzReply {
+            url: "http://127.0.0.1:7337/healthz".to_owned(),
+            status_code: 200,
+            body: HealthResponse {
+                status: "starting".to_owned(),
+                version: None,
+                active_sessions: None,
+                pending_messages: None,
+                channel_subscribers: None,
+                mcp_tools_listed_count: None,
+                error: None,
+            },
+        };
+        assert_eq!(
+            non_ok_200.into_healthy(),
+            Err(BrokerClientError::Unhealthy {
+                url: "http://127.0.0.1:7337/healthz".to_owned(),
+                status_code: 200,
+                detail: "starting".to_owned(),
+            })
+        );
+
+        let empty_status = HealthzReply {
+            url: "http://127.0.0.1:7337/healthz".to_owned(),
+            status_code: 503,
+            body: HealthResponse {
+                status: String::new(),
+                version: None,
+                active_sessions: None,
+                pending_messages: None,
+                channel_subscribers: None,
+                mcp_tools_listed_count: None,
+                error: None,
+            },
+        };
+        assert_eq!(
+            empty_status.into_healthy(),
+            Err(BrokerClientError::Unhealthy {
+                url: "http://127.0.0.1:7337/healthz".to_owned(),
+                status_code: 503,
+                detail: "unhealthy".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_succeeds_against_healthy_server() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "ok" })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let resp = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert!(resp.is_healthy());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_fails_fast_when_port_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BrokerClientError::Unreachable { .. }));
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_returns_unhealthy_on_503() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({ "status": "error", "error": "db locked" })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BrokerClientError::Unhealthy {
+                url: format!("http://{addr}/healthz"),
+                status_code: 503,
+                detail: "db locked".to_owned(),
+            }
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_returns_unhealthy_on_non_ok_200() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "starting" })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BrokerClientError::Unhealthy {
+                url: format!("http://{addr}/healthz"),
+                status_code: 200,
+                detail: "starting".to_owned(),
+            }
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_times_out_when_server_stalls() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "ok" })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            err,
+            BrokerClientError::TimedOut {
+                url: format!("http://{addr}/healthz"),
+                timeout_ms: 120,
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected fast timeout, took {elapsed:?}"
+        );
 
         server.abort();
     }

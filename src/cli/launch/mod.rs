@@ -6,9 +6,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use agentelegraph::client::{BrokerClient, EXIT_BROKER_UNAVAILABLE};
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
-use agentelegraph::healthz::{EXIT_BROKER_UNAVAILABLE, probe_healthz};
 use agentelegraph::hooks::antigravity::{
     default_state_dir, load_surface_conversation_state, resolve_surface_key_from_env,
 };
@@ -69,8 +69,11 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         req.harness == Harness::Antigravity && !req.dry_run && should_use_pty_proxy();
 
     if req.check_broker
-        && let Err(err) =
-            probe_healthz(bind_addr, Duration::from_millis(req.healthz_timeout_ms)).await
+        && let Err(err) = BrokerClient::probe_socket_healthz(
+            bind_addr,
+            Duration::from_millis(req.healthz_timeout_ms),
+        )
+        .await
     {
         eprintln!("launch error: {err}");
         return ExitCode::from(EXIT_BROKER_UNAVAILABLE);

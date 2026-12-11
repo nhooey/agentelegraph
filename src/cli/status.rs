@@ -2,9 +2,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use agentelegraph::client::BrokerClient;
+use agentelegraph::client::{BrokerClient, DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::healthz::DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS;
 
 pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, json_output: bool) -> ExitCode {
     let effective = match load_from_environment(config_path, flags) {

@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use tokio::net::TcpListener;
 
-use agentelegraph::healthz::EXIT_BROKER_UNAVAILABLE;
+use agentelegraph::client::EXIT_BROKER_UNAVAILABLE;
 use agentelegraph::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 
 fn bin_path() -> &'static str {
