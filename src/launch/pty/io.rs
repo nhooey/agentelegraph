@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -127,10 +128,21 @@ fn resolve_cancel_session_id(
     if let Some(conv_id) = conversation_id
         && let Some(dir) = state_dir
         && let Some(state) = load_conversation_state(dir, conv_id)
-        && let Some(raw_session_id) = state.session_id.as_deref()
-        && let Ok(session_id) = SessionId::parse(raw_session_id)
     {
-        return Some(session_id);
+        if let Some(session_id) = state
+            .session_id
+            .as_deref()
+            .and_then(|raw| SessionId::parse(raw).ok())
+        {
+            return Some(session_id);
+        }
+        if let Some(session_id) = state
+            .title
+            .as_deref()
+            .and_then(|raw| SessionId::parse(raw).ok())
+        {
+            return Some(session_id);
+        }
     }
 
     ctx.session_name
@@ -143,8 +155,9 @@ fn resolve_cancel_session_id(
 ///
 /// Resolution order:
 /// 1. When the exit footer supplies a `conversation_id`, read
-///    `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` to resolve the
-///    bound `session_id` (covering `--continue`/`--resume` and mid-session `/rename`).
+///    `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` and resolve
+///    cached `state.session_id`, falling back to cached `state.title`
+///    (covering `--continue`/`--resume`, uncached `PostToolUse`, and mid-session `/rename`).
 /// 2. Otherwise, fall back to `ctx.session_name` when set.
 /// 3. If a `session_id` is resolved, call `POST /waiters/cancel` for that session alone
 ///    and return its cancelled count (including `0`).
@@ -192,7 +205,7 @@ pub fn record_pty_exit_surface_mapping_with_state_dir(
         return false;
     };
     let resolved_session_id = load_conversation_state(dir, conversation_id)
-        .and_then(|state| state.session_id)
+        .and_then(|state| state.session_id.or(state.title))
         .or_else(|| ctx.session_name.clone());
     record_surface_conversation_state(
         dir,
@@ -232,8 +245,15 @@ fn exit_status_to_code(status: &portable_pty::ExitStatus) -> ExitCode {
     }
 }
 
-fn inject_prompt_into_pty(writer: Arc<Mutex<Box<dyn Write + Send>>>, prompt: String) {
-    tokio::spawn(async move {
+fn inject_prompt_into_pty(
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    injected: &AtomicBool,
+    prompt: String,
+) -> Option<tokio::task::JoinHandle<bool>> {
+    if injected.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    Some(tokio::spawn(async move {
         let payload = format_pty_prompt_payload(&prompt);
         let writer_for_text = Arc::clone(&writer);
         let text_ok = tokio::task::spawn_blocking(move || {
@@ -245,19 +265,50 @@ fn inject_prompt_into_pty(writer: Arc<Mutex<Box<dyn Write + Send>>>, prompt: Str
         .await
         .unwrap_or(false);
         if !text_ok {
-            return;
+            return false;
         }
         // Separate the prompt text from CR so Ink TUI treats Enter as submit rather than paste.
         tokio::time::sleep(PROMPT_ENTER_DELAY).await;
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut guard = writer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = guard.write_all(b"\r");
-            let _ = guard.flush();
+            guard.write_all(b"\r").is_ok() && guard.flush().is_ok()
         })
-        .await;
-    });
+        .await
+        .unwrap_or(false)
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_post_exit_banner(
+    reader_done_rx: oneshot::Receiver<()>,
+    banner_rx: &mut oneshot::Receiver<String>,
+    recorded_exit_banner_conv: bool,
+    cancel_phase: CancelPhase,
+    cancel_ctx: &PtyCancelContext,
+    surface_key: Option<&str>,
+    state_dir: Option<&Path>,
+    now_ms: i64,
+) -> usize {
+    let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;
+    let Ok(conv_id) = banner_rx.try_recv() else {
+        return 0;
+    };
+    if !recorded_exit_banner_conv {
+        record_pty_exit_surface_mapping_with_state_dir(
+            cancel_ctx,
+            &conv_id,
+            surface_key,
+            state_dir,
+            now_ms,
+        );
+    }
+    if cancel_phase.is_armed() {
+        cancel_agy_session_waiters_with_state_dir(cancel_ctx, Some(&conv_id), state_dir).await
+    } else {
+        0
+    }
 }
 
 fn spawn_mcp_ready_poller(
@@ -424,6 +475,7 @@ pub async fn run_pty_launch(
     let surface_key = resolve_surface_key_from_env();
     let state_dir = default_state_dir();
     let mut recorded_exit_banner_conv = false;
+    let prompt_injected = AtomicBool::new(false);
 
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut banner_open = true;
@@ -470,7 +522,7 @@ pub async fn run_pty_launch(
                     }
                 }
                 PtyEffect::InjectPrompt(prompt) => {
-                    inject_prompt_into_pty(Arc::clone(&writer), prompt);
+                    let _ = inject_prompt_into_pty(Arc::clone(&writer), &prompt_injected, prompt);
                 }
                 PtyEffect::TriggerCancel { conversation_id } => {
                     if let Some(conv_id) = conversation_id.as_deref() {
@@ -499,17 +551,20 @@ pub async fn run_pty_launch(
         handle.abort();
     }
 
-    // Give the reader thread a brief window to flush final output (e.g. exit banner).
-    let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;
-    if !recorded_exit_banner_conv && let Ok(conv_id) = banner_rx.try_recv() {
-        record_pty_exit_surface_mapping_with_state_dir(
-            &cancel_ctx,
-            &conv_id,
-            surface_key.as_deref(),
-            state_dir.as_deref(),
-            now_unix_ms(),
-        );
-    }
+    // Give the reader thread a brief window to flush final output (e.g. exit banner),
+    // recording the surface mapping and cancelling any still-parked waiter if exit_rx
+    // won `tokio::select!` before `banner_rx` was polled.
+    let _ = drain_post_exit_banner(
+        reader_done_rx,
+        &mut banner_rx,
+        recorded_exit_banner_conv,
+        cancel_phase,
+        &cancel_ctx,
+        surface_key.as_deref(),
+        state_dir.as_deref(),
+        now_unix_ms(),
+    )
+    .await;
     drop(pair.master);
     drop(_raw_mode_guard);
 
@@ -813,5 +868,214 @@ mod tests {
             .unwrap();
         assert_eq!(rec2.conversation_id, "conv-exit-2");
         assert_eq!(rec2.session_id.as_deref(), Some("agy-renamed"));
+    }
+
+    #[tokio::test]
+    async fn inject_prompt_into_pty_enforces_strict_single_shot_latch() {
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(SharedBuf(Arc::clone(&captured)))));
+        let injected = AtomicBool::new(false);
+        let prompt = "/agentelegraph register as \"peer\"\n> (hint)";
+
+        let first = inject_prompt_into_pty(Arc::clone(&writer), &injected, prompt.to_owned())
+            .expect("first injection must spawn");
+        // Second call while first is in flight must be rejected synchronously by AtomicBool.
+        assert!(
+            inject_prompt_into_pty(Arc::clone(&writer), &injected, prompt.to_owned()).is_none()
+        );
+        assert!(first.await.unwrap());
+        // Third call after completion must also be rejected.
+        assert!(inject_prompt_into_pty(writer, &injected, prompt.to_owned()).is_none());
+
+        let mut expected = format_pty_prompt_payload(prompt);
+        expected.push(b'\r');
+        assert_eq!(*captured.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn resolve_cancel_session_id_prefers_session_id_then_title_then_ctx_name() {
+        use crate::hooks::antigravity::{
+            ConversationStateUpdate, record_conversation_title, update_conversation_state,
+        };
+
+        let ws = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        // 1. Both session_id and title cached -> session_id wins.
+        update_conversation_state(
+            state_dir.path(),
+            "conv-both",
+            ConversationStateUpdate {
+                title: Some("cached-title"),
+                session_id: Some("cached-sid"),
+                session_secret: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        let ctx_none = PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: None,
+        };
+        assert_eq!(
+            resolve_cancel_session_id(&ctx_none, Some("conv-both"), Some(state_dir.path()))
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("cached-sid")
+        );
+
+        // 2. Only title cached (PostToolUse uncached) -> title wins even when ctx.session_name is None or stale.
+        record_conversation_title(state_dir.path(), "conv-title-only", "resumed-title", 2_000)
+            .unwrap();
+        assert_eq!(
+            resolve_cancel_session_id(&ctx_none, Some("conv-title-only"), Some(state_dir.path()))
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("resumed-title")
+        );
+        let ctx_stale = PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: Some("stale-name".to_owned()),
+        };
+        assert_eq!(
+            resolve_cancel_session_id(&ctx_stale, Some("conv-title-only"), Some(state_dir.path()))
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("resumed-title")
+        );
+
+        // 3. No cached state -> falls back to ctx.session_name, or None when absent.
+        assert_eq!(
+            resolve_cancel_session_id(&ctx_stale, Some("conv-missing"), Some(state_dir.path()))
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("stale-name")
+        );
+        assert_eq!(
+            resolve_cancel_session_id(&ctx_none, Some("conv-missing"), Some(state_dir.path())),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() {
+        use crate::hooks::antigravity::{
+            load_surface_conversation_state, record_conversation_title,
+        };
+
+        let ws = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        let resumed_waiter =
+            register_and_park(&broker, "resumed-title-peer", "antigravity", ws.path()).await;
+        let sibling_waiter =
+            register_and_park(&broker, "sibling-peer", "antigravity", ws.path()).await;
+        record_conversation_title(
+            state_dir.path(),
+            "conv-resumed-title",
+            "resumed-title-peer",
+            1_000,
+        )
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker.clone(), &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ctx = PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: None,
+        };
+
+        // Simulate `exit_rx` winning `tokio::select!` while `cancel_phase` is still `Armed`
+        // and the reader thread has already delivered the exit banner onto `banner_rx`.
+        let (banner_tx, mut banner_rx) = oneshot::channel::<String>();
+        let (reader_done_tx, reader_done_rx) = oneshot::channel::<()>();
+        banner_tx.send("conv-resumed-title".to_owned()).unwrap();
+        reader_done_tx.send(()).unwrap();
+
+        let cancelled = drain_post_exit_banner(
+            reader_done_rx,
+            &mut banner_rx,
+            false,
+            CancelPhase::Armed,
+            &ctx,
+            Some("cmux:surface:drain-1"),
+            Some(state_dir.path()),
+            5_000,
+        )
+        .await;
+        assert_eq!(cancelled, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), resumed_waiter)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        // Surface mapping was also recorded with the title-derived session_id.
+        let surface =
+            load_surface_conversation_state(state_dir.path(), "cmux:surface:drain-1", ws.path())
+                .unwrap();
+        assert_eq!(surface.conversation_id, "conv-resumed-title");
+        assert_eq!(surface.session_id.as_deref(), Some("resumed-title-peer"));
+
+        // Sibling waiter in the same workspace remains untouched.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!sibling_waiter.is_finished());
+
+        // When `CancelPhase::Fired` is already reached, post-exit drain must NOT cancel again.
+        let (banner_tx2, mut banner_rx2) = oneshot::channel::<String>();
+        let (reader_done_tx2, reader_done_rx2) = oneshot::channel::<()>();
+        banner_tx2.send("conv-resumed-title".to_owned()).unwrap();
+        reader_done_tx2.send(()).unwrap();
+        let fired_cancelled = drain_post_exit_banner(
+            reader_done_rx2,
+            &mut banner_rx2,
+            true,
+            CancelPhase::Fired,
+            &ctx,
+            Some("cmux:surface:drain-1"),
+            Some(state_dir.path()),
+            6_000,
+        )
+        .await;
+        assert_eq!(fired_cancelled, 0);
+
+        broker.cancel_all_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), sibling_waiter).await;
+        server.abort();
     }
 }

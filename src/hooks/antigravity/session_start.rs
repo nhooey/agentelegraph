@@ -21,11 +21,11 @@ use super::state_cache::{
 /// Antigravity `SessionStart` hook payload received on stdin.
 #[derive(Debug, Default, Deserialize)]
 pub struct AntigravitySessionStartPayload {
-    #[serde(default, rename = "conversationId")]
+    #[serde(default, rename = "conversationId", alias = "conversation_id")]
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    #[serde(default, rename = "workspacePaths")]
+    #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     pub workspace_paths: Vec<String>,
 }
 
@@ -254,9 +254,10 @@ pub async fn handle_session_start_at(
             .as_deref()
             .zip(env.resolve_conversation_id(payload.conversation_id.as_deref()))
             .and_then(|(dir, conv_id)| load_conversation_state(dir, conv_id));
-        let cached_session_id = cached
-            .as_ref()
-            .and_then(|state| non_empty_trimmed(state.session_id.as_deref()));
+        let cached_session_id = cached.as_ref().and_then(|state| {
+            non_empty_trimmed(state.session_id.as_deref())
+                .or_else(|| non_empty_trimmed(state.title.as_deref()))
+        });
         record_session_start_surface(env, &payload, cached_session_id, now_ms);
         if let Some(state) = cached
             && let Some(hook_output) = format_resumed_session_start_system_message(&state)
