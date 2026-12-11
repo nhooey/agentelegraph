@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::core::{DeliveryState, DomainError, MessageId, SessionId};
+
 /// JSON-RPC version string required on every envelope.
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -234,6 +236,326 @@ pub enum RpcErrorKind {
     Plugin,
 }
 
+/// Canonical alias for the structured wire error discriminator (`"domain"`, `"storage"`,
+/// `"multiplexer"`, or `"plugin"`).
+pub type WireErrorKind = RpcErrorKind;
+
+/// Wire-level representation of [`crate::core::DomainError`] preserving variant name and
+/// structured payload fields across process and language boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "variant")]
+pub enum WireDomainError {
+    InvalidSessionId {
+        reason: String,
+    },
+    InvalidSessionSecret {
+        reason: String,
+    },
+    InvalidMessageId {
+        value: i64,
+    },
+    InvalidTimestamp {
+        value: i64,
+    },
+    InvalidVendor {
+        reason: String,
+    },
+    InvalidDeliveryState {
+        value: String,
+    },
+    InvalidRegisterMode {
+        value: String,
+    },
+    EmptyWorkspace,
+    NixStoreWorkspace {
+        workspace: String,
+    },
+    EmptyMessageBody,
+    MissingRecipientTarget,
+    AmbiguousRecipientTarget,
+    MissingMaxRecipients,
+    InvalidRecipientBounds {
+        min_recipients: usize,
+        max_recipients: usize,
+    },
+    RecipientCountGuardFailed {
+        matched_count: usize,
+        min_recipients: usize,
+        max_recipients: usize,
+        matched_sessions: Vec<String>,
+    },
+    UnknownTargetSession {
+        target: String,
+    },
+    UnknownMessage {
+        message_id: i64,
+    },
+    MessageNotRevocable {
+        message_id: i64,
+        state: String,
+    },
+    UnauthorizedSession {
+        session_id: String,
+    },
+    SessionNotBound,
+}
+
+impl From<&DomainError> for WireDomainError {
+    fn from(error: &DomainError) -> Self {
+        match error {
+            DomainError::InvalidSessionId { reason } => Self::InvalidSessionId {
+                reason: reason.clone(),
+            },
+            DomainError::InvalidSessionSecret { reason } => Self::InvalidSessionSecret {
+                reason: reason.clone(),
+            },
+            DomainError::InvalidMessageId { value } => Self::InvalidMessageId { value: *value },
+            DomainError::InvalidTimestamp { value } => Self::InvalidTimestamp { value: *value },
+            DomainError::InvalidVendor { reason } => Self::InvalidVendor {
+                reason: reason.clone(),
+            },
+            DomainError::InvalidDeliveryState { value } => Self::InvalidDeliveryState {
+                value: value.clone(),
+            },
+            DomainError::InvalidRegisterMode { value } => Self::InvalidRegisterMode {
+                value: value.clone(),
+            },
+            DomainError::EmptyWorkspace => Self::EmptyWorkspace,
+            DomainError::NixStoreWorkspace { workspace } => Self::NixStoreWorkspace {
+                workspace: workspace.clone(),
+            },
+            DomainError::EmptyMessageBody => Self::EmptyMessageBody,
+            DomainError::MissingRecipientTarget => Self::MissingRecipientTarget,
+            DomainError::AmbiguousRecipientTarget => Self::AmbiguousRecipientTarget,
+            DomainError::MissingMaxRecipients => Self::MissingMaxRecipients,
+            DomainError::InvalidRecipientBounds {
+                min_recipients,
+                max_recipients,
+            } => Self::InvalidRecipientBounds {
+                min_recipients: *min_recipients,
+                max_recipients: *max_recipients,
+            },
+            DomainError::RecipientCountGuardFailed {
+                matched_count,
+                min_recipients,
+                max_recipients,
+                matched_sessions,
+            } => Self::RecipientCountGuardFailed {
+                matched_count: *matched_count,
+                min_recipients: *min_recipients,
+                max_recipients: *max_recipients,
+                matched_sessions: matched_sessions.clone(),
+            },
+            DomainError::UnknownTargetSession { target } => Self::UnknownTargetSession {
+                target: target.as_str().to_owned(),
+            },
+            DomainError::UnknownMessage { message_id } => Self::UnknownMessage {
+                message_id: message_id.as_i64(),
+            },
+            DomainError::MessageNotRevocable { message_id, state } => Self::MessageNotRevocable {
+                message_id: message_id.as_i64(),
+                state: state.as_str().to_owned(),
+            },
+            DomainError::UnauthorizedSession { session_id } => Self::UnauthorizedSession {
+                session_id: session_id.as_str().to_owned(),
+            },
+            DomainError::SessionNotBound => Self::SessionNotBound,
+        }
+    }
+}
+
+impl From<DomainError> for WireDomainError {
+    fn from(error: DomainError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl TryFrom<WireDomainError> for DomainError {
+    type Error = DomainError;
+
+    fn try_from(error: WireDomainError) -> Result<Self, Self::Error> {
+        match error {
+            WireDomainError::InvalidSessionId { reason } => Ok(Self::InvalidSessionId { reason }),
+            WireDomainError::InvalidSessionSecret { reason } => {
+                Ok(Self::InvalidSessionSecret { reason })
+            }
+            WireDomainError::InvalidMessageId { value } => Ok(Self::InvalidMessageId { value }),
+            WireDomainError::InvalidTimestamp { value } => Ok(Self::InvalidTimestamp { value }),
+            WireDomainError::InvalidVendor { reason } => Ok(Self::InvalidVendor { reason }),
+            WireDomainError::InvalidDeliveryState { value } => {
+                Ok(Self::InvalidDeliveryState { value })
+            }
+            WireDomainError::InvalidRegisterMode { value } => {
+                Ok(Self::InvalidRegisterMode { value })
+            }
+            WireDomainError::EmptyWorkspace => Ok(Self::EmptyWorkspace),
+            WireDomainError::NixStoreWorkspace { workspace } => {
+                Ok(Self::NixStoreWorkspace { workspace })
+            }
+            WireDomainError::EmptyMessageBody => Ok(Self::EmptyMessageBody),
+            WireDomainError::MissingRecipientTarget => Ok(Self::MissingRecipientTarget),
+            WireDomainError::AmbiguousRecipientTarget => Ok(Self::AmbiguousRecipientTarget),
+            WireDomainError::MissingMaxRecipients => Ok(Self::MissingMaxRecipients),
+            WireDomainError::InvalidRecipientBounds {
+                min_recipients,
+                max_recipients,
+            } => Ok(Self::InvalidRecipientBounds {
+                min_recipients,
+                max_recipients,
+            }),
+            WireDomainError::RecipientCountGuardFailed {
+                matched_count,
+                min_recipients,
+                max_recipients,
+                matched_sessions,
+            } => Ok(Self::RecipientCountGuardFailed {
+                matched_count,
+                min_recipients,
+                max_recipients,
+                matched_sessions,
+            }),
+            WireDomainError::UnknownTargetSession { target } => Ok(Self::UnknownTargetSession {
+                target: SessionId::parse(&target)?,
+            }),
+            WireDomainError::UnknownMessage { message_id } => Ok(Self::UnknownMessage {
+                message_id: MessageId::new(message_id)?,
+            }),
+            WireDomainError::MessageNotRevocable { message_id, state } => {
+                Ok(Self::MessageNotRevocable {
+                    message_id: MessageId::new(message_id)?,
+                    state: DeliveryState::parse(&state)?,
+                })
+            }
+            WireDomainError::UnauthorizedSession { session_id } => Ok(Self::UnauthorizedSession {
+                session_id: SessionId::parse(&session_id)?,
+            }),
+            WireDomainError::SessionNotBound => Ok(Self::SessionNotBound),
+        }
+    }
+}
+
+/// Structured payload for `storage`, `multiplexer`, and generic `plugin` wire errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePluginError {
+    pub retryable: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl WirePluginError {
+    /// Constructs a structured non-domain plugin error payload.
+    pub fn new(retryable: bool, message: impl Into<String>) -> Self {
+        Self {
+            retryable,
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    /// Attaches an optional machine-readable error code label.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+}
+
+/// Typed structured `error.data` payload discriminated by `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireError {
+    Domain {
+        #[serde(flatten)]
+        error: WireDomainError,
+    },
+    Storage(WirePluginError),
+    Multiplexer(WirePluginError),
+    Plugin(WirePluginError),
+}
+
+impl WireError {
+    /// Builds a `kind: "domain"` wire error from a domain error value.
+    pub fn domain(error: impl Into<WireDomainError>) -> Self {
+        Self::Domain {
+            error: error.into(),
+        }
+    }
+
+    /// Builds a `kind: "storage"` wire error.
+    pub fn storage(retryable: bool, message: impl Into<String>) -> Self {
+        Self::Storage(WirePluginError::new(retryable, message))
+    }
+
+    /// Builds a `kind: "multiplexer"` wire error.
+    pub fn multiplexer(retryable: bool, message: impl Into<String>) -> Self {
+        Self::Multiplexer(WirePluginError::new(retryable, message))
+    }
+
+    /// Builds a `kind: "plugin"` wire error.
+    pub fn plugin(retryable: bool, message: impl Into<String>) -> Self {
+        Self::Plugin(WirePluginError::new(retryable, message))
+    }
+
+    /// Returns the error category discriminator.
+    pub const fn kind(&self) -> WireErrorKind {
+        match self {
+            Self::Domain { .. } => WireErrorKind::Domain,
+            Self::Storage(_) => WireErrorKind::Storage,
+            Self::Multiplexer(_) => WireErrorKind::Multiplexer,
+            Self::Plugin(_) => WireErrorKind::Plugin,
+        }
+    }
+
+    /// Returns the canonical JSON-RPC 2.0 error code for this error category.
+    pub const fn rpc_code(&self) -> i64 {
+        match self {
+            Self::Domain { .. } => ERR_DOMAIN_ERROR,
+            Self::Storage(_) => ERR_STORAGE_ERROR,
+            Self::Multiplexer(_) => ERR_MULTIPLEXER_ERROR,
+            Self::Plugin(_) => ERR_PLUGIN_ERROR,
+        }
+    }
+
+    /// Returns `true` when the error represents a transient failure safe to retry.
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Domain { .. } => false,
+            Self::Storage(err) | Self::Multiplexer(err) | Self::Plugin(err) => err.retryable,
+        }
+    }
+
+    /// Encodes this typed wire error into a JSON-RPC 2.0 [`RpcError`].
+    pub fn to_rpc_error(&self) -> Result<RpcError, ProtocolError> {
+        let message = match self {
+            Self::Domain { error } => DomainError::try_from(error.clone())
+                .map_or_else(|err| err.to_string(), |err| err.to_string()),
+            Self::Storage(err) | Self::Multiplexer(err) | Self::Plugin(err) => err.message.clone(),
+        };
+        let data = serde_json::to_value(self)?;
+        Ok(RpcError::with_data(self.rpc_code(), message, data))
+    }
+
+    /// Attempts to decode a structured [`WireError`] from an [`RpcError`]'s `data` field.
+    pub fn from_rpc_error(error: &RpcError) -> Result<Option<Self>, ProtocolError> {
+        match &error.data {
+            Some(value) => Ok(Some(serde_json::from_value(value.clone())?)),
+            None => Ok(None),
+        }
+    }
+}
+
+impl From<DomainError> for WireError {
+    fn from(error: DomainError) -> Self {
+        Self::domain(error)
+    }
+}
+
+impl From<&DomainError> for WireError {
+    fn from(error: &DomainError) -> Self {
+        Self::domain(error)
+    }
+}
+
 /// Structured payload carried in `RpcError::data` for typed error classification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcErrorData {
@@ -321,6 +643,16 @@ impl RpcError {
             Some(value) => Ok(Some(serde_json::from_value(value.clone())?)),
             None => Ok(None),
         }
+    }
+
+    /// Creates a JSON-RPC error from a typed [`WireError`].
+    pub fn from_wire_error(error: &WireError) -> Result<Self, ProtocolError> {
+        error.to_rpc_error()
+    }
+
+    /// Attempts to decode `self.data` as a typed [`WireError`].
+    pub fn wire_error(&self) -> Result<Option<WireError>, ProtocolError> {
+        WireError::from_rpc_error(self)
     }
 
     /// Builds a `-32700` parse error.
@@ -961,6 +1293,129 @@ mod tests {
         assert_eq!(method_domain(METHOD_INITIALIZE), None);
         assert_eq!(method_domain("/invalid"), None);
         assert_eq!(method_domain("storage/"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn wire_domain_error_bijection_covers_all_variants() -> TestResult {
+        let peer_a = SessionId::parse("peer-a")?;
+        let peer_b = SessionId::parse("peer-b")?;
+        let msg_id = MessageId::new(42)?;
+
+        let all_variants = vec![
+            DomainError::InvalidSessionId {
+                reason: "empty".to_owned(),
+            },
+            DomainError::InvalidSessionSecret {
+                reason: "control char".to_owned(),
+            },
+            DomainError::InvalidMessageId { value: -5 },
+            DomainError::InvalidTimestamp { value: -1 },
+            DomainError::InvalidVendor {
+                reason: "blank".to_owned(),
+            },
+            DomainError::InvalidDeliveryState {
+                value: "bogus".to_owned(),
+            },
+            DomainError::InvalidRegisterMode {
+                value: "bogus".to_owned(),
+            },
+            DomainError::EmptyWorkspace,
+            DomainError::NixStoreWorkspace {
+                workspace: "/nix/store/abc-repo".to_owned(),
+            },
+            DomainError::EmptyMessageBody,
+            DomainError::MissingRecipientTarget,
+            DomainError::AmbiguousRecipientTarget,
+            DomainError::MissingMaxRecipients,
+            DomainError::InvalidRecipientBounds {
+                min_recipients: 5,
+                max_recipients: 2,
+            },
+            DomainError::RecipientCountGuardFailed {
+                matched_count: 3,
+                min_recipients: 1,
+                max_recipients: 2,
+                matched_sessions: vec!["s1".to_owned(), "s2".to_owned(), "s3".to_owned()],
+            },
+            DomainError::UnknownTargetSession { target: peer_a },
+            DomainError::UnknownMessage { message_id: msg_id },
+            DomainError::MessageNotRevocable {
+                message_id: msg_id,
+                state: DeliveryState::Delivered,
+            },
+            DomainError::UnauthorizedSession { session_id: peer_b },
+            DomainError::SessionNotBound,
+        ];
+
+        for original in all_variants {
+            let wire = WireError::from(&original);
+            assert_eq!(wire.kind(), WireErrorKind::Domain);
+            assert_eq!(wire.rpc_code(), ERR_DOMAIN_ERROR);
+            assert!(!wire.is_retryable());
+
+            let rpc_err = RpcError::from_wire_error(&wire)?;
+            assert_eq!(rpc_err.code, ERR_DOMAIN_ERROR);
+
+            let resp = RpcResponse::err(Some(RequestId::Number(1)), rpc_err);
+            let line = encode_ndjson_line(&resp)?;
+            let decoded_resp: RpcResponse = decode_ndjson_line(&line)?;
+            let decoded_rpc = decoded_resp.error.ok_or("missing error")?;
+            let decoded_wire = decoded_rpc.wire_error()?.ok_or("missing wire error")?;
+            assert_eq!(decoded_wire, wire);
+
+            match decoded_wire {
+                WireError::Domain { error } => {
+                    let round_tripped = DomainError::try_from(error)?;
+                    assert_eq!(round_tripped, original);
+                }
+                WireError::Storage(_) | WireError::Multiplexer(_) | WireError::Plugin(_) => {
+                    return Err("expected WireError::Domain".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wire_plugin_error_categories_round_trip() -> TestResult {
+        let cases = vec![
+            (
+                WireError::storage(true, "database is locked"),
+                WireErrorKind::Storage,
+                ERR_STORAGE_ERROR,
+                true,
+            ),
+            (
+                WireError::multiplexer(false, "cmux binary not found"),
+                WireErrorKind::Multiplexer,
+                ERR_MULTIPLEXER_ERROR,
+                false,
+            ),
+            (
+                WireError::Plugin(
+                    WirePluginError::new(false, "invalid option: sync_workspace")
+                        .with_code("INVALID_OPTIONS"),
+                ),
+                WireErrorKind::Plugin,
+                ERR_PLUGIN_ERROR,
+                false,
+            ),
+        ];
+
+        for (wire, expected_kind, expected_code, expected_retryable) in cases {
+            assert_eq!(wire.kind(), expected_kind);
+            assert_eq!(wire.rpc_code(), expected_code);
+            assert_eq!(wire.is_retryable(), expected_retryable);
+
+            let rpc_err = wire.to_rpc_error()?;
+            assert_eq!(rpc_err.code, expected_code);
+            let decoded = rpc_err.wire_error()?.ok_or("missing wire error")?;
+            assert_eq!(decoded, wire);
+        }
+
+        // Unstructured standard JSON-RPC errors return Ok(None).
+        assert_eq!(RpcError::method_not_found("unknown").wire_error()?, None);
         Ok(())
     }
 }

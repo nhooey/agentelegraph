@@ -179,4 +179,74 @@ Standard JSON-RPC 2.0 error codes and `agentelegraph` plugin error codes:
 | `-32030` | `MULTIPLEXER_ERROR` | Multiplexer backend failure (`error.data.kind == "multiplexer"`). |
 | `-32040` | `PLUGIN_ERROR` | General plugin runtime failure (`error.data.kind == "plugin"`). |
 
-When `error.data` is present for structured plugin errors, it carries a `kind` discriminator (`"domain"`, `"storage"`, `"multiplexer"`, or `"plugin"`) along with optional `code`, `retryable`, and `details` fields.
+When `error.data` is present for structured plugin errors, it carries a `kind` discriminator (`"domain"`, `"storage"`, `"multiplexer"`, or `"plugin"`).
+
+### Structured `error.data` payloads
+
+Every structured plugin error uses `error.data.kind` so hosts can preserve exact error semantics across any plugin implementation language:
+
+- **Domain errors (`kind: "domain"`, code `-32010`):**
+  - Carry `"variant"` naming the exact `DomainError` variant plus its structured payload fields (never retryable).
+  - Supported variants and payload fields:
+    - `EmptyWorkspace`, `EmptyMessageBody`, `MissingRecipientTarget`, `AmbiguousRecipientTarget`, `MissingMaxRecipients`, `SessionNotBound` (no extra fields).
+    - `InvalidSessionId`, `InvalidSessionSecret`, `InvalidVendor` (`reason`: string).
+    - `InvalidMessageId`, `InvalidTimestamp` (`value`: integer).
+    - `InvalidDeliveryState`, `InvalidRegisterMode` (`value`: string).
+    - `NixStoreWorkspace` (`workspace`: string).
+    - `InvalidRecipientBounds` (`min_recipients`: integer, `max_recipients`: integer).
+    - `RecipientCountGuardFailed` (`matched_count`: integer, `min_recipients`: integer, `max_recipients`: integer, `matched_sessions`: array of strings).
+    - `UnknownTargetSession` (`target`: session ID string).
+    - `UnknownMessage` (`message_id`: positive integer).
+    - `MessageNotRevocable` (`message_id`: positive integer, `state`: `"pending"` \| `"delivered"` \| `"revoked"`).
+    - `UnauthorizedSession` (`session_id`: session ID string).
+- **Storage errors (`kind: "storage"`, code `-32020`), multiplexer errors (`kind: "multiplexer"`, code `-32030`), and generic plugin errors (`kind: "plugin"`, code `-32040`):**
+  - Carry `"retryable"` (boolean), `"message"` (string), and an optional machine-readable `"code"` (string).
+  - Set `"retryable": true` for transient I/O, lock-contention, or IPC failures and `"retryable": false` for permanent configuration or caller errors.
+
+**Examples:**
+
+```json
+{"jsonrpc":"2.0","id":4,"error":{"code":-32010,"message":"target session \"peer-missing\" is not registered","data":{"kind":"domain","variant":"UnknownTargetSession","target":"peer-missing"}}}
+{"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"database is locked","data":{"kind":"storage","retryable":true,"message":"database is locked"}}}
+{"jsonrpc":"2.0","id":6,"error":{"code":-32030,"message":"cmux binary not found","data":{"kind":"multiplexer","retryable":false,"message":"cmux binary not found"}}}
+{"jsonrpc":"2.0","id":7,"error":{"code":-32040,"message":"invalid option: sync_workspace","data":{"kind":"plugin","retryable":false,"message":"invalid option: sync_workspace","code":"INVALID_OPTIONS"}}}
+```
+
+## Runtime supervision and lifecycle guarantees
+
+### Environment inheritance and `stderr` forwarding
+
+- Spawned plugins inherit the host environment (including `HOME`, `XDG_DATA_HOME`, `CMUX_SURFACE_ID`, and `TMUX`) overlaid with any plugin-specific `env` entries.
+- The host continuously drains child `stderr` asynchronously and logs non-empty lines under tracing target `agentelegraph::plugin` tagged with the plugin alias and capability domain without blocking `stdout` NDJSON parsing.
+
+### Request timeouts and framing corruption recovery
+
+- Every RPC call in `long-lived` mode enforces a per-request `timeout_ms` budget (default `5000` ms, configurable per plugin).
+- If a request times out, the child writes non-JSON data to `stdout`, returns a malformed JSON-RPC envelope, or replies with a mismatched response `id`, the host fails the call with a typed error and immediately recycles (kills and reaps) the child process so corrupt framing state is never reused.
+- Valid JSON-RPC error responses (`domain`, `storage`, `multiplexer`, `plugin`, or standard JSON-RPC codes) preserve framing integrity and do not recycle the child.
+
+### Crash detection and bounded restart backoff
+
+- Long-lived plugins support `startup: eager` (spawn and run `initialize` immediately) and `startup: lazy` (defer spawn and `initialize` until the first request).
+- Unexpected child exit or `stdout` EOF fails the in-flight request with a typed crash error.
+- Under `restart_policy: on-failure`, the host restarts the child on subsequent calls after a bounded exponential backoff (`initial_backoff_ms` doubling per consecutive failure, capped at `max_backoff_ms`) and completes a fresh `initialize` handshake with `options` before serving new requests.
+- Under `restart_policy: never`, subsequent calls fail immediately without spawning a replacement process.
+
+### Graceful `shutdown` signal ordering
+
+When shutting down a long-lived plugin, the host executes an ordered teardown so no orphaned child process survives host exit:
+
+1. Send a `shutdown` JSON-RPC request and wait up to `shutdown_timeout_ms` for a response.
+2. Close child `stdin` so plugins waiting on EOF can flush and exit.
+3. Wait up to `shutdown_timeout_ms` for clean process exit.
+4. On Unix, send `SIGTERM` and wait up to `shutdown_timeout_ms` for signal-handled exit.
+5. Escalate to `SIGKILL` and reap the child process.
+
+### One-shot lifecycle flow
+
+For short-lived CLI commands and hooks (`agentelegraph launch`, `agentelegraph session-title`, `PostToolUse`, `SessionStart`), the host executes the one-shot flow within a tight `timeout_ms` budget (default `1000` ms):
+
+1. Spawn the plugin with inherited environment plus configured `env` and `kill_on_drop(true)`.
+2. Write `initialize` (with `mode: "one-shot"` and `options`) followed by the target domain RPC request(s) to `stdin`, flush, and close `stdin` immediately.
+3. Read and validate the `initialize` response (including `protocol_version` negotiation) and the target RPC response(s) within `timeout_ms`.
+4. Reap the exiting child (escalating to kill and reap on timeout or error) without leaving background processes behind.
