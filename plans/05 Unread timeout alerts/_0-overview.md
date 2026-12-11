@@ -7,7 +7,7 @@ needs:
   - durable-alert-state
   - sweeper-and-anti-loop
   - alert-rendering-and-docs
-observed-commit: b784864
+observed-commit: f9da742
 ---
 
 # Unread timeout alerts
@@ -42,7 +42,7 @@ This plan builds directly on [Uniform query and outbound status](../04%20Uniform
 
 - **Configuration:** shipped broker defaults for `messages.default_unread_alert_after_seconds` (`300` seconds), sweeper cadence, and `display.unread_alert_prefix`, with strict unknown-key coverage and regenerated `config/schema.yaml`.
 - **Protocol:** compact `notify_if_unread_after_seconds` parameter on the consolidated five-tool MCP `send` schema, plus `unread_alert_at` and `unread_alert_sent_at` fields on `MessageRecord`, `MessageQueryRow`, and `PendingOutboundSummary.unread_alert_in_seconds`.
-- **Storage:** SQLite migration `migrations/0007_unread_timeout_alerts.sql` adding nullable epoch-millisecond alert timestamps and a partial index for pending due alerts (reusing already-persisted `sessions.mode` from `migrations/0004_session_mode.sql`), plus symmetric `InMemoryStore` and `SqliteStore` atomic `claim_due_unread_alerts` operations.
+- **Storage:** SQLite migration `migrations/0008_unread_timeout_alerts.sql` adding nullable epoch-millisecond alert timestamps and a partial index for pending due alerts (reusing already-persisted `sessions.mode` from `migrations/0004_session_mode.sql`), plus symmetric `InMemoryStore` and `SqliteStore` atomic `claim_due_unread_alerts` operations.
 - **Scheduler:** background sweeper in `BrokerService` wired into `serve` with graceful `CancellationToken` shutdown, at-most-once claim-and-notify over `WakeupHub` and `ChannelRegistry`, strict anti-loop and `send-only` suppression invariants, and debug/runtime invariant assertions on `BrokerService` state transitions (asserting synthetic alert notifications never carry `unread_alert_at`, claimed alerts never fire twice, and `send-only` sessions never receive alert deliveries).
 - **Display and docs:** dedicated unread-timeout alert card formatter in `src/core/display/` respecting the 80-column rule cap and preserved newlines, plus concise guidance in `skills/agentelegraph/SKILL.md` and `README.md`.
 
@@ -51,7 +51,7 @@ flowchart LR
   upstream["Uniform query and outbound status"]
   config["Configuration (defaults and schema)"]
   protocol["Protocol (send param and alert fields)"]
-  storage["Storage (0007 migration and atomic claim)"]
+  storage["Storage (0008 migration and atomic claim)"]
   scheduler["Scheduler (sweeper and anti-loop)"]
   display["Display and docs (alert card and guides)"]
 
@@ -68,7 +68,7 @@ flowchart LR
 
 - The consolidated MCP `send` tool accepts an optional `notify_if_unread_after_seconds: Option<u64>` parameter where omitted (`None`) defaults to `messages.default_unread_alert_after_seconds` (`300` seconds in `config/defaults.yaml`), `Some(0)` disables the alert for fire-and-forget messages, and `Some(n)` (`n > 0`) schedules one alert if the message remains `pending` after `n` seconds.
 - `send` keeps its field name and generated JSON Schema compact so the five-tool MCP catalog stays at or below `4,500` bytes within Antigravity CLI limits.
-- Alert deadlines (`unread_alert_at_ms`) and one-shot claim timestamps (`unread_alert_sent_at_ms`) persist durably in SQLite (`migrations/0007_unread_timeout_alerts.sql`) with a partial index for pending due alerts, full behavioral parity in `InMemoryStore`, and direct projection into uniform `query` rows and `caller_awareness` countdowns.
+- Alert deadlines (`unread_alert_at_ms`) and one-shot claim timestamps (`unread_alert_sent_at_ms`) persist durably in SQLite (`migrations/0008_unread_timeout_alerts.sql`) with a partial index for pending due alerts, full behavioral parity in `InMemoryStore`, and direct projection into uniform `query` rows and `caller_awareness` countdowns.
 - A supervised background sweeper in `BrokerService` atomically claims due alerts at most once across concurrent ticks and broker restarts, notifies `from_session` via the `WakeupHub` and `ChannelRegistry` delivery path, suppresses alerts for delivered, revoked, `send-only` (using persisted `sessions.mode`), or inactive senders, and never schedules an unread alert on a synthetic alert notification itself.
 - `src/core/display/` renders unread timeout alerts with a dedicated compact formatter respecting the 80-column rule cap and preserved newlines, and `skills/agentelegraph/SKILL.md` and `README.md` document the default timeout, `0` opt-out, alert behavior, and uniform `query` inspection.
 

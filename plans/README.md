@@ -7,7 +7,6 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 
 | Plan | Ownership boundary |
 | --- | --- |
-| [01 Session lifecycle and payload fixes](01%20Session%20lifecycle%20and%20payload%20fixes/_0-overview.md) | Immediate reliability fixes from active multi-agent usage: single-shot `agentelegraph launch agy` prompt injection, resilient resumed `/exit` PTY auto-cancel and credential caching, clean-exit session deregister/reclaim without `session_secret` stalls, lean `send_message` and `wait_for_message` payloads, and bounded `session-title` latency with resumed `SessionStart` title-sync confirmation. |
 | [02 DRY and crate adoption](02%20DRY%20and%20crate%20adoption/_0-overview.md) | Preparatory cleanup adopting `tempfile`, `which`, `chrono`, `shlex`, `wildmatch`, `anstyle-parse`, `etcetera`, `humantime`, `textwrap`, and `comfy-table`, unifying `/healthz` into `BrokerClient`, extracting `McpHttpClient`, and deduplicating hooks, SQLite row decoding, and `src/bin/` helpers. |
 | [03 Deterministic guardrails](03%20Deterministic%20guardrails/_0-overview.md) | Fast, high-ROI guardrails protecting downstream plans: `clippy.toml` disallowed APIs, `cargo-machete` and `cargo-deny` Nix checks, `proptest` differential `InMemoryStore`/`SqliteStore` parity and chunk-boundary fuzzing, `insta` golden snapshots, and `cargo-nextest`. |
 | [04 Uniform query and outbound status](04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) | Uniform typed `Query` interface across CLI, HTTP, MCP, and storage, five-tool MCP consolidation (`register`, `query`, `send`, `revoke`, `wait`), and piggybacked live caller awareness on every command. |
@@ -19,11 +18,10 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 
 ## Portfolio dependency map
 
-`01 Session lifecycle and payload fixes` resolves urgent multi-agent lifecycle and payload bugs first, while `02 DRY and crate adoption` and `03 Deterministic guardrails` establish clean shared seams and fast automated checks ahead of core feature tracks (`04`–`05` and `06`–`07` in parallel, converging on `08 Storage plugins`), and `09 Long-tail verification and formal methods` holds independent deeper verification leaves that do not block product delivery:
+`02 DRY and crate adoption` and `03 Deterministic guardrails` establish clean shared seams and fast automated checks ahead of core feature tracks (`04`–`05` and `06`–`07` in parallel, converging on `08 Storage plugins`), while `09 Long-tail verification and formal methods` holds independent deeper verification leaves that do not block product delivery:
 
 ```mermaid
 flowchart LR
-  p01["01 Session lifecycle and payload fixes"]
   p02["02 DRY and crate adoption"]
   p03["03 Deterministic guardrails"]
   p04["04 Uniform query and outbound status"]
@@ -33,7 +31,6 @@ flowchart LR
   p08["08 Storage plugins"]
   p09["09 Long-tail verification and formal methods"]
 
-  p01 -.->|"lean payload continuity"| p04
   p02 --> p03
   p03 -.->|"recommended first"| p04
   p04 --> p05
