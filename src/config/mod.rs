@@ -31,9 +31,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub use model::{
-    AppConfig, ConfigError, ConfigParseError, ConfigSource, DisplayConfig, EffectiveConfig,
-    FlagOverrides, LaunchConfig, LogLevel, LoggingConfig, PromptNamePolicy, ServerConfig,
-    SessionsConfig, StorageConfig,
+    AppConfig, ConfigError, ConfigParseError, ConfigSource, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
+    DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
+    FlagOverrides, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
+    MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PromptNamePolicy,
+    RestartPolicy, ServerConfig, SessionsConfig, SqliteBackendOptions, StartupMode,
+    StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
 pub use validate::KNOWN_KEYS;

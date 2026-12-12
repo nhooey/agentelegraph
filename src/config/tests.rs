@@ -707,3 +707,265 @@ fn render_with_provenance_includes_launch_section_and_round_trips() {
     .unwrap();
     assert_eq!(reloaded.config, effective.config);
 }
+
+#[test]
+fn shipped_defaults_load_complete_plugins_config() {
+    let effective = load_shipped_defaults().unwrap();
+    let plugins = &effective.config.plugins;
+
+    assert_eq!(plugins.storage.backend, "sqlite");
+    assert_eq!(
+        plugins.storage.backends.get("sqlite"),
+        Some(&StorageBackendConfig::Sqlite {
+            options: SqliteBackendOptions {
+                db_path: "~/.local/share/agentelegraph/broker.sqlite3".to_owned(),
+                busy_timeout_ms: 5000,
+            },
+        })
+    );
+
+    assert!(plugins.multiplexer.sync_title);
+    assert_eq!(plugins.multiplexer.fallback, MultiplexerFallback::Osc2);
+    assert_eq!(
+        plugins.multiplexer.order,
+        vec!["cmux".to_owned(), "tmux".to_owned()]
+    );
+
+    let cmux = plugins
+        .multiplexer
+        .plugins
+        .get("cmux")
+        .expect("cmux plugin present in defaults")
+        .external();
+    assert_eq!(cmux.command, "agentelegraph-mux-cmux");
+    assert!(cmux.args.is_empty());
+    assert!(cmux.env.is_empty());
+    assert_eq!(cmux.timeout_ms, Some(1000));
+    assert_eq!(
+        cmux.effective_timeout_ms(DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS),
+        1000
+    );
+    assert_eq!(cmux.startup, StartupMode::Lazy);
+    assert_eq!(cmux.restart_policy, RestartPolicy::Never);
+    assert_eq!(
+        cmux.options.get("sync_workspace"),
+        Some(&serde_json::Value::Bool(false))
+    );
+
+    let tmux = plugins
+        .multiplexer
+        .plugins
+        .get("tmux")
+        .expect("tmux plugin present in defaults")
+        .external();
+    assert_eq!(tmux.command, "agentelegraph-mux-tmux");
+    assert_eq!(tmux.timeout_ms, Some(1000));
+    assert!(tmux.options.is_empty());
+}
+
+#[test]
+fn sparse_external_storage_and_multiplexer_plugins_preserve_opaque_options() {
+    let user_yaml = r#"
+plugins:
+  storage:
+    backend: datalevin
+    backends:
+      datalevin:
+        kind: external
+        command: agentelegraph-storage-datalevin
+        options:
+          db_path: "~/.local/share/agentelegraph/datalevin"
+          nested:
+            map_size_mb: 256
+            flags: ["wal", "sync"]
+  multiplexer:
+    order: [zellij, cmux, tmux]
+    plugins:
+      zellij:
+        kind: external
+        command: agentelegraph-mux-zellij
+        options: {}
+"#;
+
+    let effective = load_config(
+        Some((Path::new("user.yaml"), user_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+
+    assert_eq!(effective.config.plugins.storage.backend, "datalevin");
+    assert!(
+        effective
+            .config
+            .plugins
+            .storage
+            .backends
+            .contains_key("sqlite"),
+        "default sqlite backend should remain defined alongside sparse external backend"
+    );
+
+    let Some(StorageBackendConfig::External(datalevin)) =
+        effective.config.plugins.storage.backends.get("datalevin")
+    else {
+        panic!("expected datalevin external storage backend");
+    };
+    assert_eq!(datalevin.command, "agentelegraph-storage-datalevin");
+    assert!(datalevin.args.is_empty());
+    assert!(datalevin.env.is_empty());
+    assert_eq!(datalevin.timeout_ms, None);
+    assert_eq!(
+        datalevin.effective_timeout_ms(DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS),
+        5000
+    );
+    assert_eq!(datalevin.startup, StartupMode::Eager);
+    assert_eq!(datalevin.restart_policy, RestartPolicy::OnFailure);
+    assert_eq!(
+        datalevin.options.get("db_path"),
+        Some(&serde_json::json!("~/.local/share/agentelegraph/datalevin"))
+    );
+    assert_eq!(
+        datalevin.options.get("nested"),
+        Some(&serde_json::json!({
+            "map_size_mb": 256,
+            "flags": ["wal", "sync"]
+        }))
+    );
+
+    assert_eq!(
+        effective.config.plugins.multiplexer.order,
+        vec!["zellij".to_owned(), "cmux".to_owned(), "tmux".to_owned()]
+    );
+    let zellij = effective
+        .config
+        .plugins
+        .multiplexer
+        .plugins
+        .get("zellij")
+        .expect("zellij plugin present")
+        .external();
+    assert_eq!(zellij.command, "agentelegraph-mux-zellij");
+    assert_eq!(zellij.timeout_ms, None);
+    assert_eq!(
+        zellij.effective_timeout_ms(DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS),
+        1000
+    );
+    assert!(zellij.options.is_empty());
+
+    let rendered = effective.render_with_provenance();
+    let reloaded = load_config(
+        Some((Path::new("/tmp/rendered.yaml"), &rendered)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.config, effective.config);
+}
+
+#[test]
+fn plugin_enum_variants_parse_and_format() {
+    for (raw, expected) in [
+        ("osc2", MultiplexerFallback::Osc2),
+        ("none", MultiplexerFallback::None),
+    ] {
+        let user_yaml = format!("plugins:\n  multiplexer:\n    fallback: {raw}\n");
+        let effective = load_config(
+            Some((Path::new("user.yaml"), &user_yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(effective.config.plugins.multiplexer.fallback, expected);
+        assert_eq!(expected.as_str(), raw);
+        assert_eq!(expected.to_string(), raw);
+    }
+
+    for (raw, expected) in [("eager", StartupMode::Eager), ("lazy", StartupMode::Lazy)] {
+        assert_eq!(expected.as_str(), raw);
+        assert_eq!(expected.to_string(), raw);
+    }
+
+    for (raw, expected) in [
+        ("on-failure", RestartPolicy::OnFailure),
+        ("never", RestartPolicy::Never),
+    ] {
+        assert_eq!(expected.as_str(), raw);
+        assert_eq!(expected.to_string(), raw);
+    }
+
+    let bad_fallback = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "plugins:\n  multiplexer:\n    fallback: invalid\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(bad_fallback, ConfigError::Schema { .. }));
+}
+
+#[test]
+fn plugin_validation_rejects_empty_command_zero_timeout_and_disallowed_keys() {
+    let empty_command = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "plugins:\n  storage:\n    backends:\n      custom:\n        kind: external\n        command: \"   \"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(
+        empty_command
+            .to_string()
+            .contains("plugins.storage.backends.custom.command"),
+        "got: {empty_command}"
+    );
+
+    let zero_timeout = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "plugins:\n  multiplexer:\n    plugins:\n      cmux:\n        timeout_ms: 0\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(
+        zero_timeout
+            .to_string()
+            .contains("plugins.multiplexer.plugins.cmux.timeout_ms"),
+        "got: {zero_timeout}"
+    );
+
+    // Definitions must not accept an `enabled` boolean; activation uses explicit selectors.
+    let enabled_flag = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "plugins:\n  multiplexer:\n    plugins:\n      cmux:\n        enabled: true\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(enabled_flag, ConfigError::UnknownKey { ref key, .. } if key == "plugins.multiplexer.plugins.cmux.enabled"),
+        "got: {enabled_flag:?}"
+    );
+
+    let sqlite_typo = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "plugins:\n  storage:\n    backends:\n      sqlite:\n        options:\n          db_pat: \":memory:\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    let msg = sqlite_typo.to_string();
+    assert!(
+        msg.contains("plugins.storage.backends.sqlite.options.db_path"),
+        "expected suggestion for sqlite db_path, got: {msg}"
+    );
+}

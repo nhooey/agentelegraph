@@ -12,6 +12,9 @@ properties:
   logging:
     description: Broker logging settings.
     $ref: '#/$defs/LoggingConfig'
+  plugins:
+    description: Unified plugin configuration for storage backends and multiplexer integrations.
+    $ref: '#/$defs/PluginsConfig'
   server:
     description: Streamable HTTP MCP server listener settings.
     $ref: '#/$defs/ServerConfig'
@@ -29,6 +32,7 @@ required:
 - logging
 - display
 - launch
+- plugins
 $defs:
   DisplayFormat:
     description: Message and session list display formatting configuration.
@@ -156,6 +160,104 @@ $defs:
     additionalProperties: false
     required:
     - level
+  MultiplexerFallback:
+    description: Fallback terminal title mechanism used when no multiplexer plugin matches `detect`.
+    oneOf:
+    - description: Emit an OSC 2 terminal title escape sequence to `/dev/tty`.
+      type: string
+      const: osc2
+    - description: Do not emit a fallback terminal title sequence when no multiplexer matches.
+      type: string
+      const: none
+  MultiplexerPluginConfig:
+    description: Named multiplexer plugin definition under `plugins.multiplexer.plugins.<alias>`.
+    oneOf:
+    - description: Out-of-process stdio JSON-RPC 2.0 multiplexer plugin.
+      type: object
+      properties:
+        args:
+          description: Additional command-line arguments passed to the plugin executable.
+          type: array
+          default: []
+          items:
+            type: string
+        command:
+          description: Non-empty executable name or absolute path used to spawn the plugin subprocess.
+          type: string
+          minLength: 1
+        env:
+          description: Extra environment variables merged into the plugin subprocess environment.
+          type: object
+          additionalProperties:
+            type: string
+          default: {}
+        kind:
+          type: string
+          const: external
+        options:
+          description: Opaque plugin-specific configuration object forwarded verbatim in the `initialize` handshake.
+          type: object
+          additionalProperties: true
+          default: {}
+        restart_policy:
+          description: Restart policy for long-lived supervised plugins (`on-failure` or `never`).
+          $ref: '#/$defs/RestartPolicy'
+          default: on-failure
+        startup:
+          description: Startup policy for long-lived supervised plugins (`eager` or `lazy`).
+          $ref: '#/$defs/StartupMode'
+          default: eager
+        timeout_ms:
+          description: Per-request RPC timeout in milliseconds (>= 1; defaults to 5000 for storage and 1000 for one-shot multiplexer calls).
+          type:
+          - integer
+          - 'null'
+          format: uint64
+          minimum: 1
+      additionalProperties: false
+      required:
+      - kind
+      - command
+  MultiplexerPluginDomainConfig:
+    description: Multiplexer plugin domain configuration under `plugins.multiplexer`.
+    type: object
+    properties:
+      fallback:
+        description: Fallback title mechanism when no configured multiplexer plugin matches `detect`.
+        $ref: '#/$defs/MultiplexerFallback'
+      order:
+        description: Ordered priority list of multiplexer plugin aliases tried during `detect`.
+        type: array
+        items:
+          type: string
+      plugins:
+        description: Named multiplexer plugin definitions keyed by alias.
+        type: object
+        additionalProperties:
+          $ref: '#/$defs/MultiplexerPluginConfig'
+      sync_title:
+        description: Synchronizes the terminal or multiplexer title with the resolved session name.
+        type: boolean
+    additionalProperties: false
+    required:
+    - sync_title
+    - fallback
+    - order
+    - plugins
+  PluginsConfig:
+    description: Unified plugin configuration across all plugin capability domains.
+    type: object
+    properties:
+      multiplexer:
+        description: Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
+        $ref: '#/$defs/MultiplexerPluginDomainConfig'
+      storage:
+        description: Storage backend selection and named backend definitions.
+        $ref: '#/$defs/StoragePluginDomainConfig'
+    additionalProperties: false
+    required:
+    - storage
+    - multiplexer
   PromptNamePolicy:
     description: Policy controlling when `agentelegraph launch` prompts on `/dev/tty` for a session name.
     oneOf:
@@ -166,6 +268,15 @@ $defs:
       type: string
       const: always
     - description: Never prompt for a session name.
+      type: string
+      const: never
+  RestartPolicy:
+    description: Crash-recovery policy for long-lived supervised external plugins.
+    oneOf:
+    - description: Restart the plugin with bounded exponential backoff after unexpected exit or stdio EOF.
+      type: string
+      const: on-failure
+    - description: Do not automatically restart the plugin after exit.
       type: string
       const: never
   ServerConfig:
@@ -208,6 +319,94 @@ $defs:
     required:
     - ttl_seconds
     - max_wait_seconds
+  SqliteBackendOptions:
+    description: Built-in SQLite storage backend options under `plugins.storage.backends.<alias>.options`.
+    type: object
+    properties:
+      busy_timeout_ms:
+        description: SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      db_path:
+        description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
+        type: string
+        minLength: 1
+    additionalProperties: false
+    required:
+    - db_path
+    - busy_timeout_ms
+  StartupMode:
+    description: Startup policy for long-lived supervised external plugins.
+    oneOf:
+    - description: Spawn and complete `initialize` immediately during host startup.
+      type: string
+      const: eager
+    - description: Defer spawning and `initialize` until the first RPC call targeting the plugin.
+      type: string
+      const: lazy
+  StorageBackendConfig:
+    description: Named storage backend definition under `plugins.storage.backends.<alias>`.
+    oneOf:
+    - description: Built-in zero-IPC SQLite persistence backend.
+      type: object
+      properties:
+        kind:
+          type: string
+          const: sqlite
+        options:
+          description: Built-in SQLite backend options.
+          $ref: '#/$defs/SqliteBackendOptions'
+      additionalProperties: false
+      required:
+      - kind
+      - options
+    - description: Out-of-process stdio JSON-RPC 2.0 storage plugin.
+      type: object
+      properties:
+        args:
+          description: Additional command-line arguments passed to the plugin executable.
+          type: array
+          default: []
+          items:
+            type: string
+        command:
+          description: Non-empty executable name or absolute path used to spawn the plugin subprocess.
+          type: string
+          minLength: 1
+        env:
+          description: Extra environment variables merged into the plugin subprocess environment.
+          type: object
+          additionalProperties:
+            type: string
+          default: {}
+        kind:
+          type: string
+          const: external
+        options:
+          description: Opaque plugin-specific configuration object forwarded verbatim in the `initialize` handshake.
+          type: object
+          additionalProperties: true
+          default: {}
+        restart_policy:
+          description: Restart policy for long-lived supervised plugins (`on-failure` or `never`).
+          $ref: '#/$defs/RestartPolicy'
+          default: on-failure
+        startup:
+          description: Startup policy for long-lived supervised plugins (`eager` or `lazy`).
+          $ref: '#/$defs/StartupMode'
+          default: eager
+        timeout_ms:
+          description: Per-request RPC timeout in milliseconds (>= 1; defaults to 5000 for storage and 1000 for one-shot multiplexer calls).
+          type:
+          - integer
+          - 'null'
+          format: uint64
+          minimum: 1
+      additionalProperties: false
+      required:
+      - kind
+      - command
   StorageConfig:
     description: SQLite persistence configuration.
     type: object
@@ -225,3 +424,20 @@ $defs:
     required:
     - db_path
     - busy_timeout_ms
+  StoragePluginDomainConfig:
+    description: Storage plugin domain configuration under `plugins.storage`.
+    type: object
+    properties:
+      backend:
+        description: Active storage backend alias selected from `plugins.storage.backends`.
+        type: string
+        minLength: 1
+      backends:
+        description: Named storage backend definitions keyed by alias.
+        type: object
+        additionalProperties:
+          $ref: '#/$defs/StorageBackendConfig'
+    additionalProperties: false
+    required:
+    - backend
+    - backends

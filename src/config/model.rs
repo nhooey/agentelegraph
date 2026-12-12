@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub display: DisplayConfig,
     /// Launch UX and multiplexer title synchronization settings.
     pub launch: LaunchConfig,
+    /// Unified plugin configuration for storage backends and multiplexer integrations.
+    pub plugins: PluginsConfig,
 }
 
 /// Streamable HTTP MCP server listener configuration.
@@ -152,6 +154,208 @@ pub struct LaunchConfig {
     pub sync_mux_title: bool,
     /// Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
     pub sync_cmux_workspace: bool,
+}
+
+/// Default per-request RPC timeout in milliseconds for long-lived external storage plugins.
+pub const DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS: u64 = 5000;
+
+/// Default per-invocation RPC timeout in milliseconds for one-shot external multiplexer plugins.
+pub const DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS: u64 = 1000;
+
+/// Unified plugin configuration across all plugin capability domains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginsConfig {
+    /// Storage backend selection and named backend definitions.
+    pub storage: StoragePluginDomainConfig,
+    /// Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
+    pub multiplexer: MultiplexerPluginDomainConfig,
+}
+
+/// Storage plugin domain configuration under `plugins.storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoragePluginDomainConfig {
+    /// Active storage backend alias selected from `plugins.storage.backends`.
+    #[schemars(length(min = 1))]
+    pub backend: String,
+    /// Named storage backend definitions keyed by alias.
+    pub backends: BTreeMap<String, StorageBackendConfig>,
+}
+
+/// Built-in SQLite storage backend options under `plugins.storage.backends.<alias>.options`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SqliteBackendOptions {
+    /// Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
+    #[schemars(length(min = 1))]
+    pub db_path: String,
+    /// SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
+    #[schemars(range(min = 1))]
+    pub busy_timeout_ms: u64,
+}
+
+/// Named storage backend definition under `plugins.storage.backends.<alias>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StorageBackendConfig {
+    /// Built-in zero-IPC SQLite persistence backend.
+    Sqlite {
+        /// Built-in SQLite backend options.
+        options: SqliteBackendOptions,
+    },
+    /// Out-of-process stdio JSON-RPC 2.0 storage plugin.
+    External(ExternalPluginConfig),
+}
+
+/// Fallback terminal title mechanism used when no multiplexer plugin matches `detect`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MultiplexerFallback {
+    /// Emit an OSC 2 terminal title escape sequence to `/dev/tty`.
+    #[default]
+    Osc2,
+    /// Do not emit a fallback terminal title sequence when no multiplexer matches.
+    None,
+}
+
+impl MultiplexerFallback {
+    /// Returns the lowercase string representation of this fallback policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Osc2 => "osc2",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for MultiplexerFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Named multiplexer plugin definition under `plugins.multiplexer.plugins.<alias>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum MultiplexerPluginConfig {
+    /// Out-of-process stdio JSON-RPC 2.0 multiplexer plugin.
+    External(ExternalPluginConfig),
+}
+
+impl MultiplexerPluginConfig {
+    /// Returns the underlying external plugin configuration.
+    pub const fn external(&self) -> &ExternalPluginConfig {
+        match self {
+            Self::External(cfg) => cfg,
+        }
+    }
+}
+
+/// Multiplexer plugin domain configuration under `plugins.multiplexer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MultiplexerPluginDomainConfig {
+    /// Synchronizes the terminal or multiplexer title with the resolved session name.
+    pub sync_title: bool,
+    /// Fallback title mechanism when no configured multiplexer plugin matches `detect`.
+    pub fallback: MultiplexerFallback,
+    /// Ordered priority list of multiplexer plugin aliases tried during `detect`.
+    pub order: Vec<String>,
+    /// Named multiplexer plugin definitions keyed by alias.
+    pub plugins: BTreeMap<String, MultiplexerPluginConfig>,
+}
+
+/// Startup policy for long-lived supervised external plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupMode {
+    /// Spawn and complete `initialize` immediately during host startup.
+    #[default]
+    Eager,
+    /// Defer spawning and `initialize` until the first RPC call targeting the plugin.
+    Lazy,
+}
+
+impl StartupMode {
+    /// Returns the lowercase string representation of this startup mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eager => "eager",
+            Self::Lazy => "lazy",
+        }
+    }
+}
+
+impl fmt::Display for StartupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Crash-recovery policy for long-lived supervised external plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    /// Restart the plugin with bounded exponential backoff after unexpected exit or stdio EOF.
+    #[default]
+    OnFailure,
+    /// Do not automatically restart the plugin after exit.
+    Never,
+}
+
+impl RestartPolicy {
+    /// Returns the kebab-case string representation of this restart policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnFailure => "on-failure",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Shared configuration schema for out-of-process stdio JSON-RPC 2.0 plugins across all domains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPluginConfig {
+    /// Non-empty executable name or absolute path used to spawn the plugin subprocess.
+    #[schemars(length(min = 1))]
+    pub command: String,
+    /// Additional command-line arguments passed to the plugin executable.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment variables merged into the plugin subprocess environment.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Per-request RPC timeout in milliseconds (>= 1; defaults to 5000 for storage and 1000 for one-shot multiplexer calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub timeout_ms: Option<u64>,
+    /// Startup policy for long-lived supervised plugins (`eager` or `lazy`).
+    #[serde(default)]
+    pub startup: StartupMode,
+    /// Restart policy for long-lived supervised plugins (`on-failure` or `never`).
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
+    /// Opaque plugin-specific configuration object forwarded verbatim in the `initialize` handshake.
+    #[serde(default)]
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ExternalPluginConfig {
+    /// Returns the configured `timeout_ms` or falls back to `default_ms` when omitted.
+    pub const fn effective_timeout_ms(&self, default_ms: u64) -> u64 {
+        match self.timeout_ms {
+            Some(ms) => ms,
+            None => default_ms,
+        }
+    }
 }
 
 /// Origin layer for an effective configuration value.
