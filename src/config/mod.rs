@@ -1,27 +1,17 @@
-//! Shipped-defaults YAML configuration loader with auto-generated JSON Schema
-//! (serialized in YAML), sparse user overrides, environment variables,
-//! CLI flags, strict unknown-key checking, and per-key provenance.
+//! Shipped-defaults YAML configuration loader backed by `cli-plugin-config`,
+//! with auto-generated JSON Schema (serialized in YAML), sparse user overrides,
+//! `AGENTELEGRAPH__*` environment variables, CLI flags, and strict unknown-key
+//! rejection via `#[serde(deny_unknown_fields)]`.
 //!
 //! # Configuration format boundary
 //!
-//! All `agentelegraph`-owned configuration files use YAML:
+//! All `agentelegraph`-owned configuration files use pure YAML:
 //! `config/defaults.yaml`, `config/schema.yaml`, and the user override file at
-//! `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (with `.yml` fallback).
+//! `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
 //! External harness manifests, hook stdin/stdout envelopes, and machine-written
 //! state or cache files remain JSON by protocol boundary.
-//!
-//! # Library boundary
-//!
-//! - YAML layering (shipped defaults + sparse user overrides + env/CLI precedence) and
-//!   Levenshtein unknown-key suggestions are intentionally kept as small `std`-only
-//!   helpers rather than pulling in a layered-config or string-distance crate.
-//! - Watch item: track `serde-saphyr` as a potential pure-Rust successor to
-//!   `serde_yaml_ng` once mature.
 
-mod env;
-mod merge;
 mod model;
-mod provenance;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -30,8 +20,10 @@ mod validate;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cli_plugin_config::{LoadSpec, NamedYaml};
+
 pub use model::{
-    AppConfig, ConfigError, ConfigParseError, ConfigSource, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
+    AppConfig, ConfigError, ConfigParseError, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
     DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
     FlagOverrides, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
     MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PromptNamePolicy,
@@ -39,95 +31,44 @@ pub use model::{
     StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
-pub use validate::KNOWN_KEYS;
 
-use env::collect_env_overrides;
-use merge::{
-    collect_flag_overrides, merge_values, migrate_deprecated_keys, parse_yaml_mapping,
-    set_dotted_key,
-};
-use provenance::record_leaf_sources;
-use validate::{validate_config, validate_keys};
+use validate::validate_config;
+
+/// Application name used for XDG config discovery and `AGENTELEGRAPH__*` env overrides.
+pub const APP_NAME: &str = "agentelegraph";
 
 /// Complete shipped defaults file embedded at compile time.
 pub const SHIPPED_DEFAULTS: &str = include_str!("../../config/defaults.yaml");
 
-/// Resolves the primary default user configuration path (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`).
-pub fn default_user_config_path(
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    crate::util::xdg::resolve_app_config_dir(xdg_config_home, home_dir)
-        .map(|dir| dir.join("config.yaml"))
+const ENV_PREFIX: &str = "AGENTELEGRAPH__";
+
+/// Resolves `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (falling back to
+/// `~/.config/agentelegraph/config.yaml`) via `cli-plugin-config` / `etcetera`.
+pub fn default_user_config_path() -> Result<PathBuf, ConfigError> {
+    Ok(cli_plugin_config::xdg_config_path(APP_NAME)?)
 }
 
-/// Resolves the default user configuration path on disk, preferring `config.yaml`
-/// and falling back to `config.yml` when `config.yaml` does not exist.
-pub fn resolve_default_user_config_path(
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let dir = crate::util::xdg::resolve_app_config_dir(xdg_config_home, home_dir)?;
-    let yaml_path = dir.join("config.yaml");
-    if yaml_path.exists() {
-        return Some(yaml_path);
-    }
-    let yml_path = dir.join("config.yml");
-    if yml_path.exists() {
-        return Some(yml_path);
-    }
-    Some(yaml_path)
-}
-
-/// Loads and merges configuration from shipped defaults, optional user file, environment map, and CLI flags.
+/// Loads and merges configuration from shipped defaults, optional user YAML,
+/// `AGENTELEGRAPH__*` environment variables, and CLI flags.
 pub fn load_config(
     user_file: Option<(&Path, &str)>,
     env_vars: &BTreeMap<String, String>,
     flags: &FlagOverrides,
 ) -> Result<EffectiveConfig, ConfigError> {
-    let base_map = parse_yaml_mapping(SHIPPED_DEFAULTS, "defaults")?;
-    validate_keys(&base_map, "defaults")?;
+    let mut cli_sets = collect_env_sets(env_vars);
+    cli_sets.extend(collect_flag_sets(flags));
 
-    let mut merged = serde_yaml_ng::Value::Mapping(base_map.clone());
-    let mut provenance = BTreeMap::new();
-    let mut warnings = Vec::new();
-    record_leaf_sources(&base_map, "", &ConfigSource::Defaults, &mut provenance);
-
-    if let Some((path, contents)) = user_file {
-        let label = path.display().to_string();
-        let mut user_map = parse_yaml_mapping(contents, &label)?;
-        migrate_deprecated_keys(&mut user_map, &label, &mut warnings);
-        validate_keys(&user_map, &label)?;
-        let source = ConfigSource::User(path.to_path_buf());
-        merged = merge_values(merged, serde_yaml_ng::Value::Mapping(user_map.clone()));
-        record_leaf_sources(&user_map, "", &source, &mut provenance);
+    let empty_env = BTreeMap::new();
+    let user_label = user_file.map(|(path, _)| format!("user: {}", path.display()));
+    let mut spec = LoadSpec::new(APP_NAME, SHIPPED_DEFAULTS, &empty_env, &cli_sets);
+    if let (Some(label), Some((_, yaml))) = (user_label.as_deref(), user_file) {
+        spec.user_yaml = Some(NamedYaml { label, yaml });
     }
 
-    let env_entries = collect_env_overrides(env_vars)?;
-    for (dotted_key, value, var_name) in env_entries {
-        let source = ConfigSource::Env(var_name);
-        merged = set_dotted_key(merged, &dotted_key, value);
-        provenance.insert(dotted_key, source);
-    }
-
-    let flag_entries = collect_flag_overrides(flags);
-    for (dotted_key, value, flag_name) in flag_entries {
-        let source = ConfigSource::Flag(flag_name);
-        merged = set_dotted_key(merged, &dotted_key, value);
-        provenance.insert(dotted_key, source);
-    }
-
-    let config: AppConfig =
-        serde_yaml_ng::from_value(merged).map_err(|err| ConfigError::Schema {
-            message: err.to_string(),
-        })?;
-
-    validate_config(&config, &provenance)?;
-
+    let loaded = cli_plugin_config::load_from::<AppConfig>(&spec)?;
+    validate_config(&loaded.value)?;
     Ok(EffectiveConfig {
-        config,
-        provenance,
-        warnings,
+        config: loaded.value,
     })
 }
 
@@ -141,39 +82,80 @@ pub fn load_from_environment(
     explicit_config_path: Option<&Path>,
     flags: &FlagOverrides,
 ) -> Result<EffectiveConfig, ConfigError> {
-    let env_vars: BTreeMap<String, String> = std::env::vars().collect();
-    let home = env_vars.get("HOME").map(PathBuf::from);
     let user_path = match explicit_config_path {
-        Some(path) => Some(path.to_path_buf()),
-        None => resolve_default_user_config_path(
-            env_vars.get("XDG_CONFIG_HOME").map(String::as_str),
-            home.as_deref(),
-        ),
+        Some(path) => path.to_path_buf(),
+        None => default_user_config_path()?,
     };
 
-    let loaded_user = match user_path {
-        Some(path) if path.exists() => {
-            let text = std::fs::read_to_string(&path).map_err(|err| ConfigError::ReadFile {
-                path: path.display().to_string(),
-                message: err.to_string(),
-            })?;
-            Some((path, text))
-        }
-        Some(path) if explicit_config_path.is_some() => {
-            return Err(ConfigError::ReadFile {
-                path: path.display().to_string(),
-                message: "file does not exist".to_owned(),
-            });
-        }
-        _ => None,
+    let loaded_user = if explicit_config_path.is_some() || user_path.exists() {
+        let text = std::fs::read_to_string(&user_path).map_err(|source| {
+            cli_plugin_config::ConfigError::Io {
+                path: user_path.clone(),
+                source,
+            }
+        })?;
+        Some((user_path, text))
+    } else {
+        None
     };
 
+    let env_vars: BTreeMap<String, String> = std::env::vars().collect();
     let user_ref = loaded_user
         .as_ref()
         .map(|(path, text)| (path.as_path(), text.as_str()));
-    let effective = load_config(user_ref, &env_vars, flags)?;
-    for warning in &effective.warnings {
-        eprintln!("warning: {warning}");
-    }
-    Ok(effective)
+    load_config(user_ref, &env_vars, flags)
+}
+
+/// Translates `AGENTELEGRAPH__<SECTION>__<KEY>` environment variables into dotted
+/// `key.path=yaml_value` overrides while preserving snake_case field names.
+fn collect_env_sets(env_vars: &BTreeMap<String, String>) -> Vec<String> {
+    env_vars
+        .iter()
+        .filter_map(|(var_name, raw_val)| {
+            let remainder = var_name.strip_prefix(ENV_PREFIX)?;
+            let segments: Vec<String> = remainder
+                .split("__")
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if segments.is_empty() {
+                return None;
+            }
+            Some(format!("{}={raw_val}", segments.join(".")))
+        })
+        .collect()
+}
+
+fn quote_yaml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
+}
+
+fn collect_flag_sets(flags: &FlagOverrides) -> Vec<String> {
+    let candidates: [Option<String>; 7] = [
+        flags
+            .host
+            .as_deref()
+            .map(|v| format!("server.host={}", quote_yaml_string(v))),
+        flags.port.map(|v| format!("server.port={v}")),
+        flags
+            .mcp_path
+            .as_deref()
+            .map(|v| format!("server.mcp_path={}", quote_yaml_string(v))),
+        flags
+            .db_path
+            .as_deref()
+            .map(|v| format!("storage.db_path={}", quote_yaml_string(v))),
+        flags
+            .ttl_seconds
+            .map(|v| format!("sessions.ttl_seconds={v}")),
+        flags
+            .log_level
+            .as_deref()
+            .map(|v| format!("logging.level={}", quote_yaml_string(v))),
+        flags
+            .prompt_name
+            .map(|policy| format!("launch.prompt_name={}", quote_yaml_string(policy.as_str()))),
+    ];
+
+    candidates.into_iter().flatten().collect()
 }

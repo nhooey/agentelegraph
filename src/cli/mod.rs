@@ -309,14 +309,18 @@ impl From<PreviewFormatArg> for PreviewMode {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Print effective configuration with per-key layer provenance, or the shipped defaults.
+    /// Print effective merged YAML configuration.
     Show {
         #[command(flatten)]
         overrides: ServeOverrides,
-        /// Print the complete shipped defaults file verbatim.
-        #[arg(long)]
-        defaults: bool,
     },
+    /// Validate configuration and exit 0 on success or 2 on error.
+    Check {
+        #[command(flatten)]
+        overrides: ServeOverrides,
+    },
+    /// Print the complete shipped defaults YAML verbatim.
+    PrintDefault,
     /// Print the JSON Schema (serialized as YAML) for editor autocomplete and validation.
     Schema,
 }
@@ -573,7 +577,28 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["agentelegraph", "preview", "--format", "invalid"]).is_err());
         assert!(Cli::try_parse_from(["agentelegraph", "config", "show"]).is_ok());
-        assert!(Cli::try_parse_from(["agentelegraph", "config", "show", "--defaults"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "config",
+                "show",
+                "--config",
+                "/tmp/config.yaml"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "check"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "config",
+                "check",
+                "--config",
+                "/tmp/config.yaml"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "config", "print-default"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "config", "schema"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "session-title"]).is_ok());
         assert!(

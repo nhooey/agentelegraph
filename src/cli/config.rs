@@ -12,23 +12,32 @@ pub fn run(action: ConfigCommand) -> ExitCode {
             print!("{SHIPPED_SCHEMA}");
             ExitCode::SUCCESS
         }
-        ConfigCommand::Show { defaults: true, .. } => {
+        ConfigCommand::PrintDefault => {
             print!("{SHIPPED_DEFAULTS}");
             ExitCode::SUCCESS
         }
-        ConfigCommand::Show {
-            overrides,
-            defaults: false,
-        } => {
+        ConfigCommand::Show { overrides } => {
             let flags = FlagOverrides::from(&overrides);
-            match load_from_environment(overrides.config.as_deref(), &flags) {
-                Ok(effective) => {
-                    println!("{}", effective.render_with_provenance());
+            match load_from_environment(overrides.config.as_deref(), &flags)
+                .and_then(|effective| effective.render_yaml())
+            {
+                Ok(rendered) => {
+                    print!("{rendered}");
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("config error: {err}");
                     ExitCode::FAILURE
+                }
+            }
+        }
+        ConfigCommand::Check { overrides } => {
+            let flags = FlagOverrides::from(&overrides);
+            match load_from_environment(overrides.config.as_deref(), &flags) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("config error: {err}");
+                    ExitCode::from(2)
                 }
             }
         }

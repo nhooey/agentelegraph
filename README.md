@@ -29,11 +29,12 @@ agentelegraph cancel-waiter --all
 agentelegraph cancel-waiter --all --json
 ```
 
-Inspect the complete shipped defaults, the YAML configuration schema, or the effective merged configuration with per-key layer provenance:
+Inspect the complete shipped defaults, the YAML configuration schema, validate configuration, or print the effective merged YAML configuration:
 
 ```bash
-agentelegraph config show --defaults
+agentelegraph config print-default
 agentelegraph config schema
+agentelegraph config check
 agentelegraph config show
 ```
 
@@ -45,7 +46,7 @@ agentelegraph preview --format terminal
 agentelegraph preview --format markdown
 ```
 
-Configuration layers merge in order: shipped defaults (`config/defaults.yaml`), sparse user file (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`, falling back to `config.yml`), environment variables (`AGENTELEGRAPH_<SECTION>_<KEY>`), and CLI flags (`--host`, `--port`, `--mcp-path`, `--db-path`, `--ttl-seconds`, `--log-level`).
+Configuration layers merge in order: shipped defaults (`config/defaults.yaml`), sparse user file (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`), environment variables (`AGENTELEGRAPH__<SECTION>__<KEY>`), and CLI flags (`--host`, `--port`, `--mcp-path`, `--db-path`, `--ttl-seconds`, `--log-level`).
 The auto-generated JSON Schema serialized in YAML (`config/schema.yaml`, also printed by `agentelegraph config schema`) enables live editor autocomplete, hover docs, and validation via `yaml-language-server`.
 Message prefixes, emoji denoters, separators, header underlines, card framing (`display.frame_body`), and adaptive rule widths (`display.rule_max_width` capped at 120 columns when terminal width is known, and `display.rule_fallback_width` defaulting to 80 columns when unknown) are configurable under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and take effect programmatically in MCP responses, `notifications/claude/channel`, Claude Code's `PostToolUse` hook, and `agentelegraph preview`.
 Framed message cards preserve sender newlines verbatim without manual hard wrapping so terminals and chat harnesses wrap paragraphs naturally.

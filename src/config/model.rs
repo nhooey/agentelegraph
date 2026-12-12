@@ -358,26 +358,6 @@ impl ExternalPluginConfig {
     }
 }
 
-/// Origin layer for an effective configuration value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigSource {
-    Defaults,
-    User(PathBuf),
-    Env(String),
-    Flag(String),
-}
-
-impl fmt::Display for ConfigSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Defaults => f.write_str("defaults"),
-            Self::User(path) => write!(f, "user: {}", path.display()),
-            Self::Env(var) => write!(f, "env: {var}"),
-            Self::Flag(flag) => write!(f, "flag: {flag}"),
-        }
-    }
-}
-
 /// Sparse CLI flag overrides applied as the highest-precedence layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlagOverrides {
@@ -390,12 +370,19 @@ pub struct FlagOverrides {
     pub prompt_name: Option<PromptNamePolicy>,
 }
 
-/// Merged configuration paired with per-key provenance and deprecation warnings.
+/// Validated effective configuration loaded from defaults, user YAML, env vars, and CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
     pub config: AppConfig,
-    pub provenance: BTreeMap<String, ConfigSource>,
-    pub warnings: Vec<String>,
+}
+
+impl EffectiveConfig {
+    /// Renders the effective merged configuration as lean YAML.
+    pub fn render_yaml(&self) -> Result<String, ConfigError> {
+        serde_yaml_ng::to_string(&self.config).map_err(|err| ConfigError::Schema {
+            message: err.to_string(),
+        })
+    }
 }
 
 /// Underlying parse error preserved by [`ConfigError::InvalidValue`].
@@ -403,31 +390,17 @@ pub struct EffectiveConfig {
 pub enum ConfigParseError {
     #[error(transparent)]
     Addr(#[from] std::net::AddrParseError),
-    #[error(transparent)]
-    Int(#[from] std::num::ParseIntError),
 }
 
 /// Typed errors returned when loading or validating configuration.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("failed to parse YAML in {source_label}: {message}")]
-    Parse {
-        source_label: String,
-        message: String,
-    },
-    #[error("failed to read config file {path}: {message}")]
-    ReadFile { path: String, message: String },
-    #[error("unknown config key {key:?} in {source_label}{suggestion}")]
-    UnknownKey {
-        key: String,
-        source_label: String,
-        suggestion: String,
-    },
-    #[error("invalid value for {key:?} ({value:?}) from {source_label}: {reason}")]
+    #[error(transparent)]
+    Loader(#[from] cli_plugin_config::ConfigError),
+    #[error("invalid value for {key:?} ({value:?}): {reason}")]
     InvalidValue {
         key: String,
         value: String,
-        source_label: String,
         reason: String,
         #[source]
         source: Option<ConfigParseError>,
@@ -442,12 +415,7 @@ impl AppConfig {
         if self.storage.db_path == ":memory:" {
             return PathBuf::from(":memory:");
         }
-        if let Some(rest) = self.storage.db_path.strip_prefix("~/")
-            && let Some(home) = home_dir
-        {
-            return home.join(rest);
-        }
-        PathBuf::from(&self.storage.db_path)
+        cli_plugin_config::expand_tilde(&self.storage.db_path, home_dir)
     }
 
     pub fn bind_addr(&self) -> Result<std::net::SocketAddr, ConfigError> {
@@ -458,7 +426,6 @@ impl AppConfig {
             .map_err(|err| ConfigError::InvalidValue {
                 key: "server.host".to_owned(),
                 value: self.server.host.clone(),
-                source_label: "effective".to_owned(),
                 reason: "must be a valid IPv4 or IPv6 address".to_owned(),
                 source: Some(ConfigParseError::Addr(err)),
             })?;

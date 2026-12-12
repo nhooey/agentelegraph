@@ -28,11 +28,11 @@ const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
     "TMUX_PANE",
 ];
 
-const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE";
+const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
 
 /// Builds an isolated `agentelegraph` `Command` that scrubs live multiplexer
 /// environment variables (`CMUX_*`, `TMUX*`) and sets
-/// `AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE=false` so integration tests never mutate
+/// `AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE=false` so integration tests never mutate
 /// the developer's live terminal tab or window title.
 fn agentelegraph_cmd() -> Command {
     let mut cmd = Command::new(bin_path());
@@ -45,7 +45,7 @@ fn agentelegraph_cmd() -> Command {
 
 /// Builds an isolated `agentelegraph` PTY `CommandBuilder` that scrubs live
 /// multiplexer environment variables (`CMUX_*`, `TMUX*`) and sets
-/// `AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE=false`.
+/// `AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE=false`.
 #[cfg(unix)]
 fn agentelegraph_pty_cmd() -> portable_pty::CommandBuilder {
     let mut cmd = portable_pty::CommandBuilder::new(bin_path());

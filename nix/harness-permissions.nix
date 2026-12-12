@@ -8,6 +8,8 @@
     "command(agentelegraph cancel-waiter)"
     "command(agentelegraph preview)"
     "command(agentelegraph config show)"
+    "command(agentelegraph config check)"
+    "command(agentelegraph config print-default)"
     "command(agentelegraph config schema)"
   ];
 
@@ -21,6 +23,8 @@
     "Bash(agentelegraph cancel-waiter:*)"
     "Bash(agentelegraph preview:*)"
     "Bash(agentelegraph config show:*)"
+    "Bash(agentelegraph config check:*)"
+    "Bash(agentelegraph config print-default:*)"
     "Bash(agentelegraph config schema:*)"
   ];
 }
