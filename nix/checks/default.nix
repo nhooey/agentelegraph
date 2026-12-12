@@ -1,8 +1,7 @@
 {
   pkgs,
   craneLib,
-  commonArgs,
-  cargoArtifacts,
+  withArtifacts,
   agentelegraph,
   muxE2eApp,
   checkAgyWorkaroundsApp,
@@ -16,8 +15,7 @@ let
     inherit
       pkgs
       craneLib
-      commonArgs
-      cargoArtifacts
+      withArtifacts
       ;
   };
   shellChecks = import ./shell.nix {

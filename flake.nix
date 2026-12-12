@@ -94,6 +94,7 @@
       perSystem =
         {
           config,
+          lib,
           pkgs,
           system,
           ...
@@ -104,19 +105,17 @@
             inherit system;
             config.allowUnfree = true;
           };
-          extraAssetFilter =
-            path: type:
-            (pkgs.lib.hasSuffix ".sql" path)
-            || (pkgs.lib.hasSuffix "defaults.yaml" path)
-            || (pkgs.lib.hasSuffix "schema.yaml" path)
-            || (pkgs.lib.hasSuffix "launchd-agent.plist.in" path)
-            || (pkgs.lib.hasSuffix "SKILL.md" path)
-            || (pkgs.lib.hasInfix "/plugins/" path)
-            || (pkgs.lib.hasInfix "/tests/fixtures/" path)
-            || (craneLib.filterCargoSources path type);
-          src = pkgs.lib.cleanSourceWith {
-            src = ./.;
-            filter = extraAssetFilter;
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              (craneLib.fileset.commonCargoSources ./.)
+              ./config
+              ./migrations
+              ./nix/modules/launchd-agent.plist.in
+              ./plugins
+              ./skills/agentelegraph/SKILL.md
+              ./tests/fixtures
+            ];
           };
 
           commonArgs = {
@@ -127,17 +126,14 @@
             cargoExtraArgs = "--no-default-features";
           };
 
-          cargoArtifacts = craneLib.buildDepsOnly (
-            commonArgs
-            // {
-              src = craneLib.cleanCargoSource ./.;
-            }
-          );
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          withArtifacts = commonArgs // {
+            inherit cargoArtifacts;
+          };
 
           agentelegraph = craneLib.buildPackage (
-            commonArgs
+            withArtifacts
             // {
-              inherit cargoArtifacts;
               doCheck = false;
               meta.mainProgram = "agentelegraph";
               postInstall = ''
@@ -269,8 +265,7 @@
             inherit
               pkgs
               craneLib
-              commonArgs
-              cargoArtifacts
+              withArtifacts
               agentelegraph
               muxE2eApp
               checkAgyWorkaroundsApp
@@ -294,6 +289,7 @@
             packages = [
               pkgs.bash
               pkgs.cargo
+              pkgs.cargo-nextest
               pkgs.clippy
               pkgs.coreutils
               pkgs.curl

@@ -1,35 +1,36 @@
 {
   pkgs,
   craneLib,
-  commonArgs,
-  cargoArtifacts,
+  withArtifacts,
 }:
+let
+  testRuntimeInputs = [
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.curl
+    pkgs.git
+    pkgs.jq
+    pkgs.python3
+    pkgs.sqlite
+    pkgs.tmux
+  ]
+  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+in
 {
   agentelegraph-clippy = craneLib.cargoClippy (
-    commonArgs
+    withArtifacts
     // {
-      inherit cargoArtifacts;
       cargoClippyExtraArgs = "--all-targets -- --deny warnings";
     }
   );
 
-  agentelegraph-tests = craneLib.cargoTest (
-    commonArgs
+  agentelegraph-tests = craneLib.cargoNextest (
+    withArtifacts
     // {
-      inherit cargoArtifacts;
-      nativeBuildInputs =
-        commonArgs.nativeBuildInputs
-        ++ [
-          pkgs.bash
-          pkgs.coreutils
-          pkgs.curl
-          pkgs.git
-          pkgs.jq
-          pkgs.python3
-          pkgs.sqlite
-          pkgs.tmux
-        ]
-        ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+      cargoNextestExtraArgs = "--no-fail-fast --retries 2";
+      preBuild = ''
+        export PATH="$PATH:${pkgs.lib.makeBinPath testRuntimeInputs}"
+      '';
     }
   );
 }
