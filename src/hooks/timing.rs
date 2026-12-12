@@ -361,24 +361,24 @@ mod tests {
 
         let launch_cases = [
             (
-                "/agentelegraph register as \"github-config\"",
+                "/agentelegraph register as \"example-repo\"",
                 workspace_hint,
-                Some("github-config"),
+                Some("example-repo"),
             ),
             (
-                "/agentelegraph register as \"github-config: cleanup\"",
+                "/agentelegraph register as \"example-repo: cleanup\"",
                 explicit_hint,
-                Some("github-config: cleanup"),
+                Some("example-repo: cleanup"),
             ),
             (
-                "/agentelegraph register as \"github-config\"",
+                "/agentelegraph register as \"example-repo\"",
                 on_demand_hint,
-                Some("github-config"),
+                Some("example-repo"),
             ),
             (
-                "/agentelegraph register as \"github-config: cleanup\"",
+                "/agentelegraph register as \"example-repo: cleanup\"",
                 on_demand_hint,
-                Some("github-config: cleanup"),
+                Some("example-repo: cleanup"),
             ),
             ("/agentelegraph register", resumed_hint, None),
             ("/agentelegraph register on-demand", resumed_hint, None),
