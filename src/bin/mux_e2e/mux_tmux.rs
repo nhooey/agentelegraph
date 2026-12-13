@@ -268,19 +268,45 @@ pub(crate) fn ensure_pane(
 }
 
 fn pane_id_for_role(run_id: &str, role: &str) -> Result<String, DriverError> {
-    let obs = observe(run_id);
-    obs.panes
-        .into_iter()
-        .find(|p| p.window_name == role)
-        .map(|p| p.pane_id)
-        .ok_or_else(|| DriverError::Runtime(format!("tmux pane for role {role} not found")))
+    let target = format!("={}", session_name(run_id));
+    if let Ok(out) = run_tmux(
+        run_id,
+        &[
+            "list-panes",
+            "-s",
+            "-t",
+            &target,
+            "-F",
+            "#{pane_id}|@@|#{window_name}",
+        ],
+    ) && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some((pane_id, window_name)) = line.split_once("|@@|")
+                && window_name == role
+            {
+                return Ok(pane_id.to_owned());
+            }
+        }
+    }
+    Err(DriverError::Runtime(format!(
+        "tmux pane for role {role} not found"
+    )))
 }
 
-pub(crate) async fn send_line(run_id: &str, role: &str, text: &str) -> Result<(), DriverError> {
+pub(crate) async fn send_line(
+    run_id: &str,
+    role: &str,
+    text: &str,
+    enter_delay: Duration,
+) -> Result<(), DriverError> {
     let pane_id = pane_id_for_role(run_id, role)?;
     if !text.is_empty() {
         run_tmux_checked(run_id, &["send-keys", "-t", &pane_id, "-l", "--", text])?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !enter_delay.is_zero() {
+            tokio::time::sleep(enter_delay).await;
+        }
     }
     run_tmux_checked(run_id, &["send-keys", "-t", &pane_id, "Enter"])?;
     Ok(())

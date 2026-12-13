@@ -254,7 +254,7 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
                     }
                 }
             } else {
-                let _ = emit_soak_summary(cfg, false, 0, 0, 0, rc);
+                let _ = emit_soak_summary(cfg, false, 0, 0, Duration::ZERO, rc);
             }
             rc
         };
