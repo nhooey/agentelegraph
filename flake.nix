@@ -110,10 +110,6 @@
         }:
         let
           craneLib = crane.mkLib pkgs;
-          pkgsUnfree = import inputs.nixpkgs {
-            inherit system;
-            config.allowUnfree = true;
-          };
           cargoVendorDir = craneLib.vendorCargoDeps {
             cargoLock = ./Cargo.lock;
             outputHashes = {
@@ -203,8 +199,8 @@
             runtimeInputs = [
               agentelegraph
               pkgs.git
-              pkgsUnfree.claude-code
-              pkgsUnfree.antigravity-cli
+              pkgs.claude-code
+              pkgs.antigravity-cli
               pkgs.codex
               pkgs.opencode
             ];
@@ -214,6 +210,16 @@
           };
         in
         {
+          _module.args.pkgs = import inputs.nixpkgs {
+            inherit system;
+            config.allowUnfreePredicate =
+              pkg:
+              builtins.elem (lib.getName pkg) [
+                "antigravity-cli"
+                "claude-code"
+              ];
+          };
+
           treefmt = {
             projectRootFile = "flake.nix";
             programs = {
