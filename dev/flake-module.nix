@@ -5,15 +5,9 @@
 }:
 {
   imports = [
-    inputs.agent-skills-nix.flakeModules.devshellSkills
+    inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
   ];
-
-  # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
-  # so the name must not shadow `agentelegraph`.
-  agent-skills-nix.devshellSkills = {
-    name = "agentelegraph-dev";
-  };
 
   perSystem =
     {
@@ -67,6 +61,10 @@
       };
 
       devshells.default = {
+        # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
+        # so the name must not shadow `agentelegraph`.
+        name = "agentelegraph-dev";
+        motd = "Entered agentelegraph-dev (run 'menu' for commands).";
         commands = [
           # test
           {
