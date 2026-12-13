@@ -426,21 +426,23 @@ fn op_ensure_config_peer(
         DriverError::Runtime(format!("create work_dir {}: {err}", work_dir.display()))
     })?;
 
-    if !work_dir.join(".git").is_dir() {
-        let out = Command::new("git")
-            .args(["-C", &peer.work_dir, "init", "--quiet"])
-            .output()
-            .map_err(|err| DriverError::Runtime(format!("git init {}: {err}", peer.work_dir)))?;
-        if !out.status.success() {
-            return Err(DriverError::Runtime(format!(
-                "git init failed in {}: {}",
-                peer.work_dir,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-    }
-
     if cfg.scenario == Scenario::Live {
+        if !work_dir.join(".git").is_dir() {
+            let out = Command::new("git")
+                .args(["-C", &peer.work_dir, "init", "--quiet"])
+                .output()
+                .map_err(|err| {
+                    DriverError::Runtime(format!("git init {}: {err}", peer.work_dir))
+                })?;
+            if !out.status.success() {
+                return Err(DriverError::Runtime(format!(
+                    "git init failed in {}: {}",
+                    peer.work_dir,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+        }
+
         let skill_md = read_asset("skills/agentelegraph/SKILL.md", EMBEDDED_SKILL_MD);
         match peer.harness.as_str() {
             "agy" => {

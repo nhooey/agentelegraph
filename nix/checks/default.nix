@@ -1,7 +1,6 @@
 {
   pkgs,
-  craneLib,
-  withArtifacts,
+  craneBuild,
   agentelegraph,
   muxE2eApp,
   checkAgyWorkaroundsApp,
@@ -12,11 +11,7 @@
 }:
 let
   rustChecks = import ./rust.nix {
-    inherit
-      pkgs
-      craneLib
-      withArtifacts
-      ;
+    inherit craneBuild;
   };
   shellChecks = import ./shell.nix {
     inherit

@@ -267,32 +267,8 @@ pub(crate) fn ensure_pane(
     Ok(())
 }
 
-fn pane_id_for_role(run_id: &str, role: &str) -> Result<String, DriverError> {
-    let target = format!("={}", session_name(run_id));
-    if let Ok(out) = run_tmux(
-        run_id,
-        &[
-            "list-panes",
-            "-s",
-            "-t",
-            &target,
-            "-F",
-            "#{pane_id}|@@|#{window_name}",
-        ],
-    ) && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            if let Some((pane_id, window_name)) = line.split_once("|@@|")
-                && window_name == role
-            {
-                return Ok(pane_id.to_owned());
-            }
-        }
-    }
-    Err(DriverError::Runtime(format!(
-        "tmux pane for role {role} not found"
-    )))
+fn pane_target(run_id: &str, role: &str) -> String {
+    format!("={}:={role}", session_name(run_id))
 }
 
 pub(crate) async fn send_line(
@@ -301,19 +277,36 @@ pub(crate) async fn send_line(
     text: &str,
     enter_delay: Duration,
 ) -> Result<(), DriverError> {
-    let pane_id = pane_id_for_role(run_id, role)?;
-    if !text.is_empty() {
-        run_tmux_checked(run_id, &["send-keys", "-t", &pane_id, "-l", "--", text])?;
-        if !enter_delay.is_zero() {
-            tokio::time::sleep(enter_delay).await;
-        }
+    let target = pane_target(run_id, role);
+    if !text.is_empty() && enter_delay.is_zero() {
+        run_tmux_checked(
+            run_id,
+            &[
+                "send-keys",
+                "-t",
+                &target,
+                "-l",
+                "--",
+                text,
+                ";",
+                "send-keys",
+                "-t",
+                &target,
+                "Enter",
+            ],
+        )?;
+        return Ok(());
     }
-    run_tmux_checked(run_id, &["send-keys", "-t", &pane_id, "Enter"])?;
+    if !text.is_empty() {
+        run_tmux_checked(run_id, &["send-keys", "-t", &target, "-l", "--", text])?;
+        tokio::time::sleep(enter_delay).await;
+    }
+    run_tmux_checked(run_id, &["send-keys", "-t", &target, "Enter"])?;
     Ok(())
 }
 
 pub(crate) fn send_key(run_id: &str, role: &str, key: &str) -> Result<(), DriverError> {
-    let pane_id = pane_id_for_role(run_id, role)?;
+    let target = pane_target(run_id, role);
     let tmux_key = match key {
         "enter" | "Enter" => "Enter",
         "down" | "Down" => "Down",
@@ -321,15 +314,15 @@ pub(crate) fn send_key(run_id: &str, role: &str, key: &str) -> Result<(), Driver
         "escape" | "Escape" => "Escape",
         other => other,
     };
-    run_tmux_checked(run_id, &["send-keys", "-t", &pane_id, tmux_key])?;
+    run_tmux_checked(run_id, &["send-keys", "-t", &target, tmux_key])?;
     Ok(())
 }
 
 pub(crate) fn capture_screen(run_id: &str, role: &str) -> Result<String, DriverError> {
-    let pane_id = pane_id_for_role(run_id, role)?;
+    let target = pane_target(run_id, role);
     run_tmux_checked(
         run_id,
-        &["capture-pane", "-p", "-J", "-S", "-500", "-t", &pane_id],
+        &["capture-pane", "-p", "-J", "-S", "-500", "-t", &target],
     )
 }
 
