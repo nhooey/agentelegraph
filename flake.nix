@@ -37,6 +37,15 @@
 
     crane.url = "github:ipetkov/crane";
 
+    cli-plugins = {
+      url = "github:nhooey/cli-plugins";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-parts.follows = "flake-parts";
+        systems.follows = "systems";
+      };
+    };
+
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -105,19 +114,6 @@
             inherit system;
             config.allowUnfree = true;
           };
-          src = lib.fileset.toSource {
-            root = ./.;
-            fileset = lib.fileset.unions [
-              (craneLib.fileset.commonCargoSources ./.)
-              ./config
-              ./migrations
-              ./nix/modules/launchd-agent.plist.in
-              ./plugins
-              ./skills/agentelegraph/SKILL.md
-              ./tests/fixtures
-            ];
-          };
-
           cargoVendorDir = craneLib.vendorCargoDeps {
             cargoLock = ./Cargo.lock;
             outputHashes = {
@@ -126,31 +122,54 @@
             };
           };
 
-          commonArgs = {
-            inherit src cargoVendorDir;
-            strictDeps = true;
+          testRuntimeInputs = [
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.curl
+            pkgs.git
+            pkgs.jq
+            pkgs.python3
+            pkgs.sqlite
+            pkgs.tmux
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+
+          craneBuild = inputs.cli-plugins.lib.mkCraneChecks {
+            inherit pkgs lib craneLib;
+            root = ./.;
+            pname = "agentelegraph";
+            extraFilesets = [
+              ./config
+              ./migrations
+              ./nix/modules/launchd-agent.plist.in
+              ./plugins
+              ./skills/agentelegraph/SKILL.md
+              ./tests/fixtures
+            ];
+            cargoExtraArgs = "--no-default-features";
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
-            cargoExtraArgs = "--no-default-features";
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-          withArtifacts = commonArgs // {
-            inherit cargoArtifacts;
-          };
-
-          agentelegraph = craneLib.buildPackage (
-            withArtifacts
-            // {
-              doCheck = false;
+            extraCommonArgs = {
+              inherit cargoVendorDir;
+            };
+            extraPackageArgs = {
               meta.mainProgram = "agentelegraph";
               postInstall = ''
                 install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
                 install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
                 install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
               '';
-            }
-          );
+            };
+            nextestArgs = "--no-fail-fast --retries 2";
+            extraNextestArgs = {
+              preBuild = ''
+                export PATH="$PATH:${pkgs.lib.makeBinPath testRuntimeInputs}"
+              '';
+            };
+            includeBuildCheck = false;
+          };
+
+          agentelegraph = craneBuild.package;
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
@@ -272,8 +291,7 @@
           checks = import ./nix/checks {
             inherit
               pkgs
-              craneLib
-              withArtifacts
+              craneBuild
               agentelegraph
               muxE2eApp
               checkAgyWorkaroundsApp

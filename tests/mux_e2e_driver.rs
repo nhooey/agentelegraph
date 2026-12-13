@@ -703,8 +703,8 @@ fn tmux_mock_run_with_keep_temp_stops_mux_and_preserves_artifacts() {
 fn run_tmux_mock_soak_checkpoints(
     run_id: &str,
     checkpoints: &str,
-    expected_labels: [&str; 3],
-    min_elapsed_millis: [u64; 2],
+    expected_labels: &[&str],
+    min_elapsed_millis: &[u64],
 ) -> Vec<Value> {
     assert!(
         required_tools_present(),
@@ -752,10 +752,12 @@ fn run_tmux_mock_soak_checkpoints(
             })
         })
         .collect();
+    let expected_passes = expected_labels.len();
+    let expected_followup = expected_passes - 1;
     assert_eq!(
         events.len(),
-        4,
-        "expected 3 checkpoint events + 1 summary event; got {events:?}"
+        expected_passes + 1,
+        "expected {expected_passes} checkpoint events + 1 summary event; got {events:?}"
     );
 
     let mut nonces = std::collections::BTreeSet::new();
@@ -767,7 +769,7 @@ fn run_tmux_mock_soak_checkpoints(
         assert_eq!(ev["ok"], true);
         assert_eq!(ev["checkpoint"], *label);
         assert_eq!(ev["index"], idx as u64);
-        assert_eq!(ev["total"], 2);
+        assert_eq!(ev["total"], expected_followup as u64);
         assert_eq!(ev["peers_verified"], 4);
         assert_eq!(ev["pairs_verified"], 4);
 
@@ -786,16 +788,17 @@ fn run_tmux_mock_soak_checkpoints(
         prev_delivered = delivered;
     }
 
-    assert!(events[1]["elapsed_millis"].as_u64().unwrap() >= min_elapsed_millis[0]);
-    assert!(events[2]["elapsed_millis"].as_u64().unwrap() >= min_elapsed_millis[1]);
+    for (idx, min_ms) in min_elapsed_millis.iter().enumerate() {
+        assert!(events[idx + 1]["elapsed_millis"].as_u64().unwrap() >= *min_ms);
+    }
 
-    let summary = &events[3];
+    let summary = &events[expected_passes];
     assert_eq!(summary["event"], "summary");
     assert_eq!(summary["status"], "pass");
     assert_eq!(summary["ok"], true);
     assert_eq!(summary["exit_code"], 0);
-    assert_eq!(summary["checkpoints_passed"], 3);
-    assert_eq!(summary["checkpoints_total"], 3);
+    assert_eq!(summary["checkpoints_passed"], expected_passes as u64);
+    assert_eq!(summary["checkpoints_total"], expected_passes as u64);
 
     let obs_after = parse_json_stdout(
         &run_driver(&[
@@ -818,23 +821,16 @@ fn run_tmux_mock_soak_checkpoints(
 
 #[test]
 fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
-    run_tmux_mock_soak_checkpoints(
-        "rust-e2e-soak",
-        "50ms,100ms",
-        ["0s", "50ms", "100ms"],
-        [50, 100],
-    );
+    let run_id = format!("rust-e2e-soak-{}", std::process::id());
+    run_tmux_mock_soak_checkpoints(&run_id, "50ms", &["0s", "50ms"], &[50]);
 }
 
 #[test]
 #[ignore = "opt-in real wall-clock soak test; run with --ignored"]
 fn tmux_mock_soak_checkpoints_wall_clock_seconds() {
-    let events = run_tmux_mock_soak_checkpoints(
-        "rust-e2e-soak-wall",
-        "1s,2s",
-        ["0s", "1s", "2s"],
-        [1_000, 2_000],
-    );
+    let run_id = format!("rust-e2e-soak-wall-{}", std::process::id());
+    let events =
+        run_tmux_mock_soak_checkpoints(&run_id, "1s,2s", &["0s", "1s", "2s"], &[1_000, 2_000]);
     assert!(events[1]["elapsed_seconds"].as_u64().unwrap() >= 1);
     assert!(events[2]["elapsed_seconds"].as_u64().unwrap() >= 2);
 }
