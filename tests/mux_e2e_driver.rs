@@ -34,7 +34,7 @@ const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
     "TMUX_PANE",
 ];
 
-const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE";
+const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
 
 fn scrub_mux_env(cmd: &mut Command) -> &mut Command {
     for key in SCRUBBED_MUX_ENV_VARS {

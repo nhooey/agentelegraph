@@ -71,14 +71,6 @@ fn resolve_xdg_base_dir(
     )
 }
 
-/// Resolves `$XDG_CONFIG_HOME` (falling back to `$HOME/.config`).
-pub fn resolve_config_dir(
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    resolve_xdg_base_dir(xdg_config_home, home_dir, &[".config"])
-}
-
 /// Resolves `$XDG_CACHE_HOME` (falling back to `$HOME/.cache`).
 pub fn resolve_cache_dir(xdg_cache_home: Option<&str>, home_dir: Option<&Path>) -> Option<PathBuf> {
     resolve_xdg_base_dir(xdg_cache_home, home_dir, &[".cache"])
@@ -87,14 +79,6 @@ pub fn resolve_cache_dir(xdg_cache_home: Option<&str>, home_dir: Option<&Path>) 
 /// Resolves `$XDG_STATE_HOME` (falling back to `$HOME/.local/state`).
 pub fn resolve_state_dir(xdg_state_home: Option<&str>, home_dir: Option<&Path>) -> Option<PathBuf> {
     resolve_xdg_base_dir(xdg_state_home, home_dir, &[".local", "state"])
-}
-
-/// Resolves `$XDG_CONFIG_HOME/agentelegraph` (falling back to `$HOME/.config/agentelegraph`).
-pub fn resolve_app_config_dir(
-    xdg_config_home: Option<&str>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    resolve_config_dir(xdg_config_home, home_dir).map(|dir| dir.join(APP_DIR_NAME))
 }
 
 /// Resolves `$XDG_CACHE_HOME/agentelegraph` (falling back to `$HOME/.cache/agentelegraph`).
@@ -111,14 +95,6 @@ pub fn resolve_app_state_dir(
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     resolve_state_dir(xdg_state_home, home_dir).map(|dir| dir.join(APP_DIR_NAME))
-}
-
-/// Resolves `$XDG_CONFIG_HOME/agentelegraph` from the process environment
-/// (falling back to `$HOME/.config/agentelegraph`).
-pub fn app_config_dir() -> Option<PathBuf> {
-    let xdg = read_non_empty_env("XDG_CONFIG_HOME");
-    let home = read_non_empty_env("HOME").map(PathBuf::from);
-    resolve_app_config_dir(xdg.as_deref(), home.as_deref())
 }
 
 /// Resolves `$XDG_CACHE_HOME/agentelegraph` from the process environment
@@ -159,37 +135,6 @@ mod tests {
         assert_eq!(
             read_non_empty_env_with("EXPLICIT", lookup).as_deref(),
             Some("/custom/path")
-        );
-    }
-
-    #[test]
-    fn resolve_app_config_dir_prefers_explicit_xdg_and_falls_back_to_home() {
-        let home = Path::new("/tmp/test-home");
-
-        assert_eq!(
-            resolve_app_config_dir(Some("/xdg/cfg"), Some(home)),
-            Some(PathBuf::from("/xdg/cfg/agentelegraph"))
-        );
-        assert_eq!(
-            resolve_app_config_dir(Some("  /xdg/cfg  "), Some(home)),
-            Some(PathBuf::from("/xdg/cfg/agentelegraph"))
-        );
-        assert_eq!(
-            resolve_app_config_dir(Some(""), Some(home)),
-            Some(PathBuf::from("/tmp/test-home/.config/agentelegraph"))
-        );
-        assert_eq!(
-            resolve_app_config_dir(Some("   "), Some(home)),
-            Some(PathBuf::from("/tmp/test-home/.config/agentelegraph"))
-        );
-        assert_eq!(
-            resolve_app_config_dir(None, Some(home)),
-            Some(PathBuf::from("/tmp/test-home/.config/agentelegraph"))
-        );
-        assert_eq!(resolve_app_config_dir(None, None), None);
-        assert_eq!(
-            resolve_app_config_dir(Some("  "), Some(Path::new("  "))),
-            None
         );
     }
 
