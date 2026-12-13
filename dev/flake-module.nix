@@ -1,0 +1,100 @@
+{
+  inputs,
+  self,
+  ...
+}:
+{
+  imports = [
+    inputs.agent-skills-nix.flakeModules.devshellSkills
+    inputs.treefmt-nix.flakeModule
+  ];
+
+  # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
+  # so the name must not shadow `agentelegraph`.
+  agent-skills-nix.devshellSkills = {
+    name = "agentelegraph-dev";
+  };
+
+  perSystem =
+    {
+      lib,
+      pkgs,
+      system,
+      ...
+    }:
+    let
+      craneLib = inputs.crane.mkLib pkgs;
+      craneBuild = import ../nix/crane.nix {
+        inherit pkgs lib craneLib;
+        inherit (inputs) cli-plugins;
+      };
+      agentelegraph = self.packages.${system}.agentelegraph;
+      muxE2eApp = self.packages.${system}.agentelegraph-mux-e2e;
+      checkAgyWorkaroundsApp = pkgs.writeShellApplication {
+        name = "check-agy-workarounds";
+        runtimeInputs = [
+          agentelegraph
+          pkgs.git
+          pkgs.tmux
+        ];
+        text = ''
+          exec check-agy-workarounds "$@"
+        '';
+      };
+    in
+    {
+      treefmt = {
+        projectRootFile = "flake.nix";
+        programs = {
+          nixfmt.enable = true;
+          rustfmt.enable = true;
+          shfmt.enable = true;
+        };
+      };
+
+      checks = import ../nix/checks {
+        inherit
+          pkgs
+          craneBuild
+          agentelegraph
+          muxE2eApp
+          checkAgyWorkaroundsApp
+          ;
+        homeManagerModule = self.homeManagerModules.agentelegraph;
+        darwinModule = self.darwinModules.agentelegraph;
+        harnessPermissions = self.lib.harnessPermissions;
+        pluginPackages = self.packages.${system};
+      };
+
+      devshells.default = {
+        commands = [
+          # test
+          {
+            category = "test";
+            name = "agentelegraph-mux-e2e";
+            help = "Run declarative mux integration tests across tmux or cmux";
+            command = ''exec cargo run --quiet --bin agentelegraph-mux-e2e -- "$@"'';
+          }
+        ];
+        packages = [
+          pkgs.bash
+          pkgs.cargo
+          pkgs.cargo-nextest
+          pkgs.clippy
+          pkgs.coreutils
+          pkgs.curl
+          pkgs.git
+          pkgs.jq
+          pkgs.python3
+          pkgs.rust-analyzer
+          pkgs.rustc
+          pkgs.rustfmt
+          pkgs.shellcheck
+          pkgs.shfmt
+          pkgs.sqlite
+          pkgs.tmux
+        ]
+        ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+      };
+    };
+}
