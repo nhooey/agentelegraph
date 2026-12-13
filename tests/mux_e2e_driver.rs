@@ -700,8 +700,12 @@ fn tmux_mock_run_with_keep_temp_stops_mux_and_preserves_artifacts() {
     assert_eq!(obs_after["broker"]["pid_alive"], false);
 }
 
-#[test]
-fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
+fn run_tmux_mock_soak_checkpoints(
+    run_id: &str,
+    checkpoints: &str,
+    expected_labels: [&str; 3],
+    min_elapsed_millis: [u64; 2],
+) -> Vec<Value> {
     assert!(
         required_tools_present(),
         "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
@@ -709,7 +713,6 @@ fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
 
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().to_str().unwrap();
-    let run_id = "rust-e2e-soak";
 
     let out = run_driver(&[
         "run",
@@ -720,7 +723,7 @@ fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
         "--agents",
         "peer-agy,peer-claude,peer-codex,peer-opencode",
         "--checkpoints",
-        "1s,2s",
+        checkpoints,
         "--run-id",
         run_id,
         "--state-dir",
@@ -755,7 +758,6 @@ fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
         "expected 3 checkpoint events + 1 summary event; got {events:?}"
     );
 
-    let expected_labels = ["0s", "1s", "2s"];
     let mut nonces = std::collections::BTreeSet::new();
     let mut prev_delivered = 0u64;
     for (idx, label) in expected_labels.iter().enumerate() {
@@ -784,8 +786,8 @@ fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
         prev_delivered = delivered;
     }
 
-    assert!(events[1]["elapsed_seconds"].as_u64().unwrap() >= 1);
-    assert!(events[2]["elapsed_seconds"].as_u64().unwrap() >= 2);
+    assert!(events[1]["elapsed_millis"].as_u64().unwrap() >= min_elapsed_millis[0]);
+    assert!(events[2]["elapsed_millis"].as_u64().unwrap() >= min_elapsed_millis[1]);
 
     let summary = &events[3];
     assert_eq!(summary["event"], "summary");
@@ -810,6 +812,31 @@ fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
     );
     assert_eq!(obs_after["workspace"]["run_dir_exists"], false);
     assert_eq!(obs_after["mux"]["server_alive"], false);
+
+    events
+}
+
+#[test]
+fn tmux_mock_soak_checkpoints_verify_all_four_peers_with_unique_nonces() {
+    run_tmux_mock_soak_checkpoints(
+        "rust-e2e-soak",
+        "50ms,100ms",
+        ["0s", "50ms", "100ms"],
+        [50, 100],
+    );
+}
+
+#[test]
+#[ignore = "opt-in real wall-clock soak test; run with --ignored"]
+fn tmux_mock_soak_checkpoints_wall_clock_seconds() {
+    let events = run_tmux_mock_soak_checkpoints(
+        "rust-e2e-soak-wall",
+        "1s,2s",
+        ["0s", "1s", "2s"],
+        [1_000, 2_000],
+    );
+    assert!(events[1]["elapsed_seconds"].as_u64().unwrap() >= 1);
+    assert!(events[2]["elapsed_seconds"].as_u64().unwrap() >= 2);
 }
 
 #[test]

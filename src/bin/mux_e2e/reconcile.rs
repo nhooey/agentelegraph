@@ -263,7 +263,13 @@ pub(crate) async fn mux_send_line(
     text: &str,
 ) -> Result<(), DriverError> {
     match cfg.backend {
-        Backend::Tmux => mux_tmux::send_line(&cfg.run_id, role, text).await,
+        Backend::Tmux => {
+            let enter_delay = match cfg.scenario {
+                Scenario::Mock => Duration::ZERO,
+                Scenario::Live => Duration::from_millis(50),
+            };
+            mux_tmux::send_line(&cfg.run_id, role, text, enter_delay).await
+        }
         Backend::Cmux => mux_cmux::send_line(&cfg.run_id, &cfg.run_dir, role, text),
     }
 }
@@ -375,6 +381,7 @@ async fn op_ensure_broker_ready(cfg: &RunConfig, desired: &DesiredSpec) -> Resul
     let client = BrokerClient::from_base_url(base_url, Duration::from_secs(2))
         .map_err(|err| DriverError::Runtime(err.to_string()))?;
     let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds);
+    let mut poll_delay = Duration::from_millis(25);
 
     loop {
         if let Ok(reply) = client.healthz().await
@@ -400,7 +407,8 @@ async fn op_ensure_broker_ready(cfg: &RunConfig, desired: &DesiredSpec) -> Resul
                 "timed out waiting for broker /healthz on 127.0.0.1:{port}"
             )));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(200));
     }
 }
 
@@ -810,6 +818,7 @@ async fn op_ensure_pane_peer(
     let mut handled_trust = false;
     let mut handled_bypass = false;
     let mut agy_retry_sent = false;
+    let mut poll_delay = Duration::from_millis(25);
 
     loop {
         let mux_obs = mux_observe_for(cfg);
@@ -907,7 +916,8 @@ async fn op_ensure_pane_peer(
                 peer.session_id, peer.role
             )));
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(250));
     }
 }
 

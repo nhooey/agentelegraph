@@ -27,6 +27,7 @@ pub(crate) struct VerifyPassReport {
     pub(crate) index: usize,
     pub(crate) total: usize,
     pub(crate) elapsed_seconds: u64,
+    pub(crate) elapsed_millis: u64,
     pub(crate) peers_verified: usize,
     pub(crate) pairs_verified: usize,
     pub(crate) mcp_tools: Vec<String>,
@@ -84,25 +85,37 @@ async fn dump_failure_diagnostics(cfg: &RunConfig, desired: &DesiredSpec) {
     }
 }
 
+async fn wait_screen_contains_all(
+    cfg: &RunConfig,
+    role: &str,
+    needles: &[&str],
+    deadline: Instant,
+) -> Result<(), DriverError> {
+    let mut poll_delay = Duration::from_millis(15);
+    loop {
+        let screen = mux_capture_screen(cfg, role).unwrap_or_default();
+        if needles.iter().all(|needle| screen.contains(needle)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            eprintln!("--- captured screen ({role}) ---\n{screen}");
+            return Err(DriverError::Timeout(format!(
+                "timed out waiting for '{}' in pane {role}",
+                needles.join("' and '")
+            )));
+        }
+        tokio::time::sleep(poll_delay).await;
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(200));
+    }
+}
+
 async fn wait_screen_contains(
     cfg: &RunConfig,
     role: &str,
     needle: &str,
     deadline: Instant,
 ) -> Result<(), DriverError> {
-    loop {
-        let screen = mux_capture_screen(cfg, role).unwrap_or_default();
-        if screen.contains(needle) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            eprintln!("--- captured screen ({role}) ---\n{screen}");
-            return Err(DriverError::Timeout(format!(
-                "timed out waiting for '{needle}' in pane {role}"
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    wait_screen_contains_all(cfg, role, &[needle], deadline).await
 }
 
 async fn wait_live_tools_ack(
@@ -232,22 +245,21 @@ async fn wait_until_checkpoint(
     cfg: &RunConfig,
     desired: &DesiredSpec,
     t0: Instant,
-    target_seconds: u64,
+    target_duration: Duration,
     checkpoint_label: &str,
 ) -> Result<(), DriverError> {
-    let target = t0 + Duration::from_secs(target_seconds);
+    let target = t0 + target_duration;
     loop {
         let now = Instant::now();
         if now >= target {
             return Ok(());
         }
         check_soak_liveness(cfg, desired, checkpoint_label).await?;
-        let remaining = target.saturating_duration_since(now);
-        let sleep_dur = if remaining > Duration::from_secs(2) {
-            Duration::from_secs(2)
-        } else {
-            remaining.min(Duration::from_secs(1))
-        };
+        let remaining = target.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let sleep_dur = remaining.min(Duration::from_secs(2));
         tokio::time::sleep(sleep_dur).await;
     }
 }
@@ -258,7 +270,7 @@ pub(crate) async fn verify_checkpoint_pass(
     checkpoint_label: &str,
     checkpoint_index: usize,
     total_checkpoints: usize,
-    elapsed_seconds: u64,
+    elapsed: Duration,
 ) -> Result<VerifyPassReport, DriverError> {
     let obs = observe_state(cfg, desired).await;
     let port = read_broker_port(&cfg.run_dir);
@@ -400,8 +412,8 @@ pub(crate) async fn verify_checkpoint_pass(
                     &format!("send {} PING {hop_nonce}", receiver.session_id),
                 )
                 .await?;
-                wait_screen_contains(cfg, &receiver.role, "[RECV]", deadline).await?;
-                wait_screen_contains(cfg, &receiver.role, &format!("PING {hop_nonce}"), deadline)
+                let ping_needle = format!("PING {hop_nonce}");
+                wait_screen_contains_all(cfg, &receiver.role, &["[RECV]", &ping_needle], deadline)
                     .await?;
 
                 mux_send_line(
@@ -427,8 +439,8 @@ pub(crate) async fn verify_checkpoint_pass(
                     &format!("send {} PONG {hop_nonce}", sender.session_id),
                 )
                 .await?;
-                wait_screen_contains(cfg, &sender.role, "[RECV]", deadline).await?;
-                wait_screen_contains(cfg, &sender.role, &format!("PONG {hop_nonce}"), deadline)
+                let pong_needle = format!("PONG {hop_nonce}");
+                wait_screen_contains_all(cfg, &sender.role, &["[RECV]", &pong_needle], deadline)
                     .await?;
 
                 let ping_rows = count_sqlite_messages(
@@ -555,7 +567,8 @@ pub(crate) async fn verify_checkpoint_pass(
         checkpoint: checkpoint_label.to_owned(),
         index: checkpoint_index,
         total: total_checkpoints,
-        elapsed_seconds,
+        elapsed_seconds: elapsed.as_secs(),
+        elapsed_millis: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         peers_verified: peer_count,
         pairs_verified: pair_count,
         mcp_tools: probe.tools,
@@ -629,9 +642,11 @@ pub(crate) fn emit_checkpoint_fail_event(
     checkpoint_label: &str,
     checkpoint_index: usize,
     total_checkpoints: usize,
-    elapsed_seconds: u64,
+    elapsed: Duration,
     exit_code: u8,
 ) -> Result<(), DriverError> {
+    let elapsed_seconds = elapsed.as_secs();
+    let elapsed_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     if cfg.json {
         let payload = json!({
             "event": "checkpoint",
@@ -644,6 +659,7 @@ pub(crate) fn emit_checkpoint_fail_event(
             "index": checkpoint_index,
             "total": total_checkpoints,
             "elapsed_seconds": elapsed_seconds,
+            "elapsed_millis": elapsed_millis,
             "exit_code": exit_code
         });
         println!("{}", to_compact_json(&payload)?);
@@ -667,10 +683,12 @@ pub(crate) fn emit_soak_summary(
     passed: bool,
     passed_count: usize,
     total_count: usize,
-    elapsed_seconds: u64,
+    elapsed: Duration,
     exit_code: u8,
 ) -> Result<(), DriverError> {
     let status = if passed { "pass" } else { "fail" };
+    let elapsed_seconds = elapsed.as_secs();
+    let elapsed_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     if cfg.json {
         let payload = json!({
             "event": "summary",
@@ -682,7 +700,8 @@ pub(crate) fn emit_soak_summary(
             "scenario": cfg.scenario,
             "checkpoints_passed": passed_count,
             "checkpoints_total": total_count,
-            "elapsed_seconds": elapsed_seconds
+            "elapsed_seconds": elapsed_seconds,
+            "elapsed_millis": elapsed_millis
         });
         println!("{}", to_compact_json(&payload)?);
         return Ok(());
@@ -709,7 +728,7 @@ pub(crate) async fn execute_verify_single(
     resolved_broker_bin: &str,
 ) -> Result<VerifyPassReport, DriverError> {
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
-    verify_checkpoint_pass(cfg, &desired, "0s", 0, 0, 0).await
+    verify_checkpoint_pass(cfg, &desired, "0s", 0, 0, Duration::ZERO).await
 }
 
 pub(crate) async fn cmd_verify(
@@ -719,7 +738,7 @@ pub(crate) async fn cmd_verify(
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
 
     if cfg.checkpoints.is_empty() {
-        let report = verify_checkpoint_pass(cfg, &desired, "0s", 0, 0, 0).await?;
+        let report = verify_checkpoint_pass(cfg, &desired, "0s", 0, 0, Duration::ZERO).await?;
         if cfg.json {
             println!("{}", to_pretty_json(&report)?);
         } else {
@@ -746,7 +765,7 @@ pub(crate) async fn cmd_verify(
     let total_passes = total_cp + 1;
     let mut passed = 0usize;
 
-    match verify_checkpoint_pass(cfg, &desired, "0s", 0, total_cp, 0).await {
+    match verify_checkpoint_pass(cfg, &desired, "0s", 0, total_cp, Duration::ZERO).await {
         Ok(report) => {
             passed = 1;
             emit_checkpoint_pass_event(cfg, &report)?;
@@ -754,8 +773,8 @@ pub(crate) async fn cmd_verify(
         Err(err) => {
             let code = err.exit_code();
             eprintln!("error: {err}");
-            emit_checkpoint_fail_event(cfg, "0s", 0, total_cp, 0, code)?;
-            emit_soak_summary(cfg, false, passed, total_passes, 0, code)?;
+            emit_checkpoint_fail_event(cfg, "0s", 0, total_cp, Duration::ZERO, code)?;
+            emit_soak_summary(cfg, false, passed, total_passes, Duration::ZERO, code)?;
             return Ok(code);
         }
     }
@@ -763,8 +782,8 @@ pub(crate) async fn cmd_verify(
     let t0 = Instant::now();
     for (cp_idx, cp) in cfg.checkpoints.iter().enumerate() {
         let display_idx = cp_idx + 1;
-        if let Err(err) = wait_until_checkpoint(cfg, &desired, t0, cp.seconds, &cp.label).await {
-            let elapsed = t0.elapsed().as_secs();
+        if let Err(err) = wait_until_checkpoint(cfg, &desired, t0, cp.duration(), &cp.label).await {
+            let elapsed = t0.elapsed();
             let code = err.exit_code();
             eprintln!("error: {err}");
             emit_checkpoint_fail_event(cfg, &cp.label, display_idx, total_cp, elapsed, code)?;
@@ -772,7 +791,7 @@ pub(crate) async fn cmd_verify(
             return Ok(code);
         }
 
-        let elapsed = t0.elapsed().as_secs();
+        let elapsed = t0.elapsed();
         match verify_checkpoint_pass(cfg, &desired, &cp.label, display_idx, total_cp, elapsed).await
         {
             Ok(report) => {
@@ -780,7 +799,7 @@ pub(crate) async fn cmd_verify(
                 emit_checkpoint_pass_event(cfg, &report)?;
             }
             Err(err) => {
-                let elapsed_after = t0.elapsed().as_secs();
+                let elapsed_after = t0.elapsed();
                 let code = err.exit_code();
                 eprintln!("error: {err}");
                 emit_checkpoint_fail_event(
@@ -797,7 +816,7 @@ pub(crate) async fn cmd_verify(
         }
     }
 
-    let final_elapsed = t0.elapsed().as_secs();
+    let final_elapsed = t0.elapsed();
     emit_soak_summary(cfg, true, passed, total_passes, final_elapsed, EXIT_OK)?;
     Ok(EXIT_OK)
 }
