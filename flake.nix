@@ -19,30 +19,6 @@
         nixpkgs.follows = "nixpkgs";
         systems.follows = "systems";
         flake-parts.follows = "flake-parts";
-        treefmt-nix.follows = "treefmt-nix";
-        agent-skills-nix.follows = "agent-skills-nix";
-      };
-    };
-
-    # The builder library, not a skill: it provides the
-    # `flakeModules.devshellSkills` module that wires the dev-shell skill set
-    # in below. Skill sources live only in `skills-devshell/`'s lock, invoked
-    # at runtime by the dev shell so this root flake carries zero skill
-    # source inputs.
-    agent-skills-nix = {
-      url = "github:nhooey/agent-skills-nix";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        systems.follows = "systems";
-        flake-parts.follows = "flake-parts";
-        treefmt-nix.follows = "treefmt-nix";
-        document-skills.inputs = {
-          nixpkgs.follows = "nixpkgs";
-          systems.follows = "systems";
-          flake-parts.follows = "flake-parts";
-          treefmt-nix.follows = "treefmt-nix";
-          agent-skills-nix.follows = "agent-skills-nix";
-        };
       };
     };
 
@@ -55,11 +31,6 @@
         flake-parts.follows = "flake-parts";
         systems.follows = "systems";
       };
-    };
-
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
@@ -81,18 +52,24 @@
       systems = import systems;
 
       imports = [
+        inputs.flake-parts.flakeModules.partitions
         inputs.agent-plugins-nix.flakeModules.claudePlugin
         inputs.agent-plugins-nix.flakeModules.antigravityPlugin
         inputs.agent-plugins-nix.flakeModules.codexPlugin
         inputs.agent-plugins-nix.flakeModules.openCodePlugin
-        inputs.agent-skills-nix.flakeModules.devshellSkills
-        inputs.treefmt-nix.flakeModule
       ];
 
-      # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
-      # so the name must not shadow `agentelegraph`.
-      agent-skills-nix.devshellSkills = {
-        name = "agentelegraph-dev";
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {
+          imports = [ ./dev/flake-module.nix ];
+        };
       };
 
       flake = {
@@ -113,7 +90,6 @@
 
       perSystem =
         {
-          config,
           lib,
           pkgs,
           system,
@@ -121,59 +97,9 @@
         }:
         let
           craneLib = crane.mkLib pkgs;
-          cargoVendorDir = craneLib.vendorCargoDeps {
-            cargoLock = ./Cargo.lock;
-            outputHashes = {
-              "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d" =
-                "sha256-g3GO5f+q0nLI31c5geUxG5vpBYRwqPnLTOA+VGWNHpw=";
-            };
-          };
-
-          testRuntimeInputs = [
-            pkgs.bash
-            pkgs.coreutils
-            pkgs.curl
-            pkgs.git
-            pkgs.jq
-            pkgs.python3
-            pkgs.sqlite
-            pkgs.tmux
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
-
-          craneBuild = inputs.cli-plugins.lib.mkCraneChecks {
+          craneBuild = import ./nix/crane.nix {
             inherit pkgs lib craneLib;
-            root = ./.;
-            pname = "agentelegraph";
-            extraFilesets = [
-              ./config
-              ./migrations
-              ./nix/modules/launchd-agent.plist.in
-              ./plugins
-              ./skills/agentelegraph/SKILL.md
-              ./tests/fixtures
-            ];
-            cargoExtraArgs = "--no-default-features";
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.sqlite ];
-            extraCommonArgs = {
-              inherit cargoVendorDir;
-            };
-            extraPackageArgs = {
-              meta.mainProgram = "agentelegraph";
-              postInstall = ''
-                install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
-                install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
-                install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
-              '';
-            };
-            nextestArgs = "--no-fail-fast --retries 2";
-            extraNextestArgs = {
-              preBuild = ''
-                export PATH="$PATH:${pkgs.lib.makeBinPath testRuntimeInputs}"
-              '';
-            };
-            includeBuildCheck = false;
+            inherit (inputs) cli-plugins;
           };
 
           agentelegraph = craneBuild.package;
@@ -229,15 +155,6 @@
                 "antigravity-cli"
                 "claude-code"
               ];
-          };
-
-          treefmt = {
-            projectRootFile = "flake.nix";
-            programs = {
-              nixfmt.enable = true;
-              rustfmt.enable = true;
-              shfmt.enable = true;
-            };
           };
 
           agent-plugins = {
@@ -303,51 +220,6 @@
               program = pkgs.lib.getExe muxE2eApp;
               meta.description = "Run declarative multiplexer integration tests for agentelegraph across tmux or cmux";
             };
-          };
-
-          checks = import ./nix/checks {
-            inherit
-              pkgs
-              craneBuild
-              agentelegraph
-              muxE2eApp
-              checkAgyWorkaroundsApp
-              homeManagerModule
-              darwinModule
-              harnessPermissions
-              ;
-            pluginPackages = config.packages;
-          };
-
-          devshells.default = {
-            commands = [
-              # test
-              {
-                category = "test";
-                name = "agentelegraph-mux-e2e";
-                help = "Run declarative mux integration tests across tmux or cmux";
-                command = ''exec cargo run --quiet --bin agentelegraph-mux-e2e -- "$@"'';
-              }
-            ];
-            packages = [
-              pkgs.bash
-              pkgs.cargo
-              pkgs.cargo-nextest
-              pkgs.clippy
-              pkgs.coreutils
-              pkgs.curl
-              pkgs.git
-              pkgs.jq
-              pkgs.python3
-              pkgs.rust-analyzer
-              pkgs.rustc
-              pkgs.rustfmt
-              pkgs.shellcheck
-              pkgs.shfmt
-              pkgs.sqlite
-              pkgs.tmux
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
           };
         };
     };

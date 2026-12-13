@@ -1,0 +1,61 @@
+{
+  pkgs,
+  lib,
+  craneLib,
+  cli-plugins,
+}:
+let
+  cargoVendorDir = craneLib.vendorCargoDeps {
+    cargoLock = ../Cargo.lock;
+    outputHashes = {
+      "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d" =
+        "sha256-g3GO5f+q0nLI31c5geUxG5vpBYRwqPnLTOA+VGWNHpw=";
+    };
+  };
+
+  testRuntimeInputs = [
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.curl
+    pkgs.git
+    pkgs.jq
+    pkgs.python3
+    pkgs.sqlite
+    pkgs.tmux
+  ]
+  ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+in
+cli-plugins.lib.mkCraneChecks {
+  inherit pkgs lib craneLib;
+  root = ../.;
+  pname = "agentelegraph";
+  extraFilesets = [
+    ../config
+    ../migrations
+    ../nix/modules/launchd-agent.plist.in
+    ../plugins
+    ../skills/agentelegraph/SKILL.md
+    ../tests/fixtures
+  ];
+  cargoExtraArgs = "--no-default-features";
+  nativeBuildInputs = [ pkgs.pkg-config ];
+  buildInputs = [ pkgs.sqlite ];
+  extraCommonArgs = {
+    inherit cargoVendorDir;
+  };
+  extraPackageArgs = {
+    meta.mainProgram = "agentelegraph";
+    postInstall = ''
+      install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
+      install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
+      install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
+    '';
+  };
+  nextestArgs = "--no-fail-fast --retries 2";
+  extraNextestArgs = {
+    preBuild = ''
+      export PATH="$PATH:${lib.makeBinPath testRuntimeInputs}"
+    '';
+  };
+  includeBuildCheck = false;
+}

@@ -1,6 +1,6 @@
 ---
 name: agentelegraph
-description: Coordinate with other interactive AI coding agent sessions across vendors (Antigravity, Claude Code, Codex, OpenCode) over the local agentelegraph Streamable HTTP MCP broker without terminal keystroke injection.
+description: Coordinate with other interactive coding agent sessions across vendors over the local agentelegraph MCP broker.
 ---
 
 # Peer messaging with agentelegraph
