@@ -2,7 +2,6 @@
   "nodes": {
     "agent-plugins-nix": {
       "inputs": {
-        "agent-skills-nix": "agent-skills-nix",
         "flake-parts": [
           "flake-parts"
         ],
@@ -11,44 +10,19 @@
         ],
         "systems": [
           "systems"
-        ],
-        "treefmt-nix": "treefmt-nix"
+        ]
       },
       "locked": {
-        "lastModified": 1796485607,
-        "narHash": "sha256-pK232omQWrHj+P7XO9uR5CFX7wb9DAMtGVZm8BpHcHY=",
+        "lastModified": 1797276211,
+        "narHash": "sha256-phHq3vbfTE4wjjgU5gntuNQzGDKwAp2GztwaKeA/kNw=",
         "owner": "nhooey",
         "repo": "agent-plugins-nix",
-        "rev": "327dd81fc903f07243433ef48d31e0347194dd3a",
+        "rev": "527c5762e57bbf6a043d82ddb417d0e3fadbc2a7",
         "type": "github"
       },
       "original": {
         "owner": "nhooey",
         "repo": "agent-plugins-nix",
-        "type": "github"
-      }
-    },
-    "agent-skills-nix": {
-      "inputs": {
-        "devshell": "devshell",
-        "flake-parts": "flake-parts",
-        "nixpkgs": [
-          "agent-plugins-nix",
-          "nixpkgs"
-        ],
-        "systems": "systems"
-      },
-      "locked": {
-        "lastModified": 1797195762,
-        "narHash": "sha256-UtLifILGk8cOBYL+gKhBUADO500AqV48+8Ln9hNxBFU=",
-        "owner": "nhooey",
-        "repo": "agent-skills-nix",
-        "rev": "891650f6882bf7a88452a0351dd621b4287b54fc",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nhooey",
-        "repo": "agent-skills-nix",
         "type": "github"
       }
     },
@@ -93,51 +67,7 @@
         "type": "github"
       }
     },
-    "devshell": {
-      "inputs": {
-        "nixpkgs": [
-          "agent-plugins-nix",
-          "agent-skills-nix",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1768818222,
-        "narHash": "sha256-460jc0+CZfyaO8+w8JNtlClB2n4ui1RbHfPTLkpwhU8=",
-        "owner": "numtide",
-        "repo": "devshell",
-        "rev": "255a2b1725a20d060f566e4755dbf571bbbb5f76",
-        "type": "github"
-      },
-      "original": {
-        "owner": "numtide",
-        "repo": "devshell",
-        "type": "github"
-      }
-    },
     "flake-parts": {
-      "inputs": {
-        "nixpkgs-lib": [
-          "agent-plugins-nix",
-          "agent-skills-nix",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1778716662,
-        "narHash": "sha256-m1Yf0wZ8j1OHjTc2UwHwyQRSnNeSgLJOd7q5Y45hzi4=",
-        "owner": "hercules-ci",
-        "repo": "flake-parts",
-        "rev": "f7c1a2d347e4c52d5fb8d10cb4d94b5884e546fb",
-        "type": "github"
-      },
-      "original": {
-        "owner": "hercules-ci",
-        "repo": "flake-parts",
-        "type": "github"
-      }
-    },
-    "flake-parts_2": {
       "inputs": {
         "nixpkgs-lib": [
           "nixpkgs"
@@ -178,27 +108,12 @@
         "agent-plugins-nix": "agent-plugins-nix",
         "cli-plugins": "cli-plugins",
         "crane": "crane",
-        "flake-parts": "flake-parts_2",
+        "flake-parts": "flake-parts",
         "nixpkgs": "nixpkgs",
-        "systems": "systems_2"
+        "systems": "systems"
       }
     },
     "systems": {
-      "locked": {
-        "lastModified": 1681028828,
-        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
-        "owner": "nix-systems",
-        "repo": "default",
-        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nix-systems",
-        "repo": "default",
-        "type": "github"
-      }
-    },
-    "systems_2": {
       "locked": {
         "lastModified": 1791244623,
         "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
@@ -210,27 +125,6 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
-        "type": "github"
-      }
-    },
-    "treefmt-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "agent-plugins-nix",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1796678579,
-        "narHash": "sha256-2Q/NnIZQfZPvRPTXRUA0+3CCPJ8MvgqtYmSM3Q+wz0s=",
-        "owner": "numtide",
-        "repo": "treefmt-nix",
-        "rev": "a6b1779a5e91ce6f4533c1dba3317c5f2d71510a",
-        "type": "github"
-      },
-      "original": {
-        "owner": "numtide",
-        "repo": "treefmt-nix",
         "type": "github"
       }
     }
