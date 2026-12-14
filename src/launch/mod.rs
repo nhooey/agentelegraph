@@ -18,8 +18,9 @@ pub use exit_banner::{
 };
 pub use inputs::{
     LaunchInputs, NameSource, ResolvedName, default_session_name,
-    extract_session_title_from_extra_args, has_existing_prompt_arg, is_resuming_session,
-    resolve_launch_inputs, rewrite_agy_continue_arg,
+    extract_no_agentelegraph_from_extra_args, extract_session_title_from_extra_args,
+    has_existing_prompt_arg, is_disable_env_value, is_resuming_session, resolve_launch_inputs,
+    rewrite_agy_continue_arg, strip_universal_session_title_from_extra_args,
 };
 pub use mux_title::{
     DEFAULT_MUX_COMMAND_TIMEOUT, ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv,
@@ -28,8 +29,9 @@ pub use mux_title::{
     sync_mux_title_with,
 };
 pub use prompt::{
-    PromptDecision, PromptEligibilityInput, TtyPromptOutcome, expand_name_shorthand,
-    format_collision_notice, format_prompted_session_name, has_session_collision, is_tty_available,
+    PromptDecision, PromptEligibilityInput, SessionNamePrompt, TtyPromptOutcome,
+    expand_name_shorthand, format_collision_notice, format_prompt_header,
+    format_prompted_session_name, has_session_collision, is_tty_available,
     next_available_session_name, prompt_session_name_on_tty, prompt_session_name_with_io,
     should_prompt_for_name, should_query_broker_for_prompt,
 };
@@ -42,6 +44,9 @@ pub use pty::{
 };
 pub use stream_matcher::{AnyNeedle, SingleNeedle, StreamMatcher, StreamPredicate};
 
+/// Environment variable that disables `agentelegraph launch` wrapping when set to a truthy value
+/// (`1`, `true`, `yes`, or `on`), bypassing broker lookup, prompts, PTY proxy, and registration.
+pub const ENV_DISABLE: &str = "AGENTELEGRAPH_DISABLE";
 /// Environment variable carrying the structured registration mode from `agentelegraph launch`.
 pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";
 /// Environment variable carrying the resolved session name from `agentelegraph launch`
@@ -116,7 +121,7 @@ fn build_prompt(session_name: Option<&str>, name_source: NameSource, mode: Regis
         (Some(name), NameSource::WorkspaceDefault) => (
             format!("{REGISTER_CMD} as {name:?}"),
             format!(
-                "{mode_prefix}defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run {REGISTER_CMD}"
+                "{mode_prefix}defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run {REGISTER_CMD}"
             ),
         ),
         (Some(name), NameSource::Explicit) => (
@@ -243,14 +248,36 @@ pub fn build_launch_spec_from_inputs(
             .collect(),
     };
 
-    let program = bin_override
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(
-            || inputs.harness.binary_name().to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
+    let program = resolve_launch_program(inputs.harness, bin_override);
 
     LaunchSpec { program, args, env }
+}
+
+fn resolve_launch_program(harness: Harness, bin_override: Option<&Path>) -> String {
+    bin_override
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(
+            || harness.binary_name().to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        )
+}
+
+/// Builds a direct [`LaunchSpec`] that bypasses `agentelegraph` completely:
+/// strips `--no-agentelegraph`, `--no-register`, and `--session-title` before `--`,
+/// injects no `/agentelegraph register` prompt, and sets no `AGENTELEGRAPH_LAUNCH_*` env vars.
+#[must_use]
+pub fn build_direct_launch_spec(
+    harness: Harness,
+    extra_args: &[String],
+    bin_override: Option<&Path>,
+) -> LaunchSpec {
+    let (_, without_bypass) = extract_no_agentelegraph_from_extra_args(extra_args);
+    let filtered_args = strip_universal_session_title_from_extra_args(&without_bypass);
+    LaunchSpec {
+        program: resolve_launch_program(harness, bin_override),
+        args: filtered_args,
+        env: Vec::new(),
+    }
 }
 
 /// Variant of [`build_launch_spec`] that also accepts an `inherited_name` (for example from
@@ -281,8 +308,26 @@ pub fn build_launch_spec_with_inherited(
 /// Executes `spec` by replacing the current process on Unix (preserving TTY and wrappers)
 /// or spawning and forwarding the exit code on non-Unix platforms.
 pub fn exec_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io::Error> {
+    exec_launch_with_scrub(spec, false)
+}
+
+/// Executes a bypassed direct `spec`, additionally scrubbing any inherited
+/// `AGENTELEGRAPH_LAUNCH_MODE` and `AGENTELEGRAPH_LAUNCH_NAME` environment variables
+/// so child harnesses and hooks do not see stale registration context.
+pub fn exec_direct_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io::Error> {
+    exec_launch_with_scrub(spec, true)
+}
+
+fn exec_launch_with_scrub(
+    spec: &LaunchSpec,
+    scrub_launch_env: bool,
+) -> Result<std::process::ExitCode, std::io::Error> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
+    if scrub_launch_env {
+        cmd.env_remove(ENV_LAUNCH_MODE);
+        cmd.env_remove(ENV_LAUNCH_NAME);
+    }
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
@@ -329,7 +374,7 @@ mod tests {
         );
         assert_eq!(
             workspace_prompt("my-repo", RegisterMode::OnDemand),
-            "/agentelegraph register as \"my-repo\"\n> (on-demand; defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)"
+            "/agentelegraph register as \"my-repo\"\n> (on-demand; defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run /agentelegraph register)"
         );
         assert_eq!(
             resumed_prompt(RegisterMode::SendOnly),
@@ -1095,5 +1140,38 @@ mod tests {
                 "expected None for {no_prompt_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_direct_launch_spec_strips_bypass_and_session_title_without_injecting_prompt_or_env() {
+        let agy = build_direct_launch_spec(
+            Harness::Antigravity,
+            &[
+                "--no-agentelegraph".to_owned(),
+                "--session-title".to_owned(),
+                "ignored".to_owned(),
+                "--model".to_owned(),
+                "fast".to_owned(),
+            ],
+            Some(Path::new("/opt/wrappers/agy-env")),
+        );
+        assert_eq!(agy.program, "/opt/wrappers/agy-env");
+        assert_eq!(agy.args, ["--model", "fast"]);
+        assert!(agy.env.is_empty());
+
+        // Claude's native `--name` is preserved when bypassing agentelegraph.
+        let claude = build_direct_launch_spec(
+            Harness::ClaudeCode,
+            &[
+                "--no-register".to_owned(),
+                "--name".to_owned(),
+                "native-claude".to_owned(),
+                "--verbose".to_owned(),
+            ],
+            None,
+        );
+        assert_eq!(claude.program, "claude");
+        assert_eq!(claude.args, ["--name", "native-claude", "--verbose"]);
+        assert!(claude.env.is_empty());
     }
 }

@@ -10,7 +10,7 @@ use axum::routing::get;
 use tokio::net::TcpListener;
 
 use agentelegraph::client::EXIT_BROKER_UNAVAILABLE;
-use agentelegraph::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
+use agentelegraph::launch::{ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
@@ -1596,4 +1596,286 @@ async fn launch_agy_pty_strips_non_trailing_interactive_prompt_and_injects_once(
     );
 
     server.abort();
+}
+
+#[test]
+fn launch_dry_run_workspace_default_hint_mentions_session_title_and_no_agentelegraph() {
+    let ws = tempfile::tempdir().unwrap();
+    let repo_dir = ws.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let output = agentelegraph_cmd()
+        .current_dir(&repo_dir)
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env_remove(ENV_DISABLE)
+        .args(["launch", "--dry-run", "agy"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-repo agy --prompt-interactive '/agentelegraph register as \"demo-repo\"\n> (defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run /agentelegraph register)'"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_no_agentelegraph_and_env_disable_bypass_broker_prompt_and_strip_flags() {
+    // Closed port to prove --check-broker and broker lookup are completely skipped on bypass.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_bin = copy_executable_fixture(temp.path(), "agy-env", "launch/launch_target_ok.sh");
+    let target_str = target_bin.to_string_lossy().into_owned();
+
+    // 1. `--no-agentelegraph` before `--` (dry-run): skips check-broker, omits env and prompt.
+    let before_dash = agentelegraph_cmd()
+        .env_remove(ENV_DISABLE)
+        .args([
+            "launch",
+            "agy",
+            "--bin",
+            &target_str,
+            "--no-agentelegraph",
+            "--check-broker",
+            "--port",
+            &closed_port.to_string(),
+            "--dry-run",
+            "--",
+            "--model",
+            "fast",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        before_dash.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&before_dash.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&before_dash.stdout).trim(),
+        format!("{target_str} --model fast")
+    );
+
+    // 2. `--no-agentelegraph` and `--no-register` after `--` (wrapper passthrough):
+    //    stripped from child argv, skips broker check, execs target directly without prompt.
+    for flag in ["--no-agentelegraph", "--no-register"] {
+        let out = agentelegraph_cmd()
+            .env_remove(ENV_DISABLE)
+            .args([
+                "launch",
+                "agy",
+                "--bin",
+                &target_str,
+                "--check-broker",
+                "--port",
+                &closed_port.to_string(),
+                "--",
+                flag,
+                "--model",
+                "fast",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "expected bypass success for {flag}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "TARGET_OK:--model fast",
+            "expected {flag} to be stripped and no register prompt injected"
+        );
+    }
+
+    // 3. `AGENTELEGRAPH_DISABLE=1` bypasses completely without any CLI flag.
+    let env_disabled = agentelegraph_cmd()
+        .env(ENV_DISABLE, "1")
+        .args([
+            "launch",
+            "agy",
+            "--bin",
+            &target_str,
+            "--check-broker",
+            "--port",
+            &closed_port.to_string(),
+            "--",
+            "--model",
+            "fast",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        env_disabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_disabled.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&env_disabled.stdout).trim(),
+        "TARGET_OK:--model fast"
+    );
+
+    // 4. `AGENTELEGRAPH_DISABLE=0` does NOT bypass (check-broker still fails with exit 69).
+    let env_enabled = agentelegraph_cmd()
+        .env(ENV_DISABLE, "0")
+        .args([
+            "launch",
+            "agy",
+            "--bin",
+            &target_str,
+            "--check-broker",
+            "--port",
+            &closed_port.to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        env_enabled.status.code(),
+        Some(i32::from(EXIT_BROKER_UNAVAILABLE))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_collision_prompt_dash_skips_registration_and_execs_directly() {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+
+    use portable_pty::{PtySize, native_pty_system};
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::protocol::mcp::RegisterParams;
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("demo-collision");
+    std::fs::create_dir_all(&ws).unwrap();
+    let target_bin = copy_executable_fixture(temp.path(), "agy-env", "launch/launch_target_ok.sh");
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    broker
+        .register(
+            RegisterParams {
+                session_id: Some("demo-collision".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: ws.to_string_lossy().into_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_router(broker, &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let target_str = target_bin.to_string_lossy().into_owned();
+    let port_str = port.to_string();
+    let (exit_code, pty_output) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
+            cmd.env_remove(ENV_DISABLE);
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &target_str,
+                "--port",
+                &port_str,
+                "--",
+                "--model",
+                "fast",
+            ]);
+            cmd.cwd(ws);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+
+            // Write "-\n" as soon as the prompt appears (or buffered in PTY line discipline).
+            writer.write_all(b"-\n").unwrap();
+            writer.flush().unwrap();
+
+            let mut out = Vec::new();
+            let _ = reader.read_to_end(&mut out);
+            let status = child.wait().unwrap();
+            drop(writer);
+            drop(pair.master);
+            (
+                status.exit_code(),
+                String::from_utf8_lossy(&out).into_owned(),
+            )
+        }),
+    )
+    .await
+    .expect("collision prompt skip test must complete promptly")
+    .unwrap();
+    server.abort();
+
+    assert_eq!(exit_code, 0, "unexpected exit; pty_output={pty_output:?}");
+    assert!(
+        pty_output.contains("agentelegraph: session \"demo-collision\" is already active:"),
+        "expected collision header in PTY output: {pty_output:?}"
+    );
+    assert!(
+        pty_output.contains("Set session name to \"-\" to avoid registering agentelegraph."),
+        "expected '-' skip hint in PTY output: {pty_output:?}"
+    );
+    assert!(
+        pty_output.contains(
+            "Related command-line options: agy --session-title <name> | --no-agentelegraph"
+        ),
+        "expected CLI options hint in PTY output: {pty_output:?}"
+    );
+    assert!(
+        pty_output.contains("agentelegraph session name [demo-collision-2]:"),
+        "expected session name prompt in PTY output: {pty_output:?}"
+    );
+    assert!(
+        pty_output.contains("TARGET_OK:--model fast"),
+        "expected direct exec without /agentelegraph register prompt: {pty_output:?}"
+    );
+    assert!(
+        !pty_output.contains("/agentelegraph register"),
+        "must not inject /agentelegraph register when '-' is entered: {pty_output:?}"
+    );
 }

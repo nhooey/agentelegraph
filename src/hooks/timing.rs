@@ -353,7 +353,7 @@ mod tests {
         );
         // Launch-generated prompts with name-source hints must match in both
         // single-line and two-line aligned (15-space indent under `register`) forms.
-        let workspace_hint = "(defaulted from workspace directory; pass --session-title \"<name>\" at launch, or cancel, /rename, and re-run /agentelegraph register)";
+        let workspace_hint = "(defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run /agentelegraph register)";
         let explicit_hint =
             "(from --session-title; to change later, /rename and re-run /agentelegraph register)";
         let on_demand_hint = "(on-demand; from --session-title; to change later, /rename and re-run /agentelegraph register)";
