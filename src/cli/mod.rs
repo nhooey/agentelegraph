@@ -213,6 +213,9 @@ pub enum Command {
         /// Never prompt for a session name (overrides `launch.prompt_name`).
         #[arg(long = "no-prompt-name", conflicts_with = "prompt_name")]
         no_prompt_name: bool,
+        /// Bypass agentelegraph completely (skips broker lookup, prompt, PTY proxy, and registration) and exec the underlying harness directly.
+        #[arg(long = "no-agentelegraph", visible_alias = "no-register")]
+        no_agentelegraph: bool,
         /// Probe the broker's `/healthz` endpoint before launching and fail fast if unreachable or unhealthy.
         #[arg(long = "check-broker", alias = "require-broker")]
         check_broker: bool,
@@ -379,6 +382,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             mode,
             prompt_name,
             no_prompt_name,
+            no_agentelegraph,
             check_broker,
             healthz_timeout_ms,
             dry_run,
@@ -398,6 +402,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 name: name.as_deref(),
                 mode: mode.map(RegisterMode::from),
                 prompt_name_override,
+                no_agentelegraph,
                 check_broker,
                 healthz_timeout_ms,
                 dry_run,
@@ -530,6 +535,10 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agentelegraph", "launch", "agy", "--no-prompt-name"]).is_ok()
         );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "launch", "agy", "--no-agentelegraph"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "launch", "agy", "--no-register"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",

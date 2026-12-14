@@ -37,28 +37,47 @@ fn trim_non_empty(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Intercepts universal `--session-title` (and, for Claude Code, native `--name`)
-/// flags from `extra_args` before they are forwarded to the child harness CLI.
-///
-/// Recognized forms:
-/// - `--session-title <value>` and `--session-title=<value>` for all harnesses
-/// - `--name <value>` and `--name=<value>` for `Harness::ClaudeCode` only
+/// Returns `true` when `raw` enables `AGENTELEGRAPH_DISABLE` (`1`, `true`, `yes`, or `on`,
+/// case-insensitive after trimming).
+#[must_use]
+pub fn is_disable_env_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Intercepts `--no-agentelegraph` and its alias `--no-register` from `extra_args`
+/// before a literal `--` separator, returning `(bypass_requested, filtered_args)`.
 ///
 /// Scanning stops at a literal `--` separator so positional arguments after `--`
-/// are forwarded verbatim. When multiple naming flags appear in `extra_args`,
-/// the last non-empty value wins. Stripped flags are omitted from the returned
-/// argument vector so child CLIs never receive an unknown `--session-title` flag
-/// or duplicate `--name` flags.
+/// are forwarded verbatim.
 #[must_use]
-pub fn extract_session_title_from_extra_args(
-    harness: Harness,
+pub fn extract_no_agentelegraph_from_extra_args(extra_args: &[String]) -> (bool, Vec<String>) {
+    let mut bypass = false;
+    let mut filtered = Vec::with_capacity(extra_args.len());
+    let mut iter = extra_args.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            filtered.push(arg.clone());
+            filtered.extend(iter.cloned());
+            break;
+        }
+        if matches!(arg.as_str(), "--no-agentelegraph" | "--no-register") {
+            bypass = true;
+            continue;
+        }
+        filtered.push(arg.clone());
+    }
+
+    (bypass, filtered)
+}
+
+fn extract_value_flags_from_extra_args(
+    flags: &[&str],
     extra_args: &[String],
 ) -> (Option<String>, Vec<String>) {
-    let flags: &[&str] = if harness == Harness::ClaudeCode {
-        &["--session-title", "--name"]
-    } else {
-        &["--session-title"]
-    };
     let mut extracted: Option<String> = None;
     let mut filtered = Vec::with_capacity(extra_args.len());
     let mut iter = extra_args.iter();
@@ -87,6 +106,39 @@ pub fn extract_session_title_from_extra_args(
     }
 
     (extracted, filtered)
+}
+
+/// Strips universal `--session-title` flags (`--session-title <value>` and
+/// `--session-title=<value>`) before a literal `--` separator without touching
+/// harness-native flags such as Claude Code's `--name`.
+#[must_use]
+pub fn strip_universal_session_title_from_extra_args(extra_args: &[String]) -> Vec<String> {
+    extract_value_flags_from_extra_args(&["--session-title"], extra_args).1
+}
+
+/// Intercepts universal `--session-title` (and, for Claude Code, native `--name`)
+/// flags from `extra_args` before they are forwarded to the child harness CLI.
+///
+/// Recognized forms:
+/// - `--session-title <value>` and `--session-title=<value>` for all harnesses
+/// - `--name <value>` and `--name=<value>` for `Harness::ClaudeCode` only
+///
+/// Scanning stops at a literal `--` separator so positional arguments after `--`
+/// are forwarded verbatim. When multiple naming flags appear in `extra_args`,
+/// the last non-empty value wins. Stripped flags are omitted from the returned
+/// argument vector so child CLIs never receive an unknown `--session-title` flag
+/// or duplicate `--name` flags.
+#[must_use]
+pub fn extract_session_title_from_extra_args(
+    harness: Harness,
+    extra_args: &[String],
+) -> (Option<String>, Vec<String>) {
+    let flags: &[&str] = if harness == Harness::ClaudeCode {
+        &["--session-title", "--name"]
+    } else {
+        &["--session-title"]
+    };
+    extract_value_flags_from_extra_args(flags, extra_args)
 }
 
 /// Derives a fallback session name from the workspace directory basename.
@@ -562,5 +614,59 @@ mod tests {
             Harness::OpenCode,
             &["--prompt=hi".to_owned()]
         ));
+    }
+
+    #[test]
+    fn extract_no_agentelegraph_strips_flags_and_stops_at_double_dash() {
+        let (bypass, filtered) = extract_no_agentelegraph_from_extra_args(&[
+            "--model".to_owned(),
+            "fast".to_owned(),
+            "--no-agentelegraph".to_owned(),
+            "--verbose".to_owned(),
+        ]);
+        assert!(bypass);
+        assert_eq!(filtered, ["--model", "fast", "--verbose"]);
+
+        let (bypass_alias, filtered_alias) = extract_no_agentelegraph_from_extra_args(&[
+            "--no-register".to_owned(),
+            "--continue".to_owned(),
+        ]);
+        assert!(bypass_alias);
+        assert_eq!(filtered_alias, ["--continue"]);
+
+        let (after_dash, filtered_after_dash) = extract_no_agentelegraph_from_extra_args(&[
+            "--model".to_owned(),
+            "fast".to_owned(),
+            "--".to_owned(),
+            "--no-agentelegraph".to_owned(),
+            "--no-register".to_owned(),
+        ]);
+        assert!(!after_dash);
+        assert_eq!(
+            filtered_after_dash,
+            [
+                "--model",
+                "fast",
+                "--",
+                "--no-agentelegraph",
+                "--no-register"
+            ]
+        );
+    }
+
+    #[test]
+    fn is_disable_env_value_parses_truthy_and_falsy_values() {
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "Yes", "on", "ON"] {
+            assert!(
+                is_disable_env_value(truthy),
+                "expected {truthy:?} to be truthy"
+            );
+        }
+        for falsy in ["", "   ", "0", "false", "no", "off", "2", "disabled"] {
+            assert!(
+                !is_disable_env_value(falsy),
+                "expected {falsy:?} to be falsy"
+            );
+        }
     }
 }

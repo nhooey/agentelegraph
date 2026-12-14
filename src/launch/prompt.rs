@@ -45,10 +45,23 @@ pub struct PromptEligibilityInput<'a> {
 pub enum TtyPromptOutcome {
     /// User confirmed (Enter / EOF) or entered a session name.
     Confirmed(String),
+    /// User entered `-` to skip `agentelegraph` registration and launch the harness directly.
+    SkipRegistration,
     /// User aborted the prompt (e.g. `Ctrl-C` / `Interrupted`).
     Aborted,
     /// `/dev/tty` was unavailable (e.g. `ENXIO` in a non-interactive environment).
     Unavailable,
+}
+
+/// Display and shorthand context for an interactive `/dev/tty` session-name prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionNamePrompt<'a> {
+    pub harness_exe: &'a str,
+    pub default_name: &'a str,
+    pub repo_basename: &'a str,
+    pub colliding_name: Option<&'a str>,
+    pub active_sessions: &'a [String],
+    pub name_shorthand: bool,
 }
 
 /// Returns `true` when a launch invocation is eligible for pre-launch broker lookup
@@ -191,7 +204,10 @@ pub fn should_prompt_for_name(input: &PromptEligibilityInput<'_>) -> PromptDecis
     }
 }
 
-/// Formats a concise collision notice listing active sessions related to `colliding_name`.
+/// 15-space indent matching the exact width of `"agentelegraph: "`.
+const PROMPT_BULLET_INDENT: &str = "               ";
+
+/// Formats a concise collision header line listing active sessions related to `colliding_name`.
 #[must_use]
 pub fn format_collision_notice(colliding_name: &str, active_sessions: &[String]) -> String {
     let dash_prefix = format!("{colliding_name}-");
@@ -210,12 +226,30 @@ pub fn format_collision_notice(colliding_name: &str, active_sessions: &[String])
 
     if related.len() > 1 {
         format!(
-            "Session {colliding_name:?} is already active (active: {}).",
+            "agentelegraph: session {colliding_name:?} is already active (active: {}):",
             related.join(", ")
         )
     } else {
-        format!("Session {colliding_name:?} is already active.")
+        format!("agentelegraph: session {colliding_name:?} is already active:")
     }
+}
+
+/// Formats the aligned multi-line header printed above the interactive `/dev/tty` prompt.
+#[must_use]
+pub fn format_prompt_header(
+    harness_exe: &str,
+    colliding_name: Option<&str>,
+    active_sessions: &[String],
+) -> String {
+    let first_line = match colliding_name {
+        Some(colliding) => format_collision_notice(colliding, active_sessions),
+        None => "agentelegraph: choose a session name:".to_owned(),
+    };
+    format!(
+        "{first_line}\n\
+         {PROMPT_BULLET_INDENT}- Set session name to \"-\" to avoid registering agentelegraph.\n\
+         {PROMPT_BULLET_INDENT}- Related command-line options: {harness_exe} --session-title <name> | --no-agentelegraph"
+    )
 }
 
 /// Reads a single `\n`-terminated line from `reader` without retrying
@@ -246,37 +280,47 @@ fn read_line_interruptible<R: BufRead>(reader: &mut R) -> Result<Option<String>,
 
 /// Prompts for a session name over an injectable reader/writer pair.
 ///
-/// Writes an optional collision notice followed by `Session name [<default>]: `,
-/// flushes, reads a single line, and applies shorthand expansion via
-/// [`format_prompted_session_name`].
+/// Writes the aligned `agentelegraph:` header followed by a blank line and
+/// `agentelegraph session name [<default>]: `, flushes, reads a single line,
+/// checks for `-` (returning [`TtyPromptOutcome::SkipRegistration`]), and
+/// otherwise applies shorthand expansion via [`format_prompted_session_name`].
 ///
 /// Empty input (Enter) or EOF (`Ctrl-D`) accepts `default_name`.
 /// `std::io::ErrorKind::Interrupted` returns [`TtyPromptOutcome::Aborted`].
 pub fn prompt_session_name_with_io<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
-    default_name: &str,
-    repo_basename: &str,
-    colliding_name: Option<&str>,
-    active_sessions: &[String],
-    name_shorthand: bool,
+    prompt: &SessionNamePrompt<'_>,
 ) -> Result<TtyPromptOutcome, std::io::Error> {
-    if let Some(colliding) = colliding_name {
-        let notice = format_collision_notice(colliding, active_sessions);
-        writeln!(writer, "{notice}")?;
-    }
-    write!(writer, "Session name [{default_name}]: ")?;
+    let header = format_prompt_header(
+        prompt.harness_exe,
+        prompt.colliding_name,
+        prompt.active_sessions,
+    );
+    writeln!(writer, "{header}\n")?;
+    write!(
+        writer,
+        "agentelegraph session name [{}]: ",
+        prompt.default_name
+    )?;
     writer.flush()?;
 
     match read_line_interruptible(reader) {
         Ok(None) => {
             let _ = writeln!(writer);
             let _ = writer.flush();
-            Ok(TtyPromptOutcome::Confirmed(default_name.to_owned()))
+            Ok(TtyPromptOutcome::Confirmed(prompt.default_name.to_owned()))
         }
         Ok(Some(line)) => {
-            let resolved =
-                format_prompted_session_name(&line, default_name, repo_basename, name_shorthand);
+            if line.trim() == "-" {
+                return Ok(TtyPromptOutcome::SkipRegistration);
+            }
+            let resolved = format_prompted_session_name(
+                &line,
+                prompt.default_name,
+                prompt.repo_basename,
+                prompt.name_shorthand,
+            );
             Ok(TtyPromptOutcome::Confirmed(resolved))
         }
         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
@@ -316,13 +360,7 @@ pub fn is_tty_available() -> bool {
 /// (for example `ENXIO` in detached/headless environments) so callers never hang.
 #[cfg(unix)]
 #[must_use]
-pub fn prompt_session_name_on_tty(
-    default_name: &str,
-    repo_basename: &str,
-    colliding_name: Option<&str>,
-    active_sessions: &[String],
-    name_shorthand: bool,
-) -> TtyPromptOutcome {
+pub fn prompt_session_name_on_tty(prompt: &SessionNamePrompt<'_>) -> TtyPromptOutcome {
     let Ok(tty_read) = std::fs::OpenOptions::new().read(true).open("/dev/tty") else {
         return TtyPromptOutcome::Unavailable;
     };
@@ -330,15 +368,7 @@ pub fn prompt_session_name_on_tty(
         return TtyPromptOutcome::Unavailable;
     };
     let mut reader = std::io::BufReader::new(tty_read);
-    match prompt_session_name_with_io(
-        &mut reader,
-        &mut tty_write,
-        default_name,
-        repo_basename,
-        colliding_name,
-        active_sessions,
-        name_shorthand,
-    ) {
+    match prompt_session_name_with_io(&mut reader, &mut tty_write, prompt) {
         Ok(outcome) => outcome,
         Err(_) => TtyPromptOutcome::Unavailable,
     }
@@ -347,13 +377,7 @@ pub fn prompt_session_name_on_tty(
 /// Returns [`TtyPromptOutcome::Unavailable`] on non-Unix targets where `/dev/tty` does not exist.
 #[cfg(not(unix))]
 #[must_use]
-pub fn prompt_session_name_on_tty(
-    _default_name: &str,
-    _repo_basename: &str,
-    _colliding_name: Option<&str>,
-    _active_sessions: &[String],
-    _name_shorthand: bool,
-) -> TtyPromptOutcome {
+pub fn prompt_session_name_on_tty(_prompt: &SessionNamePrompt<'_>) -> TtyPromptOutcome {
     TtyPromptOutcome::Unavailable
 }
 
@@ -626,65 +650,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_session_name_with_io_handles_enter_shorthand_eof_and_interrupt() {
-        let active = vec!["agentelegraph".to_owned(), "agentelegraph-2".to_owned()];
+    fn prompt_session_name_with_io_handles_enter_shorthand_skip_escape_eof_and_interrupt() {
+        let single_active = vec!["agentelegraph".to_owned()];
+        let multi_active = vec!["agentelegraph".to_owned(), "agentelegraph-2".to_owned()];
 
-        // Empty Enter accepts default and prints collision notice.
+        // Single collision: exact aligned format with 15-space bullets and <exe>.
         let mut reader = Cursor::new(b"\n".as_slice());
         let mut output = Vec::new();
         let outcome = prompt_session_name_with_io(
             &mut reader,
             &mut output,
-            "agentelegraph-3",
-            "agentelegraph",
-            Some("agentelegraph"),
-            &active,
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            outcome,
-            TtyPromptOutcome::Confirmed("agentelegraph-3".to_owned())
-        );
-        let rendered = String::from_utf8(output).unwrap();
-        assert_eq!(
-            rendered,
-            "Session \"agentelegraph\" is already active (active: agentelegraph, agentelegraph-2).\nSession name [agentelegraph-3]: "
-        );
-
-        // Shorthand expansion on topic input.
-        let mut reader = Cursor::new(b"research\n".as_slice());
-        let mut output = Vec::new();
-        let outcome = prompt_session_name_with_io(
-            &mut reader,
-            &mut output,
-            "agentelegraph-2",
-            "agentelegraph",
-            None,
-            &[],
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            outcome,
-            TtyPromptOutcome::Confirmed("agentelegraph: research".to_owned())
-        );
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "Session name [agentelegraph-2]: "
-        );
-
-        // EOF (Ctrl-D) accepts default and emits a trailing newline.
-        let mut reader = Cursor::new(b"".as_slice());
-        let mut output = Vec::new();
-        let outcome = prompt_session_name_with_io(
-            &mut reader,
-            &mut output,
-            "agentelegraph-2",
-            "agentelegraph",
-            None,
-            &[],
-            true,
+            &SessionNamePrompt {
+                harness_exe: "agy",
+                default_name: "agentelegraph-2",
+                repo_basename: "agentelegraph",
+                colliding_name: Some("agentelegraph"),
+                active_sessions: &single_active,
+                name_shorthand: true,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -693,7 +676,134 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Session name [agentelegraph-2]: \n"
+            "agentelegraph: session \"agentelegraph\" is already active:\n\
+             \x20              - Set session name to \"-\" to avoid registering agentelegraph.\n\
+             \x20              - Related command-line options: agy --session-title <name> | --no-agentelegraph\n\
+             \n\
+             agentelegraph session name [agentelegraph-2]: "
+        );
+
+        // Multiple related active sessions preserve active-sessions list on line 1.
+        let mut reader = Cursor::new(b"\n".as_slice());
+        let mut output = Vec::new();
+        let outcome = prompt_session_name_with_io(
+            &mut reader,
+            &mut output,
+            &SessionNamePrompt {
+                harness_exe: "claude",
+                default_name: "agentelegraph-3",
+                repo_basename: "agentelegraph",
+                colliding_name: Some("agentelegraph"),
+                active_sessions: &multi_active,
+                name_shorthand: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            TtyPromptOutcome::Confirmed("agentelegraph-3".to_owned())
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "agentelegraph: session \"agentelegraph\" is already active (active: agentelegraph, agentelegraph-2):\n\
+             \x20              - Set session name to \"-\" to avoid registering agentelegraph.\n\
+             \x20              - Related command-line options: claude --session-title <name> | --no-agentelegraph\n\
+             \n\
+             agentelegraph session name [agentelegraph-3]: "
+        );
+
+        // Entering "-" (with surrounding whitespace) returns SkipRegistration.
+        let mut reader = Cursor::new(b"  -  \n".as_slice());
+        let mut output = Vec::new();
+        let outcome = prompt_session_name_with_io(
+            &mut reader,
+            &mut output,
+            &SessionNamePrompt {
+                harness_exe: "agy",
+                default_name: "agentelegraph-2",
+                repo_basename: "agentelegraph",
+                colliding_name: Some("agentelegraph"),
+                active_sessions: &single_active,
+                name_shorthand: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, TtyPromptOutcome::SkipRegistration);
+
+        // Entering "=-" via the `=` escape yields literal session name "-".
+        let mut reader = Cursor::new(b"=-\n".as_slice());
+        let mut output = Vec::new();
+        let outcome = prompt_session_name_with_io(
+            &mut reader,
+            &mut output,
+            &SessionNamePrompt {
+                harness_exe: "agy",
+                default_name: "agentelegraph-2",
+                repo_basename: "agentelegraph",
+                colliding_name: Some("agentelegraph"),
+                active_sessions: &single_active,
+                name_shorthand: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, TtyPromptOutcome::Confirmed("-".to_owned()));
+
+        // Shorthand expansion on topic input with no collision (`policy == Always`).
+        let mut reader = Cursor::new(b"research\n".as_slice());
+        let mut output = Vec::new();
+        let outcome = prompt_session_name_with_io(
+            &mut reader,
+            &mut output,
+            &SessionNamePrompt {
+                harness_exe: "codex",
+                default_name: "agentelegraph",
+                repo_basename: "agentelegraph",
+                colliding_name: None,
+                active_sessions: &[],
+                name_shorthand: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            TtyPromptOutcome::Confirmed("agentelegraph: research".to_owned())
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "agentelegraph: choose a session name:\n\
+             \x20              - Set session name to \"-\" to avoid registering agentelegraph.\n\
+             \x20              - Related command-line options: codex --session-title <name> | --no-agentelegraph\n\
+             \n\
+             agentelegraph session name [agentelegraph]: "
+        );
+
+        // EOF (Ctrl-D) accepts default and emits a trailing newline.
+        let mut reader = Cursor::new(b"".as_slice());
+        let mut output = Vec::new();
+        let outcome = prompt_session_name_with_io(
+            &mut reader,
+            &mut output,
+            &SessionNamePrompt {
+                harness_exe: "opencode",
+                default_name: "agentelegraph-2",
+                repo_basename: "agentelegraph",
+                colliding_name: None,
+                active_sessions: &[],
+                name_shorthand: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            TtyPromptOutcome::Confirmed("agentelegraph-2".to_owned())
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "agentelegraph: choose a session name:\n\
+             \x20              - Set session name to \"-\" to avoid registering agentelegraph.\n\
+             \x20              - Related command-line options: opencode --session-title <name> | --no-agentelegraph\n\
+             \n\
+             agentelegraph session name [agentelegraph-2]: \n"
         );
 
         // Interrupted (Ctrl-C) aborts cleanly.
@@ -702,17 +812,24 @@ mod tests {
         let outcome = prompt_session_name_with_io(
             &mut reader,
             &mut output,
-            "agentelegraph-2",
-            "agentelegraph",
-            None,
-            &[],
-            true,
+            &SessionNamePrompt {
+                harness_exe: "agy",
+                default_name: "agentelegraph-2",
+                repo_basename: "agentelegraph",
+                colliding_name: None,
+                active_sessions: &[],
+                name_shorthand: true,
+            },
         )
         .unwrap();
         assert_eq!(outcome, TtyPromptOutcome::Aborted);
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Session name [agentelegraph-2]: \n"
+            "agentelegraph: choose a session name:\n\
+             \x20              - Set session name to \"-\" to avoid registering agentelegraph.\n\
+             \x20              - Related command-line options: agy --session-title <name> | --no-agentelegraph\n\
+             \n\
+             agentelegraph session name [agentelegraph-2]: \n"
         );
     }
 }

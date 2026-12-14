@@ -16,10 +16,11 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
-    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, MuxTitleOptions, TtyPromptOutcome,
-    build_launch_spec_from_inputs, exec_launch, is_tty_available, prompt_session_name_on_tty,
-    resolve_launch_inputs, rewrite_agy_continue_arg, should_query_broker_for_prompt,
-    sync_mux_title,
+    ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchSpec, MuxTitleOptions, TtyPromptOutcome,
+    build_direct_launch_spec, build_launch_spec_from_inputs, exec_direct_launch, exec_launch,
+    extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
+    prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
+    should_query_broker_for_prompt, sync_mux_title,
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
@@ -29,7 +30,7 @@ use agentelegraph::launch::{
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use super::BrokerEndpointArgs;
-use name_prompt::resolve_final_launch_name;
+use name_prompt::{LaunchNameResolution, resolve_final_launch_name};
 
 pub struct LaunchRequest<'a> {
     pub harness: Harness,
@@ -38,13 +39,49 @@ pub struct LaunchRequest<'a> {
     pub name: Option<&'a str>,
     pub mode: Option<RegisterMode>,
     pub prompt_name_override: Option<PromptNamePolicy>,
+    pub no_agentelegraph: bool,
     pub check_broker: bool,
     pub healthz_timeout_ms: u64,
     pub dry_run: bool,
     pub extra_args: &'a [String],
 }
 
+fn exec_direct_or_dry_run(spec: &LaunchSpec, bin: Option<&Path>, dry_run: bool) -> ExitCode {
+    if dry_run {
+        println!(
+            "{}",
+            format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    match exec_direct_launch(spec) {
+        Ok(code) => code,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if bin.is_some_and(|p| !p.as_os_str().is_empty()) {
+                eprintln!("launch error: executable {:?} not found", spec.program);
+            } else {
+                eprintln!("launch error: \"{}\" not found on PATH", spec.program);
+            }
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("launch error: failed to exec {:?}: {err}", spec.program);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
+    let env_disabled = std::env::var(ENV_DISABLE)
+        .ok()
+        .as_deref()
+        .is_some_and(is_disable_env_value);
+    let (extra_args_disabled, _) = extract_no_agentelegraph_from_extra_args(req.extra_args);
+    if req.no_agentelegraph || env_disabled || extra_args_disabled {
+        let direct_spec = build_direct_launch_spec(req.harness, req.extra_args, req.bin);
+        return exec_direct_or_dry_run(&direct_spec, req.bin, req.dry_run);
+    }
     let flags = FlagOverrides {
         prompt_name: req.prompt_name_override,
         ..FlagOverrides::from(req.broker)
@@ -125,23 +162,20 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         Duration::from_millis(req.healthz_timeout_ms),
         req.dry_run,
         tty_available,
-        |default_name, repo_basename, colliding_name, active_sessions, name_shorthand| async move {
-            tokio::task::spawn_blocking(move || {
-                prompt_session_name_on_tty(
-                    &default_name,
-                    &repo_basename,
-                    colliding_name.as_deref(),
-                    &active_sessions,
-                    name_shorthand,
-                )
-            })
-            .await
-            .unwrap_or(TtyPromptOutcome::Unavailable)
+        |prompt| async move {
+            tokio::task::spawn_blocking(move || prompt_session_name_on_tty(&prompt.as_prompt()))
+                .await
+                .unwrap_or(TtyPromptOutcome::Unavailable)
         },
     )
     .await
     {
-        Ok(name) => name,
+        Ok(LaunchNameResolution::Register(name)) => name,
+        Ok(LaunchNameResolution::SkipRegistration) => {
+            let direct_spec =
+                build_direct_launch_spec(req.harness, &inputs.filtered_extra_args, req.bin);
+            return exec_direct_or_dry_run(&direct_spec, req.bin, req.dry_run);
+        }
         Err(code) => return code,
     };
     let spec = build_launch_spec_from_inputs(inputs, final_name, effective_mode, req.bin);
@@ -294,6 +328,7 @@ mod tests {
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
             prompt_name_override: None,
+            no_agentelegraph: false,
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -319,6 +354,7 @@ mod tests {
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
             prompt_name_override: None,
+            no_agentelegraph: false,
             check_broker: true,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -335,6 +371,7 @@ mod tests {
             name: Some("test-session"),
             mode: Some(RegisterMode::Listen),
             prompt_name_override: None,
+            no_agentelegraph: false,
             check_broker: false,
             healthz_timeout_ms: 300,
             dry_run: true,
@@ -365,6 +402,7 @@ mod tests {
                 name: Some("test-session"),
                 mode: Some(RegisterMode::Listen),
                 prompt_name_override: None,
+                no_agentelegraph: false,
                 check_broker: false,
                 healthz_timeout_ms: 300,
                 dry_run: true,
@@ -384,6 +422,7 @@ mod tests {
                 name: Some("test-session"),
                 mode: Some(RegisterMode::Listen),
                 prompt_name_override: None,
+                no_agentelegraph: false,
                 check_broker: false,
                 healthz_timeout_ms: 300,
                 dry_run: true,
