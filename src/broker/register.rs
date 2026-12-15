@@ -3,6 +3,7 @@
 use rmcp::service::{Peer, RoleServer};
 use uuid::Uuid;
 
+use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
     ClientVendor, RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
     format_registration_with_style_and_duration,
@@ -62,10 +63,12 @@ impl BrokerService {
 
         if supports_claude_channel {
             if let Some(peer) = peer {
-                self.channels.register_peer(session_id, peer);
+                self.channels
+                    .register(session_id, PushDriver::ClaudeMcpChannel(peer));
             }
         } else {
-            self.channels.unregister_peer(&session_id);
+            self.channels
+                .unregister_if_kind(&session_id, PushDriverKind::ClaudeMcpChannel);
         }
 
         let duration_ms = self.timing_dir.as_deref().and_then(|dir| {

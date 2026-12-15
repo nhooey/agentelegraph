@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::channels::ChannelRegistry;
+use crate::channels::PushChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
     DisplayFormat, DomainError, RecipientStatus, RenderTarget, SessionFilter, SessionId,
@@ -58,7 +58,7 @@ pub struct HealthMetrics {
     pub mcp_tools_listed_count: u64,
 }
 
-/// Shared broker service coordinating storage, in-process wakeups, and Claude channel push.
+/// Shared broker service coordinating storage, in-process wakeups, and multi-driver push channels.
 ///
 /// # Storage locking invariants (Design It Twice)
 ///
@@ -71,7 +71,7 @@ pub struct HealthMetrics {
 ///   `agentelegraph` is a single-host loopback daemon serving a small number of local interactive
 ///   AI coding agent sessions over WAL-mode SQLite (`journal_mode = WAL`, `synchronous = NORMAL`)
 ///   with indexed sub-millisecond queries. Wrapping each call in `tokio::task::spawn_blocking`
-///   would require `'static` cloning of inputs and `WakeupHub`/`ChannelRegistry`/`CancellationToken`
+///   would require `'static` cloning of inputs and `WakeupHub`/`PushChannelRegistry`/`CancellationToken`
 ///   state or splitting atomic check-and-act sequences (`register` + `list_sessions`,
 ///   `send_filtered_message` guard + enqueue, `wait_for_message` cancellation + `drain_unread`).
 ///   A dedicated SQLite actor thread would add a command enum, oneshot allocations, and thread
@@ -85,7 +85,7 @@ pub struct HealthMetrics {
 pub struct BrokerService {
     pub(super) store: Arc<Mutex<Box<dyn BrokerStore>>>,
     pub(super) hub: WakeupHub,
-    pub(super) channels: ChannelRegistry,
+    pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
     pub(super) display: DisplayFormat,
     pub(super) timing_dir: Option<PathBuf>,
@@ -102,7 +102,7 @@ impl BrokerService {
         Self {
             store: Arc::new(Mutex::new(store)),
             hub: WakeupHub::new(),
-            channels: ChannelRegistry::with_display_format(display_format.clone()),
+            channels: PushChannelRegistry::with_display_format(display_format.clone()),
             sessions_config,
             display: display_format,
             timing_dir: default_register_timing_dir(),
@@ -142,6 +142,11 @@ impl BrokerService {
     /// Returns the effective [`DisplayFormat`] configured on this broker.
     pub const fn display_format(&self) -> &DisplayFormat {
         &self.display
+    }
+
+    /// Returns the transport-agnostic [`PushChannelRegistry`] backing live push delivery.
+    pub const fn push_channels(&self) -> &PushChannelRegistry {
+        &self.channels
     }
 
     /// Checks storage readiness and returns live session, pending message, and channel counts.
@@ -249,7 +254,7 @@ impl BrokerService {
     }
 
     /// Removes a persisted `Mcp-Session-Id` (for example on explicit `DELETE /mcp`),
-    /// cancelling any active waiter or Claude channel subscriber for its bound broker
+    /// cancelling any active waiter or push channel subscriber for its bound broker
     /// session and marking that session cleanly exited when no other active listener remains.
     pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
         let now = now_ms()?;
@@ -259,7 +264,7 @@ impl BrokerService {
             .and_then(|stored| stored.bound_session_id);
         store.delete_mcp_session(mcp_session_id)?;
         if let Some(session_id) = bound_session_id {
-            self.channels.unregister_peer(&session_id);
+            self.channels.unregister(&session_id);
             self.hub.cancel_waiter(&session_id);
             if !self.has_active_listener(&session_id) {
                 store.mark_session_exited(&session_id, now)?;

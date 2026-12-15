@@ -1,4 +1,8 @@
-//! Claude Code MCP Channels subscriber registry and `notifications/claude/channel` dispatch.
+//! Transport-agnostic push-channel subscriber registry and driver dispatch.
+//!
+//! Supports Claude Code Streamable HTTP MCP channels (`notifications/claude/channel`),
+//! future Antigravity MCP push channels (`notifications/antigravity/channel`), and
+//! local event-bridge subscribers without coupling `BrokerService` to a single harness.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -6,97 +10,277 @@ use std::sync::{Arc, Mutex};
 use rmcp::model::{CustomNotification, ServerNotification};
 use rmcp::service::{Peer, RoleServer};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::core::{DisplayFormat, MessageRecord, SessionId, format_inbound_plain_with_style};
 
 /// MCP notification method emitted to connected Claude Code channel peers.
 pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
 
-/// Tracks live `Peer<RoleServer>` handles for registered Claude Code channel sessions.
+/// Reserved MCP notification method for future Antigravity native MCP push channels.
+pub const ANTIGRAVITY_CHANNEL_METHOD: &str = "notifications/antigravity/channel";
+
+/// Experimental MCP capability key advertised for Claude Code Channels.
+pub const CLAUDE_CHANNEL_CAPABILITY: &str = "claude/channel";
+
+/// Returns the experimental MCP server capabilities advertised by `agentelegraph`.
+#[must_use]
+pub fn advertised_mcp_capabilities() -> BTreeMap<String, serde_json::Map<String, serde_json::Value>>
+{
+    let mut experimental = BTreeMap::new();
+    experimental.insert(CLAUDE_CHANNEL_CAPABILITY.to_owned(), serde_json::Map::new());
+    experimental
+}
+
+/// Structured event delivered to [`PushDriver::LocalEventBridge`] subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushEvent {
+    pub message: MessageRecord,
+    pub formatted_content: String,
+}
+
+/// Discriminant identifying which transport driver owns a session's push subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushDriverKind {
+    ClaudeMcpChannel,
+    AntigravityMcpChannel,
+    LocalEventBridge,
+}
+
+/// Transport driver bound to an active push subscriber for a [`SessionId`].
 #[derive(Clone)]
-pub struct ChannelRegistry {
-    peers: Arc<Mutex<BTreeMap<SessionId, Peer<RoleServer>>>>,
+pub enum PushDriver {
+    /// Claude Code Streamable HTTP MCP channel (`notifications/claude/channel`).
+    ClaudeMcpChannel(Peer<RoleServer>),
+    /// Future Antigravity Streamable HTTP MCP push channel (`notifications/antigravity/channel`).
+    AntigravityMcpChannel(Peer<RoleServer>),
+    /// Local in-process event-bridge subscriber (for sidecar/bridge consumers and tests).
+    LocalEventBridge(mpsc::Sender<PushEvent>),
+}
+
+impl PushDriver {
+    /// Returns the [`PushDriverKind`] discriminant for this driver.
+    #[must_use]
+    pub const fn kind(&self) -> PushDriverKind {
+        match self {
+            Self::ClaudeMcpChannel(_) => PushDriverKind::ClaudeMcpChannel,
+            Self::AntigravityMcpChannel(_) => PushDriverKind::AntigravityMcpChannel,
+            Self::LocalEventBridge(_) => PushDriverKind::LocalEventBridge,
+        }
+    }
+}
+
+/// Outcome of attempting to push a queued message through [`PushChannelRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// No active push subscriber was registered for the target session.
+    NoSubscriber,
+    /// A live subscriber accepted the push via the reported driver.
+    Pushed(PushDriverKind),
+    /// The subscriber was disconnected and has been unregistered.
+    Disconnected,
+}
+
+impl PushOutcome {
+    /// Returns `true` when a live subscriber accepted the pushed message.
+    #[must_use]
+    pub const fn is_pushed(self) -> bool {
+        matches!(self, Self::Pushed(_))
+    }
+
+    /// Returns `true` when the message was pushed over Claude Code MCP Channels.
+    #[must_use]
+    pub const fn pushed_via_claude_channel(self) -> bool {
+        matches!(self, Self::Pushed(PushDriverKind::ClaudeMcpChannel))
+    }
+}
+
+/// Backwards-compatible alias for [`PushChannelRegistry`].
+pub type ChannelRegistry = PushChannelRegistry;
+
+/// Tracks live push subscribers across transport drivers keyed by [`SessionId`].
+#[derive(Clone)]
+pub struct PushChannelRegistry {
+    subscribers: Arc<Mutex<BTreeMap<SessionId, PushDriver>>>,
     display_format: Arc<DisplayFormat>,
 }
 
-impl ChannelRegistry {
+impl PushChannelRegistry {
     pub fn with_display_format(display_format: DisplayFormat) -> Self {
         Self {
-            peers: Arc::new(Mutex::new(BTreeMap::new())),
+            subscribers: Arc::new(Mutex::new(BTreeMap::new())),
             display_format: Arc::new(display_format),
         }
     }
 
+    /// Registers or replaces the active [`PushDriver`] for `session_id`.
+    pub fn register(&self, session_id: SessionId, driver: PushDriver) {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(session_id, driver);
+    }
+
+    /// Registers a Claude Code MCP channel peer for `session_id`.
     pub fn register_peer(&self, session_id: SessionId, peer: Peer<RoleServer>) {
-        let mut guard = self
-            .peers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(session_id, peer);
+        self.register(session_id, PushDriver::ClaudeMcpChannel(peer));
     }
 
+    /// Unregisters any active push driver for `session_id`.
+    pub fn unregister(&self, session_id: &SessionId) -> Option<PushDriver> {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(session_id)
+    }
+
+    /// Unregisters `session_id` only if its active driver matches `kind`.
+    pub fn unregister_if_kind(&self, session_id: &SessionId, kind: PushDriverKind) -> bool {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.get(session_id).is_some_and(|d| d.kind() == kind) {
+            guard.remove(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes any active push subscriber for `session_id`.
     pub fn unregister_peer(&self, session_id: &SessionId) {
-        let mut guard = self
-            .peers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(session_id);
+        self.unregister(session_id);
     }
 
-    /// Returns `true` when `session_id` has a live Claude channel subscriber.
+    /// Returns `true` when `session_id` has an active push subscriber on any driver.
     pub fn has_subscriber(&self, session_id: &SessionId) -> bool {
-        self.peers
+        self.subscribers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(session_id)
     }
 
+    /// Returns the active [`PushDriverKind`] registered for `session_id`, if any.
+    pub fn subscriber_driver(&self, session_id: &SessionId) -> Option<PushDriverKind> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .map(PushDriver::kind)
+    }
+
     pub fn subscriber_count(&self) -> usize {
-        self.peers
+        self.subscribers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
 
-    /// Emits a `notifications/claude/channel` notification if `message.to_session`
-    /// has an active Streamable HTTP channel subscriber.
+    /// Dispatches `message` to `message.to_session`'s active push driver, if any.
     ///
-    /// Returns `true` if a live subscriber accepted the push, `false` otherwise.
+    /// Disconnected subscribers are unregistered cleanly on send failure.
     /// Messages remain durable in SQLite regardless of push outcome.
-    pub async fn push_message(&self, message: &MessageRecord) -> bool {
-        let peer = {
+    pub async fn push_message(&self, message: &MessageRecord) -> PushOutcome {
+        let driver = {
             let guard = self
-                .peers
+                .subscribers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.get(&message.to_session).cloned()
         };
 
-        let Some(peer) = peer else {
-            return false;
+        let Some(driver) = driver else {
+            return PushOutcome::NoSubscriber;
         };
 
-        let notification = build_channel_notification_with_style(message, &self.display_format);
-        match peer
-            .send_notification(ServerNotification::CustomNotification(notification))
-            .await
-        {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::debug!(
-                    session_id = %message.to_session,
-                    error = %err,
-                    "dropping disconnected Claude channel subscriber"
+        match driver {
+            PushDriver::ClaudeMcpChannel(peer) => {
+                let notification = build_mcp_channel_notification(
+                    CLAUDE_CHANNEL_METHOD,
+                    message,
+                    &self.display_format,
                 );
-                self.unregister_peer(&message.to_session);
-                false
+                match peer
+                    .send_notification(ServerNotification::CustomNotification(notification))
+                    .await
+                {
+                    Ok(()) => PushOutcome::Pushed(PushDriverKind::ClaudeMcpChannel),
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = %message.to_session,
+                            driver = ?PushDriverKind::ClaudeMcpChannel,
+                            error = %err,
+                            "dropping disconnected push channel subscriber"
+                        );
+                        self.unregister_if_kind(
+                            &message.to_session,
+                            PushDriverKind::ClaudeMcpChannel,
+                        );
+                        PushOutcome::Disconnected
+                    }
+                }
+            }
+            PushDriver::AntigravityMcpChannel(peer) => {
+                let notification = build_mcp_channel_notification(
+                    ANTIGRAVITY_CHANNEL_METHOD,
+                    message,
+                    &self.display_format,
+                );
+                match peer
+                    .send_notification(ServerNotification::CustomNotification(notification))
+                    .await
+                {
+                    Ok(()) => PushOutcome::Pushed(PushDriverKind::AntigravityMcpChannel),
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = %message.to_session,
+                            driver = ?PushDriverKind::AntigravityMcpChannel,
+                            error = %err,
+                            "dropping disconnected push channel subscriber"
+                        );
+                        self.unregister_if_kind(
+                            &message.to_session,
+                            PushDriverKind::AntigravityMcpChannel,
+                        );
+                        PushOutcome::Disconnected
+                    }
+                }
+            }
+            PushDriver::LocalEventBridge(tx) => {
+                let event = PushEvent {
+                    message: message.clone(),
+                    formatted_content: format_inbound_plain_with_style(
+                        message,
+                        &self.display_format,
+                    ),
+                };
+                match tx.send(event).await {
+                    Ok(()) => PushOutcome::Pushed(PushDriverKind::LocalEventBridge),
+                    Err(err) => {
+                        tracing::debug!(
+                            session_id = %message.to_session,
+                            driver = ?PushDriverKind::LocalEventBridge,
+                            error = %err,
+                            "dropping disconnected local event-bridge subscriber"
+                        );
+                        self.unregister_if_kind(
+                            &message.to_session,
+                            PushDriverKind::LocalEventBridge,
+                        );
+                        PushOutcome::Disconnected
+                    }
+                }
             }
         }
     }
 }
 
-/// Builds the `notifications/claude/channel` payload for a queued message using `fmt`.
-pub fn build_channel_notification_with_style(
+/// Builds an MCP channel [`CustomNotification`] for `method` and a queued message using `fmt`.
+pub fn build_mcp_channel_notification(
+    method: &str,
     message: &MessageRecord,
     fmt: &DisplayFormat,
 ) -> CustomNotification {
@@ -122,7 +306,15 @@ pub fn build_channel_notification_with_style(
         "content": format_inbound_plain_with_style(message, fmt),
         "meta": meta,
     });
-    CustomNotification::new(CLAUDE_CHANNEL_METHOD, Some(params))
+    CustomNotification::new(method, Some(params))
+}
+
+/// Builds the `notifications/claude/channel` payload for a queued message using `fmt`.
+pub fn build_channel_notification_with_style(
+    message: &MessageRecord,
+    fmt: &DisplayFormat,
+) -> CustomNotification {
+    build_mcp_channel_notification(CLAUDE_CHANNEL_METHOD, message, fmt)
 }
 
 #[cfg(test)]
@@ -134,23 +326,30 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn channel_notification_includes_method_content_and_meta() {
-        let message = MessageRecord {
+    fn sample_message(to_session: &str) -> MessageRecord {
+        MessageRecord {
             id: MessageId::new(7).unwrap(),
             from_session: SessionId::parse("agy-1").unwrap(),
-            to_session: SessionId::parse("claude-1").unwrap(),
+            to_session: SessionId::parse(to_session).unwrap(),
             thread_id: Some("review-1".to_owned()),
             body: "Ready for review".to_owned(),
             metadata: BTreeMap::from([("repo".to_owned(), "agentelegraph".to_owned())]),
             status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(12345).unwrap(),
-        };
+        }
+    }
 
-        let default_fmt = crate::config::load_shipped_defaults()
+    fn default_display_format() -> DisplayFormat {
+        crate::config::load_shipped_defaults()
             .unwrap()
             .config
-            .display;
+            .display
+    }
+
+    #[test]
+    fn channel_notification_includes_method_content_and_meta() {
+        let message = sample_message("claude-1");
+        let default_fmt = default_display_format();
         let notif = build_channel_notification_with_style(&message, &default_fmt);
         assert_eq!(notif.method, CLAUDE_CHANNEL_METHOD);
         let params = notif.params.unwrap();
@@ -175,5 +374,64 @@ mod tests {
             custom_params["content"],
             "MSG 🤖:agy-1 | 🧵:review-1 | 🔖:7\nReady for review"
         );
+    }
+
+    #[test]
+    fn antigravity_channel_notification_uses_reserved_method() {
+        let message = sample_message("agy-2");
+        let notif = build_mcp_channel_notification(
+            ANTIGRAVITY_CHANNEL_METHOD,
+            &message,
+            &default_display_format(),
+        );
+        assert_eq!(notif.method, ANTIGRAVITY_CHANNEL_METHOD);
+        assert_eq!(notif.params.unwrap()["meta"]["to_session"], "agy-2");
+    }
+
+    #[tokio::test]
+    async fn push_registry_dispatches_to_local_event_bridge_and_cleans_up_on_disconnect() {
+        let registry = PushChannelRegistry::with_display_format(default_display_format());
+        let target = SessionId::parse("agy-app").unwrap();
+        let msg = sample_message("agy-app");
+
+        assert_eq!(registry.push_message(&msg).await, PushOutcome::NoSubscriber);
+        assert!(!registry.has_subscriber(&target));
+        assert_eq!(registry.subscriber_count(), 0);
+
+        let (tx, mut rx) = mpsc::channel(4);
+        registry.register(target.clone(), PushDriver::LocalEventBridge(tx));
+        assert!(registry.has_subscriber(&target));
+        assert_eq!(
+            registry.subscriber_driver(&target),
+            Some(PushDriverKind::LocalEventBridge)
+        );
+        assert_eq!(registry.subscriber_count(), 1);
+
+        // Unregistering a different driver kind must preserve the active LocalEventBridge.
+        assert!(!registry.unregister_if_kind(&target, PushDriverKind::ClaudeMcpChannel));
+        assert!(registry.has_subscriber(&target));
+
+        let outcome = registry.push_message(&msg).await;
+        assert_eq!(
+            outcome,
+            PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+        );
+        assert!(outcome.is_pushed());
+        assert!(!outcome.pushed_via_claude_channel());
+
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.message, msg);
+        assert_eq!(
+            received.formatted_content,
+            "📩 ❮❮❮ 🤖·agy-1  🧵·\"review-1\"  🔖·7\nReady for review"
+        );
+
+        // Dropping the receiver causes the next push to unregister cleanly.
+        drop(rx);
+        let disconnected = registry.push_message(&msg).await;
+        assert_eq!(disconnected, PushOutcome::Disconnected);
+        assert!(!disconnected.is_pushed());
+        assert!(!registry.has_subscriber(&target));
+        assert_eq!(registry.subscriber_count(), 0);
     }
 }

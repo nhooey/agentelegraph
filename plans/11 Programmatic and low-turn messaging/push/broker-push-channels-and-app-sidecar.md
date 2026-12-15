@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - agy-push-and-hook-canaries
 touches:

@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
+use crate::channels::advertised_mcp_capabilities;
 use crate::core::SessionId;
 use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
@@ -172,7 +173,7 @@ impl Drop for McpSessionCancelGuard {
 }
 
 /// `rmcp::ServerHandler` exposing `agentelegraph`'s five peer-messaging tools
-/// and advertising experimental `claude/channel` support.
+/// and advertising experimental push-channel capabilities.
 ///
 /// One instance is created per Streamable HTTP `Mcp-Session-Id` connection, so
 /// `bound_session` binds this HTTP connection to its registered `SessionId`.
@@ -271,8 +272,7 @@ fn extract_mcp_session_id(context: &RequestContext<RoleServer>) -> Option<String
 
 impl ServerHandler for BrokerMcpHandler {
     fn get_info(&self) -> ServerInfo {
-        let mut experimental = BTreeMap::new();
-        experimental.insert("claude/channel".to_owned(), serde_json::Map::new());
+        let experimental = advertised_mcp_capabilities();
 
         let mut capabilities = ServerCapabilities::default();
         let mut tools_cap = ToolsCapability::default();

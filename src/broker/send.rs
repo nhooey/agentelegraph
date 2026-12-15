@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::channels::PushOutcome;
 use crate::core::{
     DomainError, MessageBody, MessageId, MessageRecord, MultiRecipientItem, RecipientStatus,
     RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
@@ -210,16 +211,17 @@ impl BrokerService {
         if !woke_reply {
             self.hub.notify(&to_session);
         }
-        // Push over Claude Code MCP Channels if the target has an active channel stream
-        // and no scoped reply waiter is already claiming this reply synchronously.
-        let pushed_via_claude_channel = if woke_reply {
-            false
+        // Dispatch through the target's active push driver (if any) when no scoped
+        // reply waiter is already claiming this reply synchronously.
+        let push_outcome = if woke_reply {
+            PushOutcome::NoSubscriber
         } else {
             self.channels.push_message(&message).await
         };
+        let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
         let has_listener = had_waiter
             || woke_reply
-            || pushed_via_claude_channel
+            || push_outcome.is_pushed()
             || self.channels.has_subscriber(&to_session);
         let recipient_status = if !has_listener && recipient_exited {
             RecipientStatus::Stale
@@ -483,14 +485,15 @@ impl BrokerService {
             if !woke_reply {
                 self.hub.notify(&message.to_session);
             }
-            let pushed_via_claude_channel = if woke_reply {
-                false
+            let push_outcome = if woke_reply {
+                PushOutcome::NoSubscriber
             } else {
                 self.channels.push_message(&message).await
             };
+            let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
             let has_listener = had_waiter
                 || woke_reply
-                || pushed_via_claude_channel
+                || push_outcome.is_pushed()
                 || self.channels.has_subscriber(&message.to_session);
             let recipient_status =
                 RecipientStatus::classify(has_listener, recipient_last_seen_at, now, effective_ttl);
