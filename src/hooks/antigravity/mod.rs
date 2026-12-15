@@ -1,6 +1,7 @@
 //! Antigravity `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop` hooks for `agentelegraph`.
 
 mod client;
+mod post_invocation;
 mod post_register;
 mod pre_register;
 mod prompt_submit;
@@ -16,6 +17,10 @@ pub use client::{
     ConversationServiceEnv, conversation_service_client, conversation_service_client_with_timeouts,
     extract_conversation_title, get_conversation_title, normalize_loopback_address,
     update_conversation_title,
+};
+pub use post_invocation::{
+    AntigravityPostInvocationPayload, format_user_markdown_inject_steps, format_user_markdown_step,
+    handle_post_invocation,
 };
 pub use post_register::{
     AntigravityPostRegisterOutcome, evaluate_post_register, evaluate_post_register_with_state,
@@ -41,10 +46,10 @@ pub use session_start::{
 pub use state_cache::{
     AntigravityConversationState, AntigravitySurfaceState, ConversationStateUpdate,
     PRE_INVOCATION_DEDUPE_WINDOW_MS, canonicalize_workspace_path, conversation_state_path,
-    default_state_dir, find_conversation_state_by_session_id,
-    is_duplicate_pre_invocation_and_record, load_conversation_state,
-    load_surface_conversation_state, merge_conversation_state, record_conversation_title,
-    record_registration_credentials, record_surface_conversation_state,
+    default_state_dir, display_queue_dir, drain_display_cards, enqueue_display_card,
+    find_conversation_state_by_session_id, is_duplicate_pre_invocation_and_record,
+    load_conversation_state, load_surface_conversation_state, merge_conversation_state,
+    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
     resolve_surface_key_from_env, resolve_surface_key_with, surface_state_path,
     update_conversation_state,
 };

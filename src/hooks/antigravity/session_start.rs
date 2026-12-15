@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
-use crate::config::{FlagOverrides, load_from_environment};
-use crate::core::RegisterMode;
+use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
+use crate::core::{RegisterMode, RenderTarget, format_registration_with_style_and_duration};
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
@@ -154,6 +154,29 @@ pub fn format_active_peers_summary(resp: &RegisterResponse) -> String {
     }
 }
 
+/// Resolves the Markdown registration card for `resp`, preferring `resp.rendered`
+/// when present and otherwise formatting locally with the effective [`DisplayFormat`]
+/// (falling back to shipped defaults) so `metadata.user_markdown` stays populated when
+/// `echo_rendered` is `false`.
+pub(super) fn resolve_registration_markdown(resp: &RegisterResponse) -> Option<String> {
+    if let Some(rendered) = non_empty_trimmed(resp.rendered.as_deref()) {
+        return Some(rendered.to_owned());
+    }
+    let display = load_from_environment(None, &FlagOverrides::default())
+        .or_else(|_| load_shipped_defaults())
+        .ok()?
+        .config
+        .display;
+    let formatted = format_registration_with_style_and_duration(
+        resp.session.session_id.as_str(),
+        resp.mode,
+        resp.duration_ms,
+        &display,
+        RenderTarget::Markdown,
+    );
+    non_empty_trimmed(Some(formatted.as_str())).map(ToOwned::to_owned)
+}
+
 /// Builds the Antigravity `injectSteps` payload for a session pre-registered over loopback HTTP.
 ///
 /// Emits a concise model-facing `systemMessage` confirming `session_id`, `mode`, `unread_count`,
@@ -182,12 +205,12 @@ pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced:
         "Session already pre-registered with agentelegraph as {sid:?} (mode: {mode}, unread_count: {unread}, active_peers: {peers_summary}).{title_note} {next_step}"
     );
 
-    let step = if non_empty_trimmed(Some(resp.rendered.as_str())).is_some() {
+    let step = if let Some(user_md) = resolve_registration_markdown(resp) {
         json!({
             "systemMessage": {
                 "systemMessage": message,
                 "metadata": {
-                    "user_markdown": resp.rendered
+                    "user_markdown": user_md
                 }
             }
         })

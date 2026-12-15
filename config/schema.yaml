@@ -63,6 +63,9 @@ $defs:
         description: Non-empty prefix rendered before outbound (sent) peer messages.
         type: string
         minLength: 1
+      programmatic_render:
+        description: Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
+        $ref: '#/$defs/ProgrammaticRenderPolicy'
       quote_thread:
         description: Wrap thread subjects in double quotes (styled as inline code in Markdown).
         type: boolean
@@ -118,6 +121,7 @@ $defs:
     - frame_body
     - rule_max_width
     - rule_fallback_width
+    - programmatic_render
   HooksConfig:
     description: Harness hook behavior configuration.
     type: object
@@ -284,6 +288,20 @@ $defs:
     required:
     - storage
     - multiplexer
+  ProgrammaticRenderPolicy:
+    description: |-
+      Policy controlling whether the broker suppresses verbatim `rendered` Markdown
+      echoing when a harness can display broker cards programmatically.
+    oneOf:
+    - description: Suppress verbatim `rendered` echoes automatically for harnesses with programmatic display support.
+      type: string
+      const: auto
+    - description: 'Always suppress verbatim `rendered` echoes across all harnesses (`echo_rendered: false`).'
+      type: string
+      const: always
+    - description: 'Never suppress verbatim `rendered` echoes (`echo_rendered: true` with `rendered` populated).'
+      type: string
+      const: never
   PromptNamePolicy:
     description: Policy controlling when `agentelegraph launch` prompts on `/dev/tty` for a session name.
     oneOf:

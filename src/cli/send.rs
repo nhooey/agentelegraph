@@ -259,8 +259,8 @@ pub fn format_send_response(
                 terminal_width: None,
             },
         ));
-    } else {
-        sections.push(resp.rendered.clone());
+    } else if let Some(rendered) = resp.rendered.as_deref() {
+        sections.push(rendered.to_owned());
     }
 
     sections.join("\n")
@@ -468,7 +468,8 @@ mod tests {
             dry_run: false,
             reply: Some(reply),
             reply_timed_out: false,
-            rendered: String::new(),
+            echo_rendered: false,
+            rendered: None,
         };
         let rendered =
             format_send_response(&resp, "ping", &display, RenderTarget::Plain, Some(now));

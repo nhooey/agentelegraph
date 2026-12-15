@@ -147,3 +147,19 @@ pub(super) async fn run_stop() -> ExitCode {
     println!("{output}");
     ExitCode::SUCCESS
 }
+
+pub(super) fn run_post_invocation(
+    reader: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    let Some(input) = read_stdin_or_report(reader, stderr) else {
+        return ExitCode::FAILURE;
+    };
+    let state_dir = antigravity::default_state_dir();
+    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    let output =
+        antigravity::handle_post_invocation(&input, state_dir.as_deref(), env_conv_id.as_deref());
+    let _ = writeln!(stdout, "{output}");
+    ExitCode::SUCCESS
+}

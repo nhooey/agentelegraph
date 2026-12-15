@@ -69,7 +69,13 @@ pub(super) fn run_post_register(
         return ExitCode::FAILURE;
     };
     let env = claude::ClaudeHookEnv::from_env();
-    if let Some(outcome) = claude::evaluate_post_register_outcome(&input, &env) {
+    let display_fmt = load_from_environment(None, &FlagOverrides::default())
+        .or_else(|_| load_shipped_defaults())
+        .ok()
+        .map(|effective| effective.config.display);
+    if let Some(outcome) =
+        claude::evaluate_post_register_outcome_with_style(&input, &env, display_fmt.as_ref())
+    {
         sync_mux_title_from_env(&outcome.registered_session_id);
         if let Some(json_out) = outcome.hook_output {
             let _ = writeln!(stdout, "{json_out}");

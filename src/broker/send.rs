@@ -241,18 +241,21 @@ impl BrokerService {
             &self.display,
         );
 
-        let base_rendered = format_outbound_confirmation_with_style(
-            &self.display.outbound_prefix,
-            message.to_session.as_str(),
-            message.thread_id.as_deref(),
-            message.id.as_i64(),
-            &self.display,
-            RenderTarget::Markdown,
-        );
-        let outbound_rendered = match &recipient_warning {
-            Some(warning) => format!("{base_rendered}\n\n{warning}"),
-            None => base_rendered,
-        };
+        let echo_rendered = self.echo_rendered_for(&message.from_session).await?;
+        let outbound_rendered = echo_rendered.then(|| {
+            let base_rendered = format_outbound_confirmation_with_style(
+                &self.display.outbound_prefix,
+                message.to_session.as_str(),
+                message.thread_id.as_deref(),
+                message.id.as_i64(),
+                &self.display,
+                RenderTarget::Markdown,
+            );
+            match &recipient_warning {
+                Some(warning) => format!("{base_rendered}\n\n{warning}"),
+                None => base_rendered,
+            }
+        });
 
         let reply_outcome = match (wait_reply_duration, reply_waiter) {
             (Some(wait_dur), Some(reply_waiter)) => {
@@ -330,9 +333,6 @@ impl BrokerService {
             ReplyWaitOutcome::TimedOut => (None, true, outbound_rendered),
             ReplyWaitOutcome::Cancelled => (None, false, outbound_rendered),
             ReplyWaitOutcome::Received(reply_record) => {
-                let echo_rendered = self
-                    .echo_inbound_rendered_for(&message.from_session)
-                    .await?;
                 if echo_rendered {
                     let reply_now = now_ms()?;
                     let reply_card = format_inbound_message_with_style(
@@ -342,18 +342,17 @@ impl BrokerService {
                         RenderTarget::Markdown,
                         None,
                     );
-                    let combined = format!("{outbound_rendered}\n\n{reply_card}");
+                    let combined = match outbound_rendered {
+                        Some(out) => format!("{out}\n\n{reply_card}"),
+                        None => reply_card,
+                    };
                     (
                         Some(WaitMessageItem::metadata_only(reply_record)),
                         false,
-                        combined,
+                        Some(combined),
                     )
                 } else {
-                    (
-                        Some(WaitMessageItem::with_body(reply_record)),
-                        false,
-                        outbound_rendered,
-                    )
+                    (Some(WaitMessageItem::with_body(reply_record)), false, None)
                 }
             }
         };
@@ -370,6 +369,7 @@ impl BrokerService {
             dry_run: false,
             reply,
             reply_timed_out,
+            echo_rendered,
             rendered,
         })
     }
@@ -439,23 +439,27 @@ impl BrokerService {
             }
         };
 
+        let echo_rendered = self.echo_rendered_for(&from_session).await?;
+
         if dry_run {
-            let items: Vec<MultiRecipientItem<'_>> = matched_ids
-                .iter()
-                .map(|id| MultiRecipientItem {
-                    session_id: id.as_str(),
-                    message_id: None,
-                })
-                .collect();
-            let rendered = format_multi_message_with_style(
-                &self.display.outbound_prefix,
-                &items,
-                thread_id.as_deref(),
-                "",
-                true,
-                &self.display,
-                RenderTarget::Markdown,
-            );
+            let rendered = echo_rendered.then(|| {
+                let items: Vec<MultiRecipientItem<'_>> = matched_ids
+                    .iter()
+                    .map(|id| MultiRecipientItem {
+                        session_id: id.as_str(),
+                        message_id: None,
+                    })
+                    .collect();
+                format_multi_message_with_style(
+                    &self.display.outbound_prefix,
+                    &items,
+                    thread_id.as_deref(),
+                    "",
+                    true,
+                    &self.display,
+                    RenderTarget::Markdown,
+                )
+            });
             let count = matched_ids.len();
             return Ok(SendMessageResponse {
                 message: None,
@@ -469,6 +473,7 @@ impl BrokerService {
                 dry_run: true,
                 reply: None,
                 reply_timed_out: false,
+                echo_rendered,
                 rendered,
             });
         }
@@ -516,27 +521,29 @@ impl BrokerService {
             });
         }
 
-        let items: Vec<MultiRecipientItem<'_>> = deliveries
-            .iter()
-            .map(|d| MultiRecipientItem {
-                session_id: d.message.to_session.as_str(),
-                message_id: Some(d.message.id.as_i64()),
-            })
-            .collect();
-        let base_rendered = format_multi_message_with_style(
-            &self.display.outbound_prefix,
-            &items,
-            thread_id.as_deref(),
-            "",
-            false,
-            &self.display,
-            RenderTarget::Markdown,
-        );
-        let rendered = if warnings.is_empty() {
-            base_rendered
-        } else {
-            format!("{base_rendered}\n\n{}", warnings.join("\n"))
-        };
+        let rendered = echo_rendered.then(|| {
+            let items: Vec<MultiRecipientItem<'_>> = deliveries
+                .iter()
+                .map(|d| MultiRecipientItem {
+                    session_id: d.message.to_session.as_str(),
+                    message_id: Some(d.message.id.as_i64()),
+                })
+                .collect();
+            let base_rendered = format_multi_message_with_style(
+                &self.display.outbound_prefix,
+                &items,
+                thread_id.as_deref(),
+                "",
+                false,
+                &self.display,
+                RenderTarget::Markdown,
+            );
+            if warnings.is_empty() {
+                base_rendered
+            } else {
+                format!("{base_rendered}\n\n{}", warnings.join("\n"))
+            }
+        });
         let count = matched_ids.len();
 
         Ok(SendMessageResponse {
@@ -551,6 +558,7 @@ impl BrokerService {
             dry_run: false,
             reply: None,
             reply_timed_out: false,
+            echo_rendered,
             rendered,
         })
     }
@@ -575,13 +583,20 @@ impl BrokerService {
             let mut store = self.store.lock().await;
             store.revoke_message(&from_session, message_id, now)?
         };
-        let rendered = format_revoke_with_style(
-            message.to_session.as_str(),
-            message.id.as_i64(),
-            &self.display,
-            RenderTarget::Markdown,
-        );
-        Ok(RevokeMessageResponse { message, rendered })
+        let echo_rendered = self.echo_rendered_for(&from_session).await?;
+        let rendered = echo_rendered.then(|| {
+            format_revoke_with_style(
+                message.to_session.as_str(),
+                message.id.as_i64(),
+                &self.display,
+                RenderTarget::Markdown,
+            )
+        });
+        Ok(RevokeMessageResponse {
+            message,
+            echo_rendered,
+            rendered,
+        })
     }
 }
 

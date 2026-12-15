@@ -20,14 +20,15 @@ use super::client::{
     ConversationServiceEnv, conversation_service_client, get_conversation_title,
     update_conversation_title,
 };
+use super::post_invocation::{format_user_markdown_inject_steps, format_user_markdown_step};
 use super::session_start::{
     attempt_http_pre_register, default_broker_base_url, format_pre_registered_inject_steps,
-    format_session_start_system_message,
+    format_session_start_system_message, resolve_registration_markdown,
 };
 use super::state_cache::{
-    default_state_dir, is_duplicate_pre_invocation_and_record, load_conversation_state,
-    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
-    resolve_surface_key_with,
+    default_state_dir, drain_display_cards, is_duplicate_pre_invocation_and_record,
+    load_conversation_state, record_conversation_title, record_registration_credentials,
+    record_surface_conversation_state, resolve_surface_key_with,
 };
 
 /// Minimum `agy` CLI version known to handle `PreInvocation` `terminationBehavior: "terminate"`
@@ -228,15 +229,8 @@ pub fn should_terminate_pre_invocation(
 /// Builds the zero-turn terminated `PreInvocation` JSON output with inline `metadata.user_markdown`.
 #[must_use]
 pub fn format_terminated_pre_invocation_output(resp: &RegisterResponse) -> Value {
-    let step = if non_empty_trimmed(Some(resp.rendered.as_str())).is_some() {
-        json!({
-            "systemMessage": {
-                "systemMessage": "",
-                "metadata": {
-                    "user_markdown": resp.rendered
-                }
-            }
-        })
+    let step = if let Some(user_md) = resolve_registration_markdown(resp) {
+        format_user_markdown_step(&user_md)
     } else {
         json!({
             "systemMessage": {
@@ -283,18 +277,34 @@ fn resolve_prompt_workspace<'a>(
         .or(fallback_cwd)
 }
 
+fn prepend_pending_display_step(mut hook_output: Value, pending_cards: Option<&str>) -> Value {
+    let Some(cards) = pending_cards.filter(|s| !s.trim().is_empty()) else {
+        return hook_output;
+    };
+    let step = format_user_markdown_step(cards);
+    if let Some(steps) = hook_output
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("injectSteps"))
+        .and_then(Value::as_array_mut)
+    {
+        steps.insert(0, step);
+        hook_output
+    } else {
+        format_user_markdown_inject_steps(cards)
+    }
+}
+
 /// Handles an Antigravity `PreInvocation` hook payload asynchronously at timestamp `now_ms`.
 ///
-/// - Fast-exits with `{}` whenever `invocationNum > 0` or the prompt is not a
-///   `/agentelegraph register` command, or when `(conversationId, prompt_hash)` was already
-///   handled in the current turn window.
-/// - Synchronizes `ConversationService` (`UpdateConversation` for explicit `as "<name>"`, or
-///   `GetConversation` + `UpdateConversation` fallback to `<cwd-basename>` when unset),
-///   updates `state_cache.rs`, and records timing + surface mapping.
-/// - Calls `BrokerClient::register_session` over loopback HTTP using any cached `session_secret`,
-///   persists confirmed credentials, and emits `injectSteps` (with guarded zero-turn
-///   `terminationBehavior: "terminate"` for completed `on-demand` / `send-only` prompts when
-///   explicitly enabled and safe on the installed `agy` version).
+/// - Fast-exits with `{}` whenever `invocationNum > 0`.
+/// - On `invocationNum == 0`, atomically drains any pending Markdown display cards queued for
+///   this conversation (for example from a completed background `wait_for_message` via
+///   `mcp-proxy`) and emits `injectSteps` carrying `systemMessage: ""` + `metadata.user_markdown`.
+/// - For `/agentelegraph register` prompts (deduplicated per turn window), synchronizes
+///   `ConversationService`, updates `state_cache.rs`, records timing + surface mapping, calls
+///   `BrokerClient::register_session` over loopback HTTP, and emits `injectSteps` (with guarded
+///   zero-turn `terminationBehavior: "terminate"` when explicitly enabled and safe on the
+///   installed `agy` version).
 pub async fn handle_prompt_submit_at(
     raw_json: &str,
     env: &AntigravityPromptSubmitEnv,
@@ -306,22 +316,38 @@ pub async fn handle_prompt_submit_at(
     if payload.invocation_num.unwrap_or(0) > 0 {
         return PromptSubmitOutcome::noop();
     }
+
+    let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
+    let pending_cards = env
+        .state_dir
+        .as_deref()
+        .zip(conv_id)
+        .and_then(|(dir, cid)| drain_display_cards(dir, cid));
+
     let Some(prompt) = payload
         .last_user_input
         .as_deref()
         .or(payload.prompt.as_deref())
     else {
-        return PromptSubmitOutcome::noop();
+        return PromptSubmitOutcome {
+            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
+            ..PromptSubmitOutcome::noop()
+        };
     };
     let Some(matched) = parse_register_prompt(prompt) else {
-        return PromptSubmitOutcome::noop();
+        return PromptSubmitOutcome {
+            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
+            ..PromptSubmitOutcome::noop()
+        };
     };
 
-    let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
     if let (Some(state_dir), Some(cid)) = (env.state_dir.as_deref(), conv_id)
         && is_duplicate_pre_invocation_and_record(state_dir, cid, prompt, now_ms)
     {
-        return PromptSubmitOutcome::noop();
+        return PromptSubmitOutcome {
+            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
+            ..PromptSubmitOutcome::noop()
+        };
     }
 
     let workspace = resolve_prompt_workspace(&payload, env.cwd.as_deref());
@@ -450,11 +476,12 @@ pub async fn handle_prompt_submit_at(
             env.allow_terminate,
             env.agy_version.as_deref(),
         );
-        let hook_output = if terminated {
+        let base_output = if terminated {
             format_terminated_pre_invocation_output(&reg_resp)
         } else {
             format_pre_registered_inject_steps(&reg_resp, title_synced)
         };
+        let hook_output = prepend_pending_display_step(base_output, pending_cards.as_deref());
         return PromptSubmitOutcome {
             mux_title: Some(confirmed_sid.to_owned()),
             title_updated,
@@ -464,11 +491,12 @@ pub async fn handle_prompt_submit_at(
         };
     }
 
-    let hook_output = if title_synced && let Some(title) = resolved_name.as_deref() {
+    let base_output = if title_synced && let Some(title) = resolved_name.as_deref() {
         format_session_start_system_message(title)
     } else {
         json!({})
     };
+    let hook_output = prepend_pending_display_step(base_output, pending_cards.as_deref());
 
     PromptSubmitOutcome {
         mux_title: resolved_name,
@@ -897,5 +925,57 @@ mod tests {
         assert!(msg.contains("agentelegraph session-title"), "got: {msg}");
 
         conv_server.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_invocation_drains_pending_display_cards_on_wakeup_only_at_step_zero() {
+        use super::super::state_cache::enqueue_display_card;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        enqueue_display_card(
+            state_dir.path(),
+            "conv-wake",
+            "> 📩 ❮❮❮ 🤖·`peer-1`  🔖·`12`\n> ┄┄┄┄┄┄\n> Wake up!",
+            5_000,
+        )
+        .unwrap();
+
+        let env = AntigravityPromptSubmitEnv {
+            state_dir: Some(state_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        // invocationNum > 0 must NOT drain pending cards.
+        let step_one = json!({
+            "conversationId": "conv-wake",
+            "lastUserInput": "continue",
+            "invocationNum": 1
+        })
+        .to_string();
+        assert_eq!(
+            handle_prompt_submit_at(&step_one, &env, 5_100).await,
+            PromptSubmitOutcome::noop()
+        );
+
+        // invocationNum == 0 with non-register prompt drains queued cards inline with empty systemMessage.
+        let step_zero = json!({
+            "conversationId": "conv-wake",
+            "lastUserInput": "",
+            "invocationNum": 0
+        })
+        .to_string();
+        let outcome = handle_prompt_submit_at(&step_zero, &env, 5_200).await;
+        let step = &outcome.hook_output["injectSteps"][0]["systemMessage"];
+        assert_eq!(step["systemMessage"], "");
+        assert!(
+            step["metadata"]["user_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Wake up!")
+        );
+
+        // Second invocation sees empty queue -> no duplicate render.
+        let again = handle_prompt_submit_at(&step_zero, &env, 5_300).await;
+        assert_eq!(again, PromptSubmitOutcome::noop());
     }
 }

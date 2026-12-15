@@ -14,6 +14,13 @@
         "timeout": 5
       }
     ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "agentelegraph hook antigravity-post-invocation",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)",

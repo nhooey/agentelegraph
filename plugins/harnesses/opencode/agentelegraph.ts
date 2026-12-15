@@ -386,6 +386,10 @@ function isRevokeMessageTool(toolName: string): boolean {
   return matchesToolSuffix(toolName, "revoke_message");
 }
 
+function isListSessionsTool(toolName: string): boolean {
+  return matchesToolSuffix(toolName, "list_sessions");
+}
+
 function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -506,6 +510,80 @@ function formatInboundPlain(msg: InboundMessage): string {
 
 function renderInboundForToast(envelope: WaitEnvelope): string {
   return envelope.rendered_plain ?? envelope.messages.map(formatInboundPlain).join("\n");
+}
+
+function formatSendToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
+  const msg = envelope.message as Record<string, unknown> | null | undefined;
+  if (msg && typeof msg.to_session === "string" && typeof msg.id === "number") {
+    const thread = typeof msg.thread_id === "string" && msg.thread_id.trim().length > 0
+      ? `  🧵·"${msg.thread_id.trim()}"`
+      : "";
+    const warning =
+      typeof envelope.recipient_warning === "string" && envelope.recipient_warning.trim().length > 0
+        ? `\n${envelope.recipient_warning.trim()}`
+        : "";
+    return {
+      title: `agentelegraph: sent to ${msg.to_session}`,
+      message: `📤 ❯❯❯ 🤖·${msg.to_session}${thread}  🔖·${msg.id}${warning}`,
+    };
+  }
+  if (envelope.dry_run === true && Array.isArray(envelope.matched_sessions)) {
+    const names = envelope.matched_sessions.filter((s): s is string => typeof s === "string");
+    return {
+      title: `agentelegraph: dry-run (${names.length})`,
+      message: `📤 ❯❯❯ [dry-run] ${names.map((n) => `🤖·${n}`).join(", ")}`,
+    };
+  }
+  if (Array.isArray(envelope.deliveries) && envelope.deliveries.length > 0) {
+    const parts: string[] = [];
+    for (const d of envelope.deliveries) {
+      if (typeof d === "object" && d !== null) {
+        const inner = (d as Record<string, unknown>).message as Record<string, unknown> | undefined;
+        if (inner && typeof inner.to_session === "string") {
+          const seq = typeof inner.id === "number" ? ` 🔖·${inner.id}` : "";
+          parts.push(`🤖·${inner.to_session}${seq}`);
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return {
+        title: `agentelegraph: sent to ${parts.length} peers`,
+        message: `📤 ❯❯❯ ${parts.join(", ")}`,
+      };
+    }
+  }
+  return undefined;
+}
+
+function formatRevokeToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
+  const msg = envelope.message as Record<string, unknown> | null | undefined;
+  if (!msg || typeof msg.to_session !== "string" || typeof msg.id !== "number") {
+    return undefined;
+  }
+  return {
+    title: "agentelegraph: message revoked",
+    message: `↩️ ❯ 🤖·${msg.to_session}  🔖·${msg.id} revoked`,
+  };
+}
+
+function formatListSessionsToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
+  if (!Array.isArray(envelope.sessions)) {
+    return undefined;
+  }
+  const names: string[] = [];
+  for (const entry of envelope.sessions) {
+    if (typeof entry === "object" && entry !== null) {
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec.session_id === "string") {
+        const vendor = typeof rec.vendor === "string" ? ` (${rec.vendor})` : "";
+        names.push(`${rec.session_id}${vendor}`);
+      }
+    }
+  }
+  return {
+    title: `agentelegraph: ${names.length} active session${names.length === 1 ? "" : "s"}`,
+    message: names.length > 0 ? names.join(", ") : "No active sessions",
+  };
 }
 
 function toastTitleForMessages(messages: InboundMessage[]): string {
@@ -1002,6 +1080,13 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         }
         registrations.set(input.sessionID, reg);
         await syncMuxTitleBestEffort(reg.session_id);
+        const regEnvelope = unwrapEnvelopeMatching(
+          output.output,
+          (obj) => typeof obj.session_secret === "string" && typeof obj.session === "object",
+        );
+        if (regEnvelope?.echo_rendered !== true) {
+          await showRegistrationToast(reg);
+        }
         if (reg.mode === "listen") {
           startListener(input.sessionID, reg);
         } else {
@@ -1010,10 +1095,98 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
+      if (isSendMessageTool(input.tool)) {
+        const envelope = unwrapEnvelopeMatching(
+          output.output,
+          (obj) =>
+            typeof obj.message === "object" ||
+            Array.isArray(obj.deliveries) ||
+            Array.isArray(obj.matched_sessions),
+        );
+        if (!envelope || envelope.echo_rendered === true) {
+          return;
+        }
+        const toast = formatSendToast(envelope);
+        if (toast) {
+          try {
+            await client.tui?.showToast?.({
+              body: {
+                title: toast.title,
+                message: toast.message,
+                variant: "info",
+              },
+            });
+          } catch {
+            // Ignore TUI errors in headless mode.
+          }
+        }
+        if (isInboundMessage(envelope.reply)) {
+          await showInboundToast({ messages: [envelope.reply] });
+        }
+        return;
+      }
+
+      if (isRevokeMessageTool(input.tool)) {
+        const envelope = unwrapEnvelopeMatching(
+          output.output,
+          (obj) => typeof obj.message === "object",
+        );
+        if (!envelope || envelope.echo_rendered === true) {
+          return;
+        }
+        const toast = formatRevokeToast(envelope);
+        if (toast) {
+          try {
+            await client.tui?.showToast?.({
+              body: {
+                title: toast.title,
+                message: toast.message,
+                variant: "info",
+              },
+            });
+          } catch {
+            // Ignore TUI errors in headless mode.
+          }
+        }
+        return;
+      }
+
+      if (isListSessionsTool(input.tool)) {
+        const envelope = unwrapEnvelopeMatching(
+          output.output,
+          (obj) => Array.isArray(obj.sessions),
+        );
+        if (!envelope || envelope.echo_rendered === true) {
+          return;
+        }
+        const toast = formatListSessionsToast(envelope);
+        if (toast) {
+          try {
+            await client.tui?.showToast?.({
+              body: {
+                title: toast.title,
+                message: toast.message,
+                variant: "info",
+              },
+            });
+          } catch {
+            // Ignore TUI errors in headless mode.
+          }
+        }
+        return;
+      }
+
       if (!isWaitForMessageTool(input.tool)) {
         return;
       }
 
+      const rawWait = unwrapEnvelopeMatching(
+        output.output,
+        (obj) => Array.isArray(obj.messages),
+      );
+      if (rawWait?.echo_rendered === true) {
+        return;
+      }
       const envelope = extractWaitEnvelope(output.output);
       if (!envelope || envelope.messages.length === 0) {
         return;

@@ -306,15 +306,11 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await;
     assert_eq!(unbound_send["isError"], true);
 
-    // 3. Discover peers via list_sessions.
+    // 3. Discover peers via list_sessions (bound Antigravity session uses programmatic display).
     let listed = agy.call_tool("list_sessions", json!({})).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
-    let listed_rendered = listed["rendered"]
-        .as_str()
-        .expect("list_sessions must return rendered Markdown");
-    assert!(listed_rendered.starts_with("📋 ❯ 🤖·`2`\n\n| Session |"));
-    assert!(listed_rendered.contains("`agy-main`"));
-    assert!(listed_rendered.contains("`claude-reviewer`"));
+    assert_eq!(listed["echo_rendered"], false);
+    assert!(listed.get("rendered").is_none());
 
     // 4. Park Antigravity on indefinite wait_for_message (-1) from a secondary connection using session_secret.
     let mut agy_waiter = McpHttpClient::connect(&server.base_url, "antigravity-bg").await;
@@ -351,36 +347,20 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         send_to_agy["message"].get("body").is_none(),
         "send_message must not echo outbound body in message"
     );
-    let send_id = send_to_agy["message"]["id"].as_i64().unwrap();
-    let send_rendered = send_to_agy["rendered"]
-        .as_str()
-        .expect("send_message must return rendered Markdown");
-    assert_eq!(
-        send_rendered,
-        format!("📤 ❯❯❯ 🤖·`agy-main`  🧵·`\"pr-1\"`  🔖·`{send_id}`"),
-        "unexpected send_message rendered: {send_rendered:?}"
-    );
+    let _send_id = send_to_agy["message"]["id"].as_i64().unwrap();
+    assert_eq!(send_to_agy["echo_rendered"], false);
+    assert!(send_to_agy.get("rendered").is_none());
 
     let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
         .await
         .expect("parked wait_for_message should wake immediately")
         .unwrap();
     assert_eq!(wait_result["timed_out"], false);
-    assert_eq!(wait_result["echo_rendered"], true);
-    assert!(
-        wait_result["messages"][0].get("body").is_none(),
-        "wait_for_message with echo_rendered=true must omit messages[].body"
-    );
-    let wait_rendered = wait_result["rendered"]
-        .as_str()
-        .expect("wait_for_message must return rendered Markdown when echo_rendered is true");
-    let wait_divider = "┄".repeat(54 + send_id.to_string().len());
+    assert_eq!(wait_result["echo_rendered"], false);
+    assert!(wait_result.get("rendered").is_none());
     assert_eq!(
-        wait_rendered,
-        format!(
-            "> 📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`\"pr-1\"`  🔖·`{send_id}`  🕒·`just now`\n> {wait_divider}\n> Please run nix flake check"
-        ),
-        "unexpected wait_for_message rendered: {wait_rendered:?}"
+        wait_result["messages"][0]["body"],
+        "Please run nix flake check"
     );
     assert!(
         wait_result.get("rendered_plain").is_none(),
@@ -606,11 +586,10 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         )
         .await;
     assert_eq!(drained_after_cancel["timed_out"], false);
-    assert!(
-        drained_after_cancel["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("after mcp cancel")
+    assert_eq!(drained_after_cancel["echo_rendered"], false);
+    assert_eq!(
+        drained_after_cancel["messages"][0]["body"],
+        "after mcp cancel"
     );
 
     // 2. Supersede a stale parked waiter when a reconnected client starts a new wait_for_message.
@@ -670,11 +649,10 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         .expect("live waiter must receive the message")
         .unwrap();
     assert_eq!(live_payload["timed_out"], false);
-    assert!(
-        live_payload["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("delivered to reconnected waiter")
+    assert_eq!(live_payload["echo_rendered"], false);
+    assert_eq!(
+        live_payload["messages"][0]["body"],
+        "delivered to reconnected waiter"
     );
 
     server.stop().await;
@@ -770,12 +748,8 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained["timed_out"], false);
-    assert!(
-        drained["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("intact after delete mcp")
-    );
+    assert_eq!(drained["echo_rendered"], false);
+    assert_eq!(drained["messages"][0]["body"], "intact after delete mcp");
 
     server.stop().await;
 }
@@ -878,12 +852,8 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     assert_ne!(drained["cancelled"], true);
     assert_eq!(drained["timed_out"], false);
     assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        drained["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("intact after http cancel")
-    );
+    assert_eq!(drained["echo_rendered"], false);
+    assert_eq!(drained["messages"][0]["body"], "intact after http cancel");
 
     // Park two waiters and cancel all with an empty POST body.
     let mut waiter_a = McpHttpClient::connect(&server.base_url, "agy-bg-a").await;
@@ -1053,11 +1023,10 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     let payload: Value = serde_json::from_str(payload_text).unwrap();
     assert_eq!(payload["timed_out"], false);
     assert!(payload.get("cancelled").is_none());
-    assert!(
-        payload["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("arrived after keep-alive frames")
+    assert_eq!(payload["echo_rendered"], false);
+    assert_eq!(
+        payload["messages"][0]["body"],
+        "arrived after keep-alive frames"
     );
 
     server.stop().await;
@@ -1141,7 +1110,7 @@ display:
             "register",
             json!({
                 "session_id": "agy-yaml",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "/workspace/agentelegraph"
             }),
         )
@@ -1208,11 +1177,9 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
         .await;
     assert_eq!(oc_reg["session"]["vendor"], "opencode");
     assert_eq!(oc_reg["mode"], "on-demand");
+    assert_eq!(oc_reg["echo_rendered"], false);
     assert_eq!(oc_reg["echo_inbound_rendered"], false);
-    assert_eq!(
-        oc_reg["rendered"],
-        "📡 ❯ 🤖·`oc-peer` registered, check inbox on demand"
-    );
+    assert!(oc_reg.get("rendered").is_none());
     assert_eq!(oc_reg["active_peers"].as_array().unwrap().len(), 1);
 
     // 2. Unbound agy client auto-registers + drains in a single wait_for_message call.
@@ -1228,7 +1195,7 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
         )
         .await;
     assert_eq!(auto_wait["timed_out"], true);
-    assert_eq!(auto_wait["echo_rendered"], true);
+    assert_eq!(auto_wait["echo_rendered"], false);
     assert!(auto_wait["session_secret"].as_str().is_some());
 
     // 3. Connection is now bound: agy can send directly without calling register.
@@ -1306,7 +1273,7 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
             "register",
             json!({
                 "session_id": "agy-sender",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "agentelegraph"
             }),
         )
@@ -1445,7 +1412,7 @@ async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() 
             "register",
             json!({
                 "session_id": "agy-sender",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "agentelegraph"
             }),
         )
@@ -1538,7 +1505,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
             "register",
             json!({
                 "session_id": "coord",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "/git/agentelegraph",
                 "mode": "send-only"
             }),
@@ -1788,7 +1755,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
             "register",
             json!({
                 "session_id": "agentelegraph",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "/work/agentelegraph"
             }),
         )
@@ -1812,7 +1779,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
             "register",
             json!({
                 "session_id": "agentelegraph",
-                "vendor": "antigravity",
+                "vendor": "codex",
                 "workspace": "/work/agentelegraph"
             }),
         )
@@ -2271,7 +2238,8 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
         .unwrap();
     let wait_payload: Value = serde_json::from_str(wait_text).unwrap();
     assert_eq!(wait_payload["messages"].as_array().unwrap().len(), 1);
-    assert!(wait_payload["rendered"].as_str().unwrap().contains("Ack!"));
+    assert_eq!(wait_payload["echo_rendered"], false);
+    assert_eq!(wait_payload["messages"][0]["body"], "Ack!");
     assert!(
         wait_payload["session_secret"]
             .as_str()
@@ -2382,11 +2350,10 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
     assert_eq!(rebind_resp["timed_out"], false);
     assert!(rebind_resp.get("cancelled").is_none());
     assert!(rebind_resp.get("broker_restarting").is_none());
-    assert!(
-        rebind_resp["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("Message queued after graceful restart")
+    assert_eq!(rebind_resp["echo_rendered"], false);
+    assert_eq!(
+        rebind_resp["messages"][0]["body"],
+        "Message queued after graceful restart"
     );
 
     restarted.stop().await;
@@ -2477,11 +2444,10 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
         .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
         .await;
     assert_eq!(agy_wait["timed_out"], false);
-    assert!(
-        agy_wait["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("Reply to restored listener")
+    assert_eq!(agy_wait["echo_rendered"], false);
+    assert_eq!(
+        agy_wait["messages"][0]["body"],
+        "Reply to restored listener"
     );
 
     // 4. Explicit DELETE /mcp removes the persisted MCP session so subsequent GET /mcp returns 404.
@@ -2614,11 +2580,10 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained_v2["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        drained_v2["rendered"]
-            .as_str()
-            .is_some_and(|text| text.contains("queued before DELETE /mcp")),
-        "expected rendered payload to contain queued message, got: {drained_v2}"
+    assert_eq!(drained_v2["echo_rendered"], false);
+    assert_eq!(
+        drained_v2["messages"][0]["body"],
+        "queued before DELETE /mcp"
     );
 
     // 4. Clean exit via scoped POST /waiters/cancel with clean_exit: true (PTY /exit path).
@@ -2668,11 +2633,10 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained_v3["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        drained_v3["rendered"]
-            .as_str()
-            .is_some_and(|text| text.contains("queued before PTY clean exit")),
-        "expected rendered payload to contain queued message, got: {drained_v3}"
+    assert_eq!(drained_v3["echo_rendered"], false);
+    assert_eq!(
+        drained_v3["messages"][0]["body"],
+        "queued before PTY clean exit"
     );
 
     server.stop().await;
@@ -2795,10 +2759,10 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         .unwrap();
     let bare_wait_payload: Value = serde_json::from_str(bare_wait_text).unwrap();
     assert_eq!(bare_wait_payload["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        bare_wait_payload["rendered"]
-            .as_str()
-            .is_some_and(|text| text.contains("waking bare parallel waiter"))
+    assert_eq!(bare_wait_payload["echo_rendered"], false);
+    assert_eq!(
+        bare_wait_payload["messages"][0]["body"],
+        "waking bare parallel waiter"
     );
 
     // 2. Concurrent `register` + duplicate-metadata `wait_for_message` on the same `Mcp-Session-Id`,
@@ -3007,4 +2971,138 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
     assert_ne!(auto_wait_env["result"]["isError"].as_bool(), Some(true));
 
     server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_policies() {
+    // 1. Default `auto` policy: Antigravity, Claude Code, and OpenCode omit `rendered`
+    //    with `echo_rendered: false`, while Codex keeps `echo_rendered: true` + `rendered`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("zero-echo-auto.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-ze").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-ze").await;
+    let mut opencode = McpHttpClient::connect(&server.base_url, "opencode-ze").await;
+    let mut codex = McpHttpClient::connect(&server.base_url, "codex-ze").await;
+
+    for (client, sid, vendor, expected_echo) in [
+        (&mut agy, "agy-ze", "antigravity", false),
+        (&mut claude, "claude-ze", "claude-code", false),
+        (&mut opencode, "opencode-ze", "opencode", false),
+        (&mut codex, "codex-ze", "codex", true),
+    ] {
+        let reg = client
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": sid,
+                    "vendor": vendor,
+                    "workspace": "/repo/ze",
+                    "mode": "on-demand"
+                }),
+            )
+            .await;
+        assert_eq!(reg["echo_rendered"], expected_echo, "vendor={vendor}");
+        assert_eq!(
+            reg.get("rendered").is_some(),
+            expected_echo,
+            "vendor={vendor} reg={reg}"
+        );
+
+        let listed = client.call_tool("list_sessions", json!({})).await;
+        assert_eq!(listed["echo_rendered"], expected_echo, "vendor={vendor}");
+        assert_eq!(
+            listed.get("rendered").is_some(),
+            expected_echo,
+            "vendor={vendor} listed={listed}"
+        );
+    }
+
+    // Antigravity send + revoke omit `rendered`.
+    let agy_send = agy
+        .call_tool(
+            "send_message",
+            json!({ "to_session": "codex-ze", "body": "from agy" }),
+        )
+        .await;
+    assert_eq!(agy_send["echo_rendered"], false);
+    assert!(agy_send.get("rendered").is_none());
+    let agy_msg_id = agy_send["message"]["id"].as_i64().unwrap();
+    let agy_revoke = agy
+        .call_tool("revoke_message", json!({ "message_id": agy_msg_id }))
+        .await;
+    assert_eq!(agy_revoke["echo_rendered"], false);
+    assert!(agy_revoke.get("rendered").is_none());
+
+    // Codex send + revoke include `rendered` (`SkillEcho` fallback).
+    let codex_send = codex
+        .call_tool(
+            "send_message",
+            json!({ "to_session": "agy-ze", "body": "from codex" }),
+        )
+        .await;
+    assert_eq!(codex_send["echo_rendered"], true);
+    assert!(codex_send["rendered"].as_str().is_some());
+    let codex_msg_id = codex_send["message"]["id"].as_i64().unwrap();
+    let codex_revoke = codex
+        .call_tool("revoke_message", json!({ "message_id": codex_msg_id }))
+        .await;
+    assert_eq!(codex_revoke["echo_rendered"], true);
+    assert!(codex_revoke["rendered"].as_str().is_some());
+
+    server.stop().await;
+
+    // 2. Explicit `display.programmatic_render: never` restores `echo_rendered: true` for Antigravity.
+    let never_cfg_path = dir.path().join("never.yaml");
+    std::fs::write(&never_cfg_path, "display:\n  programmatic_render: never\n").unwrap();
+    let never_config = load_config(
+        Some((
+            never_cfg_path.as_path(),
+            "display:\n  programmatic_render: never\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides {
+            db_path: Some(dir.path().join("never.sqlite3").display().to_string()),
+            ..FlagOverrides::default()
+        },
+    )
+    .unwrap()
+    .config;
+    let never_db_path = dir.path().join("never.sqlite3");
+    let never_store =
+        SqliteStore::open(&never_db_path, never_config.storage.busy_timeout_ms).unwrap();
+    let never_broker = BrokerService::with_display_format(
+        Box::new(never_store),
+        never_config.sessions.clone(),
+        never_config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = agentelegraph::server::build_router(never_broker, &never_config);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let mut agy_never = McpHttpClient::connect(&format!("http://{addr}"), "agy-never").await;
+    let reg_never = agy_never
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-never",
+                "vendor": "antigravity",
+                "workspace": "/repo/ze"
+            }),
+        )
+        .await;
+    assert_eq!(reg_never["echo_rendered"], true);
+    assert!(reg_never["rendered"].as_str().is_some());
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }

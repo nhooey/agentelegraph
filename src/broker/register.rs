@@ -79,18 +79,20 @@ impl BrokerService {
                 now.as_i64(),
             )
         });
-        let rendered = format_registration_with_style_and_duration(
-            stored.session.session_id.as_str(),
-            mode,
-            duration_ms,
-            &self.display,
-            RenderTarget::Markdown,
-        );
-        let echo_inbound_rendered = !stored
+        let echo_rendered = stored
             .session
             .vendor
-            .inbound_display_capability()
-            .is_programmatic();
+            .display_capability()
+            .should_echo_rendered(self.display.programmatic_render);
+        let rendered = echo_rendered.then(|| {
+            format_registration_with_style_and_duration(
+                stored.session.session_id.as_str(),
+                mode,
+                duration_ms,
+                &self.display,
+                RenderTarget::Markdown,
+            )
+        });
         let unread_count = active_peers
             .iter()
             .find(|peer| peer.session_id == stored.session.session_id)
@@ -101,8 +103,9 @@ impl BrokerService {
             session_secret: stored.session_secret.as_str().to_owned(),
             created: stored.created,
             mode,
+            echo_rendered,
             rendered,
-            echo_inbound_rendered,
+            echo_inbound_rendered: echo_rendered,
             unread_count,
             active_peers,
             duration_ms,

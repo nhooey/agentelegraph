@@ -46,7 +46,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*agentelegraph.*wait_for_message",
+        "matcher": "mcp__.*agentelegraph.*(wait_for_message|send_message|revoke_message|list_sessions)",
         "hooks": [
           {
             "type": "command",

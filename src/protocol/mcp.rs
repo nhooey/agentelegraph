@@ -37,7 +37,9 @@ pub struct RegisterResponse {
     pub session_secret: String,
     pub created: bool,
     pub mode: RegisterMode,
-    pub rendered: String,
+    pub echo_rendered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
     pub echo_inbound_rendered: bool,
     pub unread_count: usize,
     pub active_peers: Vec<PeerSummary>,
@@ -75,7 +77,9 @@ pub struct ListSessionsParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct ListSessionsResponse {
     pub sessions: Vec<PeerSummary>,
-    pub rendered: String,
+    pub echo_rendered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -237,7 +241,9 @@ pub struct SendMessageResponse {
     pub reply: Option<WaitMessageItem>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply_timed_out: bool,
-    pub rendered: String,
+    pub echo_rendered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -252,7 +258,9 @@ pub struct RevokeMessageParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeMessageResponse {
     pub message: MessageRecord,
-    pub rendered: String,
+    pub echo_rendered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -40,7 +40,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         .register(
             RegisterParams {
                 session_id: Some("sender-1".to_owned()),
-                vendor: "antigravity".to_owned(),
+                vendor: "codex".to_owned(),
                 workspace: "repo-a".to_owned(),
                 description: None,
                 supports_claude_channel: Some(false),
@@ -73,12 +73,9 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         .list_sessions(ListSessionsParams::default(), None)
         .await
         .unwrap();
-    assert!(listed.rendered.starts_with("PEERS ❯ 🤖·`2`\n\n| Session |"));
-    assert!(
-        listed
-            .rendered
-            .contains("| `sender-1` | `antigravity` | 0 | `repo-a` |")
-    );
+    let listed_rendered = listed.rendered.as_deref().unwrap();
+    assert!(listed_rendered.starts_with("PEERS ❯ 🤖·`2`\n\n| Session |"));
+    assert!(listed_rendered.contains("| `sender-1` | `codex` | 0 | `repo-a` |"));
 
     let sent = broker
         .send_message(
@@ -106,9 +103,10 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         "unexpected warning: {warning}"
     );
     let sent_id = sent_msg.id.as_i64();
+    assert!(sent.echo_rendered);
     assert_eq!(
-        sent.rendered,
-        format!("OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\n{warning}")
+        sent.rendered.as_deref(),
+        Some(format!("OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\n{warning}").as_str())
     );
 
     let (_, received) = broker
@@ -160,7 +158,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
         .register(
             RegisterParams {
                 session_id: Some("sender".to_owned()),
-                vendor: "antigravity".to_owned(),
+                vendor: "codex".to_owned(),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: Some(false),
@@ -206,6 +204,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
     assert!(
         idle_sent
             .rendered
+            .as_deref()
+            .unwrap()
             .contains("ℹ️ 🤖·receiver is not currently listening")
     );
     let idle_msg = idle_sent
@@ -226,9 +226,10 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
         .await
         .unwrap();
     assert_eq!(revoked.message.status.state(), DeliveryState::Revoked);
+    assert!(revoked.echo_rendered);
     assert_eq!(
-        revoked.rendered,
-        format!("↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked", idle_msg.id.as_i64())
+        revoked.rendered.as_deref(),
+        Some(format!("↩️ ❯ 🤖·`receiver`  🔖·`{}` revoked", idle_msg.id.as_i64()).as_str())
     );
 
     // 3. Park a waiter for receiver and send again: status should be Listening with no warning.
@@ -282,7 +283,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         .register(
             RegisterParams {
                 session_id: Some("coord".to_owned()),
-                vendor: "antigravity".to_owned(),
+                vendor: "codex".to_owned(),
                 workspace: "/git/agentelegraph".to_owned(),
                 description: Some("coordinator".to_owned()),
                 supports_claude_channel: Some(false),
@@ -500,7 +501,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         vec!["worker-1", "worker-2"]
     );
     assert!(dry.deliveries.as_ref().unwrap().is_empty());
-    assert!(dry.rendered.contains("[dry-run]"));
+    assert!(dry.rendered.as_deref().unwrap().contains("[dry-run]"));
 
     // 5. min_recipients default 1 rejects 0 matches; explicit min_recipients: 0 succeeds.
     let zero_err = broker
@@ -572,7 +573,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
     assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
     assert_eq!(deliveries[1].message.to_session.as_str(), "worker-2");
     assert_eq!(deliveries[1].recipient_status, RecipientStatus::Idle);
-    let sent_lines: Vec<&str> = sent.rendered.lines().collect();
+    let sent_rendered = sent.rendered.as_deref().unwrap();
+    let sent_lines: Vec<&str> = sent_rendered.lines().collect();
     assert!(
         sent_lines[0].starts_with("📤 ❯❯❯ 🤖·`2 recipients`"),
         "multi-recipient header must be a concise confirmation line: {:?}",
@@ -584,13 +586,12 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         sent.rendered
     );
     assert!(
-        !sent.rendered.contains("Line one"),
+        !sent_rendered.contains("Line one"),
         "send_message rendered must not echo outbound body: {:?}",
         sent.rendered
     );
     assert!(
-        sent.rendered
-            .contains("\n\nℹ️ 🤖·worker-2 is not currently listening"),
+        sent_rendered.contains("\n\nℹ️ 🤖·worker-2 is not currently listening"),
         "unexpected multi-recipient rendered: {:?}",
         sent.rendered
     );
@@ -766,8 +767,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
     let agy = broker
         .register(
             RegisterParams {
-                session_id: Some("agy-asker".to_owned()),
-                vendor: "antigravity".to_owned(),
+                session_id: Some("codex-asker".to_owned()),
+                vendor: "codex".to_owned(),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: Some(false),
@@ -875,7 +876,14 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
         agy_reply.body, None,
         "echoing caller omits reply.body because rendered carries the reply card"
     );
-    assert!(agy_resp.rendered.contains("42 is the answer"));
+    assert!(agy_resp.echo_rendered);
+    assert!(
+        agy_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("42 is the answer")
+    );
 
     // 2. Programmatic caller (claude-code): `reply.body` is populated and `rendered` omits the reply card.
     let responder_broker = broker.clone();
@@ -934,10 +942,10 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
         Some("Programmatic answer"),
         "programmatic caller receives reply body in reply.body"
     );
-    assert!(
-        !claude_resp.rendered.contains("Programmatic answer"),
-        "programmatic caller omits reply card from rendered: {:?}",
-        claude_resp.rendered
+    assert!(!claude_resp.echo_rendered);
+    assert_eq!(
+        claude_resp.rendered, None,
+        "programmatic caller omits rendered completely"
     );
 }
 
@@ -1154,7 +1162,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
         .register(
             RegisterParams {
                 session_id: Some("sender".to_owned()),
-                vendor: "antigravity".to_owned(),
+                vendor: "codex".to_owned(),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: Some(false),
