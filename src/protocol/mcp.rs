@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::core::{
@@ -78,27 +78,30 @@ pub struct ListSessionsResponse {
     pub rendered: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_session: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<CompactSessionFilterSchema>")]
     pub to_filter: Option<SessionFilter>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_recipients: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_recipients: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
     pub body: String,
     /// Subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_reply_seconds: Option<u64>,
 }
 
@@ -165,8 +168,42 @@ impl Serialize for SentMessageSummary {
     }
 }
 
+#[derive(Deserialize)]
+struct SentMessageSummaryWire {
+    id: MessageId,
+    from_session: SessionId,
+    to_session: SessionId,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    #[serde(default)]
+    delivered_at: Option<TimestampMs>,
+    #[serde(default)]
+    revoked_at: Option<TimestampMs>,
+}
+
+impl<'de> Deserialize<'de> for SentMessageSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SentMessageSummaryWire::deserialize(deserializer)?;
+        let status = DeliveryStatus::from_parts(wire.state, wire.delivered_at, wire.revoked_at)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            from_session: wire.from_session,
+            to_session: wire.to_session,
+            thread_id: wire.thread_id,
+            metadata: wire.metadata,
+            status,
+            created_at: wire.created_at,
+        })
+    }
+}
+
 /// Per-recipient delivery outcome included in multi-recipient `send_message` responses.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientDelivery {
     pub message: SentMessageSummary,
     pub pushed_via_claude_channel: bool,
@@ -176,7 +213,7 @@ pub struct RecipientDelivery {
     pub recipient_warning: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<SentMessageSummary>,
@@ -203,28 +240,37 @@ pub struct SendMessageResponse {
     pub rendered: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RevokeMessageParams {
     pub message_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeMessageResponse {
     pub message: MessageRecord,
     pub rendered: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// listen|on-demand|send-only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
 }
@@ -314,11 +360,48 @@ impl Serialize for WaitMessageItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Deserialize)]
+struct WaitMessageItemWire {
+    id: MessageId,
+    from_session: SessionId,
+    to_session: SessionId,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    state: DeliveryState,
+    created_at: TimestampMs,
+    #[serde(default)]
+    delivered_at: Option<TimestampMs>,
+    #[serde(default)]
+    revoked_at: Option<TimestampMs>,
+}
+
+impl<'de> Deserialize<'de> for WaitMessageItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WaitMessageItemWire::deserialize(deserializer)?;
+        let status = DeliveryStatus::from_parts(wire.state, wire.delivered_at, wire.revoked_at)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            from_session: wire.from_session,
+            to_session: wire.to_session,
+            thread_id: wire.thread_id,
+            body: wire.body,
+            metadata: wire.metadata,
+            status,
+            created_at: wire.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitForMessageResponse {
     pub messages: Vec<WaitMessageItem>,
     pub timed_out: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broker_restarting: bool,

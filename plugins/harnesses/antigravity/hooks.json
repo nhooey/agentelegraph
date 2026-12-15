@@ -37,6 +37,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agentelegraph hook antigravity-stop",
+        "timeout": 5
+      }
     ]
   }
 }

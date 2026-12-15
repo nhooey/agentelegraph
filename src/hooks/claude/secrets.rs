@@ -12,11 +12,11 @@ pub fn default_secrets_dir() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CachedSessionState {
-    pub(super) session_id: String,
-    pub(super) session_secret: String,
+pub struct CachedSessionState {
+    pub session_id: String,
+    pub session_secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) mode: Option<String>,
+    pub mode: Option<String>,
 }
 
 fn secret_cache_path(secrets_dir: &Path, claude_session_id: &str) -> Option<PathBuf> {
@@ -40,13 +40,53 @@ fn secret_cache_path(secrets_dir: &Path, claude_session_id: &str) -> Option<Path
     Some(secrets_dir.join(format!("{sanitized}.json")))
 }
 
-pub(super) fn load_cached_secret(
+pub fn load_cached_secret(
     secrets_dir: &Path,
     claude_session_id: &str,
 ) -> Option<CachedSessionState> {
     let path = secret_cache_path(secrets_dir, claude_session_id)?;
     let contents = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<CachedSessionState>(&contents).ok()
+}
+
+/// Scans `secrets_dir` for the most recently modified cached Claude session entry matching
+/// `session_id` with a non-empty `session_secret`.
+pub fn find_cached_secret_by_session_id(
+    secrets_dir: &Path,
+    session_id: &str,
+) -> Option<CachedSessionState> {
+    let target = session_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(secrets_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, CachedSessionState)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_str::<CachedSessionState>(&contents) else {
+            continue;
+        };
+        if state.session_id.trim() != target || state.session_secret.trim().is_empty() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best
+            .as_ref()
+            .is_none_or(|(best_mtime, _)| mtime >= *best_mtime)
+        {
+            best = Some((mtime, state));
+        }
+    }
+    best.map(|(_, state)| state)
 }
 
 pub(super) fn save_cached_secret(

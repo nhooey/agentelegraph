@@ -27,6 +27,7 @@ pub async fn run(action: HookCommand) -> ExitCode {
         HookCommand::AntigravitySessionStart => antigravity::run_session_start().await,
         HookCommand::AntigravityPreRegister => antigravity::run_pre_register().await,
         HookCommand::AntigravityPostRegister => run_sync(SyncHookAction::AntigravityPostRegister),
+        HookCommand::AntigravityStop => antigravity::run_stop().await,
         HookCommand::ClaudeSessionStart => claude::run_session_start().await,
         HookCommand::ClaudePromptSubmit => claude::run_prompt_submit().await,
         HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister),

@@ -168,7 +168,10 @@ impl BrokerService {
         })
     }
 
-    pub(super) fn has_active_listener(&self, session_id: &SessionId) -> bool {
+    /// Returns `true` when `session_id` has an active parked `wait_for_message` waiter
+    /// or an active Claude MCP Channel push subscriber.
+    #[must_use]
+    pub fn has_active_listener(&self, session_id: &SessionId) -> bool {
         self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
     }
 

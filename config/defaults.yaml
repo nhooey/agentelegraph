@@ -74,6 +74,8 @@ launch:
 hooks:
   # Opt-in flag allowing Antigravity `PreInvocation` to terminate completed `on-demand` and `send-only` `/agentelegraph register` prompts with zero LLM turns when the installed `agy` CLI is >= 1.5.29.
   antigravity_pre_invocation_terminate: false
+  # Opt-in guardrail allowing the Antigravity `Stop` hook to emit a single continuation prompt when a `listen`-mode session finishes a turn without an active listener on the broker.
+  antigravity_stop_repark: false
 
 proxy:
   # Maximum wall-clock duration in seconds to wait for broker /healthz recovery before surfacing an error downstream.

@@ -23,10 +23,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
-use crate::core::{DomainError, TimestampMs};
+use crate::core::{DomainError, RecipientStatus, TimestampMs};
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
-    RegisterSessionRequest, SessionSummaryDto, SessionsResponse,
+    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, SessionSummaryDto,
+    SessionsResponse, WaitForMessageRequest,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
@@ -208,6 +209,9 @@ fn build_router_with_shutdown(
         .route("/healthz", get(healthz_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
+        .route("/messages/send", post(send_message_handler))
+        .route("/messages/wait", post(wait_for_message_handler))
+        .route("/messages/revoke", post(revoke_message_handler))
         .route("/waiters/cancel", post(cancel_waiters_handler))
         .with_state(broker)
         .nest(&config.server.mcp_path, mcp_router)
@@ -336,6 +340,7 @@ async fn healthz_handler(
 
 async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
     let ttl_seconds = broker.session_ttl_seconds();
+    let now = TimestampMs::new(now_unix_ms()).ok();
     match broker
         .list_sessions(ListSessionsParams::default(), None)
         .await
@@ -344,7 +349,17 @@ async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
             let sessions = resp
                 .sessions
                 .into_iter()
-                .map(|peer| SessionSummaryDto::from_peer(peer, ttl_seconds))
+                .map(|peer| {
+                    let status = now.map(|ts| {
+                        RecipientStatus::classify(
+                            broker.has_active_listener(&peer.session_id),
+                            peer.last_seen_at,
+                            ts,
+                            ttl_seconds,
+                        )
+                    });
+                    SessionSummaryDto::from_peer_with_status(peer, ttl_seconds, status)
+                })
                 .collect();
             (StatusCode::OK, Json(SessionsResponse { sessions })).into_response()
         }
@@ -353,6 +368,66 @@ async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
             Json(ApiErrorResponse::new(err.to_string())),
         )
             .into_response(),
+    }
+}
+
+/// Cancels an associated [`CancellationToken`] when dropped (e.g. when an HTTP client disconnects
+/// mid-request on `POST /messages/wait` or `POST /messages/send` with `wait_reply_seconds`).
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn has_non_empty_secret(secret: Option<&str>) -> bool {
+    secret.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> StatusCode {
+    match err {
+        DomainError::UnauthorizedSession { .. } => {
+            if provided_secret {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }
+        DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
+        DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
+            StatusCode::NOT_FOUND
+        }
+        DomainError::MessageNotRevocable { .. } => StatusCode::CONFLICT,
+        DomainError::InvalidSessionId { .. }
+        | DomainError::InvalidSessionSecret { .. }
+        | DomainError::InvalidMessageId { .. }
+        | DomainError::InvalidTimestamp { .. }
+        | DomainError::InvalidVendor { .. }
+        | DomainError::InvalidDeliveryState { .. }
+        | DomainError::InvalidRegisterMode { .. }
+        | DomainError::EmptyWorkspace
+        | DomainError::NixStoreWorkspace { .. }
+        | DomainError::EmptyMessageBody
+        | DomainError::MissingRecipientTarget
+        | DomainError::AmbiguousRecipientTarget
+        | DomainError::MissingMaxRecipients
+        | DomainError::InvalidRecipientBounds { .. }
+        | DomainError::RecipientCountGuardFailed { .. }
+        | DomainError::WaitReplyUnsupported { .. } => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn message_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode {
+    match err {
+        BrokerError::Domain(domain) | BrokerError::Storage(StorageError::Domain(domain)) => {
+            message_domain_error_status(domain, provided_secret)
+        }
+        BrokerError::InvalidTimeout { .. } => StatusCode::BAD_REQUEST,
+        BrokerError::UnknownTargetSession { .. } => StatusCode::NOT_FOUND,
+        BrokerError::Storage(
+            StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
+        ) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -395,15 +470,91 @@ async fn register_session_handler(State(broker): State<BrokerService>, body: Byt
         }
     };
 
-    let provided_secret = params
-        .session_secret
-        .as_deref()
-        .is_some_and(|secret| !secret.trim().is_empty());
+    let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
 
     match broker.register(params, None, None).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = register_error_status(&err, provided_secret);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn send_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
+    let params = match serde_json::from_slice::<SendMessageRequest>(&body) {
+        Ok(params) => params,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
+    let cancel = CancellationToken::new();
+    let _drop_guard = CancelOnDrop(cancel.clone());
+
+    match broker.send_message_with_cancel(params, None, cancel).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, provided_secret);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn wait_for_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
+    let params = match serde_json::from_slice::<WaitForMessageRequest>(&body) {
+        Ok(params) => params,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
+    let cancel = CancellationToken::new();
+    let _drop_guard = CancelOnDrop(cancel.clone());
+
+    match broker.wait_for_message(params, None, None, cancel).await {
+        Ok((_session_id, resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, provided_secret);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn revoke_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
+    let params = match serde_json::from_slice::<RevokeMessageRequest>(&body) {
+        Ok(params) => params,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
+
+    match broker.revoke_message(params, None).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, provided_secret);
             (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
         }
     }

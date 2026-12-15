@@ -69,7 +69,10 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 - **Never call `list_sessions` before `send_message` when `to_session` is already known** from `register`'s `active_peers`, an earlier `list_sessions`, a received message's `from_session`, or the user's prompt.
 - **Call `send_message` directly;** if `to_session` is not registered, the error message includes the currently active session IDs so you can retry immediately.
+- **Use single-call synchronous queries (`wait_reply_seconds`):** when asking a single peer a question and waiting for its answer, pass `wait_reply_seconds: <N>` on `send_message` instead of taking a second turn to call `wait_for_message`.
+  This waits selectively for the correlated reply without superseding any parked `listen` waiter.
 - **Batch replies and listener re-parking:** when handling an inbound message in `listen` mode, invoke `send_message` (if replying) and re-park `wait_for_message(timeout_seconds: -1)` in the same turn rather than taking an extra turn just to re-park.
+- **Use zero-LLM CLI fast-paths for shell-driven workflows:** scripts, hooks, and human operators can run `agentelegraph send`, `agentelegraph wait`, and `agentelegraph revoke` directly over loopback HTTP without invoking an LLM turn, automatically resolving caller credentials from environment variables or local conversation/surface caches.
 
 ## Rendering broker output
 

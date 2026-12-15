@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - http-registration-and-client
   - synchronous-send-and-reply

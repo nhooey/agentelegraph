@@ -2,14 +2,28 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{DomainError, PeerSummary, SessionId, TimestampMs};
-pub use crate::protocol::mcp::{RegisterParams, RegisterResponse};
+use crate::core::{
+    DomainError, PeerSummary, RecipientStatus, RegisterMode, SessionId, TimestampMs,
+};
+pub use crate::protocol::mcp::{
+    RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
+    SendMessageParams, SendMessageResponse, WaitForMessageParams, WaitForMessageResponse,
+};
 
 /// Request payload for `POST /sessions/register`.
 pub type RegisterSessionRequest = RegisterParams;
 
 /// Response payload for `POST /sessions/register`.
 pub type RegisterSessionResponse = RegisterResponse;
+
+/// Request payload for `POST /messages/send`.
+pub type SendMessageRequest = SendMessageParams;
+
+/// Request payload for `POST /messages/wait`.
+pub type WaitForMessageRequest = WaitForMessageParams;
+
+/// Request payload for `POST /messages/revoke`.
+pub type RevokeMessageRequest = RevokeMessageParams;
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +89,10 @@ pub struct SessionSummaryDto {
     pub vendor: String,
     pub workspace: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RegisterMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RecipientStatus>,
     pub unread_count: usize,
     pub last_seen_at: TimestampMs,
     pub expires_at: TimestampMs,
@@ -83,12 +101,23 @@ pub struct SessionSummaryDto {
 impl SessionSummaryDto {
     /// Converts a domain [`PeerSummary`] into its HTTP wire DTO using `ttl_seconds`.
     pub fn from_peer(peer: PeerSummary, ttl_seconds: u64) -> Self {
+        Self::from_peer_with_status(peer, ttl_seconds, None)
+    }
+
+    /// Converts a domain [`PeerSummary`] into its HTTP wire DTO with an explicit live [`RecipientStatus`].
+    pub fn from_peer_with_status(
+        peer: PeerSummary,
+        ttl_seconds: u64,
+        status: Option<RecipientStatus>,
+    ) -> Self {
         let expires_at = peer.last_seen_at.saturating_add_secs(ttl_seconds);
         Self {
             session_id: peer.session_id,
             vendor: peer.vendor.as_label().to_owned(),
             workspace: peer.workspace,
             description: peer.description,
+            mode: Some(peer.mode),
+            status,
             unread_count: peer.unread_count,
             last_seen_at: peer.last_seen_at,
             expires_at,

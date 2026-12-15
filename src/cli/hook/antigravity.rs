@@ -3,8 +3,10 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
+use agentelegraph::client::BrokerClient;
+use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity;
-use agentelegraph::launch::{ENV_LAUNCH_MODE, sync_mux_title_from_env};
+use agentelegraph::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, sync_mux_title_from_env};
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
 
@@ -103,5 +105,45 @@ pub(super) fn run_post_register(
     } else {
         let _ = writeln!(stdout, "{{}}");
     }
+    ExitCode::SUCCESS
+}
+
+pub(super) async fn run_stop() -> ExitCode {
+    let Some(input) = read_process_stdin_async().await else {
+        return ExitCode::FAILURE;
+    };
+    let effective = match load_from_environment(None, &FlagOverrides::default()) {
+        Ok(effective) => effective,
+        Err(_) => {
+            println!("{{}}");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let enabled = effective.config.hooks.antigravity_stop_repark;
+    if !enabled {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
+
+    let state_dir = antigravity::default_state_dir();
+    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    let surface_key = antigravity::resolve_surface_key_from_env();
+    let cwd = std::env::current_dir().ok();
+    let launch_name = read_non_empty_env(ENV_LAUNCH_NAME);
+    let broker_client = effective.config.bind_addr().ok().and_then(|addr| {
+        BrokerClient::from_socket_addr(addr, antigravity::STOP_HOOK_BROKER_TIMEOUT).ok()
+    });
+
+    let ctx = antigravity::AntigravityStopContext {
+        enabled,
+        state_dir: state_dir.as_deref(),
+        env_conversation_id: env_conv_id.as_deref(),
+        surface_key: surface_key.as_deref(),
+        cwd: cwd.as_deref(),
+        launch_name: launch_name.as_deref(),
+        broker_client: broker_client.as_ref(),
+    };
+    let output = antigravity::handle_stop(&input, &ctx).await;
+    println!("{output}");
     ExitCode::SUCCESS
 }

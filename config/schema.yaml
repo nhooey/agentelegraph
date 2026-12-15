@@ -125,9 +125,13 @@ $defs:
       antigravity_pre_invocation_terminate:
         description: 'Opt-in flag allowing Antigravity `PreInvocation` to emit `terminationBehavior: "terminate"` for completed `on-demand` and `send-only` `/agentelegraph register` prompts when the installed `agy` version supports pairing `terminate` with `metadata.user_markdown` (`>= 1.5.29`).'
         type: boolean
+      antigravity_stop_repark:
+        description: Opt-in guardrail allowing the Antigravity `Stop` hook to emit a single continuation prompt when a `listen`-mode session finishes a turn without an active listener on the broker.
+        type: boolean
     additionalProperties: false
     required:
     - antigravity_pre_invocation_terminate
+    - antigravity_stop_repark
   LaunchConfig:
     description: Launch UX and multiplexer title synchronization configuration.
     type: object
