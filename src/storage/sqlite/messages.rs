@@ -151,6 +151,96 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) fn drain_matching_reply_sql(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        let expected_thread = normalize_optional_text(thread_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        struct RawPendingRow {
+            id: i64,
+            from_session: String,
+            to_session: String,
+            thread_id: Option<String>,
+            body: String,
+            metadata_json: String,
+            created_at: i64,
+        }
+
+        let matched_row: Option<RawPendingRow> = tx
+            .query_row(
+                "SELECT id, from_session, to_session, thread_id, body, metadata_json, created_at_ms
+                 FROM messages
+                 WHERE to_session = ?1
+                   AND delivery_state = 'pending'
+                   AND from_session = ?2
+                   AND created_at_ms >= ?3
+                   AND (?4 IS NULL OR thread_id = ?4)
+                 ORDER BY id ASC
+                 LIMIT 1",
+                params![
+                    to_session.as_str(),
+                    from_session.as_str(),
+                    since.as_i64(),
+                    expected_thread.as_deref(),
+                ],
+                |row| {
+                    Ok(RawPendingRow {
+                        id: row.get(0)?,
+                        from_session: row.get(1)?,
+                        to_session: row.get(2)?,
+                        thread_id: row.get(3)?,
+                        body: row.get(4)?,
+                        metadata_json: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(ref row) = matched_row {
+            tx.execute(
+                "UPDATE messages
+                 SET delivery_state = 'delivered', delivered_at_ms = ?1
+                 WHERE id = ?2 AND delivery_state = 'pending'",
+                params![now.as_i64(), row.id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE sessions
+             SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
+                 exited_at_ms = NULL
+             WHERE session_id = ?2",
+            params![now.as_i64(), to_session.as_str()],
+        )?;
+
+        tx.commit()?;
+
+        matched_row
+            .map(|row| {
+                let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
+                Ok(MessageRecord {
+                    id: MessageId::new(row.id)?,
+                    from_session: SessionId::parse(&row.from_session)?,
+                    to_session: SessionId::parse(&row.to_session)?,
+                    thread_id: row.thread_id,
+                    body: row.body,
+                    metadata,
+                    status: DeliveryStatus::Delivered { at: now },
+                    created_at: TimestampMs::new(row.created_at)?,
+                })
+            })
+            .transpose()
+    }
+
     pub(super) fn revoke_message_sql(
         &mut self,
         from_session: &SessionId,

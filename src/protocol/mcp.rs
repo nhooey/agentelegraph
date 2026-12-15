@@ -93,6 +93,8 @@ pub struct SendMessageParams {
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     pub session_secret: Option<String>,
+    #[serde(default)]
+    pub wait_reply_seconds: Option<u64>,
 }
 
 /// Lean delivery metadata for an outbound message in [`SendMessageResponse`].
@@ -189,6 +191,10 @@ pub struct SendMessageResponse {
     pub recipients_count: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<WaitMessageItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_timed_out: bool,
     pub rendered: String,
 }
 
@@ -564,6 +570,10 @@ mod tests {
                 "type": "object",
             })
         );
+        assert_eq!(
+            send.input_schema["properties"]["wait_reply_seconds"],
+            json!({ "type": ["integer", "null"] })
+        );
         assert!(
             list.input_schema["properties"]["filter"]
                 .get("required")
@@ -697,6 +707,15 @@ mod tests {
         .unwrap();
         assert!(send_min.metadata.is_empty());
         assert_eq!(send_min.from_session, None);
+        assert_eq!(send_min.wait_reply_seconds, None);
+
+        let send_wait_reply: SendMessageParams = serde_json::from_value(json!({
+            "to_session": "peer",
+            "body": "question?",
+            "wait_reply_seconds": 15,
+        }))
+        .unwrap();
+        assert_eq!(send_wait_reply.wait_reply_seconds, Some(15));
 
         let revoke_min: RevokeMessageParams = serde_json::from_value(json!({
             "message_id": 42,
@@ -734,7 +753,7 @@ mod tests {
             sizes["revoke_message"]
         );
         assert!(
-            sizes["send_message"] <= 1_230,
+            sizes["send_message"] <= 1_260,
             "send_message={} all={sizes:?} total={total}",
             sizes["send_message"]
         );

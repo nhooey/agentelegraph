@@ -276,7 +276,10 @@ impl ServerHandler for BrokerMcpHandler {
                         }
                     };
                     let requested_from = params.from_session.clone();
-                    match broker.send_message(params, bound.as_ref()).await {
+                    match broker
+                        .send_message_with_cancel(params, bound.as_ref(), context.ct)
+                        .await
+                    {
                         Ok(resp) => {
                             if bound.is_none() {
                                 if let Some(ref msg) = resp.message {

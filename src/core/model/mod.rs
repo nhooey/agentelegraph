@@ -86,6 +86,9 @@ pub enum DomainError {
         session_id: SessionId,
     },
     SessionNotBound,
+    WaitReplyUnsupported {
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -176,6 +179,7 @@ impl fmt::Display for DomainError {
             Self::SessionNotBound => f.write_str(
                 "MCP connection is not bound to a session; call `register` first or supply a valid `session_secret`",
             ),
+            Self::WaitReplyUnsupported { reason } => f.write_str(reason),
         }
     }
 }

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/protocol/mcp.rs
   - src/broker/hub.rs

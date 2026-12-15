@@ -185,6 +185,32 @@ pub fn resolve_send_target(
     }
 }
 
+/// Validates `wait_reply_seconds` against the resolved send target and `dry_run` flag.
+///
+/// Returns `Ok(Some(secs))` when a bounded synchronous reply wait (`> 0`) is requested for a
+/// live single-recipient send, `Ok(None)` for fire-and-forget (`None` or `Some(0)`), or
+/// `Err(DomainError::WaitReplyUnsupported { .. })` when combined with `dry_run` or `to_filter`.
+pub fn validate_wait_reply_seconds(
+    wait_reply_seconds: Option<u64>,
+    target: &SendTarget,
+    dry_run: bool,
+) -> Result<Option<u64>, DomainError> {
+    let Some(secs) = wait_reply_seconds.filter(|&s| s > 0) else {
+        return Ok(None);
+    };
+    if dry_run {
+        return Err(DomainError::WaitReplyUnsupported {
+            reason: "`wait_reply_seconds` cannot be combined with `dry_run: true`",
+        });
+    }
+    if matches!(target, SendTarget::Filtered { .. }) {
+        return Err(DomainError::WaitReplyUnsupported {
+            reason: "`wait_reply_seconds` is only supported for single-recipient `to_session` sends, not `to_filter`",
+        });
+    }
+    Ok(Some(secs))
+}
+
 /// Enforces `min_recipients <= matched.len() <= max_recipients` before any messages are enqueued.
 pub fn check_recipient_count_guard(
     matched: &[SessionId],
@@ -429,5 +455,38 @@ mod tests {
         assert!(msg.contains("matched 3 sessions"));
         assert!(msg.contains("\"a\", \"b\", \"c\""));
         assert!(msg.contains("exceeds `max_recipients` (2)"));
+    }
+
+    #[test]
+    fn validate_wait_reply_seconds_rejects_filter_and_dry_run_and_allows_zero_or_single() {
+        let single = SendTarget::Single(SessionId::parse("peer").unwrap());
+        let filtered = SendTarget::Filtered {
+            filter: SessionFilter::default(),
+            min_recipients: 1,
+            max_recipients: 2,
+            dry_run: false,
+        };
+
+        assert_eq!(validate_wait_reply_seconds(None, &single, false), Ok(None));
+        assert_eq!(
+            validate_wait_reply_seconds(Some(0), &single, false),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_wait_reply_seconds(Some(0), &filtered, true),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_wait_reply_seconds(Some(15), &single, false),
+            Ok(Some(15))
+        );
+        assert!(matches!(
+            validate_wait_reply_seconds(Some(15), &single, true),
+            Err(DomainError::WaitReplyUnsupported { .. })
+        ));
+        assert!(matches!(
+            validate_wait_reply_seconds(Some(15), &filtered, false),
+            Err(DomainError::WaitReplyUnsupported { .. })
+        ));
     }
 }
