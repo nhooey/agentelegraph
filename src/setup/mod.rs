@@ -22,6 +22,20 @@ const CODEX_MCP_JSON: &str = include_str!("../../plugins/harnesses/codex/.mcp.js
 const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/harnesses/opencode/agentelegraph.ts");
 const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/modules/launchd-agent.plist.in");
 
+const DEFAULT_BROKER_HOST: &str = "127.0.0.1";
+const DEFAULT_BROKER_PORT: u16 = 7337;
+const DEFAULT_BROKER_MCP_PATH: &str = "/mcp";
+
+/// Transport mode rendered into generated harness MCP configs by `agentelegraph setup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpTransportMode {
+    /// Launch `agentelegraph mcp-proxy` over stdio (default, shields listeners across broker restarts).
+    #[default]
+    StdioProxy,
+    /// Point harnesses directly at the broker's Streamable HTTP URL (`--direct-http` escape hatch).
+    DirectHttp,
+}
+
 /// A single file planned for installation by `agentelegraph setup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedFile {
@@ -51,6 +65,7 @@ pub fn plan_setup(
     home_dir: &Path,
     bin_path: &Path,
     broker_url: &str,
+    transport: McpTransportMode,
 ) -> Result<Vec<PlannedFile>, SetupError> {
     let bin_str = bin_path.display().to_string();
     let mut files = Vec::new();
@@ -68,7 +83,7 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join(".mcp.json"),
-                    contents: render_mcp_config(CLAUDE_MCP_JSON, broker_url),
+                    contents: render_mcp_config(CLAUDE_MCP_JSON, &bin_str, broker_url, transport),
                 });
                 files.push(PlannedFile {
                     path: root.join("hooks").join("hooks.json"),
@@ -91,7 +106,12 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join("mcp_config.json"),
-                    contents: render_mcp_config(ANTIGRAVITY_MCP_JSON, broker_url),
+                    contents: render_mcp_config(
+                        ANTIGRAVITY_MCP_JSON,
+                        &bin_str,
+                        broker_url,
+                        transport,
+                    ),
                 });
                 files.push(PlannedFile {
                     path: root.join("hooks.json"),
@@ -113,7 +133,7 @@ pub fn plan_setup(
                 });
                 files.push(PlannedFile {
                     path: root.join(".mcp.json"),
-                    contents: render_mcp_config(CODEX_MCP_JSON, broker_url),
+                    contents: render_mcp_config(CODEX_MCP_JSON, &bin_str, broker_url, transport),
                 });
                 files.push(PlannedFile {
                     path: root.join("skills").join("agentelegraph").join("SKILL.md"),
@@ -223,14 +243,103 @@ fn merge_opencode_mcp_config(existing: Option<&str>, broker_url: &str) -> Option
         .map(|s| format!("{s}\n"))
 }
 
-fn render_mcp_config(template: &str, broker_url: &str) -> String {
+/// Builds the `agentelegraph mcp-proxy` argument vector for `broker_url`,
+/// forwarding `--host`, `--port`, and `--mcp-path` only when non-default.
+pub fn proxy_args_for_broker_url(broker_url: &str) -> Vec<String> {
+    let mut args = vec!["mcp-proxy".to_owned()];
+    let Some((host, port, mcp_path)) = parse_broker_url(broker_url) else {
+        return args;
+    };
+    if host != DEFAULT_BROKER_HOST {
+        args.push("--host".to_owned());
+        args.push(host);
+    }
+    if port != DEFAULT_BROKER_PORT {
+        args.push("--port".to_owned());
+        args.push(port.to_string());
+    }
+    if mcp_path != DEFAULT_BROKER_MCP_PATH {
+        args.push("--mcp-path".to_owned());
+        args.push(mcp_path);
+    }
+    args
+}
+
+fn parse_broker_url(broker_url: &str) -> Option<(String, u16, String)> {
+    let rest = broker_url
+        .strip_prefix("http://")
+        .or_else(|| broker_url.strip_prefix("https://"))?;
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, DEFAULT_BROKER_MCP_PATH),
+    };
+    let mcp_path = if path_raw.is_empty() {
+        DEFAULT_BROKER_MCP_PATH.to_owned()
+    } else {
+        path_raw.to_owned()
+    };
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let host = after_open[..close_idx].to_owned();
+        let tail = &after_open[close_idx + 1..];
+        let port = match tail.strip_prefix(':') {
+            Some(port_str) => port_str.parse::<u16>().ok()?,
+            None if tail.is_empty() => DEFAULT_BROKER_PORT,
+            None => return None,
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host_part, port_str)) if !host_part.is_empty() => {
+                (host_part.to_owned(), port_str.parse::<u16>().ok()?)
+            }
+            _ if !authority.is_empty() => (authority.to_owned(), DEFAULT_BROKER_PORT),
+            _ => return None,
+        }
+    };
+
+    Some((host, port, mcp_path))
+}
+
+/// Renders a harness MCP config JSON template for either the default stdio
+/// `agentelegraph mcp-proxy` transport or the `--direct-http` escape hatch.
+pub fn render_mcp_config(
+    template: &str,
+    bin_path: &str,
+    broker_url: &str,
+    transport: McpTransportMode,
+) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(template) else {
         return template.to_owned();
     };
     if let Some(servers) = value.get_mut("mcpServers").and_then(Value::as_object_mut) {
         for key in ["broker", "agentelegraph"] {
             if let Some(entry) = servers.get_mut(key).and_then(Value::as_object_mut) {
-                entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+                match transport {
+                    McpTransportMode::StdioProxy => {
+                        entry.remove("url");
+                        entry.remove("type");
+                        entry.insert("command".to_owned(), Value::String(bin_path.to_owned()));
+                        entry.insert(
+                            "args".to_owned(),
+                            Value::Array(
+                                proxy_args_for_broker_url(broker_url)
+                                    .into_iter()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    McpTransportMode::DirectHttp => {
+                        entry.remove("command");
+                        entry.remove("args");
+                        if key == "agentelegraph" {
+                            entry.insert("type".to_owned(), Value::String("http".to_owned()));
+                        }
+                        entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+                    }
+                }
             }
         }
     }
@@ -360,6 +469,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
 
@@ -376,8 +486,17 @@ mod tests {
             .unwrap();
         let parsed_mcp: Value = serde_json::from_str(&claude_mcp.contents).unwrap();
         assert_eq!(
-            parsed_mcp["mcpServers"]["agentelegraph"]["url"],
-            "http://127.0.0.1:8444/custom-mcp"
+            parsed_mcp["mcpServers"]["agentelegraph"]["command"],
+            "/opt/local/bin/agentelegraph"
+        );
+        assert_eq!(
+            parsed_mcp["mcpServers"]["agentelegraph"]["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(
+            parsed_mcp["mcpServers"]["agentelegraph"]
+                .get("url")
+                .is_none()
         );
 
         apply_plan(&files, true).unwrap();
@@ -388,27 +507,34 @@ mod tests {
     }
 
     #[test]
-    fn agy_mcp_config_preserves_timeout_and_tool_options_with_custom_broker_url() {
+    fn agy_mcp_config_preserves_timeout_and_tool_options_in_stdio_and_direct_http_modes() {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
-        let files = plan_setup(
+
+        // Default stdio proxy mode with custom port and path.
+        let stdio_files = plan_setup(
             &[Harness::Antigravity],
             false,
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
-
-        let agy_mcp = files
+        let agy_stdio = stdio_files
             .iter()
             .find(|f| f.path.ends_with("mcp_config.json"))
             .unwrap();
-        let parsed: Value = serde_json::from_str(&agy_mcp.contents).unwrap();
-        let server = &parsed["mcpServers"]["broker"];
+        let parsed_stdio: Value = serde_json::from_str(&agy_stdio.contents).unwrap();
+        let stdio_server = &parsed_stdio["mcpServers"]["broker"];
 
-        assert_eq!(server["url"], "http://127.0.0.1:8444/custom-mcp");
-        assert_eq!(server["timeoutSeconds"], -1);
+        assert_eq!(stdio_server["command"], "/opt/local/bin/agentelegraph");
+        assert_eq!(
+            stdio_server["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(stdio_server.get("url").is_none());
+        assert_eq!(stdio_server["timeoutSeconds"], -1);
         for tool in [
             "register",
             "list_sessions",
@@ -416,9 +542,74 @@ mod tests {
             "revoke_message",
             "wait_for_message",
         ] {
-            assert_eq!(server["tools"][tool]["eager"], true);
+            assert_eq!(stdio_server["tools"][tool]["eager"], true);
         }
-        assert_eq!(server["tools"]["wait_for_message"]["background"], "always");
+        assert_eq!(
+            stdio_server["tools"]["wait_for_message"]["background"],
+            "always"
+        );
+
+        // Explicit --direct-http escape hatch preserves hints and emits Streamable HTTP URL.
+        let http_files = plan_setup(
+            &[Harness::Antigravity, Harness::ClaudeCode, Harness::Codex],
+            false,
+            home.path(),
+            bin,
+            "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::DirectHttp,
+        )
+        .unwrap();
+        let agy_http = http_files
+            .iter()
+            .find(|f| f.path.ends_with("mcp_config.json"))
+            .unwrap();
+        let parsed_http: Value = serde_json::from_str(&agy_http.contents).unwrap();
+        let http_server = &parsed_http["mcpServers"]["broker"];
+        assert_eq!(http_server["url"], "http://127.0.0.1:8444/custom-mcp");
+        assert!(http_server.get("command").is_none());
+        assert!(http_server.get("args").is_none());
+        assert_eq!(http_server["timeoutSeconds"], -1);
+        assert_eq!(
+            http_server["tools"]["wait_for_message"]["background"],
+            "always"
+        );
+
+        for file in http_files.iter().filter(|f| f.path.ends_with(".mcp.json")) {
+            let parsed: Value = serde_json::from_str(&file.contents).unwrap();
+            let entry = &parsed["mcpServers"]["agentelegraph"];
+            assert_eq!(entry["type"], "http");
+            assert_eq!(entry["url"], "http://127.0.0.1:8444/custom-mcp");
+            assert!(entry.get("command").is_none());
+            assert!(entry.get("args").is_none());
+        }
+    }
+
+    #[test]
+    fn proxy_args_omit_default_endpoint_flags_and_forward_custom_host_port_path() {
+        assert_eq!(
+            proxy_args_for_broker_url("http://127.0.0.1:7337/mcp"),
+            vec!["mcp-proxy"]
+        );
+        assert_eq!(
+            proxy_args_for_broker_url("http://127.0.0.1:8444/mcp"),
+            vec!["mcp-proxy", "--port", "8444"]
+        );
+        assert_eq!(
+            proxy_args_for_broker_url("http://127.0.0.1:7337/custom"),
+            vec!["mcp-proxy", "--mcp-path", "/custom"]
+        );
+        assert_eq!(
+            proxy_args_for_broker_url("http://[::1]:8444/alt"),
+            vec![
+                "mcp-proxy",
+                "--host",
+                "::1",
+                "--port",
+                "8444",
+                "--mcp-path",
+                "/alt"
+            ]
+        );
     }
 
     #[test]
@@ -431,6 +622,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
 
@@ -503,6 +695,7 @@ mod tests {
             home.path(),
             Path::new("/usr/local/bin/agentelegraph"),
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
         let err = apply_plan(&files, false).unwrap_err();
@@ -521,6 +714,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
         let config_file = fresh_files
@@ -556,6 +750,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
         let merged = merged_files
@@ -578,6 +773,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap();
         assert!(
@@ -606,6 +802,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap_err();
         match &err {
@@ -628,6 +825,7 @@ mod tests {
             home.path(),
             bin,
             "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
         )
         .unwrap_err();
         assert!(matches!(dir_err, SetupError::ReadIo { .. }));

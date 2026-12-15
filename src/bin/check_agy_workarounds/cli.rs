@@ -11,6 +11,7 @@ pub(crate) const CANARY_USER_MARKDOWN_MARKER: &str = "CANARY_PRE_INVOCATION_USER
 pub(crate) const CANARY_LLM_FALLBACK_MARKER: &str = "CANARY_LLM_FALLBACK_EXECUTED";
 pub(crate) const CANARY_PUSH_NOTIFICATION_METHOD: &str = "notifications/agentelegraph/canary_push";
 pub(crate) const CANARY_PUSH_NOTIFICATION_MARKER: &str = "CANARY_MCP_PUSH_RECEIVED";
+pub(crate) const CANARY_STDIO_BG_ACK_MARKER: &str = "CANARY_STDIO_BG_ACK";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub(crate) const TURN1_TOOLS_LIST_DELAY_MS: u64 = 1500;
 
@@ -24,6 +25,7 @@ pub(crate) enum CheckSelection {
     PreInvocationTerminateUserMarkdown,
     McpPushChannelCapability,
     SidecarAgentapiAvailability,
+    StdioBackgroundHints,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub(crate) enum ProbeKind {
     PreInvocationTerminateUserMarkdown,
     McpPushChannelCapability,
     SidecarAgentapiAvailability,
+    StdioBackgroundHints,
 }
 
 impl ProbeKind {
@@ -47,6 +50,7 @@ impl ProbeKind {
             Self::PreInvocationTerminateUserMarkdown => "pre-invocation-terminate-user-markdown",
             Self::McpPushChannelCapability => "mcp-push-channel-capability",
             Self::SidecarAgentapiAvailability => "sidecar-agentapi-availability",
+            Self::StdioBackgroundHints => "stdio-background-hints",
         }
     }
 
@@ -57,7 +61,8 @@ impl ProbeKind {
             | Self::HookConversationServiceEnv
             | Self::PreToolUseOverwrite
             | Self::PreInvocationTerminateUserMarkdown
-            | Self::McpPushChannelCapability => true,
+            | Self::McpPushChannelCapability
+            | Self::StdioBackgroundHints => true,
             Self::SidecarAgentapiAvailability => false,
         }
     }
@@ -146,6 +151,17 @@ impl ProbeKind {
                 workaround_symbols: &["ExitBannerWatcher", "agentelegraph push-bridge", "agentapi"],
                 retirement_guidance: "Enable the opt-in Antigravity sidecar agentapi send-message push bridge when running under a host runtime that supports sidecar.json and agentapi.",
             },
+            Self::StdioBackgroundHints => ProbeSpec {
+                name: "stdio-background-hints",
+                summary: "Verify whether bare agy honors eager, background='always', and timeoutSeconds=-1 on command-based stdio mcp_config.json entries and closes stdio stdin cleanly on /exit.",
+                pr_ref: "proxy-plugin-wiring-and-canary",
+                workaround_files: &[
+                    "plugins/harnesses/antigravity/mcp_config.json",
+                    "src/setup/mod.rs",
+                ],
+                workaround_symbols: &["agentelegraph mcp-proxy", "render_mcp_config"],
+                retirement_guidance: "Switch plugins/harnesses/antigravity/mcp_config.json default transport to stdio `agentelegraph mcp-proxy` with eager, background='always', and timeoutSeconds=-1.",
+            },
         }
     }
 }
@@ -189,6 +205,14 @@ pub(crate) struct Cli {
     #[arg(long = "dry-run")]
     pub(crate) dry_run: bool,
 
+    /// Internal mode: run as a throwaway newline-delimited JSON-RPC stdio MCP server for `stdio-background-hints`.
+    #[arg(long = "internal-stdio-mock-server", hide = true)]
+    pub(crate) internal_stdio_mock_server: bool,
+
+    /// Internal mode: path where the stdio mock server writes newline-delimited key=value events.
+    #[arg(long = "stdio-log-file", hide = true)]
+    pub(crate) stdio_log_file: Option<PathBuf>,
+
     /// Print help information.
     #[arg(long = "help", action = ArgAction::Help)]
     pub(crate) help: Option<bool>,
@@ -214,6 +238,7 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
             ProbeKind::PreInvocationTerminateUserMarkdown,
             ProbeKind::McpPushChannelCapability,
             ProbeKind::SidecarAgentapiAvailability,
+            ProbeKind::StdioBackgroundHints,
         ],
         CheckSelection::ExitHang => vec![ProbeKind::ExitHang],
         CheckSelection::Turn1McpRace => vec![ProbeKind::Turn1McpRace],
@@ -228,5 +253,6 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
         CheckSelection::SidecarAgentapiAvailability => {
             vec![ProbeKind::SidecarAgentapiAvailability]
         }
+        CheckSelection::StdioBackgroundHints => vec![ProbeKind::StdioBackgroundHints],
     }
 }

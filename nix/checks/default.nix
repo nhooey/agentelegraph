@@ -30,6 +30,36 @@ let
   harnessPermissionsCheck = import ./harness-permissions.nix {
     inherit pkgs harnessPermissions;
   };
+  agentelegraphBin = pkgs.lib.getExe agentelegraph;
+  pluginProxyWiringCheck =
+    pkgs.runCommand "check-plugin-proxy-wiring"
+      {
+        nativeBuildInputs = [ pkgs.jq ];
+      }
+      ''
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .mcpServers.agentelegraph.command == $bin
+          and .mcpServers.agentelegraph.args == ["mcp-proxy"]
+          and (.mcpServers.agentelegraph | has("url") | not)
+        ' "${pluginPackages.plugin}/.mcp.json" > /dev/null
+
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .mcpServers.agentelegraph.command == $bin
+          and .mcpServers.agentelegraph.args == ["mcp-proxy"]
+          and (.mcpServers.agentelegraph | has("url") | not)
+        ' "${pluginPackages.codex-plugin}/.mcp.json" > /dev/null
+
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .mcpServers.broker.command == $bin
+          and .mcpServers.broker.args == ["mcp-proxy"]
+          and (.mcpServers.broker | has("url") | not)
+          and .mcpServers.broker.timeoutSeconds == -1
+          and .mcpServers.broker.tools.wait_for_message.eager == true
+          and .mcpServers.broker.tools.wait_for_message.background == "always"
+        ' "${pluginPackages.antigravity-plugin}/mcp_config.json" > /dev/null
+
+        touch "$out"
+      '';
 in
 {
   inherit agentelegraph;
@@ -39,6 +69,7 @@ in
   codex-plugin = pluginPackages.codex-plugin;
   opencode-plugin = pluginPackages.opencode-plugin;
   harness-permissions = harnessPermissionsCheck;
+  plugin-proxy-wiring = pluginProxyWiringCheck;
 }
 // rustChecks
 // shellChecks

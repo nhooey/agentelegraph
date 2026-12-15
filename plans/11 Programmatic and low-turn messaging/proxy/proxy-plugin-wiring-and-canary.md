@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - stdio-mcp-reconnect-proxy
 touches:

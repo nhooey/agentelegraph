@@ -455,13 +455,17 @@ fn op_ensure_config_peer(
                 )
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-                let mut mcp_cfg: Value = serde_json::from_str(&read_asset(
+                let mcp_raw = read_asset(
                     "plugins/harnesses/antigravity/mcp_config.json",
                     EMBEDDED_AGY_MCP_CONFIG,
-                ))
-                .map_err(|err| DriverError::Runtime(err.to_string()))?;
-                mcp_cfg["mcpServers"]["broker"]["url"] = Value::String(mcp_url.clone());
-                std::fs::write(pdir.join("mcp_config.json"), to_pretty_json(&mcp_cfg)?)
+                );
+                let rendered_mcp = agentelegraph::setup::render_mcp_config(
+                    &mcp_raw,
+                    broker_bin,
+                    &mcp_url,
+                    agentelegraph::setup::McpTransportMode::DirectHttp,
+                );
+                std::fs::write(pdir.join("mcp_config.json"), rendered_mcp)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 let hooks_raw = read_asset(
@@ -540,13 +544,15 @@ fn op_ensure_config_peer(
                 std::fs::write(xdir.join(".codex-plugin/plugin.json"), plugin_json)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-                let mut mcp_cfg: Value = serde_json::from_str(&read_asset(
-                    "plugins/harnesses/codex/.mcp.json",
-                    EMBEDDED_CODEX_MCP_JSON,
-                ))
-                .map_err(|err| DriverError::Runtime(err.to_string()))?;
-                mcp_cfg["mcpServers"]["agentelegraph"]["url"] = Value::String(mcp_url.clone());
-                std::fs::write(xdir.join(".mcp.json"), to_pretty_json(&mcp_cfg)?)
+                let mcp_raw =
+                    read_asset("plugins/harnesses/codex/.mcp.json", EMBEDDED_CODEX_MCP_JSON);
+                let rendered_mcp = agentelegraph::setup::render_mcp_config(
+                    &mcp_raw,
+                    broker_bin,
+                    &mcp_url,
+                    agentelegraph::setup::McpTransportMode::DirectHttp,
+                );
+                std::fs::write(xdir.join(".mcp.json"), rendered_mcp)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 std::fs::write(xdir.join("skills/agentelegraph/SKILL.md"), &skill_md)

@@ -121,6 +121,23 @@ pub(crate) struct SidecarAgentapiAvailabilityObservation {
     pub(crate) throwaway_sidecar_manifest_valid: bool,
 }
 
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `stdio-background-hints` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct StdioBackgroundHintsObservation {
+    pub(crate) initialize_seen: bool,
+    pub(crate) tools_list_seen: bool,
+    pub(crate) parked_tool_called: bool,
+    pub(crate) background_ack_seen: bool,
+    pub(crate) timeout_error_seen: bool,
+    pub(crate) banner_seen: bool,
+    pub(crate) cancel_notification_seen: bool,
+    pub(crate) stdin_eof_seen: bool,
+    pub(crate) exited_cleanly_after_banner: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ProbeResult {
     pub(crate) check: &'static str,
