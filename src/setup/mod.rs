@@ -449,7 +449,16 @@ mod tests {
                     );
                     assert_eq!(
                         parsed["hooks"]["PostToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*register|call_mcp_tool)"
+                        "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)"
+                    );
+                } else {
+                    assert_eq!(
+                        parsed["hooks"]["PreToolUse"][0]["matcher"],
+                        "mcp__.*agentelegraph.*(register|wait_for_message)"
+                    );
+                    assert_eq!(
+                        parsed["hooks"]["PostToolUse"][0]["matcher"],
+                        "mcp__.*agentelegraph.*(register|wait_for_message)"
                     );
                 }
                 if let Some(post_cmd) =

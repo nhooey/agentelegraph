@@ -24,7 +24,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp__.*agentelegraph.*register",
+        "matcher": "mcp__.*agentelegraph.*(register|wait_for_message)",
         "hooks": [
           {
             "type": "command",
@@ -36,7 +36,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__.*agentelegraph.*register",
+        "matcher": "mcp__.*agentelegraph.*(register|wait_for_message)",
         "hooks": [
           {
             "type": "command",

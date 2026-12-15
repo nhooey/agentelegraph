@@ -1,10 +1,12 @@
 //! Claude Code `SessionStart`, `PreToolUse`, and `PostToolUse` hooks for `agentelegraph`.
 //!
 //! - `SessionStart` (`claude-session-start`): emits resolved `{ session_id, mode, vendor, workspace }` context.
-//! - `PreToolUse` (`claude-pre-register`): enforces `custom-title` parity and auto-populates missing
-//!   `session_id`, `vendor`, `workspace`, `mode`, and cached `session_secret` via `updatedInput`.
-//! - `PostToolUse` (`claude-post-register`): caches `session_secret` in owner-only local state and
-//!   surfaces reconnect `unread_count > 0` via `systemMessage`.
+//! - `PreToolUse` (`claude-pre-register`): enforces `custom-title` parity on `register` and
+//!   `wait_for_message` and auto-populates missing `session_id`, `vendor`, `workspace`, `mode`,
+//!   and cached `session_secret` via `updatedInput`.
+//! - `PostToolUse` (`claude-post-register`): caches `session_secret` from `register` and
+//!   auto-registering `wait_for_message` responses in owner-only local state and surfaces
+//!   reconnect `unread_count > 0` via `systemMessage`.
 //! - `PostToolUse` (`claude-post-wait-for-message`): surfaces inbound messages via `systemMessage`.
 
 mod post_register;
@@ -137,7 +139,11 @@ pub(super) struct ClaudePostToolUsePayload {
     #[serde(default)]
     pub(super) tool_name: String,
     #[serde(default)]
+    pub(super) tool_input: Value,
+    #[serde(default)]
     pub(super) tool_response: Value,
+    #[serde(default)]
+    pub(super) transcript_path: Option<String>,
 }
 
 pub(super) fn unwrap_tool_response_json_matching<F>(value: &Value, matches: F) -> Option<Value>
