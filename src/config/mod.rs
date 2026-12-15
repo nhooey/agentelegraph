@@ -27,7 +27,7 @@ pub use model::{
     DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
     FlagOverrides, HooksConfig, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
     MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PromptNamePolicy,
-    RestartPolicy, ServerConfig, SessionsConfig, SqliteBackendOptions, StartupMode,
+    ProxyConfig, RestartPolicy, ServerConfig, SessionsConfig, SqliteBackendOptions, StartupMode,
     StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
@@ -131,7 +131,7 @@ fn quote_yaml_string(value: &str) -> String {
 }
 
 fn collect_flag_sets(flags: &FlagOverrides) -> Vec<String> {
-    let candidates: [Option<String>; 7] = [
+    let candidates: [Option<String>; 8] = [
         flags
             .host
             .as_deref()
@@ -155,6 +155,9 @@ fn collect_flag_sets(flags: &FlagOverrides) -> Vec<String> {
         flags
             .prompt_name
             .map(|policy| format!("launch.prompt_name={}", quote_yaml_string(policy.as_str()))),
+        flags
+            .reconnect_timeout_seconds
+            .map(|v| format!("proxy.reconnect_timeout_seconds={v}")),
     ];
 
     candidates.into_iter().flatten().collect()

@@ -48,6 +48,8 @@ terminal_size = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = [
     "fs",
+    "io-std",
+    "io-util",
     "macros",
     "net",
     "process",

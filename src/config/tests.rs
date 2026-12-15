@@ -21,6 +21,9 @@ fn shipped_defaults_parse_cleanly() {
     assert!(!effective.config.launch.sync_cmux_workspace);
     assert!(effective.config.launch.hook_pre_register);
     assert!(!effective.config.hooks.antigravity_pre_invocation_terminate);
+    assert_eq!(effective.config.proxy.reconnect_timeout_seconds, 30);
+    assert_eq!(effective.config.proxy.initial_backoff_ms, 100);
+    assert_eq!(effective.config.proxy.max_backoff_ms, 2000);
     assert_eq!(effective.config.plugins.storage.backend, "sqlite");
     assert_eq!(
         effective.config.plugins.multiplexer.order,
@@ -329,6 +332,34 @@ fn rejects_invalid_env_types_and_value_invariants() {
     assert!(matches!(
         zero_timeout,
         ConfigError::InvalidValue { ref key, .. } if key == "plugins.multiplexer.plugins.tmux.timeout_ms"
+    ));
+
+    let zero_reconnect = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "proxy:\n  reconnect_timeout_seconds: 0\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        zero_reconnect,
+        ConfigError::InvalidValue { ref key, .. } if key == "proxy.reconnect_timeout_seconds"
+    ));
+
+    let inverted_backoff = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "proxy:\n  initial_backoff_ms: 500\n  max_backoff_ms: 100\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        inverted_backoff,
+        ConfigError::InvalidValue { ref key, .. } if key == "proxy.max_backoff_ms"
     ));
 }
 

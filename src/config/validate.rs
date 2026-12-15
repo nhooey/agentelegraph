@@ -99,6 +99,30 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             source: None,
         });
     }
+    if config.proxy.reconnect_timeout_seconds == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "proxy.reconnect_timeout_seconds".to_owned(),
+            value: config.proxy.reconnect_timeout_seconds.to_string(),
+            reason: "must be >= 1".to_owned(),
+            source: None,
+        });
+    }
+    if config.proxy.initial_backoff_ms == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "proxy.initial_backoff_ms".to_owned(),
+            value: config.proxy.initial_backoff_ms.to_string(),
+            reason: "must be >= 1".to_owned(),
+            source: None,
+        });
+    }
+    if config.proxy.max_backoff_ms < config.proxy.initial_backoff_ms {
+        return Err(ConfigError::InvalidValue {
+            key: "proxy.max_backoff_ms".to_owned(),
+            value: config.proxy.max_backoff_ms.to_string(),
+            reason: "must be >= proxy.initial_backoff_ms".to_owned(),
+            source: None,
+        });
+    }
     validate_plugins_config(config)?;
     Ok(())
 }

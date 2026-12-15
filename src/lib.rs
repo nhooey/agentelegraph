@@ -11,6 +11,7 @@ pub mod core;
 pub mod hooks;
 pub mod launch;
 pub mod protocol;
+pub mod proxy;
 pub mod server;
 pub mod setup;
 pub mod storage;

@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub launch: LaunchConfig,
     /// Harness hook behavior settings.
     pub hooks: HooksConfig,
+    /// Stdio-to-Streamable-HTTP MCP reconnect proxy settings.
+    pub proxy: ProxyConfig,
     /// Unified plugin configuration for storage backends and multiplexer integrations.
     pub plugins: PluginsConfig,
 }
@@ -166,6 +168,21 @@ pub struct LaunchConfig {
 pub struct HooksConfig {
     /// Opt-in flag allowing Antigravity `PreInvocation` to emit `terminationBehavior: "terminate"` for completed `on-demand` and `send-only` `/agentelegraph register` prompts when the installed `agy` version supports pairing `terminate` with `metadata.user_markdown` (`>= 1.5.29`).
     pub antigravity_pre_invocation_terminate: bool,
+}
+
+/// Stdio-to-Streamable-HTTP MCP reconnect proxy configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Maximum wall-clock duration in seconds to wait for broker `/healthz` recovery before surfacing an error downstream (>= 1).
+    #[schemars(range(min = 1))]
+    pub reconnect_timeout_seconds: u64,
+    /// Initial exponential backoff delay in milliseconds between `/healthz` recovery polls (>= 1).
+    #[schemars(range(min = 1))]
+    pub initial_backoff_ms: u64,
+    /// Maximum exponential backoff delay in milliseconds between `/healthz` recovery polls (>= `initial_backoff_ms`).
+    #[schemars(range(min = 1))]
+    pub max_backoff_ms: u64,
 }
 
 /// Default per-request RPC timeout in milliseconds for long-lived external storage plugins.
@@ -380,6 +397,7 @@ pub struct FlagOverrides {
     pub ttl_seconds: Option<u64>,
     pub log_level: Option<String>,
     pub prompt_name: Option<PromptNamePolicy>,
+    pub reconnect_timeout_seconds: Option<u64>,
 }
 
 /// Validated effective configuration loaded from defaults, user YAML, env vars, and CLI flags.

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - race-free-parallel-register-and-wait
 touches:
