@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use agentelegraph::hooks::{antigravity, timing};
+use agentelegraph::hooks::antigravity;
 use agentelegraph::launch::{ENV_LAUNCH_MODE, sync_mux_title_from_env};
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
@@ -65,17 +65,16 @@ pub(super) async fn run_pre_register() -> ExitCode {
     }
 }
 
-pub(super) fn run_prompt_submit(
-    reader: &mut impl Read,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> ExitCode {
-    let Some(input) = read_stdin_or_report(reader, stderr) else {
+pub(super) async fn run_prompt_submit() -> ExitCode {
+    let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
-    let dir = timing::default_register_timing_dir();
-    let _ = antigravity::handle_prompt_submit_with_dir(&input, dir.as_deref(), now_unix_ms());
-    let _ = writeln!(stdout, "{{}}");
+    let env = antigravity::AntigravityPromptSubmitEnv::from_env();
+    let outcome = antigravity::handle_prompt_submit(&input, &env).await;
+    if let Some(title) = outcome.mux_title.as_deref() {
+        sync_mux_title_from_env(title);
+    }
+    println!("{}", outcome.hook_output);
     ExitCode::SUCCESS
 }
 

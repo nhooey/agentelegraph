@@ -11,6 +11,9 @@ use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_compo
 static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SURFACE_STATE_SUBDIR: &str = "surfaces";
+const PRE_INVOCATION_DEDUPE_SUBDIR: &str = "pre-invocation";
+/// Per-turn deduplication window in milliseconds for identical `(conversationId, prompt)` pairs.
+pub const PRE_INVOCATION_DEDUPE_WINDOW_MS: i64 = 60_000;
 const MAX_SURFACE_PREFIX_LEN: usize = 64;
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -322,6 +325,59 @@ pub fn record_surface_conversation_state(
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     write_owner_only_atomic(&surfaces_dir, &path, payload.as_bytes())?;
     Ok(Some(record))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PreInvocationDedupeRecord {
+    prompt_hash: String,
+    handled_at_ms: i64,
+}
+
+/// Checks whether `(conversation_id, prompt)` was already handled within
+/// [`PRE_INVOCATION_DEDUPE_WINDOW_MS`], and records the new `(prompt_hash, now_ms)` pair when
+/// not a duplicate.
+///
+/// Returns `true` when this invocation is a duplicate and should be skipped, or `false` when
+/// the caller should proceed. I/O failures fail open (`false`) so hooks never block.
+pub fn is_duplicate_pre_invocation_and_record(
+    state_dir: &Path,
+    conversation_id: &str,
+    prompt: &str,
+    now_ms: i64,
+) -> bool {
+    let Some(clean_conv_id) = non_empty_trimmed(Some(conversation_id)) else {
+        return false;
+    };
+    let Some(stem) = sanitize_filename_component(clean_conv_id) else {
+        return false;
+    };
+    let dedupe_dir = state_dir.join(PRE_INVOCATION_DEDUPE_SUBDIR);
+    let path = dedupe_dir.join(format!("{stem}.json"));
+    let prompt_hash = format!("{:032x}", fnv1a_128(&[prompt.trim().as_bytes()]));
+
+    if let Ok(contents) = std::fs::read_to_string(&path)
+        && let Ok(existing) = serde_json::from_str::<PreInvocationDedupeRecord>(&contents)
+    {
+        let age_ms = now_ms.saturating_sub(existing.handled_at_ms);
+        if existing.prompt_hash == prompt_hash
+            && (0..=PRE_INVOCATION_DEDUPE_WINDOW_MS).contains(&age_ms)
+        {
+            return true;
+        }
+    }
+
+    let record = PreInvocationDedupeRecord {
+        prompt_hash,
+        handled_at_ms: now_ms,
+    };
+    if std::fs::create_dir_all(&dedupe_dir).is_ok()
+        && restrict_dir_permissions(state_dir).is_ok()
+        && restrict_dir_permissions(&dedupe_dir).is_ok()
+        && let Ok(payload) = serde_json::to_vec(&record)
+    {
+        let _ = write_owner_only_atomic(&dedupe_dir, &path, &payload);
+    }
+    false
 }
 
 #[cfg(unix)]

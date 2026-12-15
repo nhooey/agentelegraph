@@ -19,6 +19,8 @@ fn shipped_defaults_parse_cleanly() {
     assert!(effective.config.launch.name_shorthand);
     assert!(effective.config.launch.sync_mux_title);
     assert!(!effective.config.launch.sync_cmux_workspace);
+    assert!(effective.config.launch.hook_pre_register);
+    assert!(!effective.config.hooks.antigravity_pre_invocation_terminate);
     assert_eq!(effective.config.plugins.storage.backend, "sqlite");
     assert_eq!(
         effective.config.plugins.multiplexer.order,

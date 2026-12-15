@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub display: DisplayConfig,
     /// Launch UX and multiplexer title synchronization settings.
     pub launch: LaunchConfig,
+    /// Harness hook behavior settings.
+    pub hooks: HooksConfig,
     /// Unified plugin configuration for storage backends and multiplexer integrations.
     pub plugins: PluginsConfig,
 }
@@ -154,6 +156,16 @@ pub struct LaunchConfig {
     pub sync_mux_title: bool,
     /// Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
     pub sync_cmux_workspace: bool,
+    /// Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
+    pub hook_pre_register: bool,
+}
+
+/// Harness hook behavior configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    /// Opt-in flag allowing Antigravity `PreInvocation` to emit `terminationBehavior: "terminate"` for completed `on-demand` and `send-only` `/agentelegraph register` prompts when the installed `agy` version supports pairing `terminate` with `metadata.user_markdown` (`>= 1.5.29`).
+    pub antigravity_pre_invocation_terminate: bool,
 }
 
 /// Default per-request RPC timeout in milliseconds for long-lived external storage plugins.

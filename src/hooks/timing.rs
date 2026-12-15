@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::RegisterMode;
 use crate::util::xdg::{app_cache_dir, read_non_empty_env};
 
 /// Maximum age in milliseconds for a recorded registration start timestamp (5 minutes).
@@ -26,6 +27,8 @@ static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct RegisterPromptMatch {
     /// Optional explicit session name parsed from `/agentelegraph register as "<name>"`.
     pub session_id: Option<String>,
+    /// Optional explicit registration mode (`listen`, `on-demand`, or `send-only`).
+    pub mode: Option<RegisterMode>,
 }
 
 /// On-disk JSON record capturing the start wall-clock timestamp of a registration flow.
@@ -82,7 +85,8 @@ fn workspaces_match(a: &str, b: &str) -> bool {
 }
 
 /// Checks whether a user prompt is a `/agentelegraph register` invocation and extracts
-/// an optional explicit session name from `as "<name>"` / `as '<name>'` / `as <name>`.
+/// an optional explicit session name from `as "<name>"` / `as '<name>'` / `as <name>`
+/// plus an optional explicit registration mode (`listen`, `on-demand`, or `send-only`).
 pub fn parse_register_prompt(prompt: &str) -> Option<RegisterPromptMatch> {
     let trimmed = prompt.trim();
     if !trimmed.starts_with('/') {
@@ -106,8 +110,8 @@ pub fn parse_register_prompt(prompt: &str) -> Option<RegisterPromptMatch> {
         strip_register_keyword(ws.trim_start())?
     };
 
-    let session_id = extract_as_session_name(rest.trim());
-    Some(RegisterPromptMatch { session_id })
+    let (session_id, mode) = extract_session_name_and_mode(rest.trim());
+    Some(RegisterPromptMatch { session_id, mode })
 }
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -127,7 +131,19 @@ fn strip_register_keyword(input: &str) -> Option<&str> {
     }
 }
 
-fn extract_as_session_name(rest: &str) -> Option<String> {
+fn extract_session_name_and_mode(rest: &str) -> (Option<String>, Option<RegisterMode>) {
+    if let Some((session_id, tail)) = extract_as_session_name_with_tail(rest) {
+        let mode = extract_leading_mode(tail.trim());
+        return (Some(session_id), mode);
+    }
+    if let Some((mode, tail)) = strip_leading_mode_token(rest) {
+        let session_id = extract_as_session_name_with_tail(tail.trim()).map(|(name, _)| name);
+        return (session_id, Some(mode));
+    }
+    (None, extract_leading_mode(rest))
+}
+
+fn extract_as_session_name_with_tail(rest: &str) -> Option<(String, &str)> {
     let after_as = strip_ascii_prefix_ci(rest, "as")?;
     if !after_as.starts_with(char::is_whitespace) {
         return None;
@@ -136,15 +152,42 @@ fn extract_as_session_name(rest: &str) -> Option<String> {
     if let Some(quoted) = value.strip_prefix('"') {
         let end = quoted.find('"')?;
         let name = quoted[..end].trim();
-        return (!name.is_empty()).then(|| name.to_owned());
+        let tail = &quoted[end + 1..];
+        return (!name.is_empty()).then(|| (name.to_owned(), tail));
     }
     if let Some(quoted) = value.strip_prefix('\'') {
         let end = quoted.find('\'')?;
         let name = quoted[..end].trim();
-        return (!name.is_empty()).then(|| name.to_owned());
+        let tail = &quoted[end + 1..];
+        return (!name.is_empty()).then(|| (name.to_owned(), tail));
     }
-    let token = value.split_whitespace().next()?.trim();
-    (!token.is_empty()).then(|| token.to_owned())
+    let end = value.find(char::is_whitespace).unwrap_or(value.len());
+    let token = value[..end].trim();
+    let tail = &value[end..];
+    (!token.is_empty()).then(|| (token.to_owned(), tail))
+}
+
+fn strip_leading_mode_token(input: &str) -> Option<(RegisterMode, &str)> {
+    let trimmed = input.trim_start();
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let token = &trimmed[..end];
+    let mode = RegisterMode::parse(token).ok()?;
+    Some((mode, &trimmed[end..]))
+}
+
+fn extract_leading_mode(input: &str) -> Option<RegisterMode> {
+    let trimmed = input.trim_start();
+    if let Some((mode, _)) = strip_leading_mode_token(trimmed) {
+        return Some(mode);
+    }
+    // Also recognize launch-generated parenthesized/blockquote hints such as
+    // `(on-demand)`, `(on-demand; ...)`, or `> (send-only; ...)`.
+    let without_quote = trimmed.strip_prefix('>').map_or(trimmed, str::trim_start);
+    let inside_parens = without_quote.strip_prefix('(')?;
+    let end = inside_parens
+        .find(|c: char| c.is_whitespace() || c == ';' || c == ')')
+        .unwrap_or(inside_parens.len());
+    RegisterMode::parse(&inside_parens[..end]).ok()
 }
 
 /// Writes a [`RegisterTimingRecord`] atomically into `timing_dir`.
@@ -311,44 +354,93 @@ mod tests {
     fn parse_register_prompt_matches_expected_forms_and_ignores_others() {
         assert_eq!(
             parse_register_prompt("/agentelegraph register"),
-            Some(RegisterPromptMatch { session_id: None })
+            Some(RegisterPromptMatch {
+                session_id: None,
+                mode: None,
+            })
         );
         assert_eq!(
             parse_register_prompt("  /agentelegraph register on-demand  "),
-            Some(RegisterPromptMatch { session_id: None })
+            Some(RegisterPromptMatch {
+                session_id: None,
+                mode: Some(RegisterMode::OnDemand),
+            })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph register send-only"),
-            Some(RegisterPromptMatch { session_id: None })
+            Some(RegisterPromptMatch {
+                session_id: None,
+                mode: Some(RegisterMode::SendOnly),
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph register listen"),
+            Some(RegisterPromptMatch {
+                session_id: None,
+                mode: Some(RegisterMode::Listen),
+            })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph register as \"foo\""),
             Some(RegisterPromptMatch {
-                session_id: Some("foo".to_owned())
+                session_id: Some("foo".to_owned()),
+                mode: None,
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph register as \"foo\" on-demand"),
+            Some(RegisterPromptMatch {
+                session_id: Some("foo".to_owned()),
+                mode: Some(RegisterMode::OnDemand),
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph register as \"foo\" send-only"),
+            Some(RegisterPromptMatch {
+                session_id: Some("foo".to_owned()),
+                mode: Some(RegisterMode::SendOnly),
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph register as \"foo\" listen"),
+            Some(RegisterPromptMatch {
+                session_id: Some("foo".to_owned()),
+                mode: Some(RegisterMode::Listen),
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph register on-demand as \"foo\""),
+            Some(RegisterPromptMatch {
+                session_id: Some("foo".to_owned()),
+                mode: Some(RegisterMode::OnDemand),
             })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph register as \"my-agy\" (on-demand)"),
             Some(RegisterPromptMatch {
-                session_id: Some("my-agy".to_owned())
+                session_id: Some("my-agy".to_owned()),
+                mode: Some(RegisterMode::OnDemand),
             })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph register as 'bar'"),
             Some(RegisterPromptMatch {
-                session_id: Some("bar".to_owned())
+                session_id: Some("bar".to_owned()),
+                mode: None,
             })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph register as baz"),
             Some(RegisterPromptMatch {
-                session_id: Some("baz".to_owned())
+                session_id: Some("baz".to_owned()),
+                mode: None,
             })
         );
         assert_eq!(
             parse_register_prompt("/agentelegraph:register as \"ns-peer\""),
             Some(RegisterPromptMatch {
-                session_id: Some("ns-peer".to_owned())
+                session_id: Some("ns-peer".to_owned()),
+                mode: None,
             })
         );
         // Launch-generated prompts with name-source hints must match in both
@@ -364,33 +456,48 @@ mod tests {
                 "/agentelegraph register as \"example-repo\"",
                 workspace_hint,
                 Some("example-repo"),
+                None,
             ),
             (
                 "/agentelegraph register as \"example-repo: cleanup\"",
                 explicit_hint,
                 Some("example-repo: cleanup"),
+                None,
             ),
             (
                 "/agentelegraph register as \"example-repo\"",
                 on_demand_hint,
                 Some("example-repo"),
+                Some(RegisterMode::OnDemand),
             ),
             (
                 "/agentelegraph register as \"example-repo: cleanup\"",
                 on_demand_hint,
                 Some("example-repo: cleanup"),
+                Some(RegisterMode::OnDemand),
             ),
-            ("/agentelegraph register", resumed_hint, None),
-            ("/agentelegraph register on-demand", resumed_hint, None),
-            ("/agentelegraph register send-only", resumed_hint, None),
+            ("/agentelegraph register", resumed_hint, None, None),
+            (
+                "/agentelegraph register on-demand",
+                resumed_hint,
+                None,
+                Some(RegisterMode::OnDemand),
+            ),
+            (
+                "/agentelegraph register send-only",
+                resumed_hint,
+                None,
+                Some(RegisterMode::SendOnly),
+            ),
         ];
         for sep in [" ", "\n> ", "\n               "] {
-            for (cmd, hint, expected) in launch_cases {
+            for (cmd, hint, expected_sid, expected_mode) in launch_cases {
                 let prompt = format!("{cmd}{sep}{hint}");
                 assert_eq!(
                     parse_register_prompt(&prompt),
                     Some(RegisterPromptMatch {
-                        session_id: expected.map(str::to_owned),
+                        session_id: expected_sid.map(str::to_owned),
+                        mode: expected_mode,
                     }),
                     "failed for prompt: {prompt:?}"
                 );

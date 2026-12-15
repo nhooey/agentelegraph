@@ -17,7 +17,6 @@ enum SyncHookAction {
     ClaudePreRegister,
     ClaudePostRegister,
     ClaudePostWaitForMessage,
-    AntigravityPromptSubmit,
     AntigravityPostRegister,
     CodexCheckSession {
         rollout: PathBuf,
@@ -35,7 +34,7 @@ pub async fn run(action: HookCommand) -> ExitCode {
         HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister),
         HookCommand::ClaudePostRegister => run_sync(SyncHookAction::ClaudePostRegister),
         HookCommand::ClaudePostWaitForMessage => run_sync(SyncHookAction::ClaudePostWaitForMessage),
-        HookCommand::AntigravityPromptSubmit => run_sync(SyncHookAction::AntigravityPromptSubmit),
+        HookCommand::AntigravityPromptSubmit => antigravity::run_prompt_submit().await,
         HookCommand::CodexCheckSession {
             rollout,
             session_id,
@@ -69,9 +68,6 @@ fn run_sync_with_io(
         SyncHookAction::ClaudePostRegister => claude::run_post_register(reader, stdout, stderr),
         SyncHookAction::ClaudePostWaitForMessage => {
             claude::run_post_wait_for_message(reader, stdout, stderr)
-        }
-        SyncHookAction::AntigravityPromptSubmit => {
-            antigravity::run_prompt_submit(reader, stdout, stderr)
         }
         SyncHookAction::AntigravityPostRegister => {
             antigravity::run_post_register(reader, stdout, stderr)
@@ -107,7 +103,6 @@ mod tests {
             SyncHookAction::ClaudePreRegister,
             SyncHookAction::ClaudePostRegister,
             SyncHookAction::ClaudePostWaitForMessage,
-            SyncHookAction::AntigravityPromptSubmit,
             SyncHookAction::AntigravityPostRegister,
         ];
 
@@ -130,19 +125,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn antigravity_prompt_submit_succeeds_with_empty_stdin_and_emits_empty_json() {
-        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = run_sync_with_io(
-            SyncHookAction::AntigravityPromptSubmit,
-            &mut reader,
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, ExitCode::SUCCESS);
-        assert_eq!(String::from_utf8(stdout).unwrap(), "{}\n");
-        assert!(stderr.is_empty());
+    #[tokio::test]
+    async fn antigravity_prompt_submit_succeeds_with_empty_stdin_and_emits_empty_json() {
+        let env = agentelegraph::hooks::antigravity::AntigravityPromptSubmitEnv::default();
+        let outcome = agentelegraph::hooks::antigravity::handle_prompt_submit("", &env).await;
+        assert_eq!(outcome.hook_output, serde_json::json!({}));
+        assert_eq!(outcome.mux_title, None);
     }
 }

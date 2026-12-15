@@ -25,18 +25,24 @@ pub use pre_register::{
     evaluate_payload, evaluate_pre_register, evaluate_pre_register_with_context,
     evaluate_pre_register_with_state, extract_payload_conversation_id,
 };
-pub use prompt_submit::handle_prompt_submit_with_dir;
+pub use prompt_submit::{
+    AntigravityPreInvocationPayload, AntigravityPromptSubmitEnv, MIN_SAFE_TERMINATE_AGY_VERSION,
+    PromptSubmitOutcome, format_terminated_pre_invocation_output, handle_prompt_submit,
+    handle_prompt_submit_at, handle_prompt_submit_with_dir, is_pre_invocation_terminate_safe,
+    parse_semver_triple, should_terminate_pre_invocation,
+};
 pub use session_start::{
     AntigravitySessionStartEnv, AntigravitySessionStartPayload, SessionStartOutcome,
-    SessionStartTitleAction, decide_session_start_title_action,
-    format_resumed_session_start_system_message, format_session_start_system_message,
-    handle_session_start, handle_session_start_at,
+    SessionStartTitleAction, decide_session_start_title_action, format_active_peers_summary,
+    format_pre_registered_inject_steps, format_resumed_session_start_system_message,
+    format_session_start_system_message, handle_session_start, handle_session_start_at,
 };
 pub use state_cache::{
     AntigravityConversationState, AntigravitySurfaceState, ConversationStateUpdate,
-    canonicalize_workspace_path, conversation_state_path, default_state_dir,
-    load_conversation_state, load_surface_conversation_state, merge_conversation_state,
-    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
+    PRE_INVOCATION_DEDUPE_WINDOW_MS, canonicalize_workspace_path, conversation_state_path,
+    default_state_dir, is_duplicate_pre_invocation_and_record, load_conversation_state,
+    load_surface_conversation_state, merge_conversation_state, record_conversation_title,
+    record_registration_credentials, record_surface_conversation_state,
     resolve_surface_key_from_env, resolve_surface_key_with, surface_state_path,
     update_conversation_state,
 };
