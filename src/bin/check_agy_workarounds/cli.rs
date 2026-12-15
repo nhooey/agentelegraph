@@ -7,6 +7,10 @@ pub(crate) const AGY_EXIT_BANNER: &str = "Resume with -c (or command below):";
 pub(crate) const CANARY_PARK_TOOL: &str = "canary_park";
 pub(crate) const CANARY_PING_TOOL: &str = "canary_ping";
 pub(crate) const CANARY_MUTATED_TOKEN: &str = "mutated-by-hook";
+pub(crate) const CANARY_USER_MARKDOWN_MARKER: &str = "CANARY_PRE_INVOCATION_USER_MARKDOWN";
+pub(crate) const CANARY_LLM_FALLBACK_MARKER: &str = "CANARY_LLM_FALLBACK_EXECUTED";
+pub(crate) const CANARY_PUSH_NOTIFICATION_METHOD: &str = "notifications/agentelegraph/canary_push";
+pub(crate) const CANARY_PUSH_NOTIFICATION_MARKER: &str = "CANARY_MCP_PUSH_RECEIVED";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub(crate) const TURN1_TOOLS_LIST_DELAY_MS: u64 = 1500;
 
@@ -16,7 +20,10 @@ pub(crate) enum CheckSelection {
     ExitHang,
     Turn1McpRace,
     HookConversationServiceEnv,
-    PreToolUseUpdatedInput,
+    PreToolUseOverwrite,
+    PreInvocationTerminateUserMarkdown,
+    McpPushChannelCapability,
+    SidecarAgentapiAvailability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +31,10 @@ pub(crate) enum ProbeKind {
     ExitHang,
     Turn1McpRace,
     HookConversationServiceEnv,
-    PreToolUseUpdatedInput,
+    PreToolUseOverwrite,
+    PreInvocationTerminateUserMarkdown,
+    McpPushChannelCapability,
+    SidecarAgentapiAvailability,
 }
 
 impl ProbeKind {
@@ -33,7 +43,22 @@ impl ProbeKind {
             Self::ExitHang => "exit-hang",
             Self::Turn1McpRace => "turn1-mcp-race",
             Self::HookConversationServiceEnv => "hook-conversation-service-env",
-            Self::PreToolUseUpdatedInput => "pre-tool-use-updated-input",
+            Self::PreToolUseOverwrite => "pre-tool-use-overwrite",
+            Self::PreInvocationTerminateUserMarkdown => "pre-invocation-terminate-user-markdown",
+            Self::McpPushChannelCapability => "mcp-push-channel-capability",
+            Self::SidecarAgentapiAvailability => "sidecar-agentapi-availability",
+        }
+    }
+
+    pub(crate) const fn requires_tmux(self) -> bool {
+        match self {
+            Self::ExitHang
+            | Self::Turn1McpRace
+            | Self::HookConversationServiceEnv
+            | Self::PreToolUseOverwrite
+            | Self::PreInvocationTerminateUserMarkdown
+            | Self::McpPushChannelCapability => true,
+            Self::SidecarAgentapiAvailability => false,
         }
     }
 
@@ -59,20 +84,67 @@ impl ProbeKind {
                 name: "hook-conversation-service-env",
                 summary: "Verify whether bare agy injects ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN into SessionStart hook subprocesses.",
                 pr_ref: "antigravity-session-start",
-                workaround_files: &["skills/agentelegraph/SKILL.md", "src/hooks/antigravity.rs"],
+                workaround_files: &[
+                    "skills/agentelegraph/SKILL.md",
+                    "src/hooks/antigravity/session_start.rs",
+                ],
                 workaround_symbols: &["agentelegraph session-title", "handle_session_start"],
                 retirement_guidance: "Retire the Turn 1 `agentelegraph session-title` CLI fallback from default Antigravity startup guidance in skills/agentelegraph/SKILL.md.",
             },
-            Self::PreToolUseUpdatedInput => ProbeSpec {
-                name: "pre-tool-use-updated-input",
-                summary: "Verify whether bare agy applies PreToolUse updatedInput mutations to MCP tool arguments.",
-                pr_ref: "antigravity-resume-and-secret-cache",
-                workaround_files: &["src/hooks/antigravity.rs", "src/hooks/mod.rs"],
+            Self::PreToolUseOverwrite => ProbeSpec {
+                name: "pre-tool-use-overwrite",
+                summary: "Verify whether bare agy applies PreToolUse overwrite mutations to MCP tool arguments.",
+                pr_ref: "agy-push-and-hook-canaries",
+                workaround_files: &[
+                    "src/hooks/mod.rs",
+                    "src/hooks/antigravity/pre_register.rs",
+                    "src/hooks/antigravity/session_start.rs",
+                ],
                 workaround_symbols: &[
+                    "HookDecision::to_antigravity_pre_tool_use_json",
                     "evaluate_pre_register_with_state",
                     "format_resumed_session_start_system_message",
                 ],
-                retirement_guidance: "Simplify resumed Antigravity SessionStart prose once bare agy applies PreToolUse updatedInput mutations to MCP tool arguments.",
+                retirement_guidance: "Adopt PreToolUse overwrite argument injection in src/hooks/mod.rs and simplify resumed Antigravity SessionStart prose in src/hooks/antigravity/session_start.rs.",
+            },
+            Self::PreInvocationTerminateUserMarkdown => ProbeSpec {
+                name: "pre-invocation-terminate-user-markdown",
+                summary: "Verify whether bare agy handles PreInvocation terminationBehavior='terminate' with systemMessage.metadata.user_markdown without protobuf scrubbing panics.",
+                pr_ref: "agy-push-and-hook-canaries",
+                workaround_files: &[
+                    "src/hooks/antigravity/prompt_submit.rs",
+                    "src/hooks/antigravity/session_start.rs",
+                ],
+                workaround_symbols: &["handle_prompt_submit", "terminationBehavior"],
+                retirement_guidance: "Enable PreInvocation terminationBehavior='terminate' paired with systemMessage.metadata.user_markdown in src/hooks/antigravity/prompt_submit.rs for zero-turn slash-command handling.",
+            },
+            Self::McpPushChannelCapability => ProbeSpec {
+                name: "mcp-push-channel-capability",
+                summary: "Verify whether bare agy advertises an MCP push-channel client capability or wakes an idle conversation on server-initiated GET /mcp SSE notifications.",
+                pr_ref: "agy-push-and-hook-canaries",
+                workaround_files: &[
+                    "src/channels/mod.rs",
+                    "src/server/mcp.rs",
+                    "plugins/harnesses/antigravity/mcp_config.json",
+                ],
+                workaround_symbols: &[
+                    "ChannelRegistry",
+                    "BrokerMcpHandler::get_info",
+                    "wait_for_message",
+                ],
+                retirement_guidance: "Implement an Antigravity MCP push driver in src/channels/mod.rs and src/server/mcp.rs and retire background='always' parked wait_for_message in plugins/harnesses/antigravity/mcp_config.json.",
+            },
+            Self::SidecarAgentapiAvailability => ProbeSpec {
+                name: "sidecar-agentapi-availability",
+                summary: "Verify whether the installed Antigravity host runtime exposes documented Sidecars (sidecar.json) and agentapi send-message support.",
+                pr_ref: "agy-push-and-hook-canaries",
+                workaround_files: &[
+                    "src/channels/mod.rs",
+                    "src/launch/exit_banner.rs",
+                    "plugins/harnesses/antigravity/mcp_config.json",
+                ],
+                workaround_symbols: &["ExitBannerWatcher", "agentelegraph push-bridge", "agentapi"],
+                retirement_guidance: "Enable the opt-in Antigravity sidecar agentapi send-message push bridge when running under a host runtime that supports sidecar.json and agentapi.",
             },
         }
     }
@@ -138,13 +210,23 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
             ProbeKind::ExitHang,
             ProbeKind::Turn1McpRace,
             ProbeKind::HookConversationServiceEnv,
-            ProbeKind::PreToolUseUpdatedInput,
+            ProbeKind::PreToolUseOverwrite,
+            ProbeKind::PreInvocationTerminateUserMarkdown,
+            ProbeKind::McpPushChannelCapability,
+            ProbeKind::SidecarAgentapiAvailability,
         ],
         CheckSelection::ExitHang => vec![ProbeKind::ExitHang],
         CheckSelection::Turn1McpRace => vec![ProbeKind::Turn1McpRace],
         CheckSelection::HookConversationServiceEnv => {
             vec![ProbeKind::HookConversationServiceEnv]
         }
-        CheckSelection::PreToolUseUpdatedInput => vec![ProbeKind::PreToolUseUpdatedInput],
+        CheckSelection::PreToolUseOverwrite => vec![ProbeKind::PreToolUseOverwrite],
+        CheckSelection::PreInvocationTerminateUserMarkdown => {
+            vec![ProbeKind::PreInvocationTerminateUserMarkdown]
+        }
+        CheckSelection::McpPushChannelCapability => vec![ProbeKind::McpPushChannelCapability],
+        CheckSelection::SidecarAgentapiAvailability => {
+            vec![ProbeKind::SidecarAgentapiAvailability]
+        }
     }
 }

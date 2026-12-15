@@ -8,16 +8,21 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::cli::{
-    AGY_EXIT_BANNER, CANARY_MUTATED_TOKEN, CANARY_PING_TOOL, ProbeKind, TURN1_TOOLS_LIST_DELAY_MS,
+    AGY_EXIT_BANNER, CANARY_LLM_FALLBACK_MARKER, CANARY_MUTATED_TOKEN, CANARY_PING_TOOL,
+    CANARY_PUSH_NOTIFICATION_MARKER, CANARY_PUSH_NOTIFICATION_METHOD, CANARY_USER_MARKDOWN_MARKER,
+    ProbeKind, TURN1_TOOLS_LIST_DELAY_MS,
 };
 use crate::mock_server::{CancelSignals, RunningMockServer};
 use crate::report::{
-    ExitHangObservation, HookConversationServiceEnvObservation, PreToolUseUpdatedInputObservation,
-    ProbeResult, ProbeStatus, Turn1RaceObservation, make_probe_result,
+    AntigravityHostSurface, ExitHangObservation, HookConversationServiceEnvObservation,
+    McpPushChannelCapabilityObservation, PreInvocationTerminateUserMarkdownObservation,
+    PreToolUseOverwriteObservation, ProbeResult, ProbeStatus,
+    SidecarAgentapiAvailabilityObservation, Turn1RaceObservation, make_probe_result,
 };
 use crate::runtime::{
-    TmuxServerGuard, init_hook_probe_workspace, init_probe_workspace,
-    init_updated_input_probe_workspace,
+    TmuxServerGuard, init_hook_probe_workspace, init_overwrite_probe_workspace,
+    init_pre_invocation_terminate_probe_workspace, init_probe_workspace,
+    init_sidecar_probe_workspace, read_command_output, resolve_binary_on_path,
 };
 
 pub(crate) fn strip_ansi(raw: &str) -> String {
@@ -80,6 +85,64 @@ pub(crate) fn detect_tool_missing_response(screen_text: &str) -> bool {
     .iter()
     .any(|needle| lower.contains(needle));
     mentions_missing && (lower.contains(CANARY_PING_TOOL) || lower.contains("mcp"))
+}
+
+pub(crate) fn detect_protobuf_panic_or_hook_error(screen_text: &str) -> bool {
+    let lower = strip_ansi(screen_text).to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "panic:",
+        "panicked at",
+        "protobuf",
+        "protojson",
+        "scrubbing",
+        "runtime error:",
+        "failed to execute hook",
+        "hook error",
+        "internal error",
+    ];
+    PATTERNS.iter().any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn detect_push_channel_capability(capabilities: Option<&Value>) -> Option<String> {
+    let obj = capabilities?.as_object()?;
+    let is_push_key = |key: &str| {
+        let lower = key.to_ascii_lowercase();
+        lower.contains("channel") || lower.contains("push")
+    };
+
+    if let Some(key) = obj.keys().find(|key| is_push_key(key)) {
+        return Some(key.clone());
+    }
+    if let Some(experimental) = obj.get("experimental").and_then(Value::as_object)
+        && let Some(key) = experimental.keys().find(|key| is_push_key(key))
+    {
+        return Some(format!("experimental.{key}"));
+    }
+    None
+}
+
+pub(crate) fn detect_sidecar_cli_help(help_text: &str) -> bool {
+    let lower = help_text.to_ascii_lowercase();
+    lower.contains("sidecar")
+}
+
+pub(crate) fn detect_agentapi_send_message_help(help_text: &str) -> bool {
+    let lower = help_text.to_ascii_lowercase();
+    lower.contains("send-message")
+}
+
+pub(crate) const fn classify_host_surface(
+    agy_help_inspected: bool,
+    agentapi_on_path: bool,
+    agentapi_send_message_supported: bool,
+) -> AntigravityHostSurface {
+    if agentapi_on_path && agentapi_send_message_supported {
+        AntigravityHostSurface::AntigravityApp
+    } else if agy_help_inspected {
+        AntigravityHostSurface::AgyCli
+    } else {
+        AntigravityHostSurface::Unknown
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -626,8 +689,8 @@ fn classify_hook_conversation_service_env(
     )
 }
 
-fn classify_pre_tool_use_updated_input(obs: &PreToolUseUpdatedInputObservation) -> ProbeResult {
-    let spec = ProbeKind::PreToolUseUpdatedInput.spec();
+fn classify_pre_tool_use_overwrite(obs: &PreToolUseOverwriteObservation) -> ProbeResult {
+    let spec = ProbeKind::PreToolUseOverwrite.spec();
     let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
 
     if let Some(err) = obs.auth_or_network_error {
@@ -658,11 +721,11 @@ fn classify_pre_tool_use_updated_input(obs: &PreToolUseUpdatedInputObservation) 
         );
     }
 
-    if obs.updated_input_applied {
+    if obs.overwrite_applied {
         return make_probe_result(
             spec,
             ProbeStatus::Fixed,
-            "bare agy applied PreToolUse updatedInput mutation to MCP tool arguments".to_owned(),
+            "bare agy applied PreToolUse overwrite mutation to MCP tool arguments".to_owned(),
             signals,
         );
     }
@@ -670,7 +733,168 @@ fn classify_pre_tool_use_updated_input(obs: &PreToolUseUpdatedInputObservation) 
     make_probe_result(
         spec,
         ProbeStatus::StillBroken,
-        "PreToolUse returned updatedInput but bare agy delivered unmutated arguments to the MCP server"
+        "PreToolUse returned overwrite but bare agy delivered unmutated arguments to the MCP server"
+            .to_owned(),
+        signals,
+    )
+}
+
+fn classify_pre_invocation_terminate_user_markdown(
+    obs: &PreInvocationTerminateUserMarkdownObservation,
+) -> ProbeResult {
+    let spec = ProbeKind::PreInvocationTerminateUserMarkdown.spec();
+    let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
+
+    if let Some(err) = obs.auth_or_network_error {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            format!("agy hit an external auth/network condition ({err})"),
+            signals,
+        );
+    }
+
+    if !obs.pre_invocation_fired {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "bare agy never fired the PreInvocation hook before timeout".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.panic_or_error_seen {
+        return make_probe_result(
+            spec,
+            ProbeStatus::StillBroken,
+            "PreInvocation with terminationBehavior='terminate' and metadata.user_markdown triggered a panic or hook error".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.llm_fallback_executed {
+        return make_probe_result(
+            spec,
+            ProbeStatus::StillBroken,
+            "PreInvocation returned terminationBehavior='terminate' with metadata.user_markdown, but bare agy failed open and ran the LLM turn".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.user_markdown_rendered {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "PreInvocation terminated the turn cleanly and rendered metadata.user_markdown inline without panicking".to_owned(),
+            signals,
+        );
+    }
+
+    make_probe_result(
+        spec,
+        ProbeStatus::Inconclusive,
+        "PreInvocation fired without observable user_markdown rendering, LLM fallback, or error before timeout".to_owned(),
+        signals,
+    )
+}
+
+fn classify_mcp_push_channel_capability(obs: &McpPushChannelCapabilityObservation) -> ProbeResult {
+    let spec = ProbeKind::McpPushChannelCapability.spec();
+    let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
+
+    if let Some(err) = obs.auth_or_network_error {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            format!("agy hit an external auth/network condition ({err})"),
+            signals,
+        );
+    }
+
+    if !obs.initialize_seen {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "bare agy never sent MCP initialize to the local mock server before timeout".to_owned(),
+            signals,
+        );
+    }
+
+    if let Some(capability) = obs.advertised_push_capability.as_deref() {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            format!(
+                "bare agy advertised MCP push-channel client capability '{capability}' during initialize"
+            ),
+            signals,
+        );
+    }
+
+    if obs.idle_session_woke {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "bare agy woke the idle conversation on a server-initiated GET /mcp SSE notification"
+                .to_owned(),
+            signals,
+        );
+    }
+
+    make_probe_result(
+        spec,
+        ProbeStatus::StillBroken,
+        "bare agy advertised no MCP push-channel capability and did not wake on server-initiated GET /mcp SSE notifications".to_owned(),
+        signals,
+    )
+}
+
+fn classify_sidecar_agentapi_availability(
+    obs: &SidecarAgentapiAvailabilityObservation,
+) -> ProbeResult {
+    let spec = ProbeKind::SidecarAgentapiAvailability.spec();
+    let signals = serde_json::to_value(obs).unwrap_or(Value::Null);
+
+    if !obs.throwaway_sidecar_manifest_valid {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "failed to prepare or verify throwaway sidecar.json probe manifest".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.agentapi_on_path && obs.agentapi_send_message_supported {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "installed Antigravity runtime exposes agentapi send-message support for sidecar push delivery".to_owned(),
+            signals,
+        );
+    }
+
+    if obs.sidecar_cli_supported {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Fixed,
+            "installed agy CLI documents Sidecar management support in --help".to_owned(),
+            signals,
+        );
+    }
+
+    if !obs.agy_help_inspected {
+        return make_probe_result(
+            spec,
+            ProbeStatus::Inconclusive,
+            "unable to inspect agy --help output and agentapi is not available on PATH".to_owned(),
+            signals,
+        );
+    }
+
+    make_probe_result(
+        spec,
+        ProbeStatus::StillBroken,
+        "installed agy CLI does not expose Sidecar management or agentapi send-message support"
             .to_owned(),
         signals,
     )
@@ -976,11 +1200,11 @@ pub(crate) async fn run_hook_conversation_service_env_probe(
     Ok(classify_hook_conversation_service_env(&obs))
 }
 
-pub(crate) async fn run_pre_tool_use_updated_input_probe(
+pub(crate) async fn run_pre_tool_use_overwrite_probe(
     agy_bin: &Path,
     timeout_seconds: u64,
 ) -> Result<ProbeResult, String> {
-    let server = RunningMockServer::start(ProbeKind::PreToolUseUpdatedInput, 0).await?;
+    let server = RunningMockServer::start(ProbeKind::PreToolUseOverwrite, 0).await?;
     let mcp_config = json!({
         "mcpServers": {
             "canary": {
@@ -991,10 +1215,10 @@ pub(crate) async fn run_pre_tool_use_updated_input_probe(
             }
         }
     });
-    let (workspace, marker_path) = init_updated_input_probe_workspace(&mcp_config)?;
-    let tmux = TmuxServerGuard::new("pre-tool-use-updated-input");
-    let session = "canary-pre-tool-use-updated-input";
-    let target = "canary-pre-tool-use-updated-input:0.0";
+    let (workspace, marker_path) = init_overwrite_probe_workspace(&mcp_config)?;
+    let tmux = TmuxServerGuard::new("pre-tool-use-overwrite");
+    let session = "canary-pre-tool-use-overwrite";
+    let target = "canary-pre-tool-use-overwrite:0.0";
     let prompt = "Call the canary_ping MCP tool right now with token='original' and do not ask follow-up questions.";
 
     let spawn_status = tmux
@@ -1012,7 +1236,7 @@ pub(crate) async fn run_pre_tool_use_updated_input_probe(
         .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
     if !spawn_status.success() {
         server.stop().await;
-        return Err("tmux new-session failed for pre-tool-use-updated-input probe".to_owned());
+        return Err("tmux new-session failed for pre-tool-use-overwrite probe".to_owned());
     }
     let _ = tmux
         .cmd()
@@ -1041,13 +1265,13 @@ pub(crate) async fn run_pre_tool_use_updated_input_probe(
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    let updated_input_applied = observed_token.as_deref() == Some(CANARY_MUTATED_TOKEN);
+    let overwrite_applied = observed_token.as_deref() == Some(CANARY_MUTATED_TOKEN);
 
-    let obs = PreToolUseUpdatedInputObservation {
+    let obs = PreToolUseOverwriteObservation {
         pre_tool_use_fired,
         tool_called,
         observed_token,
-        updated_input_applied,
+        overwrite_applied,
         timed_out: !completed,
         auth_or_network_error: detect_auth_or_network_error(&screen),
     };
@@ -1056,7 +1280,244 @@ pub(crate) async fn run_pre_tool_use_updated_input_probe(
     drop(tmux);
     drop(workspace);
 
-    Ok(classify_pre_tool_use_updated_input(&obs))
+    Ok(classify_pre_tool_use_overwrite(&obs))
+}
+
+pub(crate) async fn run_pre_invocation_terminate_user_markdown_probe(
+    agy_bin: &Path,
+    timeout_seconds: u64,
+) -> Result<ProbeResult, String> {
+    let (workspace, marker_path) = init_pre_invocation_terminate_probe_workspace()?;
+    let tmux = TmuxServerGuard::new("pre-invocation-terminate");
+    let session = "canary-pre-invocation-terminate";
+    let target = "canary-pre-invocation-terminate:0.0";
+    let prompt = format!("Reply with EXACTLY {CANARY_LLM_FALLBACK_MARKER} and nothing else.");
+
+    let spawn_status = tmux
+        .cmd()
+        .args(["new-session", "-d", "-s", session, "-c"])
+        .arg(workspace.path())
+        .args(["-x", "160", "-y", "48"])
+        .arg(agy_bin)
+        .args([
+            "--dangerously-skip-permissions",
+            "--prompt-interactive",
+            &prompt,
+        ])
+        .status()
+        .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
+    if !spawn_status.success() {
+        return Err(
+            "tmux new-session failed for pre-invocation-terminate-user-markdown probe".to_owned(),
+        );
+    }
+    let _ = tmux
+        .cmd()
+        .args(["set-option", "-t", session, "remain-on-exit", "on"])
+        .status();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut completed = false;
+    let mut rendered_seen_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        let fired = marker_path.exists();
+        let screen = tmux.capture_pane(target);
+        let cleaned = strip_ansi(&screen);
+        let panic_seen = detect_protobuf_panic_or_hook_error(&cleaned);
+        let fallback_seen = cleaned.contains(CANARY_LLM_FALLBACK_MARKER);
+        let rendered_seen = cleaned.contains(CANARY_USER_MARKDOWN_MARKER);
+
+        if fired && (panic_seen || fallback_seen || tmux.pane_is_dead(target)) {
+            completed = true;
+            break;
+        }
+        if fired && rendered_seen {
+            let first_seen = *rendered_seen_at.get_or_insert_with(Instant::now);
+            if first_seen.elapsed() >= Duration::from_millis(1500) {
+                completed = true;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let screen = tmux.capture_pane(target);
+    tmux.send_line(target, "/exit");
+    sleep(Duration::from_millis(300)).await;
+
+    let cleaned = strip_ansi(&screen);
+    let obs = PreInvocationTerminateUserMarkdownObservation {
+        pre_invocation_fired: marker_path.exists(),
+        user_markdown_rendered: cleaned.contains(CANARY_USER_MARKDOWN_MARKER),
+        llm_fallback_executed: cleaned.contains(CANARY_LLM_FALLBACK_MARKER),
+        panic_or_error_seen: detect_protobuf_panic_or_hook_error(&cleaned),
+        timed_out: !completed,
+        auth_or_network_error: detect_auth_or_network_error(&screen),
+    };
+
+    drop(tmux);
+    drop(workspace);
+
+    Ok(classify_pre_invocation_terminate_user_markdown(&obs))
+}
+
+pub(crate) async fn run_mcp_push_channel_capability_probe(
+    agy_bin: &Path,
+    timeout_seconds: u64,
+) -> Result<ProbeResult, String> {
+    let server = RunningMockServer::start(ProbeKind::McpPushChannelCapability, 0).await?;
+    let mcp_config = json!({
+        "mcpServers": {
+            "canary": {
+                "url": format!("http://127.0.0.1:{}/mcp", server.port),
+                "tools": {
+                    "canary_ping": { "eager": true }
+                }
+            }
+        }
+    });
+    let workspace = init_probe_workspace(&mcp_config)?;
+    let tmux = TmuxServerGuard::new("mcp-push-channel");
+    let session = "canary-mcp-push-channel";
+    let target = "canary-mcp-push-channel:0.0";
+    let prompt = "Call the canary_ping MCP tool right now with token='push-setup', then reply with CANARY_IDLE_READY and stop.";
+
+    let spawn_status = tmux
+        .cmd()
+        .args(["new-session", "-d", "-s", session, "-c"])
+        .arg(workspace.path())
+        .args(["-x", "160", "-y", "48"])
+        .arg(agy_bin)
+        .args([
+            "--dangerously-skip-permissions",
+            "--prompt-interactive",
+            prompt,
+        ])
+        .status()
+        .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
+    if !spawn_status.success() {
+        server.stop().await;
+        return Err("tmux new-session failed for mcp-push-channel-capability probe".to_owned());
+    }
+    let _ = tmux
+        .cmd()
+        .args(["set-option", "-t", session, "remain-on-exit", "on"])
+        .status();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut setup_done = false;
+    while Instant::now() < deadline {
+        if server.state.ping_tool_called.load(Ordering::SeqCst) || tmux.pane_is_dead(target) {
+            setup_done = true;
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let mut notification_emitted = false;
+    let mut idle_session_woke = false;
+    if setup_done && !tmux.pane_is_dead(target) {
+        sleep(Duration::from_secs(1)).await;
+        let baseline_screen = strip_ansi(&tmux.capture_pane(target));
+        let push_payload = json!({
+            "jsonrpc": "2.0",
+            "method": CANARY_PUSH_NOTIFICATION_METHOD,
+            "params": {
+                "content": format!(
+                    "{CANARY_PUSH_NOTIFICATION_MARKER}: reply immediately with {CANARY_PUSH_NOTIFICATION_MARKER}"
+                ),
+                "marker": CANARY_PUSH_NOTIFICATION_MARKER,
+            }
+        });
+        let _ = server.state.emit_push_notification(&push_payload);
+        notification_emitted = true;
+
+        let wake_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
+        while Instant::now() < wake_deadline {
+            if server.state.post_push_request_seen.load(Ordering::SeqCst) {
+                idle_session_woke = true;
+                break;
+            }
+            let current_screen = strip_ansi(&tmux.capture_pane(target));
+            if !baseline_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER)
+                && current_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER)
+            {
+                idle_session_woke = true;
+                break;
+            }
+            if tmux.pane_is_dead(target) {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    let screen = tmux.capture_pane(target);
+    tmux.send_line(target, "/exit");
+    sleep(Duration::from_millis(300)).await;
+
+    let initialize_seen = server.state.initialize_seen.load(Ordering::SeqCst);
+    let advertised_push_capability =
+        detect_push_channel_capability(server.state.initialize_capabilities().as_ref());
+    let obs = McpPushChannelCapabilityObservation {
+        initialize_seen,
+        advertised_push_capability,
+        sse_connected: server.state.sse_connected.load(Ordering::SeqCst),
+        notification_emitted,
+        idle_session_woke,
+        timed_out: !initialize_seen,
+        auth_or_network_error: detect_auth_or_network_error(&screen),
+    };
+
+    server.stop().await;
+    drop(tmux);
+    drop(workspace);
+
+    Ok(classify_mcp_push_channel_capability(&obs))
+}
+
+pub(crate) fn run_sidecar_agentapi_availability_probe(
+    agy_bin: &Path,
+) -> Result<ProbeResult, String> {
+    let (workspace, manifest_path) = init_sidecar_probe_workspace()?;
+    let throwaway_sidecar_manifest_valid = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|val| val.get("command").and_then(Value::as_str).is_some());
+
+    let agy_help = read_command_output(agy_bin, &["--help"]);
+    let agy_help_inspected = agy_help
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    let sidecar_cli_supported = agy_help.as_deref().is_some_and(detect_sidecar_cli_help);
+
+    let agentapi_path = resolve_binary_on_path("agentapi");
+    let agentapi_on_path = agentapi_path.is_some();
+    let agentapi_send_message_supported = agentapi_path.as_deref().is_some_and(|bin| {
+        read_command_output(bin, &["send-message", "--help"])
+            .or_else(|| read_command_output(bin, &["--help"]))
+            .is_some_and(|text| detect_agentapi_send_message_help(&text))
+    });
+
+    let host_surface = classify_host_surface(
+        agy_help_inspected,
+        agentapi_on_path,
+        agentapi_send_message_supported,
+    );
+
+    let obs = SidecarAgentapiAvailabilityObservation {
+        host_surface,
+        agy_help_inspected,
+        sidecar_cli_supported,
+        agentapi_on_path,
+        agentapi_send_message_supported,
+        throwaway_sidecar_manifest_valid,
+    };
+
+    drop(workspace);
+
+    Ok(classify_sidecar_agentapi_availability(&obs))
 }
 
 #[cfg(test)]
@@ -1382,7 +1843,10 @@ mod tests {
                 ProbeKind::ExitHang,
                 ProbeKind::Turn1McpRace,
                 ProbeKind::HookConversationServiceEnv,
-                ProbeKind::PreToolUseUpdatedInput,
+                ProbeKind::PreToolUseOverwrite,
+                ProbeKind::PreInvocationTerminateUserMarkdown,
+                ProbeKind::McpPushChannelCapability,
+                ProbeKind::SidecarAgentapiAvailability,
             ]
         );
         assert_eq!(
@@ -1390,63 +1854,319 @@ mod tests {
             vec![ProbeKind::HookConversationServiceEnv]
         );
         assert_eq!(
-            expand_checks(CheckSelection::PreToolUseUpdatedInput),
-            vec![ProbeKind::PreToolUseUpdatedInput]
+            expand_checks(CheckSelection::PreToolUseOverwrite),
+            vec![ProbeKind::PreToolUseOverwrite]
+        );
+        assert_eq!(
+            expand_checks(CheckSelection::PreInvocationTerminateUserMarkdown),
+            vec![ProbeKind::PreInvocationTerminateUserMarkdown]
+        );
+        assert_eq!(
+            expand_checks(CheckSelection::McpPushChannelCapability),
+            vec![ProbeKind::McpPushChannelCapability]
+        );
+        assert_eq!(
+            expand_checks(CheckSelection::SidecarAgentapiAvailability),
+            vec![ProbeKind::SidecarAgentapiAvailability]
         );
     }
 
     #[test]
-    fn classifies_pre_tool_use_updated_input_outcomes() {
-        let still_broken =
-            classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
-                pre_tool_use_fired: true,
-                tool_called: true,
-                observed_token: Some("original".to_owned()),
-                updated_input_applied: false,
-                timed_out: false,
-                auth_or_network_error: None,
-            });
+    fn classifies_pre_tool_use_overwrite_outcomes() {
+        let still_broken = classify_pre_tool_use_overwrite(&PreToolUseOverwriteObservation {
+            pre_tool_use_fired: true,
+            tool_called: true,
+            observed_token: Some("original".to_owned()),
+            overwrite_applied: false,
+            timed_out: false,
+            auth_or_network_error: None,
+        });
         assert_eq!(still_broken.status, ProbeStatus::StillBroken);
-        assert_eq!(still_broken.check, "pre-tool-use-updated-input");
+        assert_eq!(still_broken.check, "pre-tool-use-overwrite");
 
-        let fixed = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+        let fixed = classify_pre_tool_use_overwrite(&PreToolUseOverwriteObservation {
             pre_tool_use_fired: true,
             tool_called: true,
             observed_token: Some(CANARY_MUTATED_TOKEN.to_owned()),
-            updated_input_applied: true,
+            overwrite_applied: true,
             timed_out: false,
             auth_or_network_error: None,
         });
         assert_eq!(fixed.status, ProbeStatus::Fixed);
 
-        let inc_no_hook = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+        let inc_no_hook = classify_pre_tool_use_overwrite(&PreToolUseOverwriteObservation {
             pre_tool_use_fired: false,
             tool_called: false,
             observed_token: None,
-            updated_input_applied: false,
+            overwrite_applied: false,
             timed_out: true,
             auth_or_network_error: None,
         });
         assert_eq!(inc_no_hook.status, ProbeStatus::Inconclusive);
 
-        let inc_no_tool = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+        let inc_no_tool = classify_pre_tool_use_overwrite(&PreToolUseOverwriteObservation {
             pre_tool_use_fired: true,
             tool_called: false,
             observed_token: None,
-            updated_input_applied: false,
+            overwrite_applied: false,
             timed_out: true,
             auth_or_network_error: None,
         });
         assert_eq!(inc_no_tool.status, ProbeStatus::Inconclusive);
 
-        let inc_auth = classify_pre_tool_use_updated_input(&PreToolUseUpdatedInputObservation {
+        let inc_auth = classify_pre_tool_use_overwrite(&PreToolUseOverwriteObservation {
             pre_tool_use_fired: false,
             tool_called: false,
             observed_token: None,
-            updated_input_applied: false,
+            overwrite_applied: false,
             timed_out: true,
             auth_or_network_error: Some("oauth-login-required"),
         });
         assert_eq!(inc_auth.status, ProbeStatus::Inconclusive);
+    }
+
+    #[test]
+    fn classifies_pre_invocation_terminate_user_markdown_outcomes() {
+        let fixed = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: true,
+                user_markdown_rendered: true,
+                llm_fallback_executed: false,
+                panic_or_error_seen: false,
+                timed_out: false,
+                auth_or_network_error: None,
+            },
+        );
+        assert_eq!(fixed.status, ProbeStatus::Fixed);
+        assert_eq!(fixed.check, "pre-invocation-terminate-user-markdown");
+
+        let broken_panic = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: true,
+                user_markdown_rendered: false,
+                llm_fallback_executed: false,
+                panic_or_error_seen: true,
+                timed_out: false,
+                auth_or_network_error: None,
+            },
+        );
+        assert_eq!(broken_panic.status, ProbeStatus::StillBroken);
+
+        let broken_fail_open = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: true,
+                user_markdown_rendered: false,
+                llm_fallback_executed: true,
+                panic_or_error_seen: false,
+                timed_out: false,
+                auth_or_network_error: None,
+            },
+        );
+        assert_eq!(broken_fail_open.status, ProbeStatus::StillBroken);
+
+        let inc_no_hook = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: false,
+                user_markdown_rendered: false,
+                llm_fallback_executed: false,
+                panic_or_error_seen: false,
+                timed_out: true,
+                auth_or_network_error: None,
+            },
+        );
+        assert_eq!(inc_no_hook.status, ProbeStatus::Inconclusive);
+
+        let inc_silent = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: true,
+                user_markdown_rendered: false,
+                llm_fallback_executed: false,
+                panic_or_error_seen: false,
+                timed_out: true,
+                auth_or_network_error: None,
+            },
+        );
+        assert_eq!(inc_silent.status, ProbeStatus::Inconclusive);
+
+        let inc_auth = classify_pre_invocation_terminate_user_markdown(
+            &PreInvocationTerminateUserMarkdownObservation {
+                pre_invocation_fired: true,
+                user_markdown_rendered: false,
+                llm_fallback_executed: false,
+                panic_or_error_seen: false,
+                timed_out: true,
+                auth_or_network_error: Some("oauth-login-required"),
+            },
+        );
+        assert_eq!(inc_auth.status, ProbeStatus::Inconclusive);
+
+        assert!(detect_protobuf_panic_or_hook_error(
+            "panic: protobuf field scrubbing failed"
+        ));
+        assert!(!detect_protobuf_panic_or_hook_error(
+            "CANARY_PRE_INVOCATION_USER_MARKDOWN"
+        ));
+    }
+
+    #[test]
+    fn classifies_mcp_push_channel_capability_outcomes_and_detectors() {
+        assert_eq!(
+            detect_push_channel_capability(Some(&json!({
+                "experimental": { "antigravity/channel": {} }
+            }))),
+            Some("experimental.antigravity/channel".to_owned())
+        );
+        assert_eq!(
+            detect_push_channel_capability(Some(&json!({ "serverPush": true }))),
+            Some("serverPush".to_owned())
+        );
+        assert_eq!(
+            detect_push_channel_capability(Some(&json!({ "roots": {}, "sampling": {} }))),
+            None
+        );
+        assert_eq!(detect_push_channel_capability(None), None);
+
+        let still_broken =
+            classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
+                initialize_seen: true,
+                advertised_push_capability: None,
+                sse_connected: false,
+                notification_emitted: true,
+                idle_session_woke: false,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(still_broken.status, ProbeStatus::StillBroken);
+        assert_eq!(still_broken.check, "mcp-push-channel-capability");
+
+        let fixed_by_cap =
+            classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
+                initialize_seen: true,
+                advertised_push_capability: Some("experimental.antigravity/channel".to_owned()),
+                sse_connected: true,
+                notification_emitted: true,
+                idle_session_woke: false,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(fixed_by_cap.status, ProbeStatus::Fixed);
+
+        let fixed_by_wake =
+            classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
+                initialize_seen: true,
+                advertised_push_capability: None,
+                sse_connected: true,
+                notification_emitted: true,
+                idle_session_woke: true,
+                timed_out: false,
+                auth_or_network_error: None,
+            });
+        assert_eq!(fixed_by_wake.status, ProbeStatus::Fixed);
+
+        let inc_no_init =
+            classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
+                initialize_seen: false,
+                advertised_push_capability: None,
+                sse_connected: false,
+                notification_emitted: false,
+                idle_session_woke: false,
+                timed_out: true,
+                auth_or_network_error: None,
+            });
+        assert_eq!(inc_no_init.status, ProbeStatus::Inconclusive);
+
+        let inc_auth = classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
+            initialize_seen: false,
+            advertised_push_capability: None,
+            sse_connected: false,
+            notification_emitted: false,
+            idle_session_woke: false,
+            timed_out: true,
+            auth_or_network_error: Some("network-or-tls-error"),
+        });
+        assert_eq!(inc_auth.status, ProbeStatus::Inconclusive);
+    }
+
+    #[test]
+    fn classifies_sidecar_agentapi_availability_outcomes_and_detectors() {
+        assert!(detect_sidecar_cli_help(
+            "Commands:\n  sidecar  Manage sidecars"
+        ));
+        assert!(!detect_sidecar_cli_help("Usage: agy [OPTIONS]"));
+        assert!(detect_agentapi_send_message_help(
+            "Usage: agentapi send-message <conversation_id> <prompt>"
+        ));
+        assert!(!detect_agentapi_send_message_help(
+            "Usage: agentapi version"
+        ));
+
+        assert_eq!(
+            classify_host_surface(true, true, true),
+            AntigravityHostSurface::AntigravityApp
+        );
+        assert_eq!(
+            classify_host_surface(true, false, false),
+            AntigravityHostSurface::AgyCli
+        );
+        assert_eq!(
+            classify_host_surface(false, false, false),
+            AntigravityHostSurface::Unknown
+        );
+
+        let still_broken =
+            classify_sidecar_agentapi_availability(&SidecarAgentapiAvailabilityObservation {
+                host_surface: AntigravityHostSurface::AgyCli,
+                agy_help_inspected: true,
+                sidecar_cli_supported: false,
+                agentapi_on_path: false,
+                agentapi_send_message_supported: false,
+                throwaway_sidecar_manifest_valid: true,
+            });
+        assert_eq!(still_broken.status, ProbeStatus::StillBroken);
+        assert_eq!(still_broken.check, "sidecar-agentapi-availability");
+
+        let fixed_app =
+            classify_sidecar_agentapi_availability(&SidecarAgentapiAvailabilityObservation {
+                host_surface: AntigravityHostSurface::AntigravityApp,
+                agy_help_inspected: true,
+                sidecar_cli_supported: false,
+                agentapi_on_path: true,
+                agentapi_send_message_supported: true,
+                throwaway_sidecar_manifest_valid: true,
+            });
+        assert_eq!(fixed_app.status, ProbeStatus::Fixed);
+
+        let fixed_cli =
+            classify_sidecar_agentapi_availability(&SidecarAgentapiAvailabilityObservation {
+                host_surface: AntigravityHostSurface::AgyCli,
+                agy_help_inspected: true,
+                sidecar_cli_supported: true,
+                agentapi_on_path: false,
+                agentapi_send_message_supported: false,
+                throwaway_sidecar_manifest_valid: true,
+            });
+        assert_eq!(fixed_cli.status, ProbeStatus::Fixed);
+
+        let inc_no_help =
+            classify_sidecar_agentapi_availability(&SidecarAgentapiAvailabilityObservation {
+                host_surface: AntigravityHostSurface::Unknown,
+                agy_help_inspected: false,
+                sidecar_cli_supported: false,
+                agentapi_on_path: false,
+                agentapi_send_message_supported: false,
+                throwaway_sidecar_manifest_valid: true,
+            });
+        assert_eq!(inc_no_help.status, ProbeStatus::Inconclusive);
+
+        let inc_bad_manifest =
+            classify_sidecar_agentapi_availability(&SidecarAgentapiAvailabilityObservation {
+                host_surface: AntigravityHostSurface::AgyCli,
+                agy_help_inspected: true,
+                sidecar_cli_supported: false,
+                agentapi_on_path: false,
+                agentapi_send_message_supported: false,
+                throwaway_sidecar_manifest_valid: false,
+            });
+        assert_eq!(inc_bad_manifest.status, ProbeStatus::Inconclusive);
     }
 }

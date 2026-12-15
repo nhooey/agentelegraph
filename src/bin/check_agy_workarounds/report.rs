@@ -63,15 +63,62 @@ pub(crate) struct HookConversationServiceEnvObservation {
 }
 
 /// Read-only JSON telemetry view serialized under `ProbeResult::signals`
-/// for the `pre-tool-use-updated-input` probe.
+/// for the `pre-tool-use-overwrite` probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct PreToolUseUpdatedInputObservation {
+pub(crate) struct PreToolUseOverwriteObservation {
     pub(crate) pre_tool_use_fired: bool,
     pub(crate) tool_called: bool,
     pub(crate) observed_token: Option<String>,
-    pub(crate) updated_input_applied: bool,
+    pub(crate) overwrite_applied: bool,
     pub(crate) timed_out: bool,
     pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `pre-invocation-terminate-user-markdown` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PreInvocationTerminateUserMarkdownObservation {
+    pub(crate) pre_invocation_fired: bool,
+    pub(crate) user_markdown_rendered: bool,
+    pub(crate) llm_fallback_executed: bool,
+    pub(crate) panic_or_error_seen: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `mcp-push-channel-capability` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct McpPushChannelCapabilityObservation {
+    pub(crate) initialize_seen: bool,
+    pub(crate) advertised_push_capability: Option<String>,
+    pub(crate) sse_connected: bool,
+    pub(crate) notification_emitted: bool,
+    pub(crate) idle_session_woke: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
+/// Documented Antigravity host runtime surface distinguished by the
+/// `sidecar-agentapi-availability` probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum AntigravityHostSurface {
+    AgyCli,
+    AntigravityApp,
+    Unknown,
+}
+
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `sidecar-agentapi-availability` probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SidecarAgentapiAvailabilityObservation {
+    pub(crate) host_surface: AntigravityHostSurface,
+    pub(crate) agy_help_inspected: bool,
+    pub(crate) sidecar_cli_supported: bool,
+    pub(crate) agentapi_on_path: bool,
+    pub(crate) agentapi_send_message_supported: bool,
+    pub(crate) throwaway_sidecar_manifest_valid: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
