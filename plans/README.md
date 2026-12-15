@@ -16,10 +16,11 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 | [08 Storage plugins](08%20Storage%20plugins/_0-overview.md) | `storage/*` capability contract aligned with the final `BrokerStore` surface (`mcp_sessions`, uniform `query`/`caller_awareness`, and unread-alert state), async `StorageBackend` boundary with built-in SQLite, supervised `ExternalPluginStore`, storage conformance and differential property suite, Nix module wiring, and external plugin authoring guide. |
 | [09 Long-tail verification and formal methods](09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md) | Independent pick-and-choose deep verification investments placed intentionally last: `crates/agentelegraph-core` workspace boundary, embedded `stateright` protocol models, seeded virtual-clock Deterministic Simulation Testing (DST), and targeted `cargo-mutants` plus fixture-based skill/hook evals. |
 | [10 Peer conversation ID and transcript metadata](10%20Peer%20conversation%20ID%20and%20transcript%20metadata/_0-overview.md) | Optional `conversation_id` and extensible session `metadata` persisted on `register` and returned by `list_sessions` / `query`, automatic harness injection (`ANTIGRAVITY_CONVERSATION_ID`, Claude Code, OpenCode, Codex), coordinator transcript and `cmux` / `agentree-statusline` correlation without `--mode auto`, and local loopback-only privacy guardrails. |
+| [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Zero- and one-turn hook and launch pre-registration (`POST /sessions/register`, Antigravity `PreToolUse` `"overwrite"` and async `PreInvocation` title sync, Claude Code, OpenCode, Codex), race-free parallel `register` + `wait_for_message` binding (`BindBarrier`), zero-LLM broker-restart reconnect proxy (`agentelegraph mcp-proxy`), one-call synchronous `send_message` reply waits (`wait_reply_seconds`) and CLI write/wait fast-paths, zero-echo programmatic rendering (`metadata.user_markdown` and `PostToolUse` `systemMessage`), and canary-tracked event-driven Antigravity push delivery. |
 
 ## Portfolio dependency map
 
-`02 DRY and crate adoption` and `03 Deterministic guardrails` establish clean shared seams and fast automated checks ahead of core feature tracks (`04`–`05` and `06`–`07` in parallel, converging on `08 Storage plugins`), while `09 Long-tail verification and formal methods` holds independent deeper verification leaves and `10 Peer conversation ID and transcript metadata` adds an independent session-identity metadata track that aligns with `04` and `08`:
+`02 DRY and crate adoption` and `03 Deterministic guardrails` establish clean shared seams and fast automated checks ahead of core feature tracks (`04`–`05` and `06`–`07` in parallel, converging on `08 Storage plugins`), while `09 Long-tail verification and formal methods` holds independent deeper verification leaves, `10 Peer conversation ID and transcript metadata` adds an independent session-identity metadata track aligned with `04` and `08`, and `11 Programmatic and low-turn messaging` layers low-turn hook registration, reconnect proxying, synchronous request/reply, zero-echo rendering, and push-delivery tracks alongside `04` and `10`:
 
 ```mermaid
 flowchart LR
@@ -32,6 +33,7 @@ flowchart LR
   p08["08 Storage plugins"]
   p09["09 Long-tail verification and formal methods"]
   p10["10 Peer conversation ID and transcript metadata"]
+  p11["11 Programmatic and low-turn messaging"]
 
   p02 --> p03
   p03 -.->|"recommended first"| p04
@@ -45,6 +47,8 @@ flowchart LR
   p05 --> p09
   p10 -.->|"aligns with"| p04
   p10 -.->|"carries into"| p08
+  p11 -.->|"aligns with"| p04
+  p11 -.->|"uses metadata from"| p10
 ```
 
 ## CLI commands
