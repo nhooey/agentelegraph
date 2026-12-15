@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use agentelegraph::hooks::{antigravity, timing};
-use agentelegraph::launch::sync_mux_title_from_env;
+use agentelegraph::launch::{ENV_LAUNCH_MODE, sync_mux_title_from_env};
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
 
@@ -33,11 +33,20 @@ pub(super) async fn run_pre_register() -> ExitCode {
     );
     let state_dir = antigravity::default_state_dir();
     let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    match antigravity::evaluate_pre_register_with_state(
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(ToOwned::to_owned));
+    let launch_mode = read_non_empty_env(ENV_LAUNCH_MODE);
+    let context = antigravity::AntigravityPreRegisterContext {
+        workspace: cwd.as_deref(),
+        launch_mode: launch_mode.as_deref(),
+    };
+    match antigravity::evaluate_pre_register_with_context(
         &input,
         env.as_ref(),
         state_dir.as_deref(),
         env_conv_id.as_deref(),
+        &context,
         now_unix_ms(),
     )
     .await

@@ -1,4 +1,5 @@
-//! Typed localhost HTTP clients for broker management endpoints (`/healthz`, `/sessions`, `/waiters/cancel`)
+//! Typed localhost HTTP clients for broker management endpoints
+//! (`/healthz`, `/sessions`, `/sessions/register`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
 pub mod mcp;
@@ -12,11 +13,17 @@ use tokio::time::Instant;
 use crate::core::SessionId;
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
-    SessionsResponse,
+    RegisterParams, RegisterResponse, SessionsResponse,
 };
 
 /// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum TCP connect timeout for loopback HTTP requests so hooks degrade cleanly when the broker is down.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Maximum total request timeout for loopback `POST /sessions/register` calls.
+pub const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default `/healthz` preflight timeout in milliseconds for `agentelegraph launch --check-broker`.
 pub const DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS: u64 = 300;
@@ -136,7 +143,9 @@ impl BrokerClient {
         timeout: Duration,
     ) -> Result<Self, BrokerClientError> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let connect_timeout = timeout.min(DEFAULT_CONNECT_TIMEOUT);
         let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
             .timeout(timeout)
             .no_proxy()
             .build()
@@ -197,6 +206,25 @@ impl BrokerClient {
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;
         decode_broker_response(url, self.timeout, resp).await
+    }
+
+    /// Sends `POST /sessions/register` with bounded loopback connect (`<= 500 ms`) and total
+    /// (`<= 2 s`) timeouts so hook callers degrade cleanly when the broker is down or stalled.
+    pub async fn register_session(
+        &self,
+        params: &RegisterParams,
+    ) -> Result<BrokerResponse<RegisterResponse>, BrokerClientError> {
+        let url = format!("{}/sessions/register", self.base_url);
+        let request_timeout = self.timeout.min(DEFAULT_REGISTER_TIMEOUT);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(request_timeout)
+            .json(params)
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, request_timeout, &err))?;
+        decode_broker_response(url, request_timeout, resp).await
     }
 
     /// Sends `POST /waiters/cancel` for `target`.
@@ -618,6 +646,166 @@ mod tests {
             err,
             BrokerClientError::TimedOut {
                 url: format!("http://{addr}/healthz"),
+                timeout_ms: 120,
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected fast timeout, took {elapsed:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn register_session_round_trips_create_refresh_conflict_forbidden_and_bad_request() {
+        use crate::core::RegisterMode;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_REGISTER_TIMEOUT).unwrap();
+
+        // 1. Create a new session via POST /sessions/register.
+        let create_params = RegisterParams {
+            session_id: Some("agy-http".to_owned()),
+            vendor: "antigravity".to_owned(),
+            workspace: "/repo".to_owned(),
+            description: Some("pre-registered".to_owned()),
+            supports_claude_channel: Some(false),
+            session_secret: None,
+            mode: Some(RegisterMode::OnDemand),
+        };
+        let created_resp = client.register_session(&create_params).await.unwrap();
+        assert_eq!(created_resp.status_code, 200);
+        let created_body = created_resp.body.unwrap();
+        assert!(created_body.created);
+        assert_eq!(created_body.session.session_id.as_str(), "agy-http");
+        assert_eq!(created_body.mode, RegisterMode::OnDemand);
+        assert!(!created_body.session_secret.is_empty());
+        assert_eq!(created_body.unread_count, 0);
+        assert_eq!(created_body.active_peers.len(), 1);
+        assert!(created_body.echo_inbound_rendered);
+        assert!(!created_body.rendered.is_empty());
+
+        // 2. Duplicate registration without session_secret returns 409 Conflict.
+        let conflict_resp = client.register_session(&create_params).await.unwrap();
+        assert_eq!(conflict_resp.status_code, 409);
+        assert!(conflict_resp.body.is_err());
+
+        // 3. Duplicate registration with wrong session_secret returns 403 Forbidden.
+        let wrong_secret_params = RegisterParams {
+            session_secret: Some("wrong-secret".to_owned()),
+            ..create_params.clone()
+        };
+        let forbidden_resp = client.register_session(&wrong_secret_params).await.unwrap();
+        assert_eq!(forbidden_resp.status_code, 403);
+        assert!(forbidden_resp.body.is_err());
+
+        // 4. Refresh with matching session_secret returns 200 OK with created: false.
+        let refresh_params = RegisterParams {
+            description: Some("refreshed".to_owned()),
+            session_secret: Some(created_body.session_secret.clone()),
+            mode: Some(RegisterMode::Listen),
+            ..create_params.clone()
+        };
+        let refreshed_resp = client.register_session(&refresh_params).await.unwrap();
+        assert_eq!(refreshed_resp.status_code, 200);
+        let refreshed_body = refreshed_resp.body.unwrap();
+        assert!(!refreshed_body.created);
+        assert_eq!(refreshed_body.session_secret, created_body.session_secret);
+        assert_eq!(refreshed_body.mode, RegisterMode::Listen);
+        assert_eq!(
+            refreshed_body.session.description.as_deref(),
+            Some("refreshed")
+        );
+
+        // 5. Invalid domain payload (empty workspace) returns 400 Bad Request with ApiErrorResponse.
+        let invalid_params = RegisterParams {
+            session_id: Some("agy-bad".to_owned()),
+            vendor: "antigravity".to_owned(),
+            workspace: "   ".to_owned(),
+            description: None,
+            supports_claude_channel: None,
+            session_secret: None,
+            mode: None,
+        };
+        let bad_resp = client.register_session(&invalid_params).await.unwrap();
+        assert_eq!(bad_resp.status_code, 400);
+        let err_body = bad_resp.body.unwrap_err();
+        assert!(
+            err_body.error.contains("workspace"),
+            "expected workspace error, got: {}",
+            err_body.error
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn register_session_fails_fast_when_port_is_closed_and_times_out_when_stalled() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let params = RegisterParams {
+            session_id: Some("agy-timeout".to_owned()),
+            vendor: "antigravity".to_owned(),
+            workspace: "/repo".to_owned(),
+            description: None,
+            supports_claude_channel: None,
+            session_secret: None,
+            mode: None,
+        };
+
+        // 1. Closed port returns Unreachable immediately.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let closed_client =
+            BrokerClient::from_socket_addr(closed_addr, DEFAULT_REGISTER_TIMEOUT).unwrap();
+        let unreachable = closed_client.register_session(&params).await.unwrap_err();
+        assert!(matches!(unreachable, BrokerClientError::Unreachable { .. }));
+        assert!(unreachable.is_connectivity_error());
+
+        // 2. Stalled server returns TimedOut within the bounded request timeout.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/sessions/register",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                (StatusCode::OK, axum::Json(serde_json::json!({})))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(stalled_listener, app).await;
+        });
+
+        let fast_client =
+            BrokerClient::from_socket_addr(stalled_addr, Duration::from_millis(120)).unwrap();
+        let started = std::time::Instant::now();
+        let timed_out = fast_client.register_session(&params).await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            timed_out,
+            BrokerClientError::TimedOut {
+                url: format!("http://{stalled_addr}/sessions/register"),
                 timeout_ms: 120,
             }
         );

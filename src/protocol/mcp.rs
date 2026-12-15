@@ -12,21 +12,26 @@ use crate::core::{
     RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord, TimestampMs,
 };
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RegisterParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// antigravity|claude-code|codex|opencode
     pub vendor: String,
     pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_claude_channel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
     /// listen|on-demand|send-only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterResponse {
     pub session: SessionRecord,
     pub session_secret: String,

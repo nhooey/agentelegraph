@@ -3,6 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{DomainError, PeerSummary, SessionId, TimestampMs};
+pub use crate::protocol::mcp::{RegisterParams, RegisterResponse};
+
+/// Request payload for `POST /sessions/register`.
+pub type RegisterSessionRequest = RegisterParams;
+
+/// Response payload for `POST /sessions/register`.
+pub type RegisterSessionResponse = RegisterResponse;
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +319,74 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<HealthResponse>(degraded_json).unwrap(),
             degraded
+        );
+    }
+
+    #[test]
+    fn register_session_dtos_round_trip_json() {
+        use crate::core::{ClientVendor, RegisterMode, SessionRecord};
+
+        let request = RegisterSessionRequest {
+            session_id: Some("agy-http".to_owned()),
+            vendor: "antigravity".to_owned(),
+            workspace: "/repo".to_owned(),
+            description: Some("hook pre-registration".to_owned()),
+            supports_claude_channel: Some(false),
+            session_secret: None,
+            mode: Some(RegisterMode::OnDemand),
+        };
+        let req_json = serde_json::to_value(&request).unwrap();
+        assert_eq!(req_json["session_id"], "agy-http");
+        assert_eq!(req_json["mode"], "on-demand");
+        assert!(req_json.get("session_secret").is_none());
+        assert_eq!(
+            serde_json::from_value::<RegisterSessionRequest>(req_json).unwrap(),
+            request
+        );
+
+        let now = TimestampMs::new(1_700_000_000_000).unwrap();
+        let session = SessionRecord {
+            session_id: SessionId::parse("agy-http").unwrap(),
+            vendor: ClientVendor::parse("antigravity").unwrap(),
+            workspace: "/repo".to_owned(),
+            description: Some("hook pre-registration".to_owned()),
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            registered_at: now,
+            last_seen_at: now,
+            exited_at: None,
+        };
+        let peer = PeerSummary {
+            session_id: session.session_id.clone(),
+            vendor: session.vendor.clone(),
+            workspace: session.workspace.clone(),
+            description: session.description.clone(),
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            registered_at: now,
+            last_seen_at: now,
+            unread_count: 2,
+        };
+        let response = RegisterSessionResponse {
+            session,
+            session_secret: "sec-123".to_owned(),
+            created: true,
+            mode: RegisterMode::OnDemand,
+            rendered: "registered".to_owned(),
+            echo_inbound_rendered: true,
+            unread_count: 2,
+            active_peers: vec![peer],
+            duration_ms: Some(42),
+        };
+        let resp_json = serde_json::to_value(&response).unwrap();
+        assert_eq!(resp_json["session_secret"], "sec-123");
+        assert_eq!(resp_json["created"], true);
+        assert_eq!(resp_json["mode"], "on-demand");
+        assert_eq!(resp_json["unread_count"], 2);
+        assert_eq!(resp_json["duration_ms"], 42);
+        assert_eq!(
+            serde_json::from_value::<RegisterSessionResponse>(resp_json).unwrap(),
+            response
         );
     }
 }
