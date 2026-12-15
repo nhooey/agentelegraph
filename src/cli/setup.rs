@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::Harness;
 use agentelegraph::setup::{
-    apply_plan, detect_installed_clients, is_temporary_build_path, launchd_plist_path, plan_setup,
+    McpTransportMode, apply_plan, detect_installed_clients, is_temporary_build_path,
+    launchd_plist_path, plan_setup,
 };
 use agentelegraph::util::shell_quote;
 
@@ -15,6 +16,7 @@ pub fn run(
     dry_run: bool,
     clients: Option<Vec<Harness>>,
     service: bool,
+    direct_http: bool,
 ) -> ExitCode {
     let flags = FlagOverrides::from(broker);
     let effective = match load_from_environment(broker.config.as_deref(), &flags) {
@@ -57,7 +59,12 @@ pub fn run(
     }
     let selected =
         clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
-    let files = match plan_setup(&selected, service, &home, &bin_path, &broker_url) {
+    let transport = if direct_http {
+        McpTransportMode::DirectHttp
+    } else {
+        McpTransportMode::StdioProxy
+    };
+    let files = match plan_setup(&selected, service, &home, &bin_path, &broker_url, transport) {
         Ok(files) => files,
         Err(err) => {
             if let Some(source) = std::error::Error::source(&err) {

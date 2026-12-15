@@ -162,6 +162,13 @@ impl TmuxServerGuard {
             .args(["send-keys", "-t", target, "Enter"])
             .status();
     }
+
+    pub(crate) fn send_enter(&self, target: &str) {
+        let _ = self
+            .cmd()
+            .args(["send-keys", "-t", target, "Enter"])
+            .status();
+    }
 }
 
 impl Drop for TmuxServerGuard {
@@ -367,4 +374,37 @@ pub(crate) fn init_sidecar_probe_workspace() -> Result<(TempDir, PathBuf), Strin
     )
     .map_err(|err| format!("failed to write sidecar.json: {err}"))?;
     Ok((dir, manifest_path))
+}
+
+pub(crate) fn init_stdio_background_hints_probe_workspace(
+    canary_exe: &Path,
+) -> Result<(TempDir, PathBuf), String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    let log_path = plugin_dir.join("stdio-mock-events.log");
+    let mcp_config = json!({
+        "mcpServers": {
+            "canary": {
+                "command": canary_exe.display().to_string(),
+                "args": [
+                    "--internal-stdio-mock-server",
+                    "--stdio-log-file",
+                    log_path.display().to_string()
+                ],
+                "timeoutSeconds": -1,
+                "tools": {
+                    "canary_park": {
+                        "eager": true,
+                        "background": "always"
+                    }
+                }
+            }
+        }
+    });
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(&mcp_config)
+            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+    Ok((dir, log_path))
 }

@@ -168,6 +168,7 @@
                 "skills"
               ];
               postPatch = ''
+                substituteInPlace .mcp.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 substituteInPlace hooks/hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
@@ -177,6 +178,7 @@
               enable = true;
               src = ./plugins/harnesses/antigravity;
               postPatch = ''
+                substituteInPlace mcp_config.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 substituteInPlace hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
                 install -D --mode=u=rw,go=r ${./plugins/harnesses/antigravity/sidecars/agentelegraph-push/sidecar.json} sidecars/agentelegraph-push/sidecar.json
                 substituteInPlace sidecars/agentelegraph-push/sidecar.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
@@ -188,6 +190,7 @@
               enable = true;
               src = ./plugins/harnesses/codex;
               postPatch = ''
+                substituteInPlace .mcp.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
             };

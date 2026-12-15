@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "broker": {
-      "url": "http://127.0.0.1:7337/mcp",
+      "command": "agentelegraph",
+      "args": ["mcp-proxy"],
       "timeoutSeconds": -1,
       "tools": {
         "register": {

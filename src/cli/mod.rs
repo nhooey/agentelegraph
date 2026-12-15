@@ -193,6 +193,9 @@ pub enum Command {
         /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
         #[arg(long)]
         service: bool,
+        /// Write direct Streamable HTTP URLs instead of stdio `agentelegraph mcp-proxy` commands into generated client configs.
+        #[arg(long = "direct-http")]
+        direct_http: bool,
     },
     /// Launch a supported AI CLI pre-named and registered with agentelegraph.
     Launch {
@@ -427,10 +430,11 @@ pub async fn run(cli: Cli) -> ExitCode {
             dry_run,
             clients,
             service,
+            direct_http,
         }) => {
             let harnesses =
                 clients.map(|items| items.into_iter().map(Harness::from).collect::<Vec<_>>());
-            setup::run(&broker, dry_run, harnesses, service)
+            setup::run(&broker, dry_run, harnesses, service, direct_http)
         }
         Some(Command::Launch {
             harness,
@@ -565,7 +569,8 @@ mod tests {
                 "--port",
                 "8080",
                 "--mcp-path",
-                "/custom"
+                "/custom",
+                "--direct-http"
             ])
             .is_ok()
         );

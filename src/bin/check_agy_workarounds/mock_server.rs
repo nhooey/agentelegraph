@@ -114,7 +114,7 @@ impl Drop for StreamCloseGuard {
 
 fn tool_definitions_json(mode: ProbeKind) -> Value {
     match mode {
-        ProbeKind::ExitHang => json!([{
+        ProbeKind::ExitHang | ProbeKind::StdioBackgroundHints => json!([{
             "name": CANARY_PARK_TOOL,
             "description": "Canary background wait tool that parks indefinitely until cancelled or released.",
             "inputSchema": {
@@ -398,6 +398,134 @@ impl RunningMockServer {
         self.shutdown.cancel();
         let _ = self.handle.await;
     }
+}
+
+fn append_stdio_event(log_path: Option<&std::path::Path>, event: &str) {
+    let Some(path) = log_path else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{event}");
+        let _ = file.flush();
+    }
+}
+
+/// Runs a minimal newline-delimited JSON-RPC 2.0 stdio MCP server for the
+/// `stdio-background-hints` probe, parking `canary_park` until cancelled or
+/// stdin EOF while recording lifecycle signals to `log_path`.
+pub(crate) fn run_internal_stdio_mock_server(
+    log_path: Option<&std::path::Path>,
+) -> std::process::ExitCode {
+    use std::io::{BufRead, Write};
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut parked_request_id: Option<Value> = None;
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+        let req_id = payload.get("id").cloned();
+
+        let response: Option<Value> = match method {
+            "initialize" => {
+                append_stdio_event(log_path, "initialize=1");
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "agy-workaround-canary-stdio",
+                            "version": "0.1.0"
+                        }
+                    }
+                }))
+            }
+            "notifications/initialized" => None,
+            "notifications/cancelled" => {
+                append_stdio_event(log_path, "cancel_notification_seen=1");
+                parked_request_id.take().map(|parked_id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": parked_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "CANARY_PARK_RELEASED" }]
+                        }
+                    })
+                })
+            }
+            "ping" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {}
+            })),
+            "tools/list" => {
+                append_stdio_event(log_path, "tools_list=1");
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "tools": tool_definitions_json(ProbeKind::StdioBackgroundHints) }
+                }))
+            }
+            "tools/call" => {
+                let tool_name = payload
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if tool_name == CANARY_PARK_TOOL {
+                    append_stdio_event(log_path, "parked_tool_called=1");
+                    parked_request_id = req_id;
+                    None
+                } else {
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("unknown tool: {tool_name}")
+                        }
+                    }))
+                }
+            }
+            _ if req_id.is_none() => None,
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not found: {method}")
+                }
+            })),
+        };
+
+        if let Some(reply) = response
+            && let Ok(serialized) = serde_json::to_string(&reply)
+        {
+            let _ = writeln!(out, "{serialized}");
+            let _ = out.flush();
+        }
+    }
+
+    append_stdio_event(log_path, "stdin_eof_seen=1");
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

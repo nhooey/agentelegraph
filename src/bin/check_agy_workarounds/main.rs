@@ -11,11 +11,12 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{Cli, ProbeKind, expand_checks};
+use crate::mock_server::run_internal_stdio_mock_server;
 use crate::probes::{
     run_exit_hang_probe, run_hook_conversation_service_env_probe,
     run_mcp_push_channel_capability_probe, run_pre_invocation_terminate_user_markdown_probe,
     run_pre_tool_use_overwrite_probe, run_sidecar_agentapi_availability_probe,
-    run_turn1_mcp_race_probe,
+    run_stdio_background_hints_probe, run_turn1_mcp_race_probe,
 };
 use crate::report::{
     build_dry_run_report, build_final_report, emit_inconclusive, format_dry_run_human,
@@ -26,6 +27,9 @@ use crate::runtime::{binary_on_path, is_executable, read_agy_version, resolve_ba
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.internal_stdio_mock_server {
+        return run_internal_stdio_mock_server(cli.stdio_log_file.as_deref());
+    }
     let checks = expand_checks(cli.check);
     let resolved_agy = resolve_bare_agy_bin(cli.agy_bin.as_deref());
     let agy_version = read_agy_version(resolved_agy.as_deref());
@@ -86,6 +90,9 @@ async fn main() -> ExitCode {
             }
             ProbeKind::SidecarAgentapiAvailability => {
                 run_sidecar_agentapi_availability_probe(&agy_path)
+            }
+            ProbeKind::StdioBackgroundHints => {
+                run_stdio_background_hints_probe(&agy_path, cli.timeout_seconds).await
             }
         };
         match probe_res {
