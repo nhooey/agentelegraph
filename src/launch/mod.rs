@@ -196,6 +196,25 @@ pub fn build_launch_spec_from_inputs(
     mode: RegisterMode,
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
+    build_launch_spec_from_inputs_with_options(inputs, final_name, mode, bin_override, true)
+}
+
+/// Variant of [`build_launch_spec_from_inputs`] accepting an explicit `hook_pre_register` flag
+/// (from `launch.hook_pre_register`).
+///
+/// When `hook_pre_register` is `true` and `inputs.harness == Harness::Antigravity`, startup
+/// `--prompt-interactive "/agentelegraph register ..."` injection is omitted for
+/// [`RegisterMode::OnDemand`] and [`RegisterMode::SendOnly`] so `SessionStart` HTTP
+/// pre-registration completes with zero LLM turns while `RegisterMode::Listen` keeps
+/// `--prompt-interactive` to park `wait_for_message` immediately.
+#[must_use]
+pub fn build_launch_spec_from_inputs_with_options(
+    inputs: LaunchInputs,
+    final_name: ResolvedName,
+    mode: RegisterMode,
+    bin_override: Option<&Path>,
+    hook_pre_register: bool,
+) -> LaunchSpec {
     let prompt = build_prompt(
         final_name.session_name.as_deref(),
         final_name.name_source,
@@ -211,9 +230,11 @@ pub fn build_launch_spec_from_inputs(
         .collect();
 
     let has_prompt = has_existing_prompt_arg(inputs.harness, &inputs.filtered_extra_args);
+    let skip_agy_prompt =
+        hook_pre_register && matches!(mode, RegisterMode::OnDemand | RegisterMode::SendOnly);
     let args = match inputs.harness {
         Harness::Antigravity => {
-            if has_prompt {
+            if has_prompt || skip_agy_prompt {
                 inputs.filtered_extra_args
             } else {
                 inputs
@@ -469,16 +490,50 @@ mod tests {
         ] {
             for harness in Harness::ALL {
                 let spec = build_launch_spec(harness, Some(explicit_name), ws, mode, &[], None);
-                assert_eq!(
-                    spec.args.last().map(String::as_str),
-                    Some(explicit_prompt(explicit_name, mode).as_str())
-                );
-
                 let ws_default = build_launch_spec(harness, None, ws, mode, &[], None);
-                assert_eq!(
-                    ws_default.args.last().map(String::as_str),
-                    Some(workspace_prompt("my-repo", mode).as_str())
-                );
+                if harness == Harness::Antigravity {
+                    // Antigravity omits --prompt-interactive for on-demand/send-only when hook_pre_register is true.
+                    assert!(
+                        spec.args.is_empty(),
+                        "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
+                        spec.args
+                    );
+                    assert!(
+                        ws_default.args.is_empty(),
+                        "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
+                        ws_default.args
+                    );
+                    assert_eq!(
+                        spec.env,
+                        vec![
+                            (ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned()),
+                            (ENV_LAUNCH_NAME.to_owned(), explicit_name.to_owned()),
+                        ]
+                    );
+
+                    // Opting out of hook_pre_register restores --prompt-interactive.
+                    let inputs = resolve_launch_inputs(harness, Some(explicit_name), None, ws, &[]);
+                    let final_name = inputs.initial_name.clone();
+                    let legacy = build_launch_spec_from_inputs_with_options(
+                        inputs, final_name, mode, None, false,
+                    );
+                    assert_eq!(
+                        legacy.args,
+                        [
+                            "--prompt-interactive",
+                            &explicit_prompt(explicit_name, mode)
+                        ]
+                    );
+                } else {
+                    assert_eq!(
+                        spec.args.last().map(String::as_str),
+                        Some(explicit_prompt(explicit_name, mode).as_str())
+                    );
+                    assert_eq!(
+                        ws_default.args.last().map(String::as_str),
+                        Some(workspace_prompt("my-repo", mode).as_str())
+                    );
+                }
             }
         }
     }
@@ -514,13 +569,10 @@ mod tests {
                 &extra,
                 None,
             );
+            assert_eq!(agy_on_demand.args, [flag]);
             assert_eq!(
-                agy_on_demand.args,
-                [
-                    flag,
-                    "--prompt-interactive",
-                    &resumed_prompt(RegisterMode::OnDemand),
-                ]
+                agy_on_demand.env,
+                vec![(ENV_LAUNCH_MODE.to_owned(), "on-demand".to_owned())]
             );
 
             let codex_send_only = build_launch_spec(
@@ -992,10 +1044,7 @@ mod tests {
                 ]
             );
             match harness {
-                Harness::Antigravity => assert_eq!(
-                    spec.args,
-                    ["--model", "fast", "--prompt-interactive", &expected_prompt]
-                ),
+                Harness::Antigravity => assert_eq!(spec.args, ["--model", "fast"]),
                 Harness::ClaudeCode => assert_eq!(
                     spec.args,
                     [

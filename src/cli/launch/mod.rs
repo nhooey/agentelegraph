@@ -17,8 +17,8 @@ use agentelegraph::hooks::timing::{
 };
 use agentelegraph::launch::{
     ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchSpec, MuxTitleOptions, TtyPromptOutcome,
-    build_direct_launch_spec, build_launch_spec_from_inputs, exec_direct_launch, exec_launch,
-    extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
+    build_direct_launch_spec, build_launch_spec_from_inputs_with_options, exec_direct_launch,
+    exec_launch, extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
     prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
     should_query_broker_for_prompt, sync_mux_title,
 };
@@ -178,7 +178,13 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         }
         Err(code) => return code,
     };
-    let spec = build_launch_spec_from_inputs(inputs, final_name, effective_mode, req.bin);
+    let spec = build_launch_spec_from_inputs_with_options(
+        inputs,
+        final_name,
+        effective_mode,
+        req.bin,
+        effective.config.launch.hook_pre_register,
+    );
 
     if req.dry_run {
         println!(

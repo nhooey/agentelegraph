@@ -6,6 +6,9 @@ properties:
   display:
     description: Message and session list display formatting settings.
     $ref: '#/$defs/DisplayFormat'
+  hooks:
+    description: Harness hook behavior settings.
+    $ref: '#/$defs/HooksConfig'
   launch:
     description: Launch UX and multiplexer title synchronization settings.
     $ref: '#/$defs/LaunchConfig'
@@ -32,6 +35,7 @@ required:
 - logging
 - display
 - launch
+- hooks
 - plugins
 $defs:
   DisplayFormat:
@@ -110,10 +114,23 @@ $defs:
     - frame_body
     - rule_max_width
     - rule_fallback_width
+  HooksConfig:
+    description: Harness hook behavior configuration.
+    type: object
+    properties:
+      antigravity_pre_invocation_terminate:
+        description: 'Opt-in flag allowing Antigravity `PreInvocation` to emit `terminationBehavior: "terminate"` for completed `on-demand` and `send-only` `/agentelegraph register` prompts when the installed `agy` version supports pairing `terminate` with `metadata.user_markdown` (`>= 1.5.29`).'
+        type: boolean
+    additionalProperties: false
+    required:
+    - antigravity_pre_invocation_terminate
   LaunchConfig:
     description: Launch UX and multiplexer title synchronization configuration.
     type: object
     properties:
+      hook_pre_register:
+        description: Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
+        type: boolean
       name_shorthand:
         description: 'Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.'
         type: boolean
@@ -132,6 +149,7 @@ $defs:
     - name_shorthand
     - sync_mux_title
     - sync_cmux_workspace
+    - hook_pre_register
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
     oneOf:

@@ -25,7 +25,7 @@ use cli_plugin_config::{LoadSpec, NamedYaml};
 pub use model::{
     AppConfig, ConfigError, ConfigParseError, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
     DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
-    FlagOverrides, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
+    FlagOverrides, HooksConfig, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
     MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PromptNamePolicy,
     RestartPolicy, ServerConfig, SessionsConfig, SqliteBackendOptions, StartupMode,
     StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,

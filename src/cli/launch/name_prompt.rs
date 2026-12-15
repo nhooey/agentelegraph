@@ -228,6 +228,7 @@ mod tests {
             name_shorthand: true,
             sync_mux_title: true,
             sync_cmux_workspace: false,
+            hook_pre_register: true,
         }
     }
 

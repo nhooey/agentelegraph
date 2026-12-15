@@ -68,6 +68,12 @@ launch:
   sync_mux_title: true
   # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
   sync_cmux_workspace: false
+  # Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
+  hook_pre_register: true
+
+hooks:
+  # Opt-in flag allowing Antigravity `PreInvocation` to terminate completed `on-demand` and `send-only` `/agentelegraph register` prompts with zero LLM turns when the installed `agy` CLI is >= 1.5.29.
+  antigravity_pre_invocation_terminate: false
 
 plugins:
   # Storage backend selection and named storage backend definitions.

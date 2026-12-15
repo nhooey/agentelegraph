@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::launch::ENV_LAUNCH_NAME;
+use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
+use crate::config::{FlagOverrides, load_from_environment};
+use crate::core::RegisterMode;
+use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
+use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
@@ -16,7 +20,7 @@ use super::client::{
 use super::state_cache::{
     AntigravityConversationState, ConversationStateUpdate, default_state_dir,
     load_conversation_state, merge_conversation_state, record_conversation_title,
-    record_surface_conversation_state, resolve_surface_key_with,
+    record_registration_credentials, record_surface_conversation_state, resolve_surface_key_with,
 };
 
 /// Antigravity `SessionStart` hook payload received on stdin.
@@ -34,17 +38,19 @@ pub struct AntigravitySessionStartPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AntigravitySessionStartEnv {
     pub launch_name: Option<String>,
+    pub launch_mode: Option<RegisterMode>,
     pub ls_address: Option<String>,
     pub csrf_token: Option<String>,
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub surface_key: Option<String>,
     pub cwd: Option<PathBuf>,
+    pub broker_base_url: Option<String>,
 }
 
 impl AntigravitySessionStartEnv {
-    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, and multiplexer surface variables
-    /// via an injectable lookup.
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `AGENTELEGRAPH_LAUNCH_MODE`, `ANTIGRAVITY_*`,
+    /// and multiplexer surface variables via an injectable lookup.
     pub fn from_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -53,24 +59,29 @@ impl AntigravitySessionStartEnv {
             let raw = lookup(key);
             non_empty_trimmed(raw.as_deref()).map(ToOwned::to_owned)
         };
+        let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
         Self {
             launch_name: clean(ENV_LAUNCH_NAME),
+            launch_mode,
             ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
             csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
             conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
             state_dir: None,
             surface_key,
             cwd: None,
+            broker_base_url: None,
         }
     }
 
-    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `ANTIGRAVITY_*`, multiplexer surface variables,
-    /// the current working directory, and the XDG state directory from the process environment.
+    /// Reads `AGENTELEGRAPH_LAUNCH_NAME`, `AGENTELEGRAPH_LAUNCH_MODE`, `ANTIGRAVITY_*`,
+    /// multiplexer surface variables, the current working directory, the XDG state directory,
+    /// and the configured loopback broker URL from the process environment.
     pub fn from_env() -> Self {
         Self {
             state_dir: default_state_dir(),
             cwd: std::env::current_dir().ok(),
+            broker_base_url: default_broker_base_url(),
             ..Self::from_lookup(|key| std::env::var(key).ok())
         }
     }
@@ -117,6 +128,117 @@ pub fn decide_session_start_title_action(
     match non_empty_trimmed(current_title) {
         Some(existing) if existing == launch_name => SessionStartTitleAction::AlreadyMatches,
         Some(_) | None => SessionStartTitleAction::UpdateTitle(launch_name.to_owned()),
+    }
+}
+
+/// Builds a compact peer summary string from `resp.active_peers` excluding self.
+#[must_use]
+pub fn format_active_peers_summary(resp: &RegisterResponse) -> String {
+    let others: Vec<String> = resp
+        .active_peers
+        .iter()
+        .filter(|peer| peer.session_id != resp.session.session_id)
+        .map(|peer| {
+            format!(
+                "{} ({}, {})",
+                peer.session_id.as_str(),
+                peer.vendor.as_label(),
+                peer.mode.as_str()
+            )
+        })
+        .collect();
+    if others.is_empty() {
+        "none".to_owned()
+    } else {
+        others.join(", ")
+    }
+}
+
+/// Builds the Antigravity `injectSteps` payload for a session pre-registered over loopback HTTP.
+///
+/// Emits a concise model-facing `systemMessage` confirming `session_id`, `mode`, `unread_count`,
+/// and compact `active_peers` (never leaking `session_secret`), paired with
+/// `metadata.user_markdown` carrying the formatted registration status card when non-empty.
+#[must_use]
+pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced: bool) -> Value {
+    let sid = resp.session.session_id.as_str();
+    let mode = resp.mode.as_str();
+    let unread = resp.unread_count;
+    let peers_summary = format_active_peers_summary(resp);
+    let title_note = if title_synced {
+        " Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`."
+    } else {
+        ""
+    };
+    let next_step = match resp.mode {
+        RegisterMode::Listen => {
+            "Skip calling `register` and proceed directly to a single `wait_for_message(timeout_seconds: -1)` call."
+        }
+        RegisterMode::OnDemand | RegisterMode::SendOnly => {
+            "Skip calling `register` completely; this session is already registered."
+        }
+    };
+    let message = format!(
+        "Session already pre-registered with agentelegraph as {sid:?} (mode: {mode}, unread_count: {unread}, active_peers: {peers_summary}).{title_note} {next_step}"
+    );
+
+    let step = if non_empty_trimmed(Some(resp.rendered.as_str())).is_some() {
+        json!({
+            "systemMessage": {
+                "systemMessage": message,
+                "metadata": {
+                    "user_markdown": resp.rendered
+                }
+            }
+        })
+    } else {
+        json!({
+            "systemMessage": {
+                "systemMessage": message
+            }
+        })
+    };
+
+    json!({
+        "injectSteps": [step]
+    })
+}
+
+pub(super) fn default_broker_base_url() -> Option<String> {
+    let effective = load_from_environment(None, &FlagOverrides::default()).ok()?;
+    let bind_addr = effective.config.bind_addr().ok()?;
+    Some(format!("http://{bind_addr}"))
+}
+
+pub(super) async fn attempt_http_pre_register(
+    broker_base_url: &str,
+    session_id: &str,
+    workspace: &Path,
+    mode: Option<RegisterMode>,
+    cached_state: Option<&AntigravityConversationState>,
+) -> Option<RegisterResponse> {
+    let matching_secret = cached_state.and_then(|state| {
+        if non_empty_trimmed(state.session_id.as_deref()) == Some(session_id) {
+            non_empty_trimmed(state.session_secret.as_deref()).map(ToOwned::to_owned)
+        } else {
+            None
+        }
+    });
+    let params = RegisterParams {
+        session_id: Some(session_id.to_owned()),
+        vendor: "antigravity".to_owned(),
+        workspace: workspace.to_string_lossy().into_owned(),
+        description: None,
+        supports_claude_channel: Some(false),
+        session_secret: matching_secret,
+        mode,
+    };
+    let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
+    let resp = client.register_session(&params).await.ok()?;
+    if resp.is_success() {
+        resp.body.ok()
+    } else {
+        None
     }
 }
 
@@ -295,9 +417,40 @@ async fn handle_resumed_session_start_at(
     }
 
     let cached_session_id = state.as_ref().and_then(|s| {
-        non_empty_trimmed(s.session_id.as_deref()).or_else(|| non_empty_trimmed(s.title.as_deref()))
+        non_empty_trimmed(s.title.as_deref()).or_else(|| non_empty_trimmed(s.session_id.as_deref()))
     });
     record_session_start_surface(env, payload, cached_session_id, now_ms);
+
+    let workspace = resolve_hook_workspace(payload, env.cwd.as_deref());
+    let title_synced = state
+        .as_ref()
+        .and_then(|s| non_empty_trimmed(s.title.as_deref()))
+        .is_some();
+
+    if let (Some(broker_url), Some(sid), Some(ws)) = (
+        non_empty_trimmed(env.broker_base_url.as_deref()),
+        cached_session_id,
+        workspace,
+    ) && let Some(reg_resp) =
+        attempt_http_pre_register(broker_url, sid, ws, env.launch_mode, state.as_ref()).await
+    {
+        let confirmed_sid = reg_resp.session.session_id.as_str();
+        if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
+            let _ = record_registration_credentials(
+                dir,
+                cid,
+                confirmed_sid,
+                &reg_resp.session_secret,
+                now_ms,
+            );
+        }
+        record_session_start_surface(env, payload, Some(confirmed_sid), now_ms);
+        return SessionStartOutcome {
+            mux_title: Some(confirmed_sid.to_owned()),
+            title_updated: false,
+            hook_output: format_pre_registered_inject_steps(&reg_resp, title_synced),
+        };
+    }
 
     if let Some(state) = state
         && let Some(hook_output) = format_resumed_session_start_system_message(&state)
@@ -331,60 +484,86 @@ pub async fn handle_session_start_at(
         return handle_resumed_session_start_at(&payload, env, now_ms).await;
     };
 
+    let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
+    let cached_state = env
+        .state_dir
+        .as_deref()
+        .zip(conv_id)
+        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
+
     record_session_start_surface(env, &payload, Some(launch_name), now_ms);
 
-    let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
-    else {
-        return SessionStartOutcome {
-            mux_title: Some(launch_name.to_owned()),
-            title_updated: false,
-            hook_output: json!({}),
-        };
-    };
+    let mut title_updated = false;
+    let mut title_synced = false;
 
-    let Ok(client) = conversation_service_client() else {
-        return SessionStartOutcome {
-            mux_title: Some(launch_name.to_owned()),
-            title_updated: false,
-            hook_output: json!({}),
-        };
-    };
-
-    let Ok(current_title) = get_conversation_title(&client, &conv_env).await else {
-        return SessionStartOutcome {
-            mux_title: Some(launch_name.to_owned()),
-            title_updated: false,
-            hook_output: json!({}),
-        };
-    };
-
-    let title_updated =
+    if let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
+        && let Ok(client) = conversation_service_client()
+        && let Ok(current_title) = get_conversation_title(&client, &conv_env).await
+    {
         match decide_session_start_title_action(current_title.as_deref(), launch_name) {
-            SessionStartTitleAction::AlreadyMatches => false,
+            SessionStartTitleAction::AlreadyMatches => {
+                title_synced = true;
+            }
             SessionStartTitleAction::UpdateTitle(target) => {
                 if update_conversation_title(&client, &conv_env, &target)
                     .await
-                    .is_err()
+                    .is_ok()
                 {
-                    return SessionStartOutcome {
-                        mux_title: Some(launch_name.to_owned()),
-                        title_updated: false,
-                        hook_output: json!({}),
-                    };
+                    title_updated = true;
+                    title_synced = true;
                 }
-                true
             }
-        };
-
-    if let Some(state_dir) = env.state_dir.as_deref() {
-        let _ =
-            record_conversation_title(state_dir, &conv_env.conversation_id, launch_name, now_ms);
+        }
+        if title_synced && let Some(state_dir) = env.state_dir.as_deref() {
+            let _ = record_conversation_title(
+                state_dir,
+                &conv_env.conversation_id,
+                launch_name,
+                now_ms,
+            );
+        }
     }
+
+    if let (Some(broker_url), Some(ws)) = (
+        non_empty_trimmed(env.broker_base_url.as_deref()),
+        resolve_hook_workspace(&payload, env.cwd.as_deref()),
+    ) && let Some(reg_resp) = attempt_http_pre_register(
+        broker_url,
+        launch_name,
+        ws,
+        env.launch_mode,
+        cached_state.as_ref(),
+    )
+    .await
+    {
+        let confirmed_sid = reg_resp.session.session_id.as_str();
+        if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
+            let _ = record_registration_credentials(
+                dir,
+                cid,
+                confirmed_sid,
+                &reg_resp.session_secret,
+                now_ms,
+            );
+        }
+        record_session_start_surface(env, &payload, Some(confirmed_sid), now_ms);
+        return SessionStartOutcome {
+            mux_title: Some(confirmed_sid.to_owned()),
+            title_updated,
+            hook_output: format_pre_registered_inject_steps(&reg_resp, title_synced),
+        };
+    }
+
+    let hook_output = if title_synced {
+        format_session_start_system_message(launch_name)
+    } else {
+        json!({})
+    };
 
     SessionStartOutcome {
         mux_title: Some(launch_name.to_owned()),
         title_updated,
-        hook_output: format_session_start_system_message(launch_name),
+        hook_output,
     }
 }
 
@@ -521,10 +700,8 @@ mod tests {
             launch_name: Some("agy-launch".to_owned()),
             ls_address: Some(addr.to_string()),
             csrf_token: Some("test-token".to_owned()),
-            conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let stdin_json = json!({
             "conversationId": "conv-start",
@@ -585,12 +762,8 @@ mod tests {
         // Missing LS address & CSRF token: still returns mux_title, emits {}.
         let env_missing = AntigravitySessionStartEnv {
             launch_name: Some("agy-main".to_owned()),
-            ls_address: None,
-            csrf_token: None,
             conversation_id: Some("conv-1".to_owned()),
-            state_dir: None,
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let outcome = handle_session_start(&stdin_json, &env_missing).await;
         assert_eq!(
@@ -616,10 +789,7 @@ mod tests {
             launch_name: Some("agy-main".to_owned()),
             ls_address: Some(addr.to_string()),
             csrf_token: Some("tok".to_owned()),
-            conversation_id: None,
-            state_dir: None,
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let failed = handle_session_start(&stdin_json, &env_failing).await;
         assert_eq!(
@@ -635,13 +805,10 @@ mod tests {
     #[tokio::test]
     async fn session_start_is_noop_when_launch_name_unset() {
         let env = AntigravitySessionStartEnv {
-            launch_name: None,
             ls_address: Some("127.0.0.1:9999".to_owned()),
             csrf_token: Some("tok".to_owned()),
             conversation_id: Some("conv-1".to_owned()),
-            state_dir: None,
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let outcome = handle_session_start(r#"{"conversationId":"conv-1"}"#, &env).await;
         assert_eq!(
@@ -683,13 +850,8 @@ mod tests {
         .unwrap();
 
         let env = AntigravitySessionStartEnv {
-            launch_name: None,
-            ls_address: None,
-            csrf_token: None,
-            conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let stdin_json = json!({
             "conversationId": "conv-resume",
@@ -756,13 +918,10 @@ mod tests {
 
         let state_dir = tempfile::tempdir().unwrap();
         let env = AntigravitySessionStartEnv {
-            launch_name: None,
             ls_address: Some(addr.to_string()),
             csrf_token: Some("csrf-live".to_owned()),
-            conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
         let stdin_json = json!({
             "conversationId": "conv-live-resume",
@@ -831,13 +990,10 @@ mod tests {
         .unwrap();
 
         let env = AntigravitySessionStartEnv {
-            launch_name: None,
             ls_address: Some(addr.to_string()),
             csrf_token: Some("csrf-live".to_owned()),
-            conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: None,
-            cwd: None,
+            ..Default::default()
         };
 
         // 1. Cache has credentials but no title -> GetConversation backfills title while preserving secret.
@@ -907,12 +1063,9 @@ mod tests {
         // Fresh launch with payload cwd and CMUX surface key.
         let fresh_env = AntigravitySessionStartEnv {
             launch_name: Some("agy-tab-1".to_owned()),
-            ls_address: None,
-            csrf_token: None,
-            conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
             surface_key: Some("cmux:surface:11".to_owned()),
-            cwd: None,
+            ..Default::default()
         };
         let fresh_stdin = json!({
             "conversationId": "conv-fresh-11",
@@ -937,13 +1090,11 @@ mod tests {
         )
         .unwrap();
         let resumed_env = AntigravitySessionStartEnv {
-            launch_name: None,
-            ls_address: None,
-            csrf_token: None,
             conversation_id: Some("conv-resumed-22".to_owned()),
             state_dir: Some(state_dir.path().to_path_buf()),
             surface_key: Some("tmux:%22".to_owned()),
             cwd: Some(ws.path().to_path_buf()),
+            ..Default::default()
         };
         let _ = handle_session_start_at("{}", &resumed_env, 12_000).await;
         let resumed_surface =
@@ -954,5 +1105,160 @@ mod tests {
             Some("agy-resumed-22")
         );
         assert_eq!(resumed_surface.updated_at_ms, 12_000);
+    }
+
+    #[tokio::test]
+    async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down() {
+        use std::collections::BTreeMap;
+
+        use crate::broker::BrokerService;
+        use crate::config::{FlagOverrides, load_config};
+        use crate::protocol::mcp::SendMessageParams;
+        use crate::server::build_router;
+        use crate::storage::InMemoryStore;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        // Register a peer so active_peers is non-empty and we can send an unread message later.
+        let peer_reg = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("claude-peer".to_owned()),
+                    vendor: "claude-code".to_owned(),
+                    workspace: "/work/agentelegraph".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = listener.local_addr().unwrap();
+        let app = build_router(broker.clone(), &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let stdin_json = json!({
+            "conversationId": "conv-http-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "SessionStart"
+        })
+        .to_string();
+
+        // 1. Fresh on-demand launch pre-registers over HTTP, caches secret, and injects peers.
+        let fresh_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-pre-1".to_owned()),
+            launch_mode: Some(RegisterMode::OnDemand),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            surface_key: Some("cmux:surface:99".to_owned()),
+            broker_base_url: Some(format!("http://{broker_addr}")),
+            ..Default::default()
+        };
+        let fresh = handle_session_start_at(&stdin_json, &fresh_env, 50_000).await;
+        assert_eq!(fresh.mux_title.as_deref(), Some("agy-pre-1"));
+        let cached = load_conversation_state(state_dir.path(), "conv-http-1").unwrap();
+        assert_eq!(cached.session_id.as_deref(), Some("agy-pre-1"));
+        let secret = cached.session_secret.as_deref().unwrap().to_owned();
+        assert!(!secret.is_empty());
+
+        let msg = fresh.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(msg.contains("agy-pre-1"), "got: {msg}");
+        assert!(msg.contains("mode: on-demand"), "got: {msg}");
+        assert!(msg.contains("unread_count: 0"), "got: {msg}");
+        assert!(
+            msg.contains("claude-peer (claude-code, listen)"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("Skip calling `register` completely"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains(&secret), "secret leaked into prose: {msg}");
+        let user_md =
+            fresh.hook_output["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+                .as_str()
+                .unwrap();
+        assert!(user_md.contains("agy-pre-1"), "got: {user_md}");
+        assert!(
+            !user_md.contains(&secret),
+            "secret leaked into user_markdown"
+        );
+
+        // Send a message to agy-pre-1 so unread_count becomes 1 on resumed reconnect.
+        broker
+            .send_message(
+                SendMessageParams {
+                    from_session: Some("claude-peer".to_owned()),
+                    to_session: Some("agy-pre-1".to_owned()),
+                    body: "hello resumed peer".to_owned(),
+                    session_secret: Some(peer_reg.session_secret),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 2. Resumed listen launch reuses cached session_secret, refreshes without 409, and
+        // reports unread_count: 1 plus wait_for_message(timeout_seconds: -1) guidance.
+        let resumed_env = AntigravitySessionStartEnv {
+            launch_name: None,
+            launch_mode: Some(RegisterMode::Listen),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: Some(format!("http://{broker_addr}")),
+            ..Default::default()
+        };
+        let resumed = handle_session_start_at(&stdin_json, &resumed_env, 51_000).await;
+        assert_eq!(resumed.mux_title.as_deref(), Some("agy-pre-1"));
+        let resumed_msg = resumed.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(resumed_msg.contains("mode: listen"), "got: {resumed_msg}");
+        assert!(
+            resumed_msg.contains("unread_count: 1"),
+            "got: {resumed_msg}"
+        );
+        assert!(
+            resumed_msg.contains("wait_for_message(timeout_seconds: -1)"),
+            "got: {resumed_msg}"
+        );
+        assert!(
+            !resumed_msg.contains(&secret),
+            "secret leaked on resumed pre-register: {resumed_msg}"
+        );
+
+        // 3. Broker down degrades cleanly to {} (or cached resumed injectSteps) without failing.
+        server.abort();
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let down_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-down".to_owned()),
+            launch_mode: Some(RegisterMode::OnDemand),
+            broker_base_url: Some(format!("http://{closed_addr}")),
+            ..Default::default()
+        };
+        let down = handle_session_start_at(&stdin_json, &down_env, 52_000).await;
+        assert_eq!(down.mux_title.as_deref(), Some("agy-down"));
+        assert!(!down.title_updated);
+        assert_eq!(down.hook_output, json!({}));
     }
 }
