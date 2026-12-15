@@ -1,10 +1,12 @@
 //! Antigravity `PreToolUse` register and `wait_for_message` hook handler.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::core::RegisterMode;
 use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
@@ -35,12 +37,10 @@ enum BrokerPreToolInput<'a> {
     NotBrokerTool,
     Register {
         session_id: Option<&'a str>,
-        has_session_secret: bool,
         shape: ToolInputShape,
     },
     WaitForMessage {
         session_id: Option<&'a str>,
-        has_session_secret: bool,
         shape: ToolInputShape,
     },
 }
@@ -49,6 +49,10 @@ enum BrokerPreToolInput<'a> {
 struct AntigravityPreToolUsePayload {
     #[serde(default, rename = "conversationId", alias = "conversation_id")]
     conversation_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
+    workspace_paths: Vec<String>,
     #[serde(default, rename = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     #[serde(default)]
@@ -57,6 +61,14 @@ struct AntigravityPreToolUsePayload {
     tool_input: Value,
     #[serde(default)]
     arguments: Value,
+}
+
+/// Optional hook environment defaults used to inject missing registration fields
+/// in Antigravity `PreToolUse` hooks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityPreRegisterContext<'a> {
+    pub workspace: Option<&'a str>,
+    pub launch_mode: Option<&'a str>,
 }
 
 /// Pure decision for synchronizing an Antigravity conversation title with a
@@ -112,16 +124,39 @@ pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
 ///   - When `env` is `None`, falls back to validating parity against any cached `title` for
 ///     `conversationId` (blocking drifted/guessed `session_id`s after compaction), while still
 ///     allowing brand-new conversations with no cached title yet.
-///   - When allowed and `session_secret` is omitted, injects the cached `session_secret` via
-///     `updatedInput` if a cached record exists with a matching `session_id`.
+///   - When allowed, injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching
+///     cached `session_secret` via Antigravity `"overwrite"` while preserving explicit non-empty
+///     values.
 /// - For `wait_for_message`:
-///   - When `session_secret` is omitted and a cached record exists for `conversationId` with a
-///     matching `session_id`, injects `session_secret` via `updatedInput`.
+///   - Injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching cached
+///     `session_secret` via Antigravity `"overwrite"` unless the call explicitly targets a
+///     different `session_id` than the cached conversation session.
 pub async fn evaluate_pre_register_with_state(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
     state_dir: Option<&Path>,
     fallback_conversation_id: Option<&str>,
+    now_ms: i64,
+) -> Result<PreRegisterOutcome, HookError> {
+    evaluate_pre_register_with_context(
+        raw_json,
+        env,
+        state_dir,
+        fallback_conversation_id,
+        &AntigravityPreRegisterContext::default(),
+        now_ms,
+    )
+    .await
+}
+
+/// Evaluates an Antigravity `PreToolUse` payload with explicit hook environment defaults
+/// (`workspace` and `launch_mode`).
+pub async fn evaluate_pre_register_with_context(
+    raw_json: &str,
+    env: Option<&ConversationServiceEnv>,
+    state_dir: Option<&Path>,
+    fallback_conversation_id: Option<&str>,
+    context: &AntigravityPreRegisterContext<'_>,
     now_ms: i64,
 ) -> Result<PreRegisterOutcome, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
@@ -131,28 +166,25 @@ pub async fn evaluate_pre_register_with_state(
     let cached = state_dir
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
+    let resolved_workspace = resolve_workspace(&payload, context.workspace);
 
     match extract_broker_pre_tool_input(&payload) {
         BrokerPreToolInput::NotBrokerTool => Ok(PreRegisterOutcome {
             decision: HookDecision::Allow,
             resolved_title: None,
         }),
-        BrokerPreToolInput::WaitForMessage {
-            session_id,
-            has_session_secret,
-            shape,
-        } => Ok(PreRegisterOutcome {
-            decision: maybe_inject_cached_secret(
+        BrokerPreToolInput::WaitForMessage { session_id, shape } => Ok(PreRegisterOutcome {
+            decision: maybe_inject_wait_fields(
                 session_id,
-                has_session_secret,
                 cached.as_ref(),
+                resolved_workspace,
+                context.launch_mode,
                 shape,
             ),
             resolved_title: None,
         }),
         BrokerPreToolInput::Register {
             session_id: requested,
-            has_session_secret,
             shape,
         } => {
             if let Some(env) = env {
@@ -170,10 +202,11 @@ pub async fn evaluate_pre_register_with_state(
                                 now_ms,
                             );
                         }
-                        let decision = maybe_inject_cached_secret(
+                        let decision = maybe_inject_register_fields(
                             Some(title.as_str()),
-                            has_session_secret,
                             cached.as_ref(),
+                            resolved_workspace,
+                            context.launch_mode,
                             shape,
                         );
                         Ok(PreRegisterOutcome {
@@ -182,39 +215,43 @@ pub async fn evaluate_pre_register_with_state(
                         })
                     }
                     TitleSyncAction::ValidateParity => {
-                        let parity = validate_session_name_parity(
-                            requested,
-                            current_title.as_deref(),
-                            ANTIGRAVITY_RENAME_HINT,
-                        );
-                        match parity {
-                            HookDecision::Deny { reason } => Ok(PreRegisterOutcome {
-                                decision: HookDecision::Deny { reason },
-                                resolved_title: None,
-                            }),
-                            HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
-                                if let (Some(dir), Some(title)) =
-                                    (state_dir, current_title.as_deref())
-                                {
-                                    let _ = record_conversation_title(
-                                        dir,
-                                        &env.conversation_id,
-                                        title,
-                                        now_ms,
-                                    );
-                                }
-                                let decision = maybe_inject_cached_secret(
+                        let Some(title) = non_empty_trimmed(current_title.as_deref()) else {
+                            return Ok(PreRegisterOutcome {
+                                decision: validate_session_name_parity(
                                     requested,
-                                    has_session_secret,
-                                    cached.as_ref(),
-                                    shape,
-                                );
-                                Ok(PreRegisterOutcome {
-                                    decision,
-                                    resolved_title: current_title,
-                                })
-                            }
+                                    None,
+                                    ANTIGRAVITY_RENAME_HINT,
+                                ),
+                                resolved_title: None,
+                            });
+                        };
+                        if let Some(req) = requested
+                            && req != title
+                        {
+                            return Ok(PreRegisterOutcome {
+                                decision: validate_session_name_parity(
+                                    Some(req),
+                                    Some(title),
+                                    ANTIGRAVITY_RENAME_HINT,
+                                ),
+                                resolved_title: None,
+                            });
                         }
+                        if let Some(dir) = state_dir {
+                            let _ =
+                                record_conversation_title(dir, &env.conversation_id, title, now_ms);
+                        }
+                        let decision = maybe_inject_register_fields(
+                            Some(title),
+                            cached.as_ref(),
+                            resolved_workspace,
+                            context.launch_mode,
+                            shape,
+                        );
+                        Ok(PreRegisterOutcome {
+                            decision,
+                            resolved_title: Some(title.to_owned()),
+                        })
                     }
                 }
             } else {
@@ -222,39 +259,45 @@ pub async fn evaluate_pre_register_with_state(
                     .as_ref()
                     .and_then(|state| non_empty_trimmed(state.title.as_deref()));
                 if let Some(expected_title) = cached_title {
-                    let parity = validate_session_name_parity(
-                        requested,
-                        Some(expected_title),
-                        ANTIGRAVITY_RENAME_HINT,
-                    );
-                    match parity {
-                        HookDecision::Deny { reason } => Ok(PreRegisterOutcome {
-                            decision: HookDecision::Deny { reason },
+                    if let Some(req) = requested
+                        && req != expected_title
+                    {
+                        return Ok(PreRegisterOutcome {
+                            decision: validate_session_name_parity(
+                                Some(req),
+                                Some(expected_title),
+                                ANTIGRAVITY_RENAME_HINT,
+                            ),
                             resolved_title: None,
-                        }),
-                        HookDecision::Allow | HookDecision::AllowWithUpdatedInput(_) => {
-                            let decision = maybe_inject_cached_secret(
-                                requested,
-                                has_session_secret,
-                                cached.as_ref(),
-                                shape,
-                            );
-                            Ok(PreRegisterOutcome {
-                                decision,
-                                resolved_title: Some(expected_title.to_owned()),
-                            })
-                        }
+                        });
                     }
-                } else {
-                    let decision = maybe_inject_cached_secret(
-                        requested,
-                        has_session_secret,
+                    let decision = maybe_inject_register_fields(
+                        Some(expected_title),
                         cached.as_ref(),
+                        resolved_workspace,
+                        context.launch_mode,
                         shape,
                     );
                     Ok(PreRegisterOutcome {
                         decision,
-                        resolved_title: requested.map(ToOwned::to_owned),
+                        resolved_title: Some(expected_title.to_owned()),
+                    })
+                } else {
+                    let effective_sid = requested.or_else(|| {
+                        cached
+                            .as_ref()
+                            .and_then(|state| non_empty_trimmed(state.session_id.as_deref()))
+                    });
+                    let decision = maybe_inject_register_fields(
+                        effective_sid,
+                        cached.as_ref(),
+                        resolved_workspace,
+                        context.launch_mode,
+                        shape,
+                    );
+                    Ok(PreRegisterOutcome {
+                        decision,
+                        resolved_title: effective_sid.map(ToOwned::to_owned),
                     })
                 }
             }
@@ -284,53 +327,138 @@ pub async fn evaluate_payload(
     Ok(evaluate_pre_register(raw_json, env).await?.decision)
 }
 
-fn maybe_inject_cached_secret(
-    requested_session_id: Option<&str>,
-    has_session_secret: bool,
-    cached: Option<&AntigravityConversationState>,
-    shape: ToolInputShape,
-) -> HookDecision {
-    if has_session_secret {
-        return HookDecision::Allow;
-    }
-    let Some(req) = non_empty_trimmed(requested_session_id) else {
-        return HookDecision::Allow;
-    };
-    let Some(state) = cached else {
-        return HookDecision::Allow;
-    };
-    if non_empty_trimmed(state.session_id.as_deref()) != Some(req) {
-        return HookDecision::Allow;
-    }
-    let Some(secret) = non_empty_trimmed(state.session_secret.as_deref()) else {
-        return HookDecision::Allow;
-    };
-    HookDecision::AllowWithUpdatedInput(inject_session_secret(shape, secret))
+struct AntigravityPatchFields<'a> {
+    session_id: Option<&'a str>,
+    vendor: Option<&'a str>,
+    workspace: Option<&'a str>,
+    mode: Option<&'a str>,
+    session_secret: Option<&'a str>,
 }
 
-fn inject_session_secret(shape: ToolInputShape, secret: &str) -> Value {
+fn resolve_workspace<'a>(
+    payload: &'a AntigravityPreToolUsePayload,
+    context_workspace: Option<&'a str>,
+) -> Option<&'a str> {
+    non_empty_trimmed(payload.cwd.as_deref())
+        .or_else(|| {
+            payload
+                .workspace_paths
+                .iter()
+                .find_map(|p| non_empty_trimmed(Some(p.as_str())))
+        })
+        .or_else(|| non_empty_trimmed(context_workspace))
+}
+
+fn matching_cached_secret<'a>(
+    effective_session_id: Option<&str>,
+    cached: Option<&'a AntigravityConversationState>,
+) -> Option<&'a str> {
+    let sid = non_empty_trimmed(effective_session_id)?;
+    let state = cached?;
+    if non_empty_trimmed(state.session_id.as_deref()) != Some(sid) {
+        return None;
+    }
+    non_empty_trimmed(state.session_secret.as_deref())
+}
+
+fn maybe_inject_register_fields(
+    effective_session_id: Option<&str>,
+    cached: Option<&AntigravityConversationState>,
+    workspace: Option<&str>,
+    launch_mode: Option<&str>,
+    shape: ToolInputShape,
+) -> HookDecision {
+    let fields = AntigravityPatchFields {
+        session_id: effective_session_id,
+        vendor: Some("antigravity"),
+        workspace,
+        mode: launch_mode,
+        session_secret: matching_cached_secret(effective_session_id, cached),
+    };
+    apply_missing_fields_patch(shape, &fields)
+}
+
+fn maybe_inject_wait_fields(
+    requested_session_id: Option<&str>,
+    cached: Option<&AntigravityConversationState>,
+    workspace: Option<&str>,
+    launch_mode: Option<&str>,
+    shape: ToolInputShape,
+) -> HookDecision {
+    let cached_sid = cached.and_then(|state| non_empty_trimmed(state.session_id.as_deref()));
+    let cached_title = cached.and_then(|state| non_empty_trimmed(state.title.as_deref()));
+    if let (Some(req), Some(csid)) = (non_empty_trimmed(requested_session_id), cached_sid)
+        && req != csid
+    {
+        return HookDecision::Allow;
+    }
+
+    let effective_sid = non_empty_trimmed(requested_session_id)
+        .or(cached_sid)
+        .or(cached_title);
+    let fields = AntigravityPatchFields {
+        session_id: effective_sid,
+        vendor: Some("antigravity"),
+        workspace,
+        mode: launch_mode,
+        session_secret: matching_cached_secret(effective_sid, cached),
+    };
+    apply_missing_fields_patch(shape, &fields)
+}
+
+fn compute_missing_fields_patch(
+    existing_args: &Map<String, Value>,
+    fields: &AntigravityPatchFields<'_>,
+) -> BTreeMap<&'static str, Value> {
+    let candidates: [(&'static str, Option<&str>); 5] = [
+        ("session_id", non_empty_trimmed(fields.session_id)),
+        ("vendor", non_empty_trimmed(fields.vendor)),
+        ("workspace", non_empty_trimmed(fields.workspace)),
+        (
+            "mode",
+            fields
+                .mode
+                .and_then(|raw| RegisterMode::parse(raw).ok().map(RegisterMode::as_str)),
+        ),
+        ("session_secret", non_empty_trimmed(fields.session_secret)),
+    ];
+
+    candidates
+        .into_iter()
+        .filter(|(key, _)| is_missing_string_field(existing_args, key))
+        .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
+        .collect()
+}
+
+fn apply_missing_fields_patch(
+    shape: ToolInputShape,
+    fields: &AntigravityPatchFields<'_>,
+) -> HookDecision {
     match shape {
         ToolInputShape::Direct(base) => {
+            let patch = compute_missing_fields_patch(&base, fields);
+            if patch.is_empty() {
+                return HookDecision::Allow;
+            }
             let updated: Map<String, Value> = base
                 .into_iter()
-                .chain(std::iter::once((
-                    "session_secret".to_owned(),
-                    Value::String(secret.to_owned()),
-                )))
+                .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
                 .collect();
-            Value::Object(updated)
+            HookDecision::AllowWithUpdatedInput(Value::Object(updated))
         }
         ToolInputShape::CallMcpTool(base) => {
-            let inner_args: Map<String, Value> = base
+            let existing_inner = base
                 .get("Arguments")
                 .and_then(Value::as_object)
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let patch = compute_missing_fields_patch(&existing_inner, fields);
+            if patch.is_empty() {
+                return HookDecision::Allow;
+            }
+            let inner_args: Map<String, Value> = existing_inner
                 .into_iter()
-                .chain(std::iter::once((
-                    "session_secret".to_owned(),
-                    Value::String(secret.to_owned()),
-                )))
+                .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
                 .collect();
             let updated: Map<String, Value> = base
                 .into_iter()
@@ -339,17 +467,16 @@ fn inject_session_secret(shape: ToolInputShape, secret: &str) -> Value {
                     Value::Object(inner_args),
                 )))
                 .collect();
-            Value::Object(updated)
+            HookDecision::AllowWithUpdatedInput(Value::Object(updated))
         }
     }
 }
 
-fn has_non_empty_string_field(value: &Value, key: &str) -> bool {
-    value
-        .get(key)
+fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
+    map.get(key)
         .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))
-        .is_some()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
 }
 
 /// Extracts `register` or `wait_for_message` arguments if the hook payload targets `agentelegraph`.
@@ -381,20 +508,10 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
             .and_then(|a| a.get("session_id"))
             .and_then(Value::as_str)
             .and_then(|s| non_empty_trimmed(Some(s)));
-        let has_session_secret =
-            inner.is_some_and(|a| has_non_empty_string_field(a, "session_secret"));
         let shape = ToolInputShape::CallMcpTool(args.as_object().cloned().unwrap_or_default());
         return match tool {
-            "register" => BrokerPreToolInput::Register {
-                session_id,
-                has_session_secret,
-                shape,
-            },
-            "wait_for_message" => BrokerPreToolInput::WaitForMessage {
-                session_id,
-                has_session_secret,
-                shape,
-            },
+            "register" => BrokerPreToolInput::Register { session_id, shape },
+            "wait_for_message" => BrokerPreToolInput::WaitForMessage { session_id, shape },
             _ => BrokerPreToolInput::NotBrokerTool,
         };
     }
@@ -410,8 +527,6 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
         .or_else(|| payload.arguments.get("session_id"))
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)));
-    let has_session_secret = has_non_empty_string_field(args, "session_secret")
-        || has_non_empty_string_field(&payload.arguments, "session_secret");
     let base_map = args
         .as_object()
         .or_else(|| payload.arguments.as_object())
@@ -420,17 +535,9 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
     let shape = ToolInputShape::Direct(base_map);
 
     if is_register {
-        BrokerPreToolInput::Register {
-            session_id,
-            has_session_secret,
-            shape,
-        }
+        BrokerPreToolInput::Register { session_id, shape }
     } else {
-        BrokerPreToolInput::WaitForMessage {
-            session_id,
-            has_session_secret,
-            shape,
-        }
+        BrokerPreToolInput::WaitForMessage { session_id, shape }
     }
 }
 
@@ -503,10 +610,10 @@ mod tests {
             conversation_id: "conv-1".to_owned(),
         };
 
-        // 1. Unset title auto-syncs to requested session_id and allows.
+        // 1. Unset title auto-syncs to requested session_id and allows (injecting missing vendor).
         let first_payload = json!({
             "tool_name": "agentelegraph:register",
-            "tool_input": { "session_id": "agy-alpha" },
+            "tool_input": { "session_id": "agy-alpha", "vendor": "antigravity" },
         })
         .to_string();
         assert_eq!(
@@ -542,7 +649,7 @@ mod tests {
                     "args": {
                         "ServerName": server_name,
                         "ToolName": "register",
-                        "Arguments": { "session_id": "agy-alpha" }
+                        "Arguments": { "session_id": "agy-alpha", "vendor": "antigravity" }
                     }
                 }
             })
@@ -675,7 +782,7 @@ mod tests {
                 "args": {
                     "ServerName": "agentelegraph_agentelegraph",
                     "ToolName": "register",
-                    "Arguments": { "session_id": "agentelegraph" }
+                    "Arguments": { "session_id": "agentelegraph", "vendor": "antigravity" }
                 }
             }
         })
@@ -731,7 +838,7 @@ mod tests {
                 "args": {
                     "ServerName": "agentelegraph_broker",
                     "ToolName": "register",
-                    "Arguments": { "session_id": "agentelegraph: renamed" }
+                    "Arguments": { "session_id": "agentelegraph: renamed", "vendor": "antigravity" }
                 }
             }
         })
@@ -782,7 +889,7 @@ mod tests {
                 "args": {
                     "ServerName": "agentelegraph_broker",
                     "ToolName": "register",
-                    "Arguments": { "session_id": "first-name" }
+                    "Arguments": { "session_id": "first-name", "vendor": "antigravity" }
                 }
             }
         })
@@ -841,7 +948,7 @@ mod tests {
         // Matching session_id against cached title is allowed (also works via env conversation_id fallback).
         let matching_payload = json!({
             "tool_name": "mcp_agentelegraph_broker_register",
-            "tool_input": { "session_id": "agy-real" }
+            "tool_input": { "session_id": "agy-real", "vendor": "antigravity" }
         })
         .to_string();
         let matched = evaluate_pre_register_with_state(
@@ -905,7 +1012,7 @@ mod tests {
         let live_payload = json!({
             "conversationId": "conv-live",
             "tool_name": "agentelegraph:register",
-            "tool_input": { "session_id": "live-renamed-title" }
+            "tool_input": { "session_id": "live-renamed-title", "vendor": "antigravity" }
         })
         .to_string();
         let live_out = evaluate_pre_register_with_state(
@@ -972,7 +1079,7 @@ mod tests {
             direct_out.decision.to_antigravity_pre_tool_use_json(),
             json!({
                 "decision": "allow",
-                "updatedInput": {
+                "overwrite": {
                     "session_id": "agy-peer",
                     "vendor": "antigravity",
                     "workspace": "/work/repo",
@@ -981,7 +1088,7 @@ mod tests {
             })
         );
 
-        // 2. call_mcp_tool register call injects session_secret inside Arguments.
+        // 2. call_mcp_tool register call injects missing vendor and session_secret inside Arguments.
         let wrapped_register = json!({
             "conversationId": "conv-sec",
             "toolCall": {
@@ -1011,17 +1118,19 @@ mod tests {
                 "Arguments": {
                     "session_id": "agy-peer",
                     "mode": "listen",
+                    "vendor": "antigravity",
                     "session_secret": "sec-cached-999",
                 }
             }))
         );
 
-        // 3. Explicit session_secret is not overwritten (returns plain Allow).
+        // 3. Explicit non-empty fields are not overwritten (returns plain Allow when complete).
         let explicit_secret = json!({
             "conversationId": "conv-sec",
             "tool_name": "mcp_agentelegraph_broker_register",
             "tool_input": {
                 "session_id": "agy-peer",
+                "vendor": "antigravity",
                 "session_secret": "sec-explicit"
             }
         })
@@ -1037,7 +1146,7 @@ mod tests {
         .unwrap();
         assert_eq!(explicit_out.decision, HookDecision::Allow);
 
-        // 4. wait_for_message (direct and call_mcp_tool) injects session_secret when session_id matches.
+        // 4. wait_for_message (direct and call_mcp_tool) injects vendor and session_secret when session_id matches.
         let wait_direct = json!({
             "conversationId": "conv-sec",
             "tool_name": "mcp_agentelegraph_broker_wait_for_message",
@@ -1061,6 +1170,7 @@ mod tests {
             HookDecision::AllowWithUpdatedInput(json!({
                 "session_id": "agy-peer",
                 "timeout_seconds": -1,
+                "vendor": "antigravity",
                 "session_secret": "sec-cached-999",
             }))
         );
@@ -1098,6 +1208,7 @@ mod tests {
                 "Arguments": {
                     "session_id": "agy-peer",
                     "timeout_seconds": 0,
+                    "vendor": "antigravity",
                     "session_secret": "sec-cached-999",
                 }
             }))
@@ -1120,5 +1231,140 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(wait_other_out.decision, HookDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool_shapes() {
+        let state_dir = tempfile::tempdir().unwrap();
+        record_conversation_title(state_dir.path(), "conv-full", "agy-full", 1_000).unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-full",
+            "agy-full",
+            "sec-full-123",
+            1_500,
+        )
+        .unwrap();
+
+        let context = AntigravityPreRegisterContext {
+            workspace: Some("/fallback/repo"),
+            launch_mode: Some("on-demand"),
+        };
+
+        // 1. Direct register omitting session_id, vendor, workspace, mode, session_secret
+        //    populates all 5 fields (preferring payload cwd over context workspace).
+        let direct_minimal = json!({
+            "conversationId": "conv-full",
+            "cwd": "/payload/repo",
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": { "description": "worker" }
+        })
+        .to_string();
+        let direct_out = evaluate_pre_register_with_context(
+            &direct_minimal,
+            None,
+            Some(state_dir.path()),
+            None,
+            &context,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct_out.resolved_title.as_deref(), Some("agy-full"));
+        assert_eq!(
+            direct_out.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "overwrite": {
+                    "description": "worker",
+                    "session_id": "agy-full",
+                    "vendor": "antigravity",
+                    "workspace": "/payload/repo",
+                    "mode": "on-demand",
+                    "session_secret": "sec-full-123",
+                }
+            })
+        );
+
+        // 2. CallMcpTool wait_for_message omitting session_id/vendor/workspace/mode/secret
+        //    populates all 5 inside Arguments while preserving explicit timeout_seconds.
+        let wait_minimal = json!({
+            "conversationId": "conv-full",
+            "workspacePaths": ["/ws/from-paths"],
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "wait_for_message",
+                    "Arguments": { "timeout_seconds": -1, "mode": "listen" }
+                }
+            }
+        })
+        .to_string();
+        let wait_out = evaluate_pre_register_with_context(
+            &wait_minimal,
+            None,
+            Some(state_dir.path()),
+            None,
+            &context,
+            2_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_out.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "overwrite": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "wait_for_message",
+                    "Arguments": {
+                        "timeout_seconds": -1,
+                        "mode": "listen",
+                        "session_id": "agy-full",
+                        "vendor": "antigravity",
+                        "workspace": "/ws/from-paths",
+                        "session_secret": "sec-full-123",
+                    }
+                }
+            })
+        );
+
+        // 3. Explicit non-empty values are preserved, while blank strings are filled.
+        let partial_blank = json!({
+            "conversationId": "conv-full",
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": {
+                "session_id": "   ",
+                "vendor": "custom-vendor",
+                "workspace": "",
+                "mode": "send-only",
+                "session_secret": "sec-explicit"
+            }
+        })
+        .to_string();
+        let partial_out = evaluate_pre_register_with_context(
+            &partial_blank,
+            None,
+            Some(state_dir.path()),
+            None,
+            &context,
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            partial_out.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "overwrite": {
+                    "session_id": "agy-full",
+                    "vendor": "custom-vendor",
+                    "workspace": "/fallback/repo",
+                    "mode": "send-only",
+                    "session_secret": "sec-explicit",
+                }
+            })
+        );
     }
 }

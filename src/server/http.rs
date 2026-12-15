@@ -21,16 +21,16 @@ use rmcp::transport::streamable_http_server::tower::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::broker::BrokerService;
+use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
-use crate::core::TimestampMs;
+use crate::core::{DomainError, TimestampMs};
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
-    SessionSummaryDto, SessionsResponse,
+    RegisterSessionRequest, SessionSummaryDto, SessionsResponse,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
-use crate::storage::StoredMcpSession;
+use crate::storage::{StorageError, StoredMcpSession};
 use crate::util::now_unix_ms;
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
@@ -153,6 +153,7 @@ pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHt
 
 /// Builds the Axum router mounting Streamable HTTP MCP at `config.server.mcp_path`,
 /// `/healthz` for liveness and SQLite readiness checks, `/sessions` for active peer inspection,
+/// `POST /sessions/register` for loopback hook/wrapper pre-registration,
 /// and `POST /waiters/cancel` for unblocking parked `wait_for_message` listeners.
 pub fn build_router(broker: BrokerService, config: &AppConfig) -> Router {
     build_router_with_sse_keep_alive(broker, config, Some(DEFAULT_SSE_KEEP_ALIVE))
@@ -206,6 +207,7 @@ fn build_router_with_shutdown(
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/sessions", get(sessions_handler))
+        .route("/sessions/register", post(register_session_handler))
         .route("/waiters/cancel", post(cancel_waiters_handler))
         .with_state(broker)
         .nest(&config.server.mcp_path, mcp_router)
@@ -354,6 +356,59 @@ async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
     }
 }
 
+fn domain_error_status(err: &DomainError, provided_secret: bool) -> StatusCode {
+    if matches!(err, DomainError::UnauthorizedSession { .. }) {
+        if provided_secret {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        }
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn register_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode {
+    match err {
+        BrokerError::Domain(domain) | BrokerError::Storage(StorageError::Domain(domain)) => {
+            domain_error_status(domain, provided_secret)
+        }
+        BrokerError::InvalidTimeout { .. } => StatusCode::BAD_REQUEST,
+        BrokerError::UnknownTargetSession { .. } => StatusCode::NOT_FOUND,
+        BrokerError::Storage(
+            StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
+        ) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn register_session_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
+    let params = match serde_json::from_slice::<RegisterSessionRequest>(&body) {
+        Ok(params) => params,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let provided_secret = params
+        .session_secret
+        .as_deref()
+        .is_some_and(|secret| !secret.trim().is_empty());
+
+    match broker.register(params, None, None).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = register_error_status(&err, provided_secret);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
 async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
     let request = if body.iter().all(u8::is_ascii_whitespace) {
         CancelWaitersRequest::default()
@@ -422,5 +477,46 @@ mod tests {
     fn mcp_server_config_sets_explicit_sse_keep_alive() {
         let config = build_mcp_server_config(Some(DEFAULT_SSE_KEEP_ALIVE));
         assert_eq!(config.sse_keep_alive, Some(Duration::from_secs(15)));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn register_error_status_maps_domain_auth_and_storage_errors() {
+        use crate::core::SessionId;
+        use crate::storage::StorageError;
+
+        let unauth = BrokerError::Domain(DomainError::UnauthorizedSession {
+            session_id: SessionId::parse("agy-main").unwrap(),
+        });
+        assert_eq!(register_error_status(&unauth, false), StatusCode::CONFLICT);
+        assert_eq!(register_error_status(&unauth, true), StatusCode::FORBIDDEN);
+
+        let wrapped_unauth =
+            BrokerError::Storage(StorageError::Domain(DomainError::UnauthorizedSession {
+                session_id: SessionId::parse("agy-main").unwrap(),
+            }));
+        assert_eq!(
+            register_error_status(&wrapped_unauth, false),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            register_error_status(&wrapped_unauth, true),
+            StatusCode::FORBIDDEN
+        );
+
+        let domain = BrokerError::Domain(DomainError::EmptyWorkspace);
+        assert_eq!(
+            register_error_status(&domain, false),
+            StatusCode::BAD_REQUEST
+        );
+
+        let storage = BrokerError::Storage(StorageError::Io {
+            path: "broker.db".to_owned(),
+            message: "disk full".to_owned(),
+        });
+        assert_eq!(
+            register_error_status(&storage, false),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

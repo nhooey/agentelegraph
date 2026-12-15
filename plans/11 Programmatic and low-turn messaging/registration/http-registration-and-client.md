@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/protocol/http.rs
   - src/server/http.rs

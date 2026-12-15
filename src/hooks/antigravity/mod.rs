@@ -21,8 +21,9 @@ pub use post_register::{
     evaluate_post_register_with_surface,
 };
 pub use pre_register::{
-    PreRegisterOutcome, TitleSyncAction, decide_title_sync_action, evaluate_payload,
-    evaluate_pre_register, evaluate_pre_register_with_state, extract_payload_conversation_id,
+    AntigravityPreRegisterContext, PreRegisterOutcome, TitleSyncAction, decide_title_sync_action,
+    evaluate_payload, evaluate_pre_register, evaluate_pre_register_with_context,
+    evaluate_pre_register_with_state, extract_payload_conversation_id,
 };
 pub use prompt_submit::handle_prompt_submit_with_dir;
 pub use session_start::{
