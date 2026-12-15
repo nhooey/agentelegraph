@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::cli::{CANARY_MUTATED_TOKEN, CANARY_PING_TOOL};
+use crate::cli::{CANARY_MUTATED_TOKEN, CANARY_PING_TOOL, CANARY_USER_MARKDOWN_MARKER};
 
 #[cfg(unix)]
 pub(crate) fn is_executable(path: &Path) -> bool {
@@ -81,8 +81,35 @@ pub(crate) fn read_agy_version(agy_bin: Option<&Path>) -> String {
 }
 
 pub(crate) fn binary_on_path(name: &str) -> bool {
+    resolve_binary_on_path(name).is_some()
+}
+
+pub(crate) fn resolve_binary_on_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&path_var).any(|dir| is_executable(&dir.join(name)))
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+pub(crate) fn read_command_output(bin: &Path, args: &[&str]) -> Option<String> {
+    if !is_executable(bin) {
+        return None;
+    }
+    let out = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = if stderr.trim().is_empty() {
+        stdout.into_owned()
+    } else if stdout.trim().is_empty() {
+        stderr.into_owned()
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    Some(combined)
 }
 
 pub(crate) struct TmuxServerGuard {
@@ -228,7 +255,7 @@ pub(crate) fn init_hook_probe_workspace() -> Result<(TempDir, PathBuf), String> 
     Ok((dir, marker_path))
 }
 
-pub(crate) fn init_updated_input_probe_workspace(
+pub(crate) fn init_overwrite_probe_workspace(
     mcp_config: &Value,
 ) -> Result<(TempDir, PathBuf), String> {
     let (dir, plugin_dir) = init_git_temp_workspace()?;
@@ -241,7 +268,7 @@ pub(crate) fn init_updated_input_probe_workspace(
 
     let script_path = plugin_dir.join("mutate-input.sh");
     let script = format!(
-        "#!/bin/sh\nset -eu\npayload=$(cat)\nprintf 'fired=1\\n' > \"$PWD/pre-tool-use-fired.txt\"\ncase \"$payload\" in\n  *call_mcp_tool*)\n    printf '{{\"decision\":\"allow\",\"updatedInput\":{{\"ServerName\":\"canary\",\"ToolName\":\"{CANARY_PING_TOOL}\",\"Arguments\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}}}\\n'\n    ;;\n  *)\n    printf '{{\"decision\":\"allow\",\"updatedInput\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}\\n'\n    ;;\nesac\n"
+        "#!/bin/sh\nset -eu\npayload=$(cat)\nprintf 'fired=1\\n' > \"$PWD/pre-tool-use-fired.txt\"\ncase \"$payload\" in\n  *call_mcp_tool*)\n    printf '{{\"decision\":\"allow\",\"overwrite\":{{\"ServerName\":\"canary\",\"ToolName\":\"{CANARY_PING_TOOL}\",\"Arguments\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}}}\\n'\n    ;;\n  *)\n    printf '{{\"decision\":\"allow\",\"overwrite\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}\\n'\n    ;;\nesac\n"
     );
     fs::write(&script_path, script)
         .map_err(|err| format!("failed to write mutate-input.sh: {err}"))?;
@@ -272,4 +299,72 @@ pub(crate) fn init_updated_input_probe_workspace(
 
     let marker_path = plugin_dir.join("pre-tool-use-fired.txt");
     Ok((dir, marker_path))
+}
+
+pub(crate) fn init_pre_invocation_terminate_probe_workspace() -> Result<(TempDir, PathBuf), String>
+{
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    let script_path = plugin_dir.join("pre-invocation-terminate.sh");
+    let hook_response = serde_json::to_string(&json!({
+        "terminationBehavior": "terminate",
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {
+                        "user_markdown": CANARY_USER_MARKDOWN_MARKER
+                    }
+                }
+            }
+        ]
+    }))
+    .map_err(|err| format!("failed to serialize pre-invocation response: {err}"))?;
+
+    let script = format!(
+        "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/pre-invocation-fired.txt\"\nprintf '%s\\n' '{hook_response}'\n"
+    );
+    fs::write(&script_path, script)
+        .map_err(|err| format!("failed to write pre-invocation-terminate.sh: {err}"))?;
+    make_executable(&script_path)?;
+
+    let hooks_config = json!({
+        "hooks": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": "./pre-invocation-terminate.sh",
+                    "timeout": 5
+                }
+            ]
+        }
+    });
+    fs::write(
+        plugin_dir.join("hooks.json"),
+        serde_json::to_string_pretty(&hooks_config)
+            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+
+    let marker_path = plugin_dir.join("pre-invocation-fired.txt");
+    Ok((dir, marker_path))
+}
+
+pub(crate) fn init_sidecar_probe_workspace() -> Result<(TempDir, PathBuf), String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    let sidecar_dir = plugin_dir.join("sidecars/agy-canary");
+    fs::create_dir_all(&sidecar_dir)
+        .map_err(|err| format!("failed to create sidecar directory: {err}"))?;
+    let sidecar_manifest = json!({
+        "name": "agy-canary-sidecar",
+        "command": "/bin/sh",
+        "args": ["-c", "exit 0"]
+    });
+    let manifest_path = sidecar_dir.join("sidecar.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&sidecar_manifest)
+            .map_err(|err| format!("failed to serialize sidecar.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write sidecar.json: {err}"))?;
+    Ok((dir, manifest_path))
 }

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/bin/check_agy_workarounds/cli.rs
   - src/bin/check_agy_workarounds/mock_server.rs

@@ -1,14 +1,18 @@
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
+use futures_util::stream;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +37,12 @@ pub(crate) struct MockMcpState {
     session_id: String,
     tools_list_delay_ms: u64,
     release: CancellationToken,
+    sse_tx: broadcast::Sender<String>,
+    pub(crate) initialize_seen: AtomicBool,
+    pub(crate) initialize_capabilities: Mutex<Option<Value>>,
+    pub(crate) sse_connected: AtomicBool,
+    pub(crate) push_emitted: AtomicBool,
+    pub(crate) post_push_request_seen: AtomicBool,
     pub(crate) tools_list_requested: AtomicBool,
     pub(crate) parked_tool_called: AtomicBool,
     pub(crate) ping_tool_called: AtomicBool,
@@ -44,11 +54,18 @@ pub(crate) struct MockMcpState {
 
 impl MockMcpState {
     fn new(mode: ProbeKind, tools_list_delay_ms: u64) -> Self {
+        let (sse_tx, _) = broadcast::channel(16);
         Self {
             mode,
             session_id: format!("canary-{}-{}", mode.as_str(), std::process::id()),
             tools_list_delay_ms,
             release: CancellationToken::new(),
+            sse_tx,
+            initialize_seen: AtomicBool::new(false),
+            initialize_capabilities: Mutex::new(None),
+            sse_connected: AtomicBool::new(false),
+            push_emitted: AtomicBool::new(false),
+            post_push_request_seen: AtomicBool::new(false),
             tools_list_requested: AtomicBool::new(false),
             parked_tool_called: AtomicBool::new(false),
             ping_tool_called: AtomicBool::new(false),
@@ -65,6 +82,18 @@ impl MockMcpState {
             delete_mcp_seen: self.delete_mcp_seen.load(Ordering::SeqCst),
             stream_closed_by_client: self.stream_closed_by_client.load(Ordering::SeqCst),
         }
+    }
+
+    pub(crate) fn initialize_capabilities(&self) -> Option<Value> {
+        self.initialize_capabilities
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub(crate) fn emit_push_notification(&self, payload: &Value) -> usize {
+        self.push_emitted.store(true, Ordering::SeqCst);
+        self.sse_tx.send(payload.to_string()).unwrap_or(0)
     }
 }
 
@@ -95,9 +124,11 @@ fn tool_definitions_json(mode: ProbeKind) -> Value {
                 }
             }
         }]),
-        ProbeKind::Turn1McpRace | ProbeKind::PreToolUseUpdatedInput => json!([{
+        ProbeKind::Turn1McpRace
+        | ProbeKind::PreToolUseOverwrite
+        | ProbeKind::McpPushChannelCapability => json!([{
             "name": CANARY_PING_TOOL,
-            "description": "Canary ping tool used to verify turn-1 MCP tool availability and PreToolUse updatedInput mutations.",
+            "description": "Canary ping tool used to verify turn-1 MCP tool availability, PreToolUse overwrite mutations, and push-channel session setup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -105,7 +136,9 @@ fn tool_definitions_json(mode: ProbeKind) -> Value {
                 }
             }
         }]),
-        ProbeKind::HookConversationServiceEnv => json!([]),
+        ProbeKind::HookConversationServiceEnv
+        | ProbeKind::PreInvocationTerminateUserMarkdown
+        | ProbeKind::SidecarAgentapiAvailability => json!([]),
     }
 }
 
@@ -122,6 +155,33 @@ async fn handle_healthz(State(state): State<Arc<MockMcpState>>) -> impl IntoResp
         StatusCode::OK,
         Json(json!({ "ok": true, "mode": state.mode.as_str(), "session_id": state.session_id })),
     )
+}
+
+async fn handle_mcp_get(State(state): State<Arc<MockMcpState>>) -> Response {
+    state.sse_connected.store(true, Ordering::SeqCst);
+    let rx = state.sse_tx.subscribe();
+    let release = state.release.clone();
+    let event_stream = stream::unfold((rx, release), |(mut rx, release)| async move {
+        loop {
+            tokio::select! {
+                () = release.cancelled() => return None,
+                recv = rx.recv() => match recv {
+                    Ok(payload) => {
+                        let event = Event::default().data(payload);
+                        return Some((Ok::<Event, Infallible>(event), (rx, release)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+
+    (
+        session_headers(&state.session_id),
+        Sse::new(event_stream).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
 }
 
 async fn handle_mcp_delete(State(state): State<Arc<MockMcpState>>) -> impl IntoResponse {
@@ -142,24 +202,45 @@ async fn handle_mcp_post(
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
     let req_id = payload.get("id").cloned();
 
+    if state.push_emitted.load(Ordering::SeqCst)
+        && !matches!(method, "notifications/cancelled" | "ping")
+    {
+        state.post_push_request_seen.store(true, Ordering::SeqCst);
+    }
+
     match method {
-        "initialize" => (
-            StatusCode::OK,
-            headers,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "agy-workaround-canary",
-                        "version": "0.1.0"
+        "initialize" => {
+            state.initialize_seen.store(true, Ordering::SeqCst);
+            let client_caps = payload
+                .get("params")
+                .and_then(|p| p.get("capabilities"))
+                .cloned();
+            if let Ok(mut guard) = state.initialize_capabilities.lock() {
+                *guard = client_caps;
+            }
+            let server_caps = if state.mode == ProbeKind::McpPushChannelCapability {
+                json!({ "tools": {}, "experimental": { "claude/channel": {} } })
+            } else {
+                json!({ "tools": {} })
+            };
+            (
+                StatusCode::OK,
+                headers,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": server_caps,
+                        "serverInfo": {
+                            "name": "agy-workaround-canary",
+                            "version": "0.1.0"
+                        }
                     }
-                }
-            })),
-        )
-            .into_response(),
+                })),
+            )
+                .into_response()
+        }
         "notifications/initialized" => (StatusCode::ACCEPTED, headers).into_response(),
         "notifications/cancelled" => {
             state.cancel_notification_seen.store(true, Ordering::SeqCst);
@@ -278,7 +359,12 @@ impl RunningMockServer {
         let state = Arc::new(MockMcpState::new(mode, tools_list_delay_ms));
         let router = Router::new()
             .route("/healthz", get(handle_healthz))
-            .route("/mcp", post(handle_mcp_post).delete(handle_mcp_delete))
+            .route(
+                "/mcp",
+                get(handle_mcp_get)
+                    .post(handle_mcp_post)
+                    .delete(handle_mcp_delete),
+            )
             .with_state(Arc::clone(&state));
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -433,6 +519,79 @@ mod tests {
         );
         assert!(server.state.tools_list_requested.load(Ordering::SeqCst));
         assert!(server.state.ping_tool_called.load(Ordering::SeqCst));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mock_push_channel_server_captures_capabilities_and_streams_sse() {
+        use futures_util::StreamExt;
+
+        let server = RunningMockServer::start(ProbeKind::McpPushChannelCapability, 0)
+            .await
+            .expect("start mock server");
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let client = reqwest::Client::new();
+
+        let init: Value = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "experimental": {
+                            "antigravity/channel": {}
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            init["result"]["serverInfo"]["name"],
+            "agy-workaround-canary"
+        );
+        assert!(server.state.initialize_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            server.state.initialize_capabilities(),
+            Some(json!({ "experimental": { "antigravity/channel": {} } }))
+        );
+
+        let sse_resp = client
+            .get(format!("{base}/mcp"))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut sse_stream = sse_resp.bytes_stream();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !server.state.sse_connected.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(server.state.sse_connected.load(Ordering::SeqCst));
+
+        let delivered = server.state.emit_push_notification(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/agentelegraph/canary_push",
+            "params": { "marker": "CANARY_MCP_PUSH_RECEIVED" }
+        }));
+        assert_eq!(delivered, 1);
+
+        let chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+            .await
+            .expect("sse chunk timeout")
+            .expect("sse stream open")
+            .expect("sse bytes");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("CANARY_MCP_PUSH_RECEIVED"));
 
         server.stop().await;
     }

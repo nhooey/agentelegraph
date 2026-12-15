@@ -35,10 +35,13 @@ in
       }
       ''
         check-agy-workarounds --help > /dev/null
-        check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 4' > /dev/null
+        check-agy-workarounds --dry-run --json | jq --exit-status '.dry_run == true and .exit_code == 0 and (.planned_probes | length) == 7' > /dev/null
         check-agy-workarounds --check exit-hang --dry-run --json | jq --exit-status '.planned_probes[0].name == "exit-hang" and (.planned_probes | length) == 1' > /dev/null
         check-agy-workarounds --check hook-conversation-service-env --dry-run --json | jq --exit-status '.planned_probes[0].name == "hook-conversation-service-env" and (.planned_probes | length) == 1' > /dev/null
-        check-agy-workarounds --check pre-tool-use-updated-input --dry-run --json | jq --exit-status '.planned_probes[0].name == "pre-tool-use-updated-input" and (.planned_probes | length) == 1' > /dev/null
+        check-agy-workarounds --check pre-tool-use-overwrite --dry-run --json | jq --exit-status '.planned_probes[0].name == "pre-tool-use-overwrite" and (.planned_probes | length) == 1' > /dev/null
+        check-agy-workarounds --check pre-invocation-terminate-user-markdown --dry-run --json | jq --exit-status '.planned_probes[0].name == "pre-invocation-terminate-user-markdown" and (.planned_probes | length) == 1' > /dev/null
+        check-agy-workarounds --check mcp-push-channel-capability --dry-run --json | jq --exit-status '.planned_probes[0].name == "mcp-push-channel-capability" and (.planned_probes | length) == 1' > /dev/null
+        check-agy-workarounds --check sidecar-agentapi-availability --dry-run --json | jq --exit-status '.planned_probes[0].name == "sidecar-agentapi-availability" and (.planned_probes | length) == 1' > /dev/null
         touch "$out"
       '';
 

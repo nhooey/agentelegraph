@@ -13,7 +13,9 @@ use clap::Parser;
 use crate::cli::{Cli, ProbeKind, expand_checks};
 use crate::probes::{
     run_exit_hang_probe, run_hook_conversation_service_env_probe,
-    run_pre_tool_use_updated_input_probe, run_turn1_mcp_race_probe,
+    run_mcp_push_channel_capability_probe, run_pre_invocation_terminate_user_markdown_probe,
+    run_pre_tool_use_overwrite_probe, run_sidecar_agentapi_availability_probe,
+    run_turn1_mcp_race_probe,
 };
 use crate::report::{
     build_dry_run_report, build_final_report, emit_inconclusive, format_dry_run_human,
@@ -53,7 +55,7 @@ async fn main() -> ExitCode {
         );
     };
 
-    if !binary_on_path("tmux") {
+    if checks.iter().any(|probe| probe.requires_tmux()) && !binary_on_path("tmux") {
         return emit_inconclusive(
             agy_bin_display,
             agy_version,
@@ -72,8 +74,18 @@ async fn main() -> ExitCode {
             ProbeKind::HookConversationServiceEnv => {
                 run_hook_conversation_service_env_probe(&agy_path, cli.timeout_seconds).await
             }
-            ProbeKind::PreToolUseUpdatedInput => {
-                run_pre_tool_use_updated_input_probe(&agy_path, cli.timeout_seconds).await
+            ProbeKind::PreToolUseOverwrite => {
+                run_pre_tool_use_overwrite_probe(&agy_path, cli.timeout_seconds).await
+            }
+            ProbeKind::PreInvocationTerminateUserMarkdown => {
+                run_pre_invocation_terminate_user_markdown_probe(&agy_path, cli.timeout_seconds)
+                    .await
+            }
+            ProbeKind::McpPushChannelCapability => {
+                run_mcp_push_channel_capability_probe(&agy_path, cli.timeout_seconds).await
+            }
+            ProbeKind::SidecarAgentapiAvailability => {
+                run_sidecar_agentapi_availability_probe(&agy_path)
             }
         };
         match probe_res {
