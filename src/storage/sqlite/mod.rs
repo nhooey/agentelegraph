@@ -119,6 +119,17 @@ impl BrokerStore for SqliteStore {
         self.drain_unread_sql(session_id, now)
     }
 
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.drain_matching_reply_sql(to_session, from_session, thread_id, since, now)
+    }
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,

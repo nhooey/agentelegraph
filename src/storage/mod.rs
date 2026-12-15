@@ -76,6 +76,15 @@ pub trait BrokerStore: Send {
         now: TimestampMs,
     ) -> Result<Vec<MessageRecord>, StorageError>;
 
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError>;
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
@@ -177,6 +186,21 @@ impl BrokerStore for InMemoryStore {
         let outcome = self.state.drain_unread(session_id, now);
         self.state = outcome.state;
         Ok(outcome.delivered)
+    }
+
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        let outcome =
+            self.state
+                .drain_matching_reply(to_session, from_session, thread_id, since, now);
+        self.state = outcome.state;
+        Ok(outcome.reply)
     }
 
     fn revoke_message(

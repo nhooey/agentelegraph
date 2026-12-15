@@ -759,3 +759,559 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
         multi_json.len()
     );
 }
+
+#[tokio::test]
+async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programmatic_callers() {
+    let broker = test_broker();
+    let agy = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-asker".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claude = broker
+        .register(
+            RegisterParams {
+                session_id: Some("claude-asker".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let responder = broker
+        .register(
+            RegisterParams {
+                session_id: Some("responder".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Echoing caller (antigravity): reply card is appended to `rendered` and `reply.body` is None.
+    let responder_broker = broker.clone();
+    let responder_id = responder.session.session_id.clone();
+    let responder_task = tokio::spawn(async move {
+        let (_, req) = responder_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(5),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&responder_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req.messages.len(), 1);
+        let from = req.messages[0].from_session.as_str().to_owned();
+        let thread = req.messages[0].thread_id.clone();
+        responder_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some(from),
+                    thread_id: thread,
+                    body: "42 is the answer".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&responder_id),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let agy_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("responder".to_owned()),
+                thread_id: Some("Question".to_owned()),
+                body: "What is the answer?".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&agy.session.session_id),
+        )
+        .await
+        .unwrap();
+    let reply_send = responder_task.await.unwrap();
+    // Responder saw agy's scoped reply waiter as actively listening (no idle warning).
+    assert_eq!(
+        reply_send.recipient_status,
+        Some(RecipientStatus::Listening)
+    );
+    assert_eq!(reply_send.recipient_warning, None);
+
+    assert!(!agy_resp.reply_timed_out);
+    let agy_reply = agy_resp.reply.as_ref().expect("expected correlated reply");
+    assert_eq!(agy_reply.from_session.as_str(), "responder");
+    assert_eq!(agy_reply.thread_id.as_deref(), Some("Question"));
+    assert_eq!(
+        agy_reply.body, None,
+        "echoing caller omits reply.body because rendered carries the reply card"
+    );
+    assert!(agy_resp.rendered.contains("42 is the answer"));
+
+    // 2. Programmatic caller (claude-code): `reply.body` is populated and `rendered` omits the reply card.
+    let responder_broker = broker.clone();
+    let responder_id = responder.session.session_id.clone();
+    let responder_task = tokio::spawn(async move {
+        let (_, req) = responder_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(5),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&responder_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req.messages.len(), 1);
+        responder_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some(req.messages[0].from_session.as_str().to_owned()),
+                    thread_id: req.messages[0].thread_id.clone(),
+                    body: "Programmatic answer".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&responder_id),
+            )
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let claude_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("responder".to_owned()),
+                thread_id: Some("ProgQ".to_owned()),
+                body: "Status?".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&claude.session.session_id),
+        )
+        .await
+        .unwrap();
+    responder_task.await.unwrap();
+
+    assert!(!claude_resp.reply_timed_out);
+    let claude_reply = claude_resp
+        .reply
+        .as_ref()
+        .expect("expected correlated reply");
+    assert_eq!(
+        claude_reply.body.as_deref(),
+        Some("Programmatic answer"),
+        "programmatic caller receives reply body in reply.body"
+    );
+    assert!(
+        !claude_resp.rendered.contains("Programmatic answer"),
+        "programmatic caller omits reply card from rendered: {:?}",
+        claude_resp.rendered
+    );
+}
+
+#[tokio::test]
+async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexists_with_parked_listener()
+ {
+    let broker = test_broker();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let peer_a = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-a".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let peer_b = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-b".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Park a background `wait_for_message` listener on `sender` BEFORE calling `send_message(..., wait_reply_seconds)`.
+    let bg_broker = broker.clone();
+    let sender_id = sender.session.session_id.clone();
+    let bg_listener = tokio::spawn(async move {
+        bg_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(5),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&sender_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Spawn peer_a to send a wrong-thread message first, then the correlated reply on "topic-a".
+    let peer_a_broker = broker.clone();
+    let peer_a_id = peer_a.session.session_id.clone();
+    let peer_a_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        peer_a_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("sender".to_owned()),
+                    thread_id: Some("topic-b".to_owned()),
+                    body: "unrelated thread".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&peer_a_id),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        peer_a_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("sender".to_owned()),
+                    thread_id: Some("topic-a".to_owned()),
+                    body: "correlated reply".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&peer_a_id),
+            )
+            .await
+            .unwrap();
+    });
+
+    // Synchronous send on "topic-a" must claim ONLY "correlated reply" without cancelling `bg_listener`.
+    let sync_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-a".to_owned()),
+                thread_id: Some("topic-a".to_owned()),
+                body: "need topic-a answer".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    peer_a_task.await.unwrap();
+
+    assert!(!sync_resp.reply_timed_out);
+    let reply = sync_resp.reply.as_ref().expect("must claim topic-a reply");
+    assert_eq!(reply.body.as_deref(), Some("correlated reply"));
+    assert_eq!(reply.thread_id.as_deref(), Some("topic-a"));
+
+    // The background listener was NOT cancelled and received the unrelated "topic-b" message
+    // (because wrong-thread messages route to the general listener).
+    let (_, bg_resp) = tokio::time::timeout(Duration::from_secs(2), bg_listener)
+        .await
+        .expect("background listener must complete with unrelated message")
+        .unwrap();
+    assert!(!bg_resp.cancelled);
+    assert!(!bg_resp.timed_out);
+    assert_eq!(bg_resp.messages.len(), 1);
+    assert_eq!(
+        bg_resp.messages[0].body.as_deref(),
+        Some("unrelated thread")
+    );
+
+    // Unrelated peer-b message while waiting for peer-a stays untouched in sender's inbox.
+    let peer_b_broker = broker.clone();
+    let peer_b_id = peer_b.session.session_id.clone();
+    let peer_a_broker2 = broker.clone();
+    let peer_a_id2 = peer_a.session.session_id.clone();
+    let concurrent_senders = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer_b_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("sender".to_owned()),
+                    body: "from bystander".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&peer_b_id),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer_a_broker2
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("sender".to_owned()),
+                    body: "from peer-a".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&peer_a_id2),
+            )
+            .await
+            .unwrap();
+    });
+
+    let second_sync = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-a".to_owned()),
+                body: "second question".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    concurrent_senders.await.unwrap();
+    assert_eq!(
+        second_sync.reply.as_ref().unwrap().body.as_deref(),
+        Some("from peer-a")
+    );
+
+    // Bystander's message was never stolen and is still pending for normal drain.
+    let (_, leftover) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leftover.messages.len(), 1);
+    assert_eq!(leftover.messages[0].body.as_deref(), Some("from bystander"));
+}
+
+#[tokio::test]
+async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
+    let broker = test_broker();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let receiver = broker
+        .register(
+            RegisterParams {
+                session_id: Some("receiver".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::OnDemand),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Validation rejects wait_reply_seconds > 0 with to_filter or dry_run before touching storage.
+    let filter_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter::default()),
+                max_recipients: Some(2),
+                body: "nope".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        filter_err,
+        BrokerError::Domain(DomainError::WaitReplyUnsupported { .. })
+    ));
+
+    let dry_err = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                dry_run: true,
+                body: "nope".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dry_err,
+        BrokerError::Domain(DomainError::WaitReplyUnsupported { .. })
+    ));
+
+    // Verify neither rejected call enqueued anything.
+    let (_, empty_inbox) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&receiver.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(empty_inbox.messages.is_empty());
+
+    // 2. wait_reply_seconds: Some(0) preserves immediate fire-and-forget behavior.
+    let fire_and_forget = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                body: "fire and forget".to_owned(),
+                wait_reply_seconds: Some(0),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fire_and_forget.reply, None);
+    assert!(!fire_and_forget.reply_timed_out);
+    let faf_json = serde_json::to_string(&fire_and_forget).unwrap();
+    assert!(!faf_json.contains("reply_timed_out"));
+    assert!(!faf_json.contains("\"reply\""));
+
+    // 3. Timeout returns reply_timed_out: true without rolling back the outbound message.
+    let timed_out = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                body: "will time out".to_owned(),
+                wait_reply_seconds: Some(1),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed_out.reply, None);
+    assert!(timed_out.reply_timed_out);
+    let timed_out_id = timed_out.message.as_ref().unwrap().id;
+
+    // 4. CancellationToken interrupts reply wait immediately without rolling back outbound send.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_trigger.cancel();
+    });
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(2),
+        broker.send_message_with_cancel(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                body: "cancelled wait".to_owned(),
+                wait_reply_seconds: Some(30),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+            cancel,
+        ),
+    )
+    .await
+    .expect("cancelled reply wait must return promptly")
+    .unwrap();
+    assert_eq!(cancelled.reply, None);
+    assert!(!cancelled.reply_timed_out);
+    let cancelled_id = cancelled.message.as_ref().unwrap().id;
+
+    // All three persisted outbound messages are still queued in receiver's inbox.
+    let (_, inbox) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&receiver.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 3);
+    assert!(inbox.messages.iter().any(|m| m.id == timed_out_id));
+    assert!(inbox.messages.iter().any(|m| m.id == cancelled_id));
+}

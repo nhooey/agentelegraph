@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::SessionId;
+use crate::core::{SessionId, normalize_optional_text};
 
 #[derive(Debug)]
 struct ActiveWaiter {
@@ -13,9 +13,19 @@ struct ActiveWaiter {
     cancel: CancellationToken,
 }
 
+#[derive(Debug)]
+struct ActiveReplyWaiter {
+    id: u64,
+    expected_peer: SessionId,
+    expected_thread_id: Option<String>,
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+}
+
 #[derive(Debug, Default)]
 struct HubState {
     waiters: BTreeMap<SessionId, ActiveWaiter>,
+    reply_waiters: BTreeMap<SessionId, Vec<ActiveReplyWaiter>>,
     next_generation: u64,
 }
 
@@ -54,6 +64,46 @@ impl Drop for WaiterGuard {
             .is_some_and(|entry| entry.generation == self.generation)
         {
             state.waiters.remove(&self.session_id);
+        }
+    }
+}
+
+/// RAII registration for a non-superseding scoped reply waiter belonging to a synchronous
+/// `send_message(..., wait_reply_seconds)` call.
+///
+/// Dropping the guard removes only this reply waiter without disturbing any general
+/// `wait_for_message` listener or sibling reply waiters on the same session.
+#[derive(Debug)]
+pub struct ReplyWaiterGuard {
+    hub: WakeupHub,
+    session_id: SessionId,
+    id: u64,
+    notifier: Arc<Notify>,
+    cancel: CancellationToken,
+}
+
+impl ReplyWaiterGuard {
+    pub fn notifier(&self) -> &Arc<Notify> {
+        &self.notifier
+    }
+
+    pub fn token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+
+impl Drop for ReplyWaiterGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entries) = state.reply_waiters.get_mut(&self.session_id) {
+            entries.retain(|entry| entry.id != self.id);
+            if entries.is_empty() {
+                state.reply_waiters.remove(&self.session_id);
+            }
         }
     }
 }
@@ -107,35 +157,135 @@ impl WakeupHub {
         }
     }
 
-    /// Cancels the active waiter for `session_id`, if any, returning `true` if one was cancelled.
-    pub fn cancel_waiter(&self, session_id: &SessionId) -> bool {
-        let removed = {
+    /// Registers a non-superseding scoped reply waiter for `sender` awaiting a reply from
+    /// `expected_peer` (optionally scoped to `expected_thread_id`).
+    ///
+    /// Unlike [`Self::register_waiter`], this never cancels or replaces an active general
+    /// `wait_for_message` listener on `sender`.
+    pub fn register_reply_waiter(
+        &self,
+        sender: &SessionId,
+        expected_peer: &SessionId,
+        expected_thread_id: Option<&str>,
+    ) -> ReplyWaiterGuard {
+        let notifier = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let normalized_thread = normalize_optional_text(expected_thread_id);
+        let id = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.waiters.remove(session_id)
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let id = state.next_generation;
+            state
+                .reply_waiters
+                .entry(sender.clone())
+                .or_default()
+                .push(ActiveReplyWaiter {
+                    id,
+                    expected_peer: expected_peer.clone(),
+                    expected_thread_id: normalized_thread,
+                    notify: Arc::clone(&notifier),
+                    cancel: cancel.clone(),
+                });
+            id
         };
-        if let Some(waiter) = removed {
-            waiter.cancel.cancel();
-            true
-        } else {
-            false
+
+        ReplyWaiterGuard {
+            hub: self.clone(),
+            session_id: sender.clone(),
+            id,
+            notifier,
+            cancel,
         }
     }
 
-    /// Cancels all active waiters across all sessions, returning the number cancelled.
-    pub fn cancel_all_waiters(&self) -> usize {
-        let waiters: Vec<ActiveWaiter> = {
+    /// Wakes any active scoped reply waiters on `to_session` expecting a reply from
+    /// `from_session` on `thread_id`, returning `true` if at least one reply waiter was woken.
+    pub fn notify_reply_waiters(
+        &self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+    ) -> bool {
+        let normalized_thread = normalize_optional_text(thread_id);
+        let notifiers: Vec<Arc<Notify>> = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .reply_waiters
+                .get(to_session)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|entry| {
+                            !entry.cancel.is_cancelled()
+                                && entry.expected_peer == *from_session
+                                && entry.expected_thread_id.as_deref().is_none_or(|expected| {
+                                    normalized_thread.as_deref() == Some(expected)
+                                })
+                        })
+                        .map(|entry| Arc::clone(&entry.notify))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let woke = !notifiers.is_empty();
+        for notifier in notifiers {
+            notifier.notify_waiters();
+        }
+        woke
+    }
+
+    /// Cancels the active waiter and any scoped reply waiters for `session_id`,
+    /// returning `true` if at least one was cancelled.
+    pub fn cancel_waiter(&self, session_id: &SessionId) -> bool {
+        let (removed_waiter, removed_reply_waiters) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut state.waiters).into_values().collect()
+            (
+                state.waiters.remove(session_id),
+                state.reply_waiters.remove(session_id).unwrap_or_default(),
+            )
         };
-        let count = waiters.len();
+        let mut cancelled = false;
+        if let Some(waiter) = removed_waiter {
+            waiter.cancel.cancel();
+            cancelled = true;
+        }
+        for reply_waiter in removed_reply_waiters {
+            reply_waiter.cancel.cancel();
+            cancelled = true;
+        }
+        cancelled
+    }
+
+    /// Cancels all active waiters and scoped reply waiters across all sessions,
+    /// returning the number cancelled.
+    pub fn cancel_all_waiters(&self) -> usize {
+        let (waiters, reply_waiters): (Vec<ActiveWaiter>, Vec<ActiveReplyWaiter>) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let waiters = std::mem::take(&mut state.waiters).into_values().collect();
+            let reply_waiters = std::mem::take(&mut state.reply_waiters)
+                .into_values()
+                .flatten()
+                .collect();
+            (waiters, reply_waiters)
+        };
+        let count = waiters.len() + reply_waiters.len();
         for waiter in waiters {
             waiter.cancel.cancel();
+        }
+        for reply_waiter in reply_waiters {
+            reply_waiter.cancel.cancel();
         }
         count
     }
@@ -338,5 +488,71 @@ mod tests {
 
         drop(agy_guard);
         drop(codex_guard);
+    }
+
+    #[tokio::test]
+    async fn reply_waiter_does_not_supersede_general_waiter_and_routes_by_peer_and_thread() {
+        let hub = WakeupHub::new();
+        let sender = SessionId::parse("sender").unwrap();
+        let peer_a = SessionId::parse("peer-a").unwrap();
+        let peer_b = SessionId::parse("peer-b").unwrap();
+
+        let general = hub.register_waiter(&sender);
+        let reply_a_t1 = hub.register_reply_waiter(&sender, &peer_a, Some("t1"));
+        let reply_b_any = hub.register_reply_waiter(&sender, &peer_b, None);
+
+        assert!(
+            !general.token().is_cancelled(),
+            "registering scoped reply waiters must never supersede general waiter"
+        );
+        assert!(hub.has_active_waiter(&sender));
+        assert_eq!(hub.active_waiter_count(), 1);
+
+        // Wrong thread from peer_a does not match reply_a_t1.
+        assert!(!hub.notify_reply_waiters(&sender, &peer_a, Some("t2")));
+        assert!(!hub.notify_reply_waiters(&sender, &peer_a, None));
+
+        // Matching peer_a + thread t1 wakes reply_a_t1.
+        {
+            let notified_a = reply_a_t1.notifier().notified();
+            tokio::pin!(notified_a);
+            notified_a.as_mut().enable();
+            assert!(hub.notify_reply_waiters(&sender, &peer_a, Some("t1")));
+            tokio::time::timeout(Duration::from_millis(200), notified_a)
+                .await
+                .expect("matching reply waiter must wake");
+        }
+
+        // Wildcard thread (None) matches any thread from peer_b.
+        {
+            let notified_b = reply_b_any.notifier().notified();
+            tokio::pin!(notified_b);
+            notified_b.as_mut().enable();
+            assert!(hub.notify_reply_waiters(&sender, &peer_b, Some("any-thread")));
+            tokio::time::timeout(Duration::from_millis(200), notified_b)
+                .await
+                .expect("unthreaded reply waiter must wake for any thread");
+        }
+
+        // Dropping reply guards leaves the general waiter intact.
+        drop(reply_a_t1);
+        drop(reply_b_any);
+        assert!(hub.has_active_waiter(&sender));
+        assert!(!general.token().is_cancelled());
+        {
+            let state = hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(state.reply_waiters.is_empty());
+        }
+
+        // cancel_all_waiters cancels both general and scoped reply waiters.
+        let reply_after = hub.register_reply_waiter(&sender, &peer_a, None);
+        assert_eq!(hub.cancel_all_waiters(), 2);
+        assert!(general.token().is_cancelled());
+        assert!(reply_after.token().is_cancelled());
+        drop(general);
+        drop(reply_after);
     }
 }

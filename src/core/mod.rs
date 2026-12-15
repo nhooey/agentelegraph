@@ -23,6 +23,7 @@ pub use display::{
 };
 pub use filter::{
     SendTarget, SessionFilter, check_recipient_count_guard, glob_match, resolve_send_target,
+    validate_wait_reply_seconds,
 };
 pub use harness::{AGENT_CONTEXT_ENV_VARS, Harness};
 pub use model::{
@@ -32,4 +33,6 @@ pub use model::{
     SessionSecret, TimestampMs, Workspace, authorize_registration, decide_registration,
     is_session_reclaimable, normalize_optional_text, resolve_registration,
 };
-pub use state::{BrokerState, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome};
+pub use state::{
+    BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome,
+};

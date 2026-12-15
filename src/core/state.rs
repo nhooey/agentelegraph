@@ -38,6 +38,13 @@ pub struct DeliverOutcome {
     pub delivered: Vec<MessageRecord>,
 }
 
+/// Result of atomically claiming a single correlated reply for a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimReplyOutcome {
+    pub state: BrokerState,
+    pub reply: Option<MessageRecord>,
+}
+
 /// Result of revoking a pending outbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeOutcome {
@@ -278,6 +285,80 @@ impl BrokerState {
                 next_message_id: self.next_message_id,
             },
             delivered,
+        }
+    }
+
+    /// Atomically claims the earliest pending message addressed to `to_session` from `from_session`
+    /// created at or after `since` (and matching `thread_id` when supplied), marking only that
+    /// message delivered while leaving all other pending messages untouched.
+    pub fn drain_matching_reply(
+        &self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> ClaimReplyOutcome {
+        let expected_thread = normalize_optional_text(thread_id);
+        let matched = self
+            .messages
+            .values()
+            .find(|msg| {
+                msg.to_session == *to_session
+                    && msg.status.is_pending()
+                    && msg.from_session == *from_session
+                    && msg.created_at >= since
+                    && expected_thread
+                        .as_deref()
+                        .is_none_or(|expected| msg.thread_id.as_deref() == Some(expected))
+            })
+            .map(|msg| MessageRecord {
+                status: DeliveryStatus::Delivered { at: now },
+                ..msg.clone()
+            });
+
+        let matched_id = matched.as_ref().map(|msg| msg.id);
+        let messages = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if matched_id == Some(*id) {
+                    MessageRecord {
+                        status: DeliveryStatus::Delivered { at: now },
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(id, session)| {
+                let updated = if id == to_session {
+                    SessionRecord {
+                        last_seen_at: now.max(session.last_seen_at),
+                        exited_at: None,
+                        ..session.clone()
+                    }
+                } else {
+                    session.clone()
+                };
+                (id.clone(), updated)
+            })
+            .collect();
+
+        ClaimReplyOutcome {
+            state: Self {
+                sessions,
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                next_message_id: self.next_message_id,
+            },
+            reply: matched,
         }
     }
 

@@ -643,3 +643,143 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
             .unwrap()
     );
 }
+
+#[test]
+fn sqlite_and_memory_drain_matching_reply_parity() {
+    use crate::storage::InMemoryStore;
+    use std::path::Path;
+
+    let mut mem = InMemoryStore::new();
+    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000).unwrap();
+
+    let sender = sid("sender");
+    let target = sid("target");
+    let bystander = sid("bystander");
+
+    for store in [&mut mem as &mut dyn BrokerStore, &mut sql] {
+        for (id, secret) in [
+            (&sender, "sec-sender"),
+            (&target, "sec-target"),
+            (&bystander, "sec-bystander"),
+        ] {
+            store
+                .register(RegisterInput {
+                    session_id: id.clone(),
+                    vendor: ClientVendor::Known(Harness::Antigravity),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: SessionSecret::parse(secret).unwrap(),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3_600,
+                    now: ts(1_000),
+                })
+                .unwrap();
+        }
+
+        // 1. Old message from target before `since` (ts 1_500) must be ignored.
+        store
+            .send_message(SendMessageInput {
+                from_session: target.clone(),
+                to_session: sender.clone(),
+                thread_id: Some("t1".to_owned()),
+                body: "too old".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_200),
+            })
+            .unwrap();
+        // 2. Unrelated peer at >= since on same thread must be ignored.
+        store
+            .send_message(SendMessageInput {
+                from_session: bystander.clone(),
+                to_session: sender.clone(),
+                thread_id: Some("t1".to_owned()),
+                body: "wrong peer".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_600),
+            })
+            .unwrap();
+        // 3. Target on wrong thread must be ignored when thread_id is Some("t1").
+        store
+            .send_message(SendMessageInput {
+                from_session: target.clone(),
+                to_session: sender.clone(),
+                thread_id: Some("t2".to_owned()),
+                body: "wrong thread".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_700),
+            })
+            .unwrap();
+        // 4. Two matching replies from target on t1 at >= since: earliest must be claimed first.
+        let expected_first = store
+            .send_message(SendMessageInput {
+                from_session: target.clone(),
+                to_session: sender.clone(),
+                thread_id: Some("t1".to_owned()),
+                body: "first matching reply".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_800),
+            })
+            .unwrap();
+        let expected_second = store
+            .send_message(SendMessageInput {
+                from_session: target.clone(),
+                to_session: sender.clone(),
+                thread_id: Some("t1".to_owned()),
+                body: "second matching reply".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_900),
+            })
+            .unwrap();
+
+        // Claim matching reply on t1.
+        let claimed = store
+            .drain_matching_reply(&sender, &target, Some("t1"), ts(1_500), ts(2_000))
+            .unwrap()
+            .expect("earliest matching reply must be claimed");
+        assert_eq!(claimed.id, expected_first.id);
+        assert_eq!(claimed.body, "first matching reply");
+        assert_eq!(claimed.status, DeliveryStatus::Delivered { at: ts(2_000) });
+
+        // Sender heartbeat is refreshed.
+        assert_eq!(
+            store.get_session(&sender).unwrap().unwrap().last_seen_at,
+            ts(2_000)
+        );
+
+        // Claiming with thread_id=None matches any thread from target >= since (picks "wrong thread" id 3).
+        let unthreaded = store
+            .drain_matching_reply(&sender, &target, None, ts(1_500), ts(2_100))
+            .unwrap()
+            .expect("unthreaded claim must pick earliest remaining message from target >= since");
+        assert_eq!(unthreaded.body, "wrong thread");
+
+        // Claiming remaining t1 reply picks expected_second.
+        let second = store
+            .drain_matching_reply(&sender, &target, Some("t1"), ts(1_500), ts(2_200))
+            .unwrap()
+            .expect("second matching reply must be claimed");
+        assert_eq!(second.id, expected_second.id);
+
+        // No further matching reply on t1.
+        assert!(
+            store
+                .drain_matching_reply(&sender, &target, Some("t1"), ts(1_500), ts(2_300))
+                .unwrap()
+                .is_none()
+        );
+
+        // Remaining unclaimed messages ("too old" and "wrong peer") are still pending for drain_unread.
+        let remaining = store.drain_unread(&sender, ts(2_400)).unwrap();
+        let remaining_bodies: Vec<&str> = remaining.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(remaining_bodies, vec!["too old", "wrong peer"]);
+    }
+
+    assert_eq!(
+        mem.list_sessions(ts(2_500), 3_600).unwrap(),
+        sql.list_sessions(ts(2_500), 3_600).unwrap()
+    );
+}

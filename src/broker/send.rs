@@ -1,19 +1,57 @@
 //! Direct and filtered message dispatch, revocation, and wakeup signaling.
 
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
 use crate::core::{
-    DomainError, MessageBody, MessageId, MultiRecipientItem, RecipientStatus, RenderTarget,
-    SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
-    check_recipient_count_guard, format_multi_message_with_style,
-    format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
-    resolve_send_target,
+    DomainError, MessageBody, MessageId, MessageRecord, MultiRecipientItem, RecipientStatus,
+    RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
+    check_recipient_count_guard, format_inbound_message_with_style,
+    format_multi_message_with_style, format_outbound_confirmation_with_style,
+    format_recipient_warning, format_revoke_with_style, resolve_send_target,
+    validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
-    SendMessageResponse, SentMessageSummary,
+    SendMessageResponse, SentMessageSummary, WaitMessageItem,
 };
 use crate::storage::StorageError;
 
 use super::service::{BrokerError, BrokerService, now_ms};
+use super::wait::wait_heartbeat_interval;
+
+/// Maximum wall-clock duration a foreground `send_message(..., wait_reply_seconds)` call may block.
+pub const MAX_SYNC_REPLY_WAIT_SECONDS: u64 = 300;
+
+/// Typed parameters for sending a single 1:1 message (with optional bounded reply wait).
+#[derive(Debug, Clone)]
+struct SendSingleRequest {
+    from_session: SessionId,
+    to_session: SessionId,
+    thread_id: Option<String>,
+    body: String,
+    metadata: std::collections::BTreeMap<String, String>,
+    wait_reply_duration: Option<Duration>,
+    now: TimestampMs,
+}
+
+/// Mutually exclusive outcome of the optional synchronous reply wait on `send_single_message`.
+enum ReplyWaitOutcome {
+    NotRequested,
+    Received(MessageRecord),
+    TimedOut,
+    Cancelled,
+}
+
+fn resolve_reply_wait_duration(requested_seconds: u64, max_wait_seconds: u64) -> Duration {
+    let ceiling = if max_wait_seconds == 0 {
+        MAX_SYNC_REPLY_WAIT_SECONDS
+    } else {
+        max_wait_seconds.min(MAX_SYNC_REPLY_WAIT_SECONDS)
+    };
+    Duration::from_secs(requested_seconds.min(ceiling))
+}
 
 /// Typed parameters for sending a message matched by a [`SessionFilter`].
 #[derive(Debug, Clone)]
@@ -35,6 +73,18 @@ impl BrokerService {
         params: SendMessageParams,
         bound_session: Option<&SessionId>,
     ) -> Result<SendMessageResponse, BrokerError> {
+        self.send_message_with_cancel(params, bound_session, CancellationToken::new())
+            .await
+    }
+
+    /// Sends a message with an explicit [`CancellationToken`] that can interrupt an in-flight
+    /// synchronous `wait_reply_seconds` wait without rolling back the persisted outbound message.
+    pub async fn send_message_with_cancel(
+        &self,
+        params: SendMessageParams,
+        bound_session: Option<&SessionId>,
+        cancel: CancellationToken,
+    ) -> Result<SendMessageResponse, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -49,17 +99,26 @@ impl BrokerService {
             params.max_recipients,
             params.dry_run,
         )?;
+        let wait_reply_seconds =
+            validate_wait_reply_seconds(params.wait_reply_seconds, &target, params.dry_run)?;
         let now = now_ms()?;
 
         match target {
             SendTarget::Single(to_session) => {
+                let wait_reply_duration = wait_reply_seconds.map(|secs| {
+                    resolve_reply_wait_duration(secs, self.sessions_config.max_wait_seconds)
+                });
                 self.send_single_message(
-                    from_session,
-                    to_session,
-                    params.thread_id,
-                    params.body,
-                    params.metadata,
-                    now,
+                    SendSingleRequest {
+                        from_session,
+                        to_session,
+                        thread_id: params.thread_id,
+                        body: params.body,
+                        metadata: params.metadata,
+                        wait_reply_duration,
+                        now,
+                    },
+                    cancel,
                 )
                 .await
             }
@@ -87,13 +146,19 @@ impl BrokerService {
 
     async fn send_single_message(
         &self,
-        from_session: SessionId,
-        to_session: SessionId,
-        thread_id: Option<String>,
-        body: String,
-        metadata: std::collections::BTreeMap<String, String>,
-        now: TimestampMs,
+        request: SendSingleRequest,
+        cancel: CancellationToken,
     ) -> Result<SendMessageResponse, BrokerError> {
+        let SendSingleRequest {
+            from_session,
+            to_session,
+            thread_id,
+            body,
+            metadata,
+            wait_reply_duration,
+            now,
+        } = request;
+
         let (message, recipient_last_seen_at, recipient_exited) = {
             let mut store = self.store.lock().await;
             let message = match store.send_message(SendMessageInput {
@@ -125,13 +190,37 @@ impl BrokerService {
             (message, recipient_last_seen_at, recipient_exited)
         };
 
+        // Register our scoped reply waiter BEFORE waking the recipient so an immediate reply
+        // routes directly to this synchronous call instead of racing a parked background listener.
+        let reply_waiter = wait_reply_duration.map(|_| {
+            self.hub.register_reply_waiter(
+                &message.from_session,
+                &message.to_session,
+                message.thread_id.as_deref(),
+            )
+        });
+
         let had_waiter = self.hub.has_active_waiter(&to_session);
-        // Immediately wake any parked `wait_for_message` call.
-        self.hub.notify(&to_session);
-        // Push over Claude Code MCP Channels if the target has an active channel stream.
-        let pushed_via_claude_channel = self.channels.push_message(&message).await;
-        let has_listener =
-            had_waiter || pushed_via_claude_channel || self.channels.has_subscriber(&to_session);
+        // Prefer waking a matching scoped reply waiter on the target before its general listener.
+        let woke_reply = self.hub.notify_reply_waiters(
+            &to_session,
+            &message.from_session,
+            message.thread_id.as_deref(),
+        );
+        if !woke_reply {
+            self.hub.notify(&to_session);
+        }
+        // Push over Claude Code MCP Channels if the target has an active channel stream
+        // and no scoped reply waiter is already claiming this reply synchronously.
+        let pushed_via_claude_channel = if woke_reply {
+            false
+        } else {
+            self.channels.push_message(&message).await
+        };
+        let has_listener = had_waiter
+            || woke_reply
+            || pushed_via_claude_channel
+            || self.channels.has_subscriber(&to_session);
         let recipient_status = if !has_listener && recipient_exited {
             RecipientStatus::Stale
         } else {
@@ -158,9 +247,113 @@ impl BrokerService {
             &self.display,
             RenderTarget::Markdown,
         );
-        let rendered = match &recipient_warning {
+        let outbound_rendered = match &recipient_warning {
             Some(warning) => format!("{base_rendered}\n\n{warning}"),
             None => base_rendered,
+        };
+
+        let reply_outcome = match (wait_reply_duration, reply_waiter) {
+            (Some(wait_dur), Some(reply_waiter)) => {
+                let deadline = tokio::time::Instant::now() + wait_dur;
+                let notifier = reply_waiter.notifier();
+                let waiter_cancel = reply_waiter.token();
+                let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
+
+                let outcome = loop {
+                    if self.shutdown_token.is_cancelled()
+                        || cancel.is_cancelled()
+                        || waiter_cancel.is_cancelled()
+                    {
+                        break ReplyWaitOutcome::Cancelled;
+                    }
+
+                    let notified = notifier.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    let drain_now = now_ms()?;
+                    let claimed = {
+                        let mut store = self.store.lock().await;
+                        if self.shutdown_token.is_cancelled()
+                            || cancel.is_cancelled()
+                            || waiter_cancel.is_cancelled()
+                        {
+                            break ReplyWaitOutcome::Cancelled;
+                        }
+                        store.drain_matching_reply(
+                            &message.from_session,
+                            &message.to_session,
+                            message.thread_id.as_deref(),
+                            message.created_at,
+                            drain_now,
+                        )?
+                    };
+
+                    if let Some(reply_record) = claimed {
+                        break ReplyWaitOutcome::Received(reply_record);
+                    }
+
+                    tokio::select! {
+                        biased;
+                        () = self.shutdown_token.cancelled() => {
+                            break ReplyWaitOutcome::Cancelled;
+                        }
+                        () = cancel.cancelled() => {
+                            break ReplyWaitOutcome::Cancelled;
+                        }
+                        () = waiter_cancel.cancelled() => {
+                            break ReplyWaitOutcome::Cancelled;
+                        }
+                        () = tokio::time::sleep_until(deadline) => {
+                            break ReplyWaitOutcome::TimedOut;
+                        }
+                        () = &mut notified => {}
+                        () = tokio::time::sleep(heartbeat_interval) => {}
+                    }
+                };
+
+                drop(reply_waiter);
+                if !matches!(outcome, ReplyWaitOutcome::Received(_)) {
+                    // Poke any parked general listener in case a reply arrived right at the
+                    // timeout/cancellation boundary and skipped waking the general waiter.
+                    self.hub.notify(&message.from_session);
+                }
+                outcome
+            }
+            _ => ReplyWaitOutcome::NotRequested,
+        };
+
+        let (reply, reply_timed_out, rendered) = match reply_outcome {
+            ReplyWaitOutcome::NotRequested => (None, false, outbound_rendered),
+            ReplyWaitOutcome::TimedOut => (None, true, outbound_rendered),
+            ReplyWaitOutcome::Cancelled => (None, false, outbound_rendered),
+            ReplyWaitOutcome::Received(reply_record) => {
+                let echo_rendered = self
+                    .echo_inbound_rendered_for(&message.from_session)
+                    .await?;
+                if echo_rendered {
+                    let reply_now = now_ms()?;
+                    let reply_card = format_inbound_message_with_style(
+                        &reply_record,
+                        reply_now,
+                        &self.display,
+                        RenderTarget::Markdown,
+                        None,
+                    );
+                    let combined = format!("{outbound_rendered}\n\n{reply_card}");
+                    (
+                        Some(WaitMessageItem::metadata_only(reply_record)),
+                        false,
+                        combined,
+                    )
+                } else {
+                    (
+                        Some(WaitMessageItem::with_body(reply_record)),
+                        false,
+                        outbound_rendered,
+                    )
+                }
+            }
         };
 
         Ok(SendMessageResponse {
@@ -173,6 +366,8 @@ impl BrokerService {
             matched_sessions: None,
             recipients_count: None,
             dry_run: false,
+            reply,
+            reply_timed_out,
             rendered,
         })
     }
@@ -270,6 +465,8 @@ impl BrokerService {
                 matched_sessions: Some(matched_ids),
                 recipients_count: Some(count),
                 dry_run: true,
+                reply: None,
+                reply_timed_out: false,
                 rendered,
             });
         }
@@ -278,9 +475,21 @@ impl BrokerService {
         let mut warnings = Vec::new();
         for (message, recipient_last_seen_at) in enqueued {
             let had_waiter = self.hub.has_active_waiter(&message.to_session);
-            self.hub.notify(&message.to_session);
-            let pushed_via_claude_channel = self.channels.push_message(&message).await;
+            let woke_reply = self.hub.notify_reply_waiters(
+                &message.to_session,
+                &message.from_session,
+                message.thread_id.as_deref(),
+            );
+            if !woke_reply {
+                self.hub.notify(&message.to_session);
+            }
+            let pushed_via_claude_channel = if woke_reply {
+                false
+            } else {
+                self.channels.push_message(&message).await
+            };
             let has_listener = had_waiter
+                || woke_reply
                 || pushed_via_claude_channel
                 || self.channels.has_subscriber(&message.to_session);
             let recipient_status =
@@ -337,6 +546,8 @@ impl BrokerService {
             matched_sessions: Some(matched_ids),
             recipients_count: Some(count),
             dry_run: false,
+            reply: None,
+            reply_timed_out: false,
             rendered,
         })
     }
@@ -368,5 +579,30 @@ impl BrokerService {
             RenderTarget::Markdown,
         );
         Ok(RevokeMessageResponse { message, rendered })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{MAX_SYNC_REPLY_WAIT_SECONDS, resolve_reply_wait_duration};
+
+    #[test]
+    fn resolve_reply_wait_duration_clamps_to_max_wait_and_sync_ceiling() {
+        assert_eq!(resolve_reply_wait_duration(15, 0), Duration::from_secs(15));
+        assert_eq!(
+            resolve_reply_wait_duration(600, 0),
+            Duration::from_secs(MAX_SYNC_REPLY_WAIT_SECONDS)
+        );
+        assert_eq!(
+            resolve_reply_wait_duration(120, 60),
+            Duration::from_secs(60)
+        );
+        assert_eq!(resolve_reply_wait_duration(10, 60), Duration::from_secs(10));
+        assert_eq!(
+            resolve_reply_wait_duration(400, 600),
+            Duration::from_secs(MAX_SYNC_REPLY_WAIT_SECONDS)
+        );
     }
 }
