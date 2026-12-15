@@ -4,6 +4,7 @@ mod cancel_waiter;
 mod config;
 mod hook;
 mod launch;
+mod mcp_proxy;
 mod preview;
 mod serve;
 mod session_title;
@@ -234,6 +235,18 @@ pub enum Command {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
+    /// Run a stdio-to-Streamable-HTTP MCP reconnect proxy shielding listeners across broker restarts.
+    McpProxy {
+        #[command(flatten)]
+        broker: BrokerUrlArgs,
+        /// Maximum seconds to wait for broker `/healthz` recovery before surfacing an error (overrides `proxy.reconnect_timeout_seconds`).
+        #[arg(
+            long = "reconnect-timeout-seconds",
+            value_parser = clap::value_parser!(u64).range(1..),
+            value_name = "SECS"
+        )]
+        reconnect_timeout_seconds: Option<u64>,
+    },
     /// Render a sample peer exchange using the effective `display` configuration.
     Preview {
         /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
@@ -410,6 +423,10 @@ pub async fn run(cli: Cli) -> ExitCode {
             })
             .await
         }
+        Some(Command::McpProxy {
+            broker,
+            reconnect_timeout_seconds,
+        }) => mcp_proxy::run(&broker, reconnect_timeout_seconds).await,
         Some(Command::Preview { config, format }) => preview::run(config.as_deref(), format),
         Some(Command::SessionTitle { set, ensure, json }) => {
             session_title::run(set.as_deref(), ensure.as_deref(), json).await
@@ -568,6 +585,31 @@ mod tests {
                 "claude-pre-register",
                 "--port",
                 "8080"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "mcp-proxy"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "mcp-proxy",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--mcp-path",
+                "/custom",
+                "--reconnect-timeout-seconds",
+                "15"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "mcp-proxy",
+                "--reconnect-timeout-seconds",
+                "0"
             ])
             .is_err()
         );

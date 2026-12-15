@@ -18,6 +18,9 @@ properties:
   plugins:
     description: Unified plugin configuration for storage backends and multiplexer integrations.
     $ref: '#/$defs/PluginsConfig'
+  proxy:
+    description: Stdio-to-Streamable-HTTP MCP reconnect proxy settings.
+    $ref: '#/$defs/ProxyConfig'
   server:
     description: Streamable HTTP MCP server listener settings.
     $ref: '#/$defs/ServerConfig'
@@ -36,6 +39,7 @@ required:
 - display
 - launch
 - hooks
+- proxy
 - plugins
 $defs:
   DisplayFormat:
@@ -288,6 +292,30 @@ $defs:
     - description: Never prompt for a session name.
       type: string
       const: never
+  ProxyConfig:
+    description: Stdio-to-Streamable-HTTP MCP reconnect proxy configuration.
+    type: object
+    properties:
+      initial_backoff_ms:
+        description: Initial exponential backoff delay in milliseconds between `/healthz` recovery polls (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      max_backoff_ms:
+        description: Maximum exponential backoff delay in milliseconds between `/healthz` recovery polls (>= `initial_backoff_ms`).
+        type: integer
+        format: uint64
+        minimum: 1
+      reconnect_timeout_seconds:
+        description: Maximum wall-clock duration in seconds to wait for broker `/healthz` recovery before surfacing an error downstream (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+    additionalProperties: false
+    required:
+    - reconnect_timeout_seconds
+    - initial_backoff_ms
+    - max_backoff_ms
   RestartPolicy:
     description: Crash-recovery policy for long-lived supervised external plugins.
     oneOf:

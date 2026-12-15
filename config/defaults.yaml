@@ -75,6 +75,14 @@ hooks:
   # Opt-in flag allowing Antigravity `PreInvocation` to terminate completed `on-demand` and `send-only` `/agentelegraph register` prompts with zero LLM turns when the installed `agy` CLI is >= 1.5.29.
   antigravity_pre_invocation_terminate: false
 
+proxy:
+  # Maximum wall-clock duration in seconds to wait for broker /healthz recovery before surfacing an error downstream.
+  reconnect_timeout_seconds: 30
+  # Initial exponential backoff delay in milliseconds between /healthz recovery polls.
+  initial_backoff_ms: 100
+  # Maximum exponential backoff delay in milliseconds between /healthz recovery polls.
+  max_backoff_ms: 2000
+
 plugins:
   # Storage backend selection and named storage backend definitions.
   storage:
