@@ -2,14 +2,14 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::broker::BrokerService;
 use crate::broker::wait::wait_heartbeat_interval;
+use crate::broker::{BrokerError, BrokerService};
 use crate::config::SessionsConfig;
-use crate::core::RegisterMode;
+use crate::core::{DomainError, RegisterMode, TimestampMs};
 use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, SendMessageParams, WaitForMessageParams,
 };
-use crate::storage::InMemoryStore;
+use crate::storage::{InMemoryStore, StoredMcpSession};
 
 use super::{shipped_display_format, test_broker};
 
@@ -858,4 +858,164 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
         "12 KB batch for Claude must stay compact, got {} bytes",
         claude_batch_json.len()
     );
+}
+
+#[tokio::test]
+async fn wait_for_message_with_on_bind_awaits_async_bind_before_parking_waiter() {
+    let broker = test_broker();
+    let mcp_id = "mcp-session-async-bind";
+    broker
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: mcp_id.to_owned(),
+            initialize_params_json: "{}".to_owned(),
+            bound_session_id: None,
+            updated_at_ms: TimestampMs::new(1_700_000_000_000).unwrap(),
+        })
+        .await
+        .unwrap();
+
+    let (bind_started_tx, bind_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_bind_tx, release_bind_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel = CancellationToken::new();
+
+    let waiter_broker = broker.clone();
+    let bind_broker = broker.clone();
+    let waiter_cancel = cancel.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message_with_on_bind(
+                WaitForMessageParams {
+                    session_id: Some("agy-async-bind".to_owned()),
+                    vendor: Some("antigravity".to_owned()),
+                    workspace: Some("/repo".to_owned()),
+                    mode: Some(RegisterMode::Listen),
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                None,
+                None,
+                waiter_cancel,
+                move |session_id| async move {
+                    let _ = bind_started_tx.send(());
+                    let _ = release_bind_rx.await;
+                    bind_broker
+                        .bind_mcp_session(mcp_id, &session_id)
+                        .await
+                        .unwrap();
+                },
+            )
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), bind_started_rx)
+        .await
+        .expect("on_bind must start promptly")
+        .unwrap();
+
+    // Waiter must not be registered in WakeupHub until async on_bind completes.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        broker.active_waiter_count(),
+        0,
+        "waiter must not park in WakeupHub before on_bind finishes"
+    );
+
+    release_bind_tx.send(()).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while broker.active_waiter_count() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for waiter to park after on_bind completed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let stored = broker
+        .load_mcp_session(mcp_id)
+        .await
+        .unwrap()
+        .expect("stored MCP session must exist");
+    assert_eq!(
+        stored
+            .bound_session_id
+            .as_ref()
+            .map(crate::core::SessionId::as_str),
+        Some("agy-async-bind"),
+        "MCP session binding must be durable before waiter parks"
+    );
+
+    cancel.cancel();
+    let (resolved_id, resp) = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("cancelled waiter must exit promptly")
+        .unwrap();
+    assert_eq!(resolved_id.as_str(), "agy-async-bind");
+    assert!(resp.cancelled);
+    assert!(resp.session_secret.is_some());
+}
+
+#[tokio::test]
+async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflicting_session_id() {
+    let broker = test_broker();
+    let reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-bound-meta".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: Some("listener".to_owned()),
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Matching session_id + vendor + workspace on an already-bound connection takes WaitAuthPlan::Bound.
+    let (resolved_id, resp) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agy-bound-meta".to_owned()),
+                vendor: Some("antigravity".to_owned()),
+                workspace: Some("/repo".to_owned()),
+                mode: Some(RegisterMode::Listen),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&reg.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved_id, reg.session.session_id);
+    assert!(resp.timed_out);
+    assert_eq!(resp.session_secret, None);
+
+    // Conflicting session_id on a bound connection must still fail with UnauthorizedSession.
+    let err = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("other-session".to_owned()),
+                vendor: Some("antigravity".to_owned()),
+                workspace: Some("/repo".to_owned()),
+                mode: Some(RegisterMode::Listen),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&reg.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    let BrokerError::Domain(DomainError::UnauthorizedSession { session_id }) = err else {
+        panic!("expected UnauthorizedSession, got {err:?}");
+    };
+    assert_eq!(session_id.as_str(), "other-session");
 }
