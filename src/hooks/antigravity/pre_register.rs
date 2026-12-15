@@ -41,6 +41,7 @@ enum BrokerPreToolInput<'a> {
     },
     WaitForMessage {
         session_id: Option<&'a str>,
+        has_registration_metadata: bool,
         shape: ToolInputShape,
     },
 }
@@ -128,9 +129,13 @@ pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
 ///     cached `session_secret` via Antigravity `"overwrite"` while preserving explicit non-empty
 ///     values.
 /// - For `wait_for_message`:
+///   - Enforces title parity (and sets an unset conversation title via `ConversationService`
+///     when available) whenever the call carries registration metadata (`vendor` or `workspace`)
+///     or the conversation has cached title state.
 ///   - Injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching cached
-///     `session_secret` via Antigravity `"overwrite"` unless the call explicitly targets a
-///     different `session_id` than the cached conversation session.
+///     `session_secret` via Antigravity `"overwrite"` without clobbering explicit values,
+///     unless an untitled conversation explicitly targets a different `session_id` than its
+///     cached session.
 pub async fn evaluate_pre_register_with_state(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
@@ -173,134 +178,172 @@ pub async fn evaluate_pre_register_with_context(
             decision: HookDecision::Allow,
             resolved_title: None,
         }),
-        BrokerPreToolInput::WaitForMessage { session_id, shape } => Ok(PreRegisterOutcome {
-            decision: maybe_inject_wait_fields(
-                session_id,
-                cached.as_ref(),
-                resolved_workspace,
-                context.launch_mode,
-                shape,
-            ),
-            resolved_title: None,
-        }),
+        BrokerPreToolInput::WaitForMessage {
+            session_id: requested,
+            has_registration_metadata,
+            shape,
+        } => {
+            let has_cached_title = cached
+                .as_ref()
+                .and_then(|state| non_empty_trimmed(state.title.as_deref()))
+                .is_some();
+            if has_registration_metadata || has_cached_title {
+                evaluate_parity_and_inject(
+                    requested,
+                    env,
+                    state_dir,
+                    cached.as_ref(),
+                    resolved_workspace,
+                    context.launch_mode,
+                    shape,
+                    now_ms,
+                )
+                .await
+            } else {
+                Ok(PreRegisterOutcome {
+                    decision: maybe_inject_wait_fields(
+                        requested,
+                        cached.as_ref(),
+                        resolved_workspace,
+                        context.launch_mode,
+                        shape,
+                    ),
+                    resolved_title: None,
+                })
+            }
+        }
         BrokerPreToolInput::Register {
             session_id: requested,
             shape,
         } => {
-            if let Some(env) = env {
-                let client = conversation_service_client()?;
-                let current_title = get_conversation_title(&client, env).await?;
+            evaluate_parity_and_inject(
+                requested,
+                env,
+                state_dir,
+                cached.as_ref(),
+                resolved_workspace,
+                context.launch_mode,
+                shape,
+                now_ms,
+            )
+            .await
+        }
+    }
+}
 
-                match decide_title_sync_action(current_title.as_deref(), requested) {
-                    TitleSyncAction::SetInitialTitle(title) => {
-                        update_conversation_title(&client, env, &title).await?;
-                        if let Some(dir) = state_dir {
-                            let _ = record_conversation_title(
-                                dir,
-                                &env.conversation_id,
-                                &title,
-                                now_ms,
-                            );
-                        }
-                        let decision = maybe_inject_register_fields(
-                            Some(title.as_str()),
-                            cached.as_ref(),
-                            resolved_workspace,
-                            context.launch_mode,
-                            shape,
-                        );
-                        Ok(PreRegisterOutcome {
-                            decision,
-                            resolved_title: Some(title),
-                        })
-                    }
-                    TitleSyncAction::ValidateParity => {
-                        let Some(title) = non_empty_trimmed(current_title.as_deref()) else {
-                            return Ok(PreRegisterOutcome {
-                                decision: validate_session_name_parity(
-                                    requested,
-                                    None,
-                                    ANTIGRAVITY_RENAME_HINT,
-                                ),
-                                resolved_title: None,
-                            });
-                        };
-                        if let Some(req) = requested
-                            && req != title
-                        {
-                            return Ok(PreRegisterOutcome {
-                                decision: validate_session_name_parity(
-                                    Some(req),
-                                    Some(title),
-                                    ANTIGRAVITY_RENAME_HINT,
-                                ),
-                                resolved_title: None,
-                            });
-                        }
-                        if let Some(dir) = state_dir {
-                            let _ =
-                                record_conversation_title(dir, &env.conversation_id, title, now_ms);
-                        }
-                        let decision = maybe_inject_register_fields(
-                            Some(title),
-                            cached.as_ref(),
-                            resolved_workspace,
-                            context.launch_mode,
-                            shape,
-                        );
-                        Ok(PreRegisterOutcome {
-                            decision,
-                            resolved_title: Some(title.to_owned()),
-                        })
-                    }
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_parity_and_inject(
+    requested: Option<&str>,
+    env: Option<&ConversationServiceEnv>,
+    state_dir: Option<&Path>,
+    cached: Option<&AntigravityConversationState>,
+    resolved_workspace: Option<&str>,
+    launch_mode: Option<&str>,
+    shape: ToolInputShape,
+    now_ms: i64,
+) -> Result<PreRegisterOutcome, HookError> {
+    if let Some(env) = env {
+        let client = conversation_service_client()?;
+        let current_title = get_conversation_title(&client, env).await?;
+
+        match decide_title_sync_action(current_title.as_deref(), requested) {
+            TitleSyncAction::SetInitialTitle(title) => {
+                update_conversation_title(&client, env, &title).await?;
+                if let Some(dir) = state_dir {
+                    let _ = record_conversation_title(dir, &env.conversation_id, &title, now_ms);
                 }
-            } else {
-                let cached_title = cached
-                    .as_ref()
-                    .and_then(|state| non_empty_trimmed(state.title.as_deref()));
-                if let Some(expected_title) = cached_title {
-                    if let Some(req) = requested
-                        && req != expected_title
-                    {
-                        return Ok(PreRegisterOutcome {
-                            decision: validate_session_name_parity(
-                                Some(req),
-                                Some(expected_title),
-                                ANTIGRAVITY_RENAME_HINT,
-                            ),
-                            resolved_title: None,
-                        });
-                    }
-                    let decision = maybe_inject_register_fields(
-                        Some(expected_title),
-                        cached.as_ref(),
-                        resolved_workspace,
-                        context.launch_mode,
-                        shape,
-                    );
-                    Ok(PreRegisterOutcome {
-                        decision,
-                        resolved_title: Some(expected_title.to_owned()),
-                    })
-                } else {
-                    let effective_sid = requested.or_else(|| {
-                        cached
-                            .as_ref()
-                            .and_then(|state| non_empty_trimmed(state.session_id.as_deref()))
-                    });
-                    let decision = maybe_inject_register_fields(
-                        effective_sid,
-                        cached.as_ref(),
-                        resolved_workspace,
-                        context.launch_mode,
-                        shape,
-                    );
-                    Ok(PreRegisterOutcome {
-                        decision,
-                        resolved_title: effective_sid.map(ToOwned::to_owned),
-                    })
-                }
+                let decision = maybe_inject_register_fields(
+                    Some(title.as_str()),
+                    cached,
+                    resolved_workspace,
+                    launch_mode,
+                    shape,
+                );
+                Ok(PreRegisterOutcome {
+                    decision,
+                    resolved_title: Some(title),
+                })
             }
+            TitleSyncAction::ValidateParity => {
+                let Some(title) = non_empty_trimmed(current_title.as_deref()) else {
+                    return Ok(PreRegisterOutcome {
+                        decision: validate_session_name_parity(
+                            requested,
+                            None,
+                            ANTIGRAVITY_RENAME_HINT,
+                        ),
+                        resolved_title: None,
+                    });
+                };
+                if let Some(req) = requested
+                    && req != title
+                {
+                    return Ok(PreRegisterOutcome {
+                        decision: validate_session_name_parity(
+                            Some(req),
+                            Some(title),
+                            ANTIGRAVITY_RENAME_HINT,
+                        ),
+                        resolved_title: None,
+                    });
+                }
+                if let Some(dir) = state_dir {
+                    let _ = record_conversation_title(dir, &env.conversation_id, title, now_ms);
+                }
+                let decision = maybe_inject_register_fields(
+                    Some(title),
+                    cached,
+                    resolved_workspace,
+                    launch_mode,
+                    shape,
+                );
+                Ok(PreRegisterOutcome {
+                    decision,
+                    resolved_title: Some(title.to_owned()),
+                })
+            }
+        }
+    } else {
+        let cached_title = cached.and_then(|state| non_empty_trimmed(state.title.as_deref()));
+        if let Some(expected_title) = cached_title {
+            if let Some(req) = requested
+                && req != expected_title
+            {
+                return Ok(PreRegisterOutcome {
+                    decision: validate_session_name_parity(
+                        Some(req),
+                        Some(expected_title),
+                        ANTIGRAVITY_RENAME_HINT,
+                    ),
+                    resolved_title: None,
+                });
+            }
+            let decision = maybe_inject_register_fields(
+                Some(expected_title),
+                cached,
+                resolved_workspace,
+                launch_mode,
+                shape,
+            );
+            Ok(PreRegisterOutcome {
+                decision,
+                resolved_title: Some(expected_title.to_owned()),
+            })
+        } else {
+            let effective_sid = requested.or_else(|| {
+                cached.and_then(|state| non_empty_trimmed(state.session_id.as_deref()))
+            });
+            let decision = maybe_inject_register_fields(
+                effective_sid,
+                cached,
+                resolved_workspace,
+                launch_mode,
+                shape,
+            );
+            Ok(PreRegisterOutcome {
+                decision,
+                resolved_title: effective_sid.map(ToOwned::to_owned),
+            })
         }
     }
 }
@@ -479,6 +522,15 @@ fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
         .is_none_or(str::is_empty)
 }
 
+fn has_registration_metadata(args: &Value) -> bool {
+    ["vendor", "workspace"].into_iter().any(|key| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+            .is_some()
+    })
+}
+
 /// Extracts `register` or `wait_for_message` arguments if the hook payload targets `agentelegraph`.
 fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> BrokerPreToolInput<'_> {
     let (name, args) = match &payload.tool_call {
@@ -508,10 +560,15 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
             .and_then(|a| a.get("session_id"))
             .and_then(Value::as_str)
             .and_then(|s| non_empty_trimmed(Some(s)));
+        let has_reg_meta = inner.is_some_and(has_registration_metadata);
         let shape = ToolInputShape::CallMcpTool(args.as_object().cloned().unwrap_or_default());
         return match tool {
             "register" => BrokerPreToolInput::Register { session_id, shape },
-            "wait_for_message" => BrokerPreToolInput::WaitForMessage { session_id, shape },
+            "wait_for_message" => BrokerPreToolInput::WaitForMessage {
+                session_id,
+                has_registration_metadata: has_reg_meta,
+                shape,
+            },
             _ => BrokerPreToolInput::NotBrokerTool,
         };
     }
@@ -527,6 +584,8 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
         .or_else(|| payload.arguments.get("session_id"))
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)));
+    let has_reg_meta =
+        has_registration_metadata(args) || has_registration_metadata(&payload.arguments);
     let base_map = args
         .as_object()
         .or_else(|| payload.arguments.as_object())
@@ -537,7 +596,11 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
     if is_register {
         BrokerPreToolInput::Register { session_id, shape }
     } else {
-        BrokerPreToolInput::WaitForMessage { session_id, shape }
+        BrokerPreToolInput::WaitForMessage {
+            session_id,
+            has_registration_metadata: has_reg_meta,
+            shape,
+        }
     }
 }
 
@@ -1174,7 +1237,7 @@ mod tests {
                 "session_secret": "sec-cached-999",
             }))
         );
-        assert_eq!(wait_direct_out.resolved_title, None);
+        assert_eq!(wait_direct_out.resolved_title.as_deref(), Some("agy-peer"));
 
         let wait_wrapped = json!({
             "conversationId": "conv-sec",
@@ -1214,7 +1277,7 @@ mod tests {
             }))
         );
 
-        // 5. wait_for_message for a different session_id does NOT receive the cached secret.
+        // 5. wait_for_message with a divergent session_id against a cached title is denied for parity.
         let wait_other = json!({
             "conversationId": "conv-sec",
             "tool_name": "mcp_agentelegraph_broker_wait_for_message",
@@ -1230,7 +1293,161 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(wait_other_out.decision, HookDecision::Allow);
+        assert!(matches!(wait_other_out.decision, HookDecision::Deny { .. }));
+        assert_eq!(wait_other_out.resolved_title, None);
+
+        // 6. On an untitled conversation with only cached credentials, a non-auto-registering
+        //    wait_for_message targeting a different session_id is allowed without leaking the secret.
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-untitled-sec",
+            "agy-untitled",
+            "sec-u1",
+            4_600,
+        )
+        .unwrap();
+        let wait_untitled_other = json!({
+            "conversationId": "conv-untitled-sec",
+            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_input": { "session_id": "other-peer", "timeout_seconds": 0 }
+        })
+        .to_string();
+        let wait_untitled_other_out = evaluate_pre_register_with_state(
+            &wait_untitled_other,
+            None,
+            Some(state_dir.path()),
+            None,
+            4_700,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wait_untitled_other_out.decision, HookDecision::Allow);
+        assert_eq!(wait_untitled_other_out.resolved_title, None);
+    }
+
+    #[tokio::test]
+    async fn auto_registering_wait_for_message_syncs_unset_title_and_enforces_parity() {
+        let stored_title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let state_dir = tempfile::tempdir().unwrap();
+
+        let app =
+            Router::new()
+                .route(
+                    "/product.v1.ConversationService/GetConversation",
+                    post(
+                        |State(state): State<Arc<Mutex<Option<String>>>>| async move {
+                            let title = state.lock().unwrap().clone();
+                            Json(json!({
+                                "id": "conv-wait-sync",
+                                "annotations": { "title": title },
+                                "metadata": {},
+                                "state": {},
+                            }))
+                        },
+                    ),
+                )
+                .route(
+                    "/product.v1.ConversationService/UpdateConversation",
+                    post(
+                        |State(state): State<Arc<Mutex<Option<String>>>>,
+                         Json(body): Json<Value>| async move {
+                            if let Some(t) = body
+                                .get("annotations")
+                                .and_then(|a| a.get("title"))
+                                .and_then(Value::as_str)
+                            {
+                                *state.lock().unwrap() = Some(t.to_owned());
+                            }
+                            Json(json!({}))
+                        },
+                    ),
+                )
+                .with_state(stored_title.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env = ConversationServiceEnv {
+            ls_address: addr.to_string(),
+            csrf_token: "test-token".to_owned(),
+            conversation_id: "conv-wait-sync".to_owned(),
+        };
+        let context = AntigravityPreRegisterContext {
+            workspace: Some("/work/repo"),
+            launch_mode: Some("listen"),
+        };
+
+        // 1. Auto-registering wait_for_message sets unset title via ConversationService and injects missing fields.
+        let auto_wait = json!({
+            "conversationId": "conv-wait-sync",
+            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_input": {
+                "session_id": "agy-auto",
+                "vendor": "antigravity",
+                "timeout_seconds": -1
+            }
+        })
+        .to_string();
+        let out = evaluate_pre_register_with_context(
+            &auto_wait,
+            Some(&env),
+            Some(state_dir.path()),
+            None,
+            &context,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.resolved_title.as_deref(), Some("agy-auto"));
+        assert_eq!(stored_title.lock().unwrap().as_deref(), Some("agy-auto"));
+        assert_eq!(
+            out.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "overwrite": {
+                    "session_id": "agy-auto",
+                    "vendor": "antigravity",
+                    "workspace": "/work/repo",
+                    "mode": "listen",
+                    "timeout_seconds": -1,
+                }
+            })
+        );
+        let cached = load_conversation_state(state_dir.path(), "conv-wait-sync").unwrap();
+        assert_eq!(cached.title.as_deref(), Some("agy-auto"));
+
+        // 2. Subsequent wait_for_message with divergent session_id is denied.
+        let mismatch_wait = json!({
+            "conversationId": "conv-wait-sync",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agentelegraph_broker",
+                    "ToolName": "wait_for_message",
+                    "Arguments": {
+                        "session_id": "agy-wrong",
+                        "workspace": "/work/repo",
+                        "timeout_seconds": -1
+                    }
+                }
+            }
+        })
+        .to_string();
+        let mismatch_out = evaluate_pre_register_with_context(
+            &mismatch_wait,
+            Some(&env),
+            Some(state_dir.path()),
+            None,
+            &context,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(mismatch_out.decision, HookDecision::Deny { .. }));
+        assert_eq!(mismatch_out.resolved_title, None);
     }
 
     #[tokio::test]
