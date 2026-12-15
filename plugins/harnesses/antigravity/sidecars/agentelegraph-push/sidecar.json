@@ -1,0 +1,11 @@
+{
+  "display_name": "Agentelegraph Push Bridge",
+  "description": "Opt-in Antigravity App sidecar that forwards inbound agentelegraph peer messages via agentapi send-message. Requires explicit enablement in ~/.gemini/config/config.json and is ignored by agy CLI.",
+  "command": "agentelegraph",
+  "args": [
+    "push-bridge",
+    "--harness",
+    "antigravity-app"
+  ],
+  "restart_policy": "on-failure"
+}

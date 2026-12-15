@@ -5,6 +5,7 @@ mod config;
 mod hook;
 mod launch;
 mod preview;
+mod push_bridge;
 mod serve;
 mod session_title;
 mod sessions;
@@ -255,6 +256,50 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run an opt-in sidecar bridge forwarding inbound broker messages to a desktop harness.
+    PushBridge {
+        /// Target harness adapter for the push bridge.
+        #[arg(long, value_enum, default_value_t = PushBridgeHarnessArg::AntigravityApp)]
+        harness: PushBridgeHarnessArg,
+        #[command(flatten)]
+        broker: BrokerUrlArgs,
+        /// Override directory containing Antigravity conversation state cache files.
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+        /// Poll interval in milliseconds between broker inbox checks.
+        #[arg(
+            long = "poll-interval-ms",
+            default_value_t = push_bridge::DEFAULT_POLL_INTERVAL_MS,
+            value_parser = clap::value_parser!(u64).range(10..),
+            value_name = "MS"
+        )]
+        poll_interval_ms: u64,
+        /// Bounded timeout in milliseconds for each `agentapi send-message` invocation.
+        #[arg(
+            long = "agentapi-timeout-ms",
+            default_value_t = push_bridge::DEFAULT_AGENTAPI_TIMEOUT_MS,
+            value_parser = clap::value_parser!(u64).range(100..),
+            value_name = "MS"
+        )]
+        agentapi_timeout_ms: u64,
+        /// Run a single discovery and delivery cycle and then exit.
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PushBridgeHarnessArg {
+    #[value(name = "antigravity-app")]
+    AntigravityApp,
+}
+
+impl From<PushBridgeHarnessArg> for push_bridge::PushBridgeHarness {
+    fn from(value: PushBridgeHarnessArg) -> Self {
+        match value {
+            PushBridgeHarnessArg::AntigravityApp => Self::AntigravityApp,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -413,6 +458,26 @@ pub async fn run(cli: Cli) -> ExitCode {
         Some(Command::Preview { config, format }) => preview::run(config.as_deref(), format),
         Some(Command::SessionTitle { set, ensure, json }) => {
             session_title::run(set.as_deref(), ensure.as_deref(), json).await
+        }
+        Some(Command::PushBridge {
+            harness,
+            broker,
+            state_dir,
+            poll_interval_ms,
+            agentapi_timeout_ms,
+            once,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            push_bridge::run(
+                harness.into(),
+                broker.config.as_deref(),
+                &flags,
+                state_dir,
+                poll_interval_ms,
+                agentapi_timeout_ms,
+                once,
+            )
+            .await
         }
         Some(Command::Status { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
@@ -639,6 +704,38 @@ mod tests {
                 "b"
             ])
             .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "push-bridge",
+                "--harness",
+                "antigravity-app"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "push-bridge",
+                "--harness",
+                "antigravity-app",
+                "--port",
+                "8080",
+                "--poll-interval-ms",
+                "250",
+                "--agentapi-timeout-ms",
+                "5000",
+                "--once"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "push-bridge", "--harness", "unknown"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "push-bridge", "--poll-interval-ms", "5"])
+                .is_err()
         );
     }
 }
