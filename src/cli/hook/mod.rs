@@ -16,6 +16,7 @@ enum SyncHookAction {
     ClaudePostRegister,
     ClaudePostWaitForMessage,
     AntigravityPostRegister,
+    AntigravityPostInvocation,
     CodexCheckSession {
         rollout: PathBuf,
         session_id: String,
@@ -27,6 +28,9 @@ pub async fn run(action: HookCommand) -> ExitCode {
         HookCommand::AntigravitySessionStart => antigravity::run_session_start().await,
         HookCommand::AntigravityPreRegister => antigravity::run_pre_register().await,
         HookCommand::AntigravityPostRegister => run_sync(SyncHookAction::AntigravityPostRegister),
+        HookCommand::AntigravityPostInvocation => {
+            run_sync(SyncHookAction::AntigravityPostInvocation)
+        }
         HookCommand::AntigravityStop => antigravity::run_stop().await,
         HookCommand::ClaudeSessionStart => claude::run_session_start().await,
         HookCommand::ClaudePromptSubmit => claude::run_prompt_submit().await,
@@ -69,6 +73,9 @@ fn run_sync_with_io(
         SyncHookAction::AntigravityPostRegister => {
             antigravity::run_post_register(reader, stdout, stderr)
         }
+        SyncHookAction::AntigravityPostInvocation => {
+            antigravity::run_post_invocation(reader, stdout, stderr)
+        }
         SyncHookAction::CodexCheckSession {
             rollout,
             session_id,
@@ -99,6 +106,7 @@ mod tests {
             SyncHookAction::ClaudePostRegister,
             SyncHookAction::ClaudePostWaitForMessage,
             SyncHookAction::AntigravityPostRegister,
+            SyncHookAction::AntigravityPostInvocation,
         ];
 
         for action in actions {

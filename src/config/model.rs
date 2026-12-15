@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// Message and session list display formatting configuration.
 pub use crate::core::DisplayFormat as DisplayConfig;
+pub use crate::core::ProgrammaticRenderPolicy;
 
 /// Validated runtime configuration for `agentelegraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

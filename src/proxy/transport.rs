@@ -11,10 +11,18 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::BrokerClient;
-use crate::client::mcp::parse_mcp_response_body;
-use crate::core::SessionId;
-use crate::hooks::antigravity::default_state_dir as default_antigravity_state_dir;
+use crate::client::mcp::{parse_mcp_response_body, unwrap_tool_call_result};
+use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
+use crate::core::{
+    DisplayCapability, DisplayFormat, RenderTarget, SessionId, display_capability,
+    format_tool_result_card,
+};
+use crate::hooks::antigravity::{
+    default_state_dir as default_antigravity_state_dir, enqueue_display_card,
+};
 use crate::hooks::claude::default_secrets_dir as default_claude_secrets_dir;
+use crate::util::now_unix_ms;
+use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
 
 use super::state::{ProxyRetryPolicy, UpstreamFailure};
 
@@ -518,6 +526,136 @@ fn scan_dir_for_session_secret(dir: &Path, target_session_id: &str) -> Option<St
     best.map(|(_, secret)| secret)
 }
 
+/// Resolves the Antigravity `conversation_id` for a proxy session, preferring
+/// `env_conv_id` (`ANTIGRAVITY_CONVERSATION_ID`) and falling back to scanning
+/// `<state_dir>/*.json` for the latest entry matching `session_id`.
+#[must_use]
+pub fn lookup_antigravity_conversation_id(
+    state_dir: &Path,
+    env_conv_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(cid) = non_empty_trimmed(env_conv_id) {
+        return Some(cid.to_owned());
+    }
+    let target = non_empty_trimmed(session_id)?;
+    let entries = std::fs::read_dir(state_dir).ok()?;
+    let mut best: Option<(i64, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
+            continue;
+        };
+        if parsed.get("session_id").and_then(Value::as_str) != Some(target) {
+            continue;
+        }
+        let Some(cid) = parsed
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .and_then(|s| non_empty_trimmed(Some(s)))
+        else {
+            continue;
+        };
+        let updated_at = parsed
+            .get("updated_at_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if best.as_ref().is_none_or(|(ts, _)| updated_at >= *ts) {
+            best = Some((updated_at, cid.to_owned()));
+        }
+    }
+    best.map(|(_, cid)| cid)
+}
+
+/// Context for enqueueing a completed tool card into Antigravity's local display queue.
+#[derive(Debug, Clone, Copy)]
+pub struct AntigravityDisplayQueueContext<'a> {
+    pub vendor: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub state_dir: Option<&'a Path>,
+    pub env_conv_id: Option<&'a str>,
+    pub display: &'a DisplayFormat,
+    pub now_ms: i64,
+}
+
+/// Enqueues a formatted Markdown card into Antigravity's per-conversation pending-display
+/// queue when a completed MCP `tools/call` response has `echo_rendered: false` for an
+/// Antigravity session.
+///
+/// Returns `true` if a card was written. Best-effort: I/O or parse errors never break
+/// proxy forwarding.
+pub fn enqueue_antigravity_display_card_with_context(
+    tool_name: &str,
+    tool_result: &Value,
+    ctx: &AntigravityDisplayQueueContext<'_>,
+) -> bool {
+    let Some(dir) = ctx.state_dir else {
+        return false;
+    };
+    let is_antigravity = match ctx.vendor.and_then(|v| non_empty_trimmed(Some(v))) {
+        Some(v) => display_capability(v) == DisplayCapability::ProgrammaticInlineMarkdown,
+        None => non_empty_trimmed(ctx.env_conv_id).is_some(),
+    };
+    if !is_antigravity {
+        return false;
+    }
+
+    let Ok(envelope) = unwrap_tool_call_result(tool_result) else {
+        return false;
+    };
+    if envelope.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+
+    let Some(card) = format_tool_result_card(
+        tool_name,
+        &envelope,
+        ctx.display,
+        RenderTarget::Markdown,
+        ctx.now_ms,
+    ) else {
+        return false;
+    };
+
+    let Some(conv_id) = lookup_antigravity_conversation_id(dir, ctx.env_conv_id, ctx.session_id)
+    else {
+        return false;
+    };
+    enqueue_display_card(dir, &conv_id, &card, ctx.now_ms).unwrap_or(false)
+}
+
+/// Process-environment wrapper around [`enqueue_antigravity_display_card_with_context`]
+/// used by `agentelegraph mcp-proxy`.
+pub fn maybe_enqueue_antigravity_display_card(
+    tool_name: &str,
+    tool_result: &Value,
+    vendor: Option<&str>,
+    session_id: Option<&str>,
+) {
+    let state_dir = default_antigravity_state_dir();
+    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    let Ok(effective) =
+        load_from_environment(None, &FlagOverrides::default()).or_else(|_| load_shipped_defaults())
+    else {
+        return;
+    };
+    let ctx = AntigravityDisplayQueueContext {
+        vendor,
+        session_id,
+        state_dir: state_dir.as_deref(),
+        env_conv_id: env_conv_id.as_deref(),
+        display: &effective.config.display,
+        now_ms: now_unix_ms(),
+    };
+    let _ = enqueue_antigravity_display_card_with_context(tool_name, tool_result, &ctx);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -576,5 +714,89 @@ mod tests {
             Some("sec-other")
         );
         assert_eq!(scan_dir_for_session_secret(dir.path(), "missing"), None);
+    }
+
+    #[test]
+    fn enqueue_antigravity_display_card_handles_tools_and_ignores_echo_true_or_other_vendors() {
+        use crate::hooks::antigravity::drain_display_cards;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+        let display = load_shipped_defaults().unwrap().config.display;
+
+        let send_result = json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "message": {
+                        "id": 7,
+                        "from_session": "agy-1",
+                        "to_session": "claude-1",
+                        "thread_id": "Zero echo",
+                        "state": "pending",
+                        "created_at": 1_000
+                    },
+                    "echo_rendered": false
+                }).to_string()
+            }]
+        });
+
+        // Non-Antigravity vendor does not enqueue into Antigravity's display queue.
+        let claude_ctx = AntigravityDisplayQueueContext {
+            vendor: Some("claude-code"),
+            session_id: Some("claude-1"),
+            state_dir: Some(&state_dir),
+            env_conv_id: Some("conv-1"),
+            display: &display,
+            now_ms: 2_000,
+        };
+        assert!(!enqueue_antigravity_display_card_with_context(
+            "send_message",
+            &send_result,
+            &claude_ctx,
+        ));
+
+        // echo_rendered: true does not enqueue (agent echoes Markdown itself).
+        let echo_true_result = json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "message": {
+                        "id": 8,
+                        "from_session": "agy-1",
+                        "to_session": "claude-1",
+                        "state": "pending",
+                        "created_at": 1_000
+                    },
+                    "echo_rendered": true,
+                    "rendered": "📤 ❯❯❯ 🤖·`claude-1`  🔖·`8`"
+                }).to_string()
+            }]
+        });
+        let agy_ctx = AntigravityDisplayQueueContext {
+            vendor: Some("antigravity"),
+            session_id: Some("agy-1"),
+            state_dir: Some(&state_dir),
+            env_conv_id: Some("conv-1"),
+            display: &display,
+            now_ms: 2_001,
+        };
+        assert!(!enqueue_antigravity_display_card_with_context(
+            "send_message",
+            &echo_true_result,
+            &agy_ctx,
+        ));
+
+        // Antigravity with echo_rendered: false enqueues Markdown card.
+        assert!(enqueue_antigravity_display_card_with_context(
+            "send_message",
+            &send_result,
+            &agy_ctx,
+        ));
+
+        let drained = drain_display_cards(&state_dir, "conv-1").unwrap();
+        assert!(drained.contains("📤 ❯❯❯ 🤖·`claude-1`"), "got: {drained}");
+        assert!(drained.contains("Zero echo"), "got: {drained}");
+        assert!(drained.contains("🔖·`7`"), "got: {drained}");
     }
 }

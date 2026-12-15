@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::config::load_shipped_defaults;
+use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
 use crate::hooks::{is_register_tool_name, is_wait_for_message_tool_name};
 use crate::util::xdg::non_empty_trimmed;
 
@@ -25,10 +27,21 @@ pub struct PostRegisterOutcome {
 ///
 /// Caches any returned `session_secret` keyed by Claude's internal `session_id` (when available),
 /// returns the resolved `registered_session_id` so the CLI shell can synchronize multiplexer
-/// tab titles, and populates `hook_output` with `{"systemMessage": "..."}` when `unread_count > 0`.
+/// tab titles, and populates `hook_output` with `{"systemMessage": "..."}` when `echo_rendered`
+/// is `false` on `register` or when `unread_count > 0`.
 pub fn evaluate_post_register_outcome(
     raw_json: &str,
     env: &ClaudeHookEnv,
+) -> Option<PostRegisterOutcome> {
+    evaluate_post_register_outcome_with_style(raw_json, env, None)
+}
+
+/// Style-aware variant of [`evaluate_post_register_outcome`] formatting programmatic
+/// registration confirmations with `fmt` (falling back to shipped defaults when `None`).
+pub fn evaluate_post_register_outcome_with_style(
+    raw_json: &str,
+    env: &ClaudeHookEnv,
+    fmt: Option<&DisplayFormat>,
 ) -> Option<PostRegisterOutcome> {
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
     if !payload.tool_name.is_empty()
@@ -85,22 +98,47 @@ pub fn evaluate_post_register_outcome(
         let _ = save_cached_secret(secrets_dir, claude_sid, &cached);
     }
 
+    let is_register =
+        is_register_tool_name(&payload.tool_name) || envelope.get("session").is_some();
+    let echo_rendered = envelope.get("echo_rendered").and_then(Value::as_bool);
+    let mut parts: Vec<String> = Vec::new();
+    if is_register && echo_rendered == Some(false) {
+        let owned_default;
+        let effective_fmt = match fmt {
+            Some(f) => Some(f),
+            None => {
+                owned_default = load_shipped_defaults().ok().map(|e| e.config.display);
+                owned_default.as_ref()
+            }
+        };
+        if let Some(style) = effective_fmt
+            && let Some(card) =
+                format_tool_result_card("register", &envelope, style, RenderTarget::Plain, 0)
+        {
+            parts.push(card);
+        }
+    }
+
     let unread_count = envelope
         .get("unread_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let hook_output = if unread_count == 0 {
-        None
-    } else {
+    if unread_count > 0 {
         let noun = if unread_count == 1 {
             "message"
         } else {
             "messages"
         };
+        parts.push(format!(
+            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
+        ));
+    }
+
+    let hook_output = if parts.is_empty() {
+        None
+    } else {
         Some(json!({
-            "systemMessage": format!(
-                "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
-            )
+            "systemMessage": parts.join("\n")
         }))
     };
 
@@ -279,6 +317,39 @@ mod tests {
         assert_eq!(
             evaluate_post_register_outcome(&no_secret_payload, &env),
             None
+        );
+    }
+
+    #[test]
+    fn post_register_emits_programmatic_confirmation_when_echo_rendered_is_false() {
+        let env = ClaudeHookEnv::default();
+        let payload = serde_json::json!({
+            "session_id": "claude-uuid-900",
+            "tool_name": "mcp__agentelegraph__register",
+            "tool_response": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::json!({
+                        "session": { "session_id": "claude-zero-echo" },
+                        "session_secret": "sec-zero",
+                        "mode": "listen",
+                        "echo_rendered": false,
+                        "unread_count": 0
+                    }).to_string()
+                }]
+            }
+        })
+        .to_string();
+
+        let outcome = evaluate_post_register_outcome(&payload, &env).unwrap();
+        assert_eq!(outcome.registered_session_id, "claude-zero-echo");
+        let msg = outcome.hook_output.unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            msg,
+            "📡 ❯ 🤖·claude-zero-echo listening for inbound messages"
         );
     }
 }

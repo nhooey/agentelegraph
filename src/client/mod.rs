@@ -774,8 +774,9 @@ mod tests {
         assert!(!created_body.session_secret.is_empty());
         assert_eq!(created_body.unread_count, 0);
         assert_eq!(created_body.active_peers.len(), 1);
-        assert!(created_body.echo_inbound_rendered);
-        assert!(!created_body.rendered.is_empty());
+        assert!(!created_body.echo_rendered);
+        assert!(!created_body.echo_inbound_rendered);
+        assert_eq!(created_body.rendered, None);
 
         // 2. Duplicate registration without session_secret returns 409 Conflict.
         let conflict_resp = client.register_session(&create_params).await.unwrap();

@@ -15,6 +15,7 @@
 mod card;
 mod format;
 mod table;
+mod tool_card;
 mod wrap;
 
 #[cfg(test)]
@@ -30,63 +31,92 @@ pub use self::card::{
     format_outbound_confirmation_with_style,
 };
 pub use self::format::{
-    DisplayFormat, PreviewMode, RenderTarget, detect_render_target, format_humantime_ms,
-    format_relative_age, format_utc_timestamp, parse_columns_env,
+    DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,
+    format_humantime_ms, format_relative_age, format_utc_timestamp, parse_columns_env,
 };
 pub use self::table::{
     SessionRow, format_sessions_with_style, render_example_exchange,
     render_example_exchange_with_width,
 };
+pub use self::tool_card::format_tool_result_card;
 
-/// How an interactive agent harness displays inbound `agentelegraph` messages
+/// How an interactive agent harness displays `agentelegraph` cards and confirmations
 /// to the human user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InboundDisplayCapability {
+pub enum DisplayCapability {
+    /// Harness renders inline Markdown cards via hook `injectSteps` carrying
+    /// `systemMessage: ""` and `metadata.user_markdown` (e.g., Antigravity CLI).
+    ProgrammaticInlineMarkdown,
     /// Harness receives programmatic push notifications via MCP Channels
     /// and/or PostToolUse `systemMessage` (e.g., Claude Code).
     ProgrammaticChannelAndHook,
-    /// Harness plugin renders programmatic TUI toasts on `wait_for_message`
-    /// completion (e.g., OpenCode).
+    /// Harness plugin renders programmatic TUI toasts on broker tool completions
+    /// and inbound messages (e.g., OpenCode).
     ProgrammaticTuiToast,
-    /// Harness cannot programmatically display inbound messages in the chat UI;
-    /// the agent echoes them via `SKILL.md` (e.g., Antigravity CLI, Codex).
+    /// Harness cannot programmatically display broker cards in the chat UI;
+    /// the agent echoes them via `SKILL.md` (e.g., Codex and hookless clients).
     SkillEcho,
 }
 
-impl InboundDisplayCapability {
-    /// Returns `true` when the harness displays inbound messages programmatically
+/// Backwards-compatible alias for [`DisplayCapability`].
+pub type InboundDisplayCapability = DisplayCapability;
+
+impl DisplayCapability {
+    /// Returns `true` when the harness displays broker cards programmatically
     /// without requiring the agent to echo them manually in its reply.
     pub const fn is_programmatic(self) -> bool {
         match self {
-            Self::ProgrammaticChannelAndHook | Self::ProgrammaticTuiToast => true,
+            Self::ProgrammaticInlineMarkdown
+            | Self::ProgrammaticChannelAndHook
+            | Self::ProgrammaticTuiToast => true,
             Self::SkillEcho => false,
         }
     }
 
-    /// Resolves the inbound display capability for a parsed [`ClientVendor`].
+    /// Resolves whether the broker should emit `echo_rendered: true` (and populate
+    /// `rendered` Markdown) for this harness capability under `policy`.
+    pub const fn should_echo_rendered(self, policy: ProgrammaticRenderPolicy) -> bool {
+        match policy {
+            ProgrammaticRenderPolicy::Auto => !self.is_programmatic(),
+            ProgrammaticRenderPolicy::Always => false,
+            ProgrammaticRenderPolicy::Never => true,
+        }
+    }
+
+    /// Resolves the display capability for a parsed [`ClientVendor`].
     pub const fn for_vendor(vendor: &ClientVendor) -> Self {
         match vendor {
-            ClientVendor::Known(harness) => harness.inbound_display_capability(),
+            ClientVendor::Known(harness) => harness.display_capability(),
             ClientVendor::Other(_) => Self::SkillEcho,
         }
     }
 }
 
 impl ClientVendor {
-    /// Returns this vendor's inbound message display capability.
-    pub const fn inbound_display_capability(&self) -> InboundDisplayCapability {
-        InboundDisplayCapability::for_vendor(self)
+    /// Returns this vendor's programmatic display capability.
+    pub const fn display_capability(&self) -> DisplayCapability {
+        DisplayCapability::for_vendor(self)
+    }
+
+    /// Backwards-compatible alias for [`Self::display_capability`].
+    pub const fn inbound_display_capability(&self) -> DisplayCapability {
+        self.display_capability()
     }
 }
 
-/// Resolves the inbound display capability for a raw vendor label (case-insensitive).
+/// Resolves the display capability for a raw vendor label (case-insensitive).
 ///
-/// Unknown or empty vendor labels safely fall back to [`InboundDisplayCapability::SkillEcho`].
-pub fn inbound_display_capability(vendor: &str) -> InboundDisplayCapability {
+/// Unknown or empty vendor labels safely fall back to [`DisplayCapability::SkillEcho`].
+pub fn display_capability(vendor: &str) -> DisplayCapability {
     match ClientVendor::parse(vendor) {
-        Ok(parsed) => InboundDisplayCapability::for_vendor(&parsed),
-        Err(_) => InboundDisplayCapability::SkillEcho,
+        Ok(parsed) => DisplayCapability::for_vendor(&parsed),
+        Err(_) => DisplayCapability::SkillEcho,
     }
+}
+
+/// Backwards-compatible alias for [`display_capability`].
+pub fn inbound_display_capability(vendor: &str) -> DisplayCapability {
+    display_capability(vendor)
 }
 
 /// Minimal borrowed fields needed to render an inbound message banner.

@@ -48,36 +48,54 @@ fn capability_maps_known_and_unknown_vendors() {
     assert!(inbound_display_capability("opencode").is_programmatic());
 
     assert_eq!(
-        inbound_display_capability("antigravity"),
-        InboundDisplayCapability::SkillEcho
+        display_capability("antigravity"),
+        DisplayCapability::ProgrammaticInlineMarkdown
     );
     assert_eq!(
-        inbound_display_capability("agy"),
-        InboundDisplayCapability::SkillEcho
+        display_capability("agy"),
+        DisplayCapability::ProgrammaticInlineMarkdown
     );
+    assert!(display_capability("antigravity").is_programmatic());
+    assert_eq!(display_capability("codex"), DisplayCapability::SkillEcho);
     assert_eq!(
-        inbound_display_capability("codex"),
-        InboundDisplayCapability::SkillEcho
+        display_capability("custom-agent"),
+        DisplayCapability::SkillEcho
     );
-    assert_eq!(
-        inbound_display_capability("custom-agent"),
-        InboundDisplayCapability::SkillEcho
-    );
-    assert_eq!(
-        inbound_display_capability("   "),
-        InboundDisplayCapability::SkillEcho
-    );
-    assert!(!inbound_display_capability("antigravity").is_programmatic());
-    assert!(!inbound_display_capability("codex").is_programmatic());
-    assert!(!inbound_display_capability("unknown").is_programmatic());
+    assert_eq!(display_capability("   "), DisplayCapability::SkillEcho);
+    assert!(!display_capability("codex").is_programmatic());
+    assert!(!display_capability("unknown").is_programmatic());
 
     assert_eq!(
-        ClientVendor::Known(Harness::ClaudeCode).inbound_display_capability(),
-        InboundDisplayCapability::ProgrammaticChannelAndHook
+        ClientVendor::Known(Harness::Antigravity).display_capability(),
+        DisplayCapability::ProgrammaticInlineMarkdown
     );
     assert_eq!(
-        ClientVendor::Known(Harness::OpenCode).inbound_display_capability(),
-        InboundDisplayCapability::ProgrammaticTuiToast
+        ClientVendor::Known(Harness::ClaudeCode).display_capability(),
+        DisplayCapability::ProgrammaticChannelAndHook
+    );
+    assert_eq!(
+        ClientVendor::Known(Harness::OpenCode).display_capability(),
+        DisplayCapability::ProgrammaticTuiToast
+    );
+    assert_eq!(
+        ClientVendor::Known(Harness::Codex).display_capability(),
+        DisplayCapability::SkillEcho
+    );
+
+    // ProgrammaticRenderPolicy resolution across capabilities.
+    assert!(
+        !DisplayCapability::ProgrammaticInlineMarkdown
+            .should_echo_rendered(ProgrammaticRenderPolicy::Auto)
+    );
+    assert!(
+        DisplayCapability::ProgrammaticInlineMarkdown
+            .should_echo_rendered(ProgrammaticRenderPolicy::Never)
+    );
+    assert!(DisplayCapability::SkillEcho.should_echo_rendered(ProgrammaticRenderPolicy::Auto));
+    assert!(!DisplayCapability::SkillEcho.should_echo_rendered(ProgrammaticRenderPolicy::Always));
+    assert!(
+        DisplayCapability::ProgrammaticChannelAndHook
+            .should_echo_rendered(ProgrammaticRenderPolicy::Never)
     );
 }
 

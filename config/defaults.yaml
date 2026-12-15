@@ -58,6 +58,8 @@ display:
   rule_max_width: 120
   # Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to rule_max_width).
   rule_fallback_width: 80
+  # Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
+  programmatic_render: auto
 
 launch:
   # Controls when `agentelegraph launch` prompts on /dev/tty for a session name (`on-collision`, `always`, or `never`).

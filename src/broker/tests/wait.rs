@@ -86,14 +86,10 @@ async fn wait_for_message_wakes_immediately_on_send() {
         .unwrap();
     assert_eq!(resolved_id, agy_reg.session.session_id);
     assert!(!resp.timed_out);
+    assert!(!resp.echo_rendered);
+    assert_eq!(resp.rendered, None);
     assert_eq!(resp.messages.len(), 1);
-    assert_eq!(resp.messages[0].body, None);
-    assert!(
-        resp.rendered
-            .as_deref()
-            .unwrap()
-            .contains("ping from codex")
-    );
+    assert_eq!(resp.messages[0].body.as_deref(), Some("ping from codex"));
 }
 
 #[tokio::test]
@@ -229,14 +225,12 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
         .unwrap();
     assert!(!next_resp.cancelled);
     assert!(!next_resp.timed_out);
+    assert!(!next_resp.echo_rendered);
+    assert_eq!(next_resp.rendered, None);
     assert_eq!(next_resp.messages.len(), 1);
-    assert_eq!(next_resp.messages[0].body, None);
-    assert!(
-        next_resp
-            .rendered
-            .as_deref()
-            .unwrap()
-            .contains("delivered to live waiter")
+    assert_eq!(
+        next_resp.messages[0].body.as_deref(),
+        Some("delivered to live waiter")
     );
 }
 
@@ -343,14 +337,12 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
         .unwrap();
     assert!(!second_resp.cancelled);
     assert!(!second_resp.timed_out);
+    assert!(!second_resp.echo_rendered);
+    assert_eq!(second_resp.rendered, None);
     assert_eq!(second_resp.messages.len(), 1);
-    assert_eq!(second_resp.messages[0].body, None);
-    assert!(
-        second_resp
-            .rendered
-            .as_deref()
-            .unwrap()
-            .contains("only for live waiter")
+    assert_eq!(
+        second_resp.messages[0].body.as_deref(),
+        Some("only for live waiter")
     );
 }
 
@@ -446,14 +438,12 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
         .expect("active waiter should remain active and receive message")
         .unwrap();
     assert!(!active_resp.cancelled);
+    assert!(!active_resp.echo_rendered);
+    assert_eq!(active_resp.rendered, None);
     assert_eq!(active_resp.messages.len(), 1);
-    assert_eq!(active_resp.messages[0].body, None);
-    assert!(
-        active_resp
-            .rendered
-            .as_deref()
-            .unwrap()
-            .contains("active waiter unaffected")
+    assert_eq!(
+        active_resp.messages[0].body.as_deref(),
+        Some("active waiter unaffected")
     );
 }
 
@@ -561,7 +551,7 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
         .unwrap();
     assert_eq!(resolved_id.as_str(), "agy-auto");
     assert!(drain_resp.timed_out);
-    assert!(drain_resp.echo_rendered);
+    assert!(!drain_resp.echo_rendered);
     assert!(drain_resp.session_secret.is_some());
 
     let claude = broker
@@ -581,11 +571,9 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
         .await
         .unwrap();
     assert_eq!(claude.mode, RegisterMode::OnDemand);
+    assert!(!claude.echo_rendered);
     assert!(!claude.echo_inbound_rendered);
-    assert_eq!(
-        claude.rendered,
-        "📡 ❯ 🤖·`claude-peer` registered, check inbox on demand"
-    );
+    assert_eq!(claude.rendered, None);
     assert_eq!(claude.active_peers.len(), 2);
 
     let err = broker
@@ -703,7 +691,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
         .register(
             RegisterParams {
                 session_id: Some("agy-recv".to_owned()),
-                vendor: "antigravity".to_owned(),
+                vendor: "codex".to_owned(),
                 workspace: "/repo".to_owned(),
                 description: None,
                 supports_claude_channel: Some(false),

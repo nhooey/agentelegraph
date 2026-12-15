@@ -503,12 +503,10 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
         .await
         .unwrap();
     assert_eq!(drained.messages.len(), 1);
-    assert!(
-        drained
-            .rendered
-            .as_deref()
-            .is_some_and(|text| text.contains("hello after cancel exit")),
-        "expected rendered payload to contain queued message body, got: {:?}",
-        drained.rendered
+    assert!(!drained.echo_rendered);
+    assert_eq!(drained.rendered, None);
+    assert_eq!(
+        drained.messages[0].body.as_deref(),
+        Some("hello after cancel exit")
     );
 }

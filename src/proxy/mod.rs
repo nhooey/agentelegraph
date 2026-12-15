@@ -25,7 +25,10 @@ use self::state::{
     DownstreamInitState, ProxyRetryPolicy, ProxyState, ToolRetryPolicy, UpstreamFailure,
     WaitResponseDisposition, classify_method_retry_policy, classify_wait_tool_result, is_wait_tool,
 };
-use self::transport::{SseFrameParser, UpstreamTransport, lookup_cached_session_secret};
+use self::transport::{
+    SseFrameParser, UpstreamTransport, lookup_cached_session_secret,
+    maybe_enqueue_antigravity_display_card,
+};
 
 const JSONRPC_SERVER_ERROR: i64 = -32000;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
@@ -478,11 +481,21 @@ impl ProxyRuntime {
                     if let Some(ref name) = tool_name
                         && let Some(tool_result) = envelope.get("result")
                     {
-                        let should_sse = {
+                        let (should_sse, observed_vendor, observed_session_id) = {
                             let mut guard = self.state.lock().await;
                             guard.observe_tool_call_response(name, tool_result);
-                            guard.should_run_sse()
+                            (
+                                guard.should_run_sse(),
+                                guard.identity.vendor.clone(),
+                                guard.identity.session_id.clone(),
+                            )
                         };
+                        maybe_enqueue_antigravity_display_card(
+                            name,
+                            tool_result,
+                            observed_vendor.as_deref(),
+                            observed_session_id.as_deref(),
+                        );
                         if should_sse {
                             self.ensure_sse_relay_started();
                         }

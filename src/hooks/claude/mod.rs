@@ -33,7 +33,8 @@ use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
 
 pub use post_register::{
-    PostRegisterOutcome, evaluate_post_register_outcome, evaluate_post_register_with_env,
+    PostRegisterOutcome, evaluate_post_register_outcome, evaluate_post_register_outcome_with_style,
+    evaluate_post_register_with_env,
 };
 pub use post_wait::evaluate_post_wait_for_message_with_style;
 pub use pre_register::{

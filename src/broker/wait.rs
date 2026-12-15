@@ -164,7 +164,7 @@ impl BrokerService {
                             params.session_secret.as_deref(),
                         )
                         .await?;
-                    let echo_rendered = self.echo_inbound_rendered_for(&session_id).await?;
+                    let echo_rendered = self.echo_rendered_for(&session_id).await?;
                     (session_id, echo_rendered, None)
                 }
                 WaitAuthPlan::AutoRegister => {
@@ -187,7 +187,7 @@ impl BrokerService {
                         .await?;
                     (
                         reg.session.session_id,
-                        reg.echo_inbound_rendered,
+                        reg.echo_rendered,
                         Some(reg.session_secret),
                     )
                 }
@@ -202,7 +202,7 @@ impl BrokerService {
                     .await
                 {
                     Ok(session_id) => {
-                        let echo_rendered = self.echo_inbound_rendered_for(&session_id).await?;
+                        let echo_rendered = self.echo_rendered_for(&session_id).await?;
                         (session_id, echo_rendered, None)
                     }
                     Err(BrokerError::Domain(DomainError::UnauthorizedSession {
@@ -236,7 +236,7 @@ impl BrokerService {
                             .await?;
                         (
                             reg.session.session_id,
-                            reg.echo_inbound_rendered,
+                            reg.echo_rendered,
                             Some(reg.session_secret),
                         )
                     }

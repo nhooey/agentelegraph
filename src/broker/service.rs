@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    DisplayFormat, DomainError, RecipientStatus, RenderTarget, SessionFilter, SessionId,
-    SessionRow, TimestampMs, format_sessions_with_style,
+    DisplayFormat, DomainError, ProgrammaticRenderPolicy, RecipientStatus, RenderTarget,
+    SessionFilter, SessionId, SessionRow, TimestampMs, format_sessions_with_style,
 };
 use crate::hooks::timing::default_register_timing_dir;
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
@@ -175,14 +175,30 @@ impl BrokerService {
         self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
     }
 
-    pub(super) async fn echo_inbound_rendered_for(
+    pub(super) async fn echo_rendered_for(
         &self,
         session_id: &SessionId,
     ) -> Result<bool, BrokerError> {
+        self.echo_rendered_for_optional(Some(session_id)).await
+    }
+
+    pub(super) async fn echo_rendered_for_optional(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<bool, BrokerError> {
+        let policy = self.display.programmatic_render;
+        match policy {
+            ProgrammaticRenderPolicy::Always => return Ok(false),
+            ProgrammaticRenderPolicy::Never => return Ok(true),
+            ProgrammaticRenderPolicy::Auto => {}
+        }
+        let Some(sid) = session_id else {
+            return Ok(true);
+        };
         let store = self.store.lock().await;
         Ok(store
-            .get_session(session_id)?
-            .is_none_or(|s| !s.vendor.inbound_display_capability().is_programmatic()))
+            .get_session(sid)?
+            .is_none_or(|s| s.vendor.display_capability().should_echo_rendered(policy)))
     }
 
     pub async fn list_sessions(
@@ -219,9 +235,22 @@ impl BrokerService {
                 filter.matches(peer, status, bound_session, false)
             });
         }
-        let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
-        let rendered = format_sessions_with_style(&rows, &self.display, RenderTarget::Markdown);
-        Ok(ListSessionsResponse { sessions, rendered })
+        let echo_rendered = self.echo_rendered_for_optional(bound_session).await?;
+        let rendered = if echo_rendered {
+            let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
+            Some(format_sessions_with_style(
+                &rows,
+                &self.display,
+                RenderTarget::Markdown,
+            ))
+        } else {
+            None
+        };
+        Ok(ListSessionsResponse {
+            sessions,
+            echo_rendered,
+            rendered,
+        })
     }
 
     pub const fn session_ttl_seconds(&self) -> u64 {

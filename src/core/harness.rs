@@ -3,7 +3,7 @@
 //! Uses `std` alone as the single source of truth for vendor labels, CLI binary names,
 //! Claude channel defaults, inbound display capabilities, and agent-context detection.
 
-use crate::core::display::InboundDisplayCapability;
+use crate::core::display::DisplayCapability;
 
 /// Environment variables set inside interactive AI coding agent sessions.
 pub const AGENT_CONTEXT_ENV_VARS: &[&str] = &[
@@ -68,13 +68,19 @@ impl Harness {
         matches!(self, Self::ClaudeCode)
     }
 
-    /// Inbound message display capability for this harness.
-    pub const fn inbound_display_capability(self) -> InboundDisplayCapability {
+    /// Programmatic display capability for this harness.
+    pub const fn display_capability(self) -> DisplayCapability {
         match self {
-            Self::ClaudeCode => InboundDisplayCapability::ProgrammaticChannelAndHook,
-            Self::OpenCode => InboundDisplayCapability::ProgrammaticTuiToast,
-            Self::Antigravity | Self::Codex => InboundDisplayCapability::SkillEcho,
+            Self::Antigravity => DisplayCapability::ProgrammaticInlineMarkdown,
+            Self::ClaudeCode => DisplayCapability::ProgrammaticChannelAndHook,
+            Self::OpenCode => DisplayCapability::ProgrammaticTuiToast,
+            Self::Codex => DisplayCapability::SkillEcho,
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::display_capability`].
+    pub const fn inbound_display_capability(self) -> DisplayCapability {
+        self.display_capability()
     }
 }
 
@@ -111,20 +117,20 @@ mod tests {
         assert!(!Harness::OpenCode.default_supports_claude_channel());
 
         assert_eq!(
-            Harness::ClaudeCode.inbound_display_capability(),
-            InboundDisplayCapability::ProgrammaticChannelAndHook
+            Harness::Antigravity.display_capability(),
+            DisplayCapability::ProgrammaticInlineMarkdown
         );
         assert_eq!(
-            Harness::OpenCode.inbound_display_capability(),
-            InboundDisplayCapability::ProgrammaticTuiToast
+            Harness::ClaudeCode.display_capability(),
+            DisplayCapability::ProgrammaticChannelAndHook
         );
         assert_eq!(
-            Harness::Antigravity.inbound_display_capability(),
-            InboundDisplayCapability::SkillEcho
+            Harness::OpenCode.display_capability(),
+            DisplayCapability::ProgrammaticTuiToast
         );
         assert_eq!(
-            Harness::Codex.inbound_display_capability(),
-            InboundDisplayCapability::SkillEcho
+            Harness::Codex.display_capability(),
+            DisplayCapability::SkillEcho
         );
     }
 }

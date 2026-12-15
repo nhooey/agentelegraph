@@ -1,78 +1,77 @@
-//! Claude Code `PostToolUse` `wait_for_message` hook handler.
+//! Claude Code `PostToolUse` programmatic display hook handler (`wait_for_message`,
+//! `send_message`, `revoke_message`, and `list_sessions`).
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::core::{
-    DisplayFormat, InboundMessageSummary, TimestampMs,
-    format_inbound_batch_plain_summaries_with_style,
-};
-use crate::hooks::is_wait_for_message_tool_name;
+use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
+use crate::hooks::{is_wait_for_message_tool_name, matches_mcp_tool_name};
+use crate::util::now_unix_ms;
 
 use super::{ClaudePostToolUsePayload, unwrap_tool_response_json_matching};
 
-#[derive(Debug, Deserialize)]
-struct InboundMessageWire {
-    id: i64,
-    from_session: String,
-    #[serde(default)]
-    thread_id: Option<String>,
-    body: String,
-    #[serde(default)]
-    created_at: Option<i64>,
-    #[serde(default)]
-    delivered_at: Option<i64>,
-}
-
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message` using `fmt`.
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message`, `send_message`,
+/// `revoke_message`, or `list_sessions` using `fmt`.
 ///
-/// Returns `Some({"systemMessage": "..."})` when one or more messages were returned,
-/// or `None` for timeouts, empty batches, other tools, or unparseable payloads so the
-/// hook never fails a tool call.
+/// Returns `Some({"systemMessage": "..."})` when a programmatic confirmation or inbound
+/// message card should be displayed, or `None` for timeouts, empty batches, `echo_rendered: true`,
+/// unknown tools, or unparseable payloads so the hook never fails a tool call.
 pub fn evaluate_post_wait_for_message_with_style(
     raw_json: &str,
     fmt: &DisplayFormat,
 ) -> Option<Value> {
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
-    if !payload.tool_name.is_empty() && !is_wait_for_message_tool_name(&payload.tool_name) {
+    let tool = payload.tool_name.as_str();
+
+    if tool.is_empty() || is_wait_for_message_tool_name(tool) {
+        let envelope = unwrap_tool_response_json_matching(&payload.tool_response, |map| {
+            map.contains_key("messages")
+        })?;
+        if envelope.get("echo_rendered").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let formatted = format_tool_result_card(
+            "wait_for_message",
+            &envelope,
+            fmt,
+            RenderTarget::Plain,
+            now_unix_ms(),
+        )?;
+        return Some(json!({ "systemMessage": formatted }));
+    }
+
+    let is_send = matches_mcp_tool_name(tool, "send_message");
+    let is_revoke = matches_mcp_tool_name(tool, "revoke_message");
+    let is_list = matches_mcp_tool_name(tool, "list_sessions");
+    if !is_send && !is_revoke && !is_list {
         return None;
     }
 
-    let messages = extract_wait_for_message_records(&payload.tool_response)?;
-    let summaries: Vec<InboundMessageSummary<'_>> = messages
-        .iter()
-        .map(|msg| InboundMessageSummary {
-            id: msg.id,
-            from_session: msg.from_session.as_str(),
-            thread_id: msg.thread_id.as_deref(),
-            body: msg.body.as_str(),
-            created_at: msg.created_at.and_then(|ts| TimestampMs::new(ts).ok()),
-            delivered_at: msg.delivered_at.and_then(|ts| TimestampMs::new(ts).ok()),
-        })
-        .collect();
+    let envelope = unwrap_tool_response_json_matching(&payload.tool_response, |map| {
+        if is_send {
+            map.contains_key("message")
+                || map.contains_key("deliveries")
+                || map.contains_key("matched_sessions")
+        } else if is_revoke {
+            map.contains_key("message")
+        } else {
+            map.contains_key("sessions")
+        }
+    })?;
 
-    let formatted = format_inbound_batch_plain_summaries_with_style(&summaries, fmt)?;
-    Some(json!({ "systemMessage": formatted }))
-}
-
-fn extract_wait_for_message_records(tool_response: &Value) -> Option<Vec<InboundMessageWire>> {
-    let envelope =
-        unwrap_tool_response_json_matching(tool_response, |map| map.contains_key("messages"))?;
-    let raw_messages = envelope.get("messages")?.as_array()?;
-    let parsed: Vec<InboundMessageWire> = raw_messages
-        .iter()
-        .filter_map(|entry| serde_json::from_value::<InboundMessageWire>(entry.clone()).ok())
-        .collect();
-    if parsed.is_empty() {
-        None
-    } else {
-        Some(parsed)
+    if envelope.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+        return None;
     }
+
+    let formatted =
+        format_tool_result_card(tool, &envelope, fmt, RenderTarget::Plain, now_unix_ms())?;
+    Some(json!({ "systemMessage": formatted }))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::core::TimestampMs;
+
     use super::*;
 
     #[test]
@@ -249,6 +248,102 @@ mod tests {
         assert_eq!(
             out["systemMessage"],
             "📩 ❮❮❮ 🤖·agy-main  🧵·\"Lean wire\"  🔖·19  🕒·just now\nSingle copy body"
+        );
+    }
+
+    #[test]
+    fn post_tool_display_formats_send_revoke_and_list_when_echo_rendered_is_false() {
+        let default_fmt = crate::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+
+        let send_payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__send_message",
+            "tool_response": {
+                "message": {
+                    "id": 5,
+                    "from_session": "claude-1",
+                    "to_session": "agy-1",
+                    "thread_id": "Status",
+                    "state": "pending",
+                    "created_at": 1_000
+                },
+                "echo_rendered": false
+            }
+        })
+        .to_string();
+        let send_out = evaluate_post_wait_for_message_with_style(&send_payload, &default_fmt)
+            .unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(send_out, "📤 ❯❯❯ 🤖·agy-1  🧵·\"Status\"  🔖·5");
+
+        let revoke_payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__revoke_message",
+            "tool_response": {
+                "message": {
+                    "id": 5,
+                    "from_session": "claude-1",
+                    "to_session": "agy-1",
+                    "body": "cancelled",
+                    "state": "revoked",
+                    "created_at": 1_000
+                },
+                "echo_rendered": false
+            }
+        })
+        .to_string();
+        let revoke_out = evaluate_post_wait_for_message_with_style(&revoke_payload, &default_fmt)
+            .unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(revoke_out, "↩️ ❯ 🤖·agy-1  🔖·5 revoked");
+
+        let list_payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__list_sessions",
+            "tool_response": {
+                "sessions": [
+                    {
+                        "session_id": "agy-1",
+                        "vendor": "antigravity",
+                        "unread_count": 0,
+                        "workspace": "/repo"
+                    }
+                ],
+                "echo_rendered": false
+            }
+        })
+        .to_string();
+        let list_out = evaluate_post_wait_for_message_with_style(&list_payload, &default_fmt)
+            .unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(list_out.contains("📋 ❯ 🤖·1"), "got: {list_out}");
+        assert!(list_out.contains("agy-1"), "got: {list_out}");
+
+        // echo_rendered: true suppresses duplicate hook systemMessage.
+        let echo_true_send = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__send_message",
+            "tool_response": {
+                "message": {
+                    "id": 6,
+                    "from_session": "claude-1",
+                    "to_session": "agy-1",
+                    "state": "pending",
+                    "created_at": 1_000
+                },
+                "echo_rendered": true,
+                "rendered": "📤 ❯❯❯ 🤖·`agy-1`  🔖·`6`"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style(&echo_true_send, &default_fmt),
+            None
         );
     }
 }

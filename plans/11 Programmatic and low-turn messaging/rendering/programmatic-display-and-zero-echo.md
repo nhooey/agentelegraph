@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - antigravity-hook-pre-registration
   - stdio-mcp-reconnect-proxy

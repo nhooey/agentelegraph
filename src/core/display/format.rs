@@ -9,6 +9,37 @@ use super::wrap::display_width_char;
 
 pub(super) const AGE_EMOJI: &str = "🕒";
 
+/// Policy controlling whether the broker suppresses verbatim `rendered` Markdown
+/// echoing when a harness can display broker cards programmatically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgrammaticRenderPolicy {
+    /// Suppress verbatim `rendered` echoes automatically for harnesses with programmatic display support.
+    #[default]
+    Auto,
+    /// Always suppress verbatim `rendered` echoes across all harnesses (`echo_rendered: false`).
+    Always,
+    /// Never suppress verbatim `rendered` echoes (`echo_rendered: true` with `rendered` populated).
+    Never,
+}
+
+impl ProgrammaticRenderPolicy {
+    /// Returns the lowercase string representation of this programmatic render policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl std::fmt::Display for ProgrammaticRenderPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Message and session list display formatting configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +80,8 @@ pub struct DisplayFormat {
     /// Fallback width in columns for horizontal rule, border, and underline lines when terminal width is unknown (>= 20; clamped to `rule_max_width`).
     #[schemars(range(min = 20))]
     pub rule_fallback_width: u16,
+    /// Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
+    pub programmatic_render: ProgrammaticRenderPolicy,
 }
 
 impl DisplayFormat {

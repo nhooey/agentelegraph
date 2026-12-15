@@ -517,6 +517,8 @@ pub enum HookCommand {
     AntigravityPreRegister,
     /// Cache `session_id` and `session_secret` after Antigravity `register` (reads PostToolUse JSON from stdin).
     AntigravityPostRegister,
+    /// Drain queued broker Markdown cards on Antigravity PostInvocation and emit inline `metadata.user_markdown`.
+    AntigravityPostInvocation,
     /// Opt-in guarded Antigravity `Stop` hook checking whether a `listen`-mode session needs to re-park `wait_for_message`.
     AntigravityStop,
     /// Verify a Codex rollout JSONL file's title matches `session_id`.
