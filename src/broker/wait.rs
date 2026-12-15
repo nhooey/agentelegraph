@@ -1,5 +1,6 @@
 //! Blocking wait-for-message and unread drain loop.
 
+use std::future::Future;
 use std::time::Duration;
 
 use rmcp::service::{Peer, RoleServer};
@@ -132,14 +133,16 @@ impl BrokerService {
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<(SessionId, WaitForMessageResponse), BrokerError> {
-        self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_| {})
-            .await
+        self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_| {
+            std::future::ready(())
+        })
+        .await
     }
 
-    /// Variant of [`Self::wait_for_message`] that invokes `on_bind` as soon as the acting
-    /// [`SessionId`] is registered or authorized — before blocking in the wait loop —
-    /// so concurrent tool calls on the same MCP connection observe the bound session immediately.
-    pub async fn wait_for_message_with_on_bind<F>(
+    /// Variant of [`Self::wait_for_message`] that awaits `on_bind` as soon as the acting
+    /// [`SessionId`] is registered or authorized — strictly before registering in `WakeupHub` —
+    /// so in-memory and durable SQLite MCP session bindings complete before any listener parks.
+    pub async fn wait_for_message_with_on_bind<F, Fut>(
         &self,
         params: WaitForMessageParams,
         bound_session: Option<&SessionId>,
@@ -148,7 +151,8 @@ impl BrokerService {
         on_bind: F,
     ) -> Result<(SessionId, WaitForMessageResponse), BrokerError>
     where
-        F: FnOnce(&SessionId),
+        F: FnOnce(SessionId) -> Fut,
+        Fut: Future<Output = ()>,
     {
         let (session_id, echo_rendered, auto_secret) =
             match WaitAuthPlan::plan(bound_session, &params) {
@@ -240,7 +244,7 @@ impl BrokerService {
                 },
             };
 
-        on_bind(&session_id);
+        on_bind(session_id.clone()).await;
 
         let effective_timeout = resolve_timeout(
             params.timeout_seconds,

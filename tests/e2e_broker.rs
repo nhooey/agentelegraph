@@ -2677,3 +2677,334 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() {
+    use agentelegraph::storage::BrokerStore;
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("broker.db");
+    let server = TestServer::start(&db_path).await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-sender",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+
+    // 1. Concurrent `register` + bare `wait_for_message` on the same `Mcp-Session-Id`.
+    //    Hold a short SQLite write lock so `register` is guaranteed to be inside BindBarrier
+    //    when the sibling bare `wait_for_message` arrives.
+    let mut agy_bare = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let bare_mcp_id = agy_bare.session_id().to_owned();
+    let bare_wait_req_id = agy_bare.next_request_id();
+    let mut agy_bare_reg = agy_bare.clone();
+    let agy_bare_wait = agy_bare.clone();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let bare_reg_task = tokio::spawn(async move {
+        agy_bare_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-bare-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let bare_wait_task = tokio::spawn(async move {
+        let resp = agy_bare_wait
+            .post_tool_call_stream(
+                bare_wait_req_id,
+                "wait_for_message",
+                json!({ "timeout_seconds": -1 }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let bare_reg_resp = tokio::time::timeout(Duration::from_secs(3), bare_reg_task)
+        .await
+        .expect("parallel register must complete")
+        .unwrap();
+    assert_eq!(bare_reg_resp["session"]["session_id"], "agy-bare-parallel");
+
+    // Wait until bare `wait_for_message` is parked (`status == "listening"`).
+    sender
+        .wait_for_session_status("agy-bare-parallel", "listening", true)
+        .await;
+    assert!(
+        !bare_wait_task.is_finished(),
+        "bare parallel wait_for_message must park instead of failing with SessionNotBound"
+    );
+
+    // SQLite `mcp_sessions.bound_session_id` must already be durable while parked.
+    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let stored_bare = inspect_store
+        .load_mcp_session(&bare_mcp_id)
+        .unwrap()
+        .expect("stored MCP session must exist");
+    assert_eq!(
+        stored_bare
+            .bound_session_id
+            .as_ref()
+            .map(agentelegraph::core::SessionId::as_str),
+        Some("agy-bare-parallel")
+    );
+    drop(inspect_store);
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-bare-parallel",
+                "body": "waking bare parallel waiter"
+            }),
+        )
+        .await;
+    let bare_wait_env = tokio::time::timeout(Duration::from_secs(3), bare_wait_task)
+        .await
+        .expect("bare parallel waiter must wake on send")
+        .unwrap();
+    assert_ne!(
+        bare_wait_env["result"]["isError"].as_bool(),
+        Some(true),
+        "bare parallel wait_for_message must succeed, got: {bare_wait_env}"
+    );
+    let bare_wait_text = bare_wait_env["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let bare_wait_payload: Value = serde_json::from_str(bare_wait_text).unwrap();
+    assert_eq!(bare_wait_payload["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        bare_wait_payload["rendered"]
+            .as_str()
+            .is_some_and(|text| text.contains("waking bare parallel waiter"))
+    );
+
+    // 2. Concurrent `register` + duplicate-metadata `wait_for_message` on the same `Mcp-Session-Id`,
+    //    plus conflicting-session rejection on the bound connection.
+    let mut agy_dup = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let dup_wait_req_id = agy_dup.next_request_id();
+    let mut agy_dup_reg = agy_dup.clone();
+    let agy_dup_wait = agy_dup.clone();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let dup_reg_task = tokio::spawn(async move {
+        agy_dup_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-dup-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let dup_wait_task = tokio::spawn(async move {
+        let resp = agy_dup_wait
+            .post_tool_call_stream(
+                dup_wait_req_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-dup-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let dup_reg_resp = tokio::time::timeout(Duration::from_secs(3), dup_reg_task)
+        .await
+        .expect("duplicate-metadata register must complete")
+        .unwrap();
+    assert_eq!(dup_reg_resp["session"]["session_id"], "agy-dup-parallel");
+
+    sender
+        .wait_for_session_status("agy-dup-parallel", "listening", true)
+        .await;
+    assert!(
+        !dup_wait_task.is_finished(),
+        "duplicate-metadata wait_for_message must park without SessionAlreadyActive"
+    );
+
+    // Conflicting session_id on the bound connection must still fail with unauthorized error.
+    let conflict_raw = agy_dup
+        .call_tool_raw(
+            "wait_for_message",
+            json!({
+                "session_id": "conflicting-session",
+                "vendor": "antigravity",
+                "workspace": "/repo/agentelegraph",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(conflict_raw["isError"], true);
+    let conflict_text = conflict_raw["content"][0]["text"].as_str().unwrap();
+    assert!(
+        conflict_text.contains("unauthorized access to session \"conflicting-session\""),
+        "expected unauthorized session error, got: {conflict_text}"
+    );
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-dup-parallel",
+                "body": "waking duplicate-metadata waiter"
+            }),
+        )
+        .await;
+    let dup_wait_env = tokio::time::timeout(Duration::from_secs(3), dup_wait_task)
+        .await
+        .expect("duplicate-metadata waiter must wake on send")
+        .unwrap();
+    assert_ne!(dup_wait_env["result"]["isError"].as_bool(), Some(true));
+
+    // 3. Concurrent `register` + bare `send_message` on the same `Mcp-Session-Id`.
+    let mut agy_send = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut agy_send_reg = agy_send.clone();
+    let _ = agy_send.next_request_id();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let send_reg_task = tokio::spawn(async move {
+        agy_send_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-send-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "send-only"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let send_msg_task = tokio::spawn(async move {
+        agy_send
+            .call_tool(
+                "send_message",
+                json!({
+                    "to_session": "peer-sender",
+                    "body": "parallel send after register barrier"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let (send_reg_res, send_msg_res) = tokio::time::timeout(Duration::from_secs(3), async move {
+        tokio::join!(send_reg_task, send_msg_task)
+    })
+    .await
+    .expect("parallel register + send_message must complete");
+    let send_reg_resp = send_reg_res.unwrap();
+    let send_msg_resp = send_msg_res.unwrap();
+    assert_eq!(send_reg_resp["session"]["session_id"], "agy-send-parallel");
+    assert_eq!(
+        send_msg_resp["message"]["from_session"],
+        "agy-send-parallel"
+    );
+
+    // 4. Unbound auto-registering `wait_for_message` persists SQLite `bound_session_id` before parking.
+    let mut agy_auto = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let auto_mcp_id = agy_auto.session_id().to_owned();
+    let auto_wait_req_id = agy_auto.next_request_id();
+    let agy_auto_wait = agy_auto.clone();
+
+    let auto_wait_task = tokio::spawn(async move {
+        let resp = agy_auto_wait
+            .post_tool_call_stream(
+                auto_wait_req_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-auto-durable",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+
+    sender
+        .wait_for_session_status("agy-auto-durable", "listening", true)
+        .await;
+
+    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let stored_auto = inspect_store
+        .load_mcp_session(&auto_mcp_id)
+        .unwrap()
+        .expect("stored auto-registered MCP session must exist");
+    assert_eq!(
+        stored_auto
+            .bound_session_id
+            .as_ref()
+            .map(agentelegraph::core::SessionId::as_str),
+        Some("agy-auto-durable"),
+        "auto-registering wait_for_message must persist bound_session_id before parking"
+    );
+    drop(inspect_store);
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-auto-durable",
+                "body": "waking durable auto waiter"
+            }),
+        )
+        .await;
+    let auto_wait_env = tokio::time::timeout(Duration::from_secs(3), auto_wait_task)
+        .await
+        .expect("auto-registered waiter must wake on send")
+        .unwrap();
+    assert_ne!(auto_wait_env["result"]["isError"].as_bool(), Some(true));
+
+    server.stop().await;
+}

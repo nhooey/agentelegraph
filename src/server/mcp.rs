@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, Implementation,
@@ -8,9 +9,10 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde::Serialize;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::broker::{BrokerError, BrokerService};
+use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::core::SessionId;
 use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
@@ -18,6 +20,73 @@ use crate::protocol::mcp::{
 };
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const BIND_BARRIER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Per-`Mcp-Session-Id` registration barrier that serializes concurrent sibling tool calls
+/// (`wait_for_message`, `send_message`, `revoke_message`) behind an in-flight `register`
+/// (or auto-registering `wait_for_message`) until `bound_session` and SQLite persistence finish.
+#[derive(Clone)]
+struct BindBarrier {
+    in_flight: Arc<watch::Sender<usize>>,
+}
+
+impl Default for BindBarrier {
+    fn default() -> Self {
+        let (tx, _rx) = watch::channel(0usize);
+        Self {
+            in_flight: Arc::new(tx),
+        }
+    }
+}
+
+impl BindBarrier {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin_register(&self) -> RegisterFlightGuard {
+        self.in_flight.send_modify(|count| {
+            *count = count.saturating_add(1);
+        });
+        RegisterFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+
+    async fn wait_if_in_flight(&self, cancel: &CancellationToken) {
+        self.wait_if_in_flight_with_timeout(cancel, BIND_BARRIER_WAIT_TIMEOUT)
+            .await;
+    }
+
+    async fn wait_if_in_flight_with_timeout(&self, cancel: &CancellationToken, timeout: Duration) {
+        let mut rx = self.in_flight.subscribe();
+        if *rx.borrow_and_update() == 0 {
+            return;
+        }
+        let wait_zero = async {
+            let _ = rx.wait_for(|count| *count == 0).await;
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = tokio::time::sleep(timeout) => {}
+            () = wait_zero => {}
+        }
+    }
+}
+
+/// RAII guard that decrements the in-flight registration counter on completion, cancellation, or panic.
+struct RegisterFlightGuard {
+    in_flight: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for RegisterFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.send_modify(|count| {
+            *count = count.saturating_sub(1);
+        });
+    }
+}
 
 /// Tracks per-`Mcp-Session-Id` cancellation tokens for in-flight `wait_for_message` calls
 /// so `DELETE /mcp` immediately cancels and drops parked listeners instead of leaving
@@ -112,6 +181,7 @@ pub struct BrokerMcpHandler {
     broker: BrokerService,
     tools: Vec<Tool>,
     bound_session: Arc<Mutex<Option<SessionId>>>,
+    bind_barrier: BindBarrier,
     session_cancellations: McpSessionCancellations,
 }
 
@@ -129,6 +199,7 @@ impl BrokerMcpHandler {
             broker,
             tools,
             bound_session: Arc::new(Mutex::new(None)),
+            bind_barrier: BindBarrier::new(),
             session_cancellations,
         }
     }
@@ -149,7 +220,6 @@ impl BrokerMcpHandler {
     }
 
     async fn persist_bound_session(&self, mcp_session_id: Option<&str>, session_id: SessionId) {
-        self.set_bound_session(session_id.clone());
         if let Some(mcp_id) = mcp_session_id
             && let Err(err) = self.broker.bind_mcp_session(mcp_id, &session_id).await
         {
@@ -160,6 +230,33 @@ impl BrokerMcpHandler {
                 "failed to persist bound session for MCP transport session"
             );
         }
+        self.set_bound_session(session_id);
+    }
+
+    async fn resolve_bound_session(&self, mcp_session_id: Option<&str>) -> Option<SessionId> {
+        if let Some(id) = self.current_bound_session() {
+            return Some(id);
+        }
+        if let Some(mcp_id) = mcp_session_id
+            && let Ok(Some(stored)) = self.broker.load_mcp_session(mcp_id).await
+            && let Some(restored) = stored.bound_session_id
+        {
+            self.set_bound_session(restored.clone());
+            return Some(restored);
+        }
+        None
+    }
+
+    async fn resolve_bound_session_after_barrier(
+        &self,
+        mcp_session_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Option<SessionId> {
+        if let Some(id) = self.current_bound_session() {
+            return Some(id);
+        }
+        self.bind_barrier.wait_if_in_flight(cancel).await;
+        self.resolve_bound_session(mcp_session_id).await
     }
 }
 
@@ -218,20 +315,6 @@ impl ServerHandler for BrokerMcpHandler {
         async move {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let mcp_session_id = extract_mcp_session_id(&context);
-            let bound = match handler.current_bound_session() {
-                Some(id) => Some(id),
-                None => {
-                    if let Some(ref mcp_id) = mcp_session_id
-                        && let Ok(Some(stored)) = broker.load_mcp_session(mcp_id).await
-                        && let Some(restored) = stored.bound_session_id
-                    {
-                        handler.set_bound_session(restored.clone());
-                        Some(restored)
-                    } else {
-                        None
-                    }
-                }
-            };
             match request.name.as_ref() {
                 "register" => {
                     let params: RegisterParams = match serde_json::from_value(args) {
@@ -240,6 +323,13 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
+                    if handler.current_bound_session().is_none() {
+                        handler.bind_barrier.wait_if_in_flight(&context.ct).await;
+                    }
+                    let _register_guard = handler.bind_barrier.begin_register();
+                    let bound = handler
+                        .resolve_bound_session(mcp_session_id.as_deref())
+                        .await;
                     match broker
                         .register(params, bound.as_ref(), Some(context.peer))
                         .await
@@ -251,6 +341,7 @@ impl ServerHandler for BrokerMcpHandler {
                                     resp.session.session_id.clone(),
                                 )
                                 .await;
+                            drop(_register_guard);
                             ok_json_result(&resp)
                         }
                         Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
@@ -263,6 +354,9 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
+                    let bound = handler
+                        .resolve_bound_session(mcp_session_id.as_deref())
+                        .await;
                     match broker.list_sessions(params, bound.as_ref()).await {
                         Ok(resp) => ok_json_result(&resp),
                         Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
@@ -275,6 +369,9 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
+                    let bound = handler
+                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
+                        .await;
                     let requested_from = params.from_session.clone();
                     match broker
                         .send_message_with_cancel(params, bound.as_ref(), context.ct)
@@ -309,6 +406,9 @@ impl ServerHandler for BrokerMcpHandler {
                             return Ok(tool_error_result(&format!("invalid arguments: {err}")));
                         }
                     };
+                    let bound = handler
+                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
+                        .await;
                     match broker.revoke_message(params, bound.as_ref()).await {
                         Ok(resp) => {
                             if bound.is_none() {
@@ -335,7 +435,37 @@ impl ServerHandler for BrokerMcpHandler {
                         .as_deref()
                         .map(|id| handler.session_cancellations.register(id.to_owned()));
 
+                    let bound = if let Some(ref guard) = mcp_session_guard {
+                        tokio::select! {
+                            biased;
+                            () = guard.token().cancelled() => {
+                                return Ok(tool_error_result("MCP session closed"));
+                            }
+                            resolved = handler.resolve_bound_session_after_barrier(
+                                mcp_session_id.as_deref(),
+                                &context.ct,
+                            ) => resolved,
+                        }
+                    } else {
+                        handler
+                            .resolve_bound_session_after_barrier(
+                                mcp_session_id.as_deref(),
+                                &context.ct,
+                            )
+                            .await
+                    };
+
                     let was_unbound = bound.is_none();
+                    let mut bind_guard = (was_unbound
+                        && matches!(
+                            WaitAuthPlan::plan(None, &params),
+                            WaitAuthPlan::AutoRegister
+                                | WaitAuthPlan::AuthenticateOrRecover {
+                                    can_recover_missing: true
+                                }
+                        ))
+                    .then(|| handler.bind_barrier.begin_register());
+
                     let handler_for_bind = handler.clone();
                     let mcp_id_for_bind = mcp_session_id.clone();
                     let wait_fut = broker.wait_for_message_with_on_bind(
@@ -343,19 +473,13 @@ impl ServerHandler for BrokerMcpHandler {
                         bound.as_ref(),
                         Some(context.peer),
                         context.ct,
-                        move |session_id| {
+                        move |session_id| async move {
                             if was_unbound {
-                                handler_for_bind.set_bound_session(session_id.clone());
-                                if let Some(mcp_id) = mcp_id_for_bind.clone() {
-                                    let broker_for_bind = handler_for_bind.broker.clone();
-                                    let session_id = session_id.clone();
-                                    tokio::spawn(async move {
-                                        let _ = broker_for_bind
-                                            .bind_mcp_session(&mcp_id, &session_id)
-                                            .await;
-                                    });
-                                }
+                                handler_for_bind
+                                    .persist_bound_session(mcp_id_for_bind.as_deref(), session_id)
+                                    .await;
                             }
+                            drop(bind_guard.take());
                         },
                     );
                     let wait_result = match mcp_session_guard {
@@ -371,14 +495,7 @@ impl ServerHandler for BrokerMcpHandler {
                         None => wait_fut.await,
                     };
                     match wait_result {
-                        Ok((session_id, resp)) => {
-                            if was_unbound {
-                                handler
-                                    .persist_bound_session(mcp_session_id.as_deref(), session_id)
-                                    .await;
-                            }
-                            ok_json_result(&resp)
-                        }
+                        Ok((_session_id, resp)) => ok_json_result(&resp),
                         Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
                     }
                 }
@@ -407,4 +524,97 @@ fn tool_error_result(message: &str) -> CallToolResult {
 
 fn format_broker_error(err: &BrokerError) -> String {
     err.to_string()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::BindBarrier;
+
+    #[tokio::test]
+    async fn bind_barrier_returns_immediately_when_idle() {
+        let barrier = BindBarrier::new();
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            barrier.wait_if_in_flight(&cancel),
+        )
+        .await
+        .expect("idle barrier must return immediately");
+    }
+
+    #[tokio::test]
+    async fn bind_barrier_blocks_waiters_until_register_guard_drops() {
+        let barrier = BindBarrier::new();
+        let guard = barrier.begin_register();
+
+        let waiter_barrier = barrier.clone();
+        let cancel = CancellationToken::new();
+        let waiter = tokio::spawn(async move {
+            waiter_barrier.wait_if_in_flight(&cancel).await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter must remain blocked while register guard is held"
+        );
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter must unblock promptly after guard drops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_barrier_releases_on_panic_and_respects_cancel_and_timeout() {
+        let barrier = BindBarrier::new();
+
+        // 1. Panic inside a task holding RegisterFlightGuard must still release the barrier.
+        let panic_barrier = barrier.clone();
+        let panicking = tokio::spawn(async move {
+            let _guard = panic_barrier.begin_register();
+            panic!("simulated register panic");
+        });
+        let join_err = panicking.await.unwrap_err();
+        assert!(join_err.is_panic());
+
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            barrier.wait_if_in_flight(&cancel),
+        )
+        .await
+        .expect("barrier must be released after guard drops during panic unwind");
+
+        // 2. CancellationToken cancels a waiting sibling even while a guard is still held.
+        let _held = barrier.begin_register();
+        let cancel_waiter_token = CancellationToken::new();
+        let waiter_token = cancel_waiter_token.clone();
+        let waiter_barrier = barrier.clone();
+        let cancelled_waiter = tokio::spawn(async move {
+            waiter_barrier.wait_if_in_flight(&waiter_token).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!cancelled_waiter.is_finished());
+        cancel_waiter_token.cancel();
+        tokio::time::timeout(Duration::from_millis(200), cancelled_waiter)
+            .await
+            .expect("cancelled waiter must exit promptly")
+            .unwrap();
+
+        // 3. Timeout bounds waiting even while a guard is still held.
+        let timeout_cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            barrier.wait_if_in_flight_with_timeout(&timeout_cancel, Duration::from_millis(20)),
+        )
+        .await
+        .expect("timed wait must exit after its configured timeout");
+    }
 }

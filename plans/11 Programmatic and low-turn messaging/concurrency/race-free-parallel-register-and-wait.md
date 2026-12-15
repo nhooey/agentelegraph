@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/server/mcp.rs
   - src/broker/wait.rs
