@@ -176,8 +176,57 @@ pub fn build_launch_spec(
     )
 }
 
+/// Controls startup prompt injection per harness when programmatic pre-registration is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchPromptOptions {
+    /// When `true` (from `launch.hook_pre_register`), omits redundant Turn 1
+    /// `/agentelegraph register` prompts for harnesses whose native hooks or plugins
+    /// pre-register over HTTP (`Antigravity` and `ClaudeCode` in `on-demand` / `send-only`,
+    /// and `OpenCode` across all modes).
+    pub pre_registration_enabled: bool,
+    /// When `true`, indicates `agentelegraph launch codex` already pre-registered the session
+    /// over HTTP before `exec`, omitting the startup prompt for `on-demand` / `send-only` and
+    /// emitting a minimal context hint for `listen`.
+    pub codex_pre_registered: bool,
+}
+
+impl Default for LaunchPromptOptions {
+    fn default() -> Self {
+        Self {
+            pre_registration_enabled: true,
+            codex_pre_registered: false,
+        }
+    }
+}
+
+/// Returns whether `agentelegraph launch` should inject a Turn 1 `/agentelegraph register`
+/// prompt for `(harness, mode)` given `options`.
+#[must_use]
+pub const fn should_inject_register_prompt(
+    harness: Harness,
+    mode: RegisterMode,
+    options: LaunchPromptOptions,
+) -> bool {
+    match harness {
+        Harness::Antigravity | Harness::ClaudeCode => {
+            !options.pre_registration_enabled || matches!(mode, RegisterMode::Listen)
+        }
+        Harness::OpenCode => !options.pre_registration_enabled,
+        Harness::Codex => !options.codex_pre_registered,
+    }
+}
+
+fn build_codex_pre_registered_hint(session_name: Option<&str>) -> String {
+    match session_name {
+        Some(name) => format!(
+            "agentelegraph session {name:?} is pre-registered in listen mode; call `wait_for_message` when polling for inbound peer messages."
+        ),
+        None => "agentelegraph session is pre-registered in listen mode; call `wait_for_message` when polling for inbound peer messages.".to_owned(),
+    }
+}
+
 /// Assembles a concrete [`LaunchSpec`] from previously resolved [`LaunchInputs`] and a
-/// finalized [`ResolvedName`].
+/// finalized [`ResolvedName`] using default [`LaunchPromptOptions`] (pre-registration enabled).
 ///
 /// Separating input resolution from spec assembly allows callers (such as collision checks
 /// or interactive prompts) to inspect or override `initial_name` before constructing harness
@@ -196,30 +245,31 @@ pub fn build_launch_spec_from_inputs(
     mode: RegisterMode,
     bin_override: Option<&Path>,
 ) -> LaunchSpec {
-    build_launch_spec_from_inputs_with_options(inputs, final_name, mode, bin_override, true)
+    build_launch_spec_from_inputs_with_options(
+        inputs,
+        final_name,
+        mode,
+        bin_override,
+        LaunchPromptOptions::default(),
+    )
 }
 
-/// Variant of [`build_launch_spec_from_inputs`] accepting an explicit `hook_pre_register` flag
-/// (from `launch.hook_pre_register`).
-///
-/// When `hook_pre_register` is `true` and `inputs.harness == Harness::Antigravity`, startup
-/// `--prompt-interactive "/agentelegraph register ..."` injection is omitted for
-/// [`RegisterMode::OnDemand`] and [`RegisterMode::SendOnly`] so `SessionStart` HTTP
-/// pre-registration completes with zero LLM turns while `RegisterMode::Listen` keeps
-/// `--prompt-interactive` to park `wait_for_message` immediately.
+/// Assembles a concrete [`LaunchSpec`] from previously resolved [`LaunchInputs`],
+/// [`ResolvedName`], and explicit [`LaunchPromptOptions`].
 #[must_use]
 pub fn build_launch_spec_from_inputs_with_options(
     inputs: LaunchInputs,
     final_name: ResolvedName,
     mode: RegisterMode,
     bin_override: Option<&Path>,
-    hook_pre_register: bool,
+    options: LaunchPromptOptions,
 ) -> LaunchSpec {
     let prompt = build_prompt(
         final_name.session_name.as_deref(),
         final_name.name_source,
         mode,
     );
+    let inject_register_prompt = should_inject_register_prompt(inputs.harness, mode, options);
     let env = std::iter::once((ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned()))
         .chain(
             final_name
@@ -230,11 +280,9 @@ pub fn build_launch_spec_from_inputs_with_options(
         .collect();
 
     let has_prompt = has_existing_prompt_arg(inputs.harness, &inputs.filtered_extra_args);
-    let skip_agy_prompt =
-        hook_pre_register && matches!(mode, RegisterMode::OnDemand | RegisterMode::SendOnly);
     let args = match inputs.harness {
         Harness::Antigravity => {
-            if has_prompt || skip_agy_prompt {
+            if has_prompt || !inject_register_prompt {
                 inputs.filtered_extra_args
             } else {
                 inputs
@@ -249,10 +297,10 @@ pub fn build_launch_spec_from_inputs_with_options(
             .into_iter()
             .flat_map(|name| ["--name".to_owned(), name])
             .chain(inputs.filtered_extra_args)
-            .chain(std::iter::once(prompt))
+            .chain(inject_register_prompt.then_some(prompt))
             .collect(),
         Harness::OpenCode => {
-            if has_prompt {
+            if has_prompt || !inject_register_prompt {
                 inputs.filtered_extra_args
             } else {
                 inputs
@@ -262,11 +310,22 @@ pub fn build_launch_spec_from_inputs_with_options(
                     .collect()
             }
         }
-        Harness::Codex => inputs
-            .filtered_extra_args
-            .into_iter()
-            .chain(std::iter::once(prompt))
-            .collect(),
+        Harness::Codex => {
+            let codex_prompt = if inject_register_prompt {
+                Some(prompt)
+            } else if matches!(mode, RegisterMode::Listen) {
+                Some(build_codex_pre_registered_hint(
+                    final_name.session_name.as_deref(),
+                ))
+            } else {
+                None
+            };
+            inputs
+                .filtered_extra_args
+                .into_iter()
+                .chain(codex_prompt)
+                .collect()
+        }
     };
 
     let program = resolve_launch_program(inputs.harness, bin_override);
@@ -458,11 +517,16 @@ mod tests {
         let opencode =
             build_launch_spec(Harness::OpenCode, None, ws, RegisterMode::Listen, &[], None);
         assert_eq!(opencode.program, "opencode");
+        assert!(
+            opencode.args.is_empty(),
+            "OpenCode pre-registers via plugin across all modes; got: {:?}",
+            opencode.args
+        );
         assert_eq!(
-            opencode.args,
-            [
-                "--prompt",
-                &workspace_prompt("my-repo", RegisterMode::Listen),
+            opencode.env,
+            vec![
+                (ENV_LAUNCH_MODE.to_owned(), "listen".to_owned()),
+                (ENV_LAUNCH_NAME.to_owned(), "my-repo".to_owned()),
             ]
         );
 
@@ -491,48 +555,67 @@ mod tests {
             for harness in Harness::ALL {
                 let spec = build_launch_spec(harness, Some(explicit_name), ws, mode, &[], None);
                 let ws_default = build_launch_spec(harness, None, ws, mode, &[], None);
-                if harness == Harness::Antigravity {
-                    // Antigravity omits --prompt-interactive for on-demand/send-only when hook_pre_register is true.
-                    assert!(
-                        spec.args.is_empty(),
-                        "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
-                        spec.args
-                    );
-                    assert!(
-                        ws_default.args.is_empty(),
-                        "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
-                        ws_default.args
-                    );
-                    assert_eq!(
-                        spec.env,
-                        vec![
-                            (ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned()),
-                            (ENV_LAUNCH_NAME.to_owned(), explicit_name.to_owned()),
-                        ]
-                    );
+                match harness {
+                    Harness::Antigravity => {
+                        // Antigravity omits --prompt-interactive for on-demand/send-only when hook_pre_register is true.
+                        assert!(
+                            spec.args.is_empty(),
+                            "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
+                            spec.args
+                        );
+                        assert!(
+                            ws_default.args.is_empty(),
+                            "expected zero-turn Antigravity launch args for {mode:?}, got: {:?}",
+                            ws_default.args
+                        );
+                        assert_eq!(
+                            spec.env,
+                            vec![
+                                (ENV_LAUNCH_MODE.to_owned(), mode.as_str().to_owned()),
+                                (ENV_LAUNCH_NAME.to_owned(), explicit_name.to_owned()),
+                            ]
+                        );
 
-                    // Opting out of hook_pre_register restores --prompt-interactive.
-                    let inputs = resolve_launch_inputs(harness, Some(explicit_name), None, ws, &[]);
-                    let final_name = inputs.initial_name.clone();
-                    let legacy = build_launch_spec_from_inputs_with_options(
-                        inputs, final_name, mode, None, false,
-                    );
-                    assert_eq!(
-                        legacy.args,
-                        [
-                            "--prompt-interactive",
-                            &explicit_prompt(explicit_name, mode)
-                        ]
-                    );
-                } else {
-                    assert_eq!(
-                        spec.args.last().map(String::as_str),
-                        Some(explicit_prompt(explicit_name, mode).as_str())
-                    );
-                    assert_eq!(
-                        ws_default.args.last().map(String::as_str),
-                        Some(workspace_prompt("my-repo", mode).as_str())
-                    );
+                        // Opting out of pre-registration restores --prompt-interactive.
+                        let inputs =
+                            resolve_launch_inputs(harness, Some(explicit_name), None, ws, &[]);
+                        let final_name = inputs.initial_name.clone();
+                        let legacy = build_launch_spec_from_inputs_with_options(
+                            inputs,
+                            final_name,
+                            mode,
+                            None,
+                            LaunchPromptOptions {
+                                pre_registration_enabled: false,
+                                codex_pre_registered: false,
+                            },
+                        );
+                        assert_eq!(
+                            legacy.args,
+                            [
+                                "--prompt-interactive",
+                                &explicit_prompt(explicit_name, mode)
+                            ]
+                        );
+                    }
+                    Harness::Codex => {
+                        assert_eq!(
+                            spec.args.last().map(String::as_str),
+                            Some(explicit_prompt(explicit_name, mode).as_str())
+                        );
+                        assert_eq!(
+                            ws_default.args.last().map(String::as_str),
+                            Some(workspace_prompt("my-repo", mode).as_str())
+                        );
+                    }
+                    Harness::ClaudeCode => {
+                        assert_eq!(spec.args, ["--name", explicit_name]);
+                        assert_eq!(ws_default.args, ["--name", "my-repo"]);
+                    }
+                    Harness::OpenCode => {
+                        assert!(spec.args.is_empty());
+                        assert!(ws_default.args.is_empty());
+                    }
                 }
             }
         }
@@ -653,15 +736,7 @@ mod tests {
             Some(claude_bin),
         );
         assert_eq!(claude.program, "/opt/wrappers/claude-env");
-        assert_eq!(
-            claude.args,
-            [
-                "--name",
-                "my-claude",
-                "--verbose",
-                &explicit_prompt("my-claude", RegisterMode::OnDemand),
-            ]
-        );
+        assert_eq!(claude.args, ["--name", "my-claude", "--verbose"]);
 
         let opencode_bin = Path::new("/opt/wrappers/opencode-env");
         let opencode = build_launch_spec(
@@ -673,13 +748,7 @@ mod tests {
             Some(opencode_bin),
         );
         assert_eq!(opencode.program, "/opt/wrappers/opencode-env");
-        assert_eq!(
-            opencode.args,
-            [
-                "--prompt",
-                &workspace_prompt("my-repo", RegisterMode::Listen),
-            ]
-        );
+        assert!(opencode.args.is_empty());
 
         // Resume flags still omit the forced session name when --bin is set.
         for flag in ["--continue", "--resume", "-c", "-r"] {
@@ -798,7 +867,7 @@ mod tests {
             ]
         );
 
-        // OpenCode: `--session-title` stripped from child argv and passed into register prompt.
+        // OpenCode: `--session-title` stripped from child argv and passed via env (no redundant `--prompt`).
         let opencode = build_launch_spec(
             Harness::OpenCode,
             None,
@@ -807,7 +876,7 @@ mod tests {
             &["--session-title=My Task".to_owned()],
             None,
         );
-        assert_eq!(opencode.args, ["--prompt", expected_prompt]);
+        assert!(opencode.args.is_empty());
         assert_eq!(
             opencode.env,
             vec![
@@ -1045,24 +1114,82 @@ mod tests {
             );
             match harness {
                 Harness::Antigravity => assert_eq!(spec.args, ["--model", "fast"]),
-                Harness::ClaudeCode => assert_eq!(
-                    spec.args,
-                    [
-                        "--name",
-                        "confirmed-peer",
-                        "--model",
-                        "fast",
-                        &expected_prompt,
-                    ]
-                ),
+                Harness::ClaudeCode => {
+                    assert_eq!(spec.args, ["--name", "confirmed-peer", "--model", "fast"])
+                }
                 Harness::OpenCode => {
-                    assert_eq!(spec.args, ["--model", "fast", "--prompt", &expected_prompt])
+                    assert_eq!(spec.args, ["--model", "fast"]);
                 }
                 Harness::Codex => {
                     assert_eq!(spec.args, ["--model", "fast", &expected_prompt]);
                 }
             }
         }
+    }
+
+    #[test]
+    fn launch_prompt_options_control_codex_and_fallback_prompt_injection() {
+        let ws = Path::new("/tmp/my-repo");
+        let inputs = resolve_launch_inputs(Harness::Codex, Some("codex-peer"), None, ws, &[]);
+        let name = inputs.initial_name.clone();
+
+        // Codex pre-registered in on-demand and send-only omits startup prompt.
+        for mode in [RegisterMode::OnDemand, RegisterMode::SendOnly] {
+            let spec = build_launch_spec_from_inputs_with_options(
+                inputs.clone(),
+                name.clone(),
+                mode,
+                None,
+                LaunchPromptOptions {
+                    pre_registration_enabled: true,
+                    codex_pre_registered: true,
+                },
+            );
+            assert!(
+                spec.args.is_empty(),
+                "expected no startup prompt for pre-registered codex in {mode:?}, got {:?}",
+                spec.args
+            );
+        }
+
+        // Codex pre-registered in listen emits a minimal context hint (not /agentelegraph register).
+        let listen_spec = build_launch_spec_from_inputs_with_options(
+            inputs.clone(),
+            name.clone(),
+            RegisterMode::Listen,
+            None,
+            LaunchPromptOptions {
+                pre_registration_enabled: true,
+                codex_pre_registered: true,
+            },
+        );
+        assert_eq!(listen_spec.args.len(), 1);
+        assert!(listen_spec.args[0].contains("codex-peer"));
+        assert!(listen_spec.args[0].contains("wait_for_message"));
+        assert!(!listen_spec.args[0].contains("/agentelegraph register"));
+
+        // With pre_registration_enabled = false, OpenCode and Claude on-demand still inject prompts.
+        let disabled = LaunchPromptOptions {
+            pre_registration_enabled: false,
+            codex_pre_registered: false,
+        };
+        let opencode_inputs =
+            resolve_launch_inputs(Harness::OpenCode, Some("oc-peer"), None, ws, &[]);
+        let oc_name = opencode_inputs.initial_name.clone();
+        let oc_spec = build_launch_spec_from_inputs_with_options(
+            opencode_inputs,
+            oc_name,
+            RegisterMode::Listen,
+            None,
+            disabled,
+        );
+        assert_eq!(
+            oc_spec.args,
+            [
+                "--prompt",
+                &explicit_prompt("oc-peer", RegisterMode::Listen)
+            ]
+        );
     }
 
     #[test]

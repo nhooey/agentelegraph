@@ -1879,3 +1879,165 @@ async fn launch_agy_collision_prompt_dash_skips_registration_and_execs_directly(
         "must not inject /agentelegraph register when '-' is entered: {pty_output:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::protocol::mcp::ListSessionsParams;
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_bin =
+        copy_executable_fixture(temp.path(), "codex-bin", "launch/launch_target_ok.sh");
+    let xdg_state = tempfile::tempdir().unwrap();
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Live broker + on-demand mode -> pre-registers, caches 0o600 credentials, omits prompt.
+    let target_str = target_bin.to_string_lossy().into_owned();
+    let xdg_path = xdg_state.path().to_path_buf();
+    let on_demand_out = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .env("XDG_STATE_HOME", &xdg_path)
+            .args([
+                "launch",
+                "codex",
+                "--bin",
+                &target_str,
+                "--name",
+                "codex-od",
+                "--mode",
+                "on-demand",
+                "--port",
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        on_demand_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&on_demand_out.stderr)
+    );
+    let od_stdout = String::from_utf8_lossy(&on_demand_out.stdout);
+    assert_eq!(od_stdout.trim(), "TARGET_OK:");
+
+    let cred_file = xdg_state
+        .path()
+        .join("agentelegraph")
+        .join("codex")
+        .join("codex-od.json");
+    assert!(cred_file.exists(), "expected codex credential cache file");
+    let file_mode = std::fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600);
+
+    let sessions = broker
+        .list_sessions(ListSessionsParams::default(), None)
+        .await
+        .unwrap()
+        .sessions;
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.session_id.as_str() == "codex-od" && s.vendor.as_label() == "codex"),
+        "expected codex-od registered on broker; got {sessions:?}"
+    );
+
+    // 2. Live broker + listen mode -> pre-registers and emits minimal context hint (no secret).
+    let target_str = target_bin.to_string_lossy().into_owned();
+    let xdg_path = xdg_state.path().to_path_buf();
+    let listen_out = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .env("XDG_STATE_HOME", &xdg_path)
+            .args([
+                "launch",
+                "codex",
+                "--bin",
+                &target_str,
+                "--name",
+                "codex-listen",
+                "--mode",
+                "listen",
+                "--port",
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        listen_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listen_out.stderr)
+    );
+    let listen_stdout = String::from_utf8_lossy(&listen_out.stdout);
+    assert!(
+        listen_stdout.contains("codex-listen") && listen_stdout.contains("wait_for_message"),
+        "expected minimal listen hint, got: {listen_stdout:?}"
+    );
+    assert!(
+        !listen_stdout.contains("/agentelegraph register"),
+        "must not emit /agentelegraph register when pre-registered: {listen_stdout:?}"
+    );
+
+    server.abort();
+
+    // 3. Unreachable broker -> degrades cleanly to the /agentelegraph register prompt flow.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let target_str = target_bin.to_string_lossy().into_owned();
+    let xdg_path = xdg_state.path().to_path_buf();
+    let offline_out = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .env("XDG_STATE_HOME", &xdg_path)
+            .args([
+                "launch",
+                "codex",
+                "--bin",
+                &target_str,
+                "--name",
+                "codex-offline",
+                "--mode",
+                "on-demand",
+                "--port",
+                &closed_port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        offline_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+    let offline_stdout = String::from_utf8_lossy(&offline_out.stdout);
+    assert!(
+        offline_stdout.contains("/agentelegraph register as \"codex-offline\""),
+        "expected fallback register prompt when broker unreachable, got: {offline_stdout:?}"
+    );
+}

@@ -207,6 +207,7 @@ mod tests {
             launch_mode: Some("listen".to_owned()),
             launch_name: None,
             secrets_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: None,
         };
 
         // 1. Auto-registering wait_for_message with tool_input.session_id caches secret.

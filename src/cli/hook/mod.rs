@@ -12,8 +12,6 @@ use std::process::ExitCode;
 use super::HookCommand;
 
 enum SyncHookAction {
-    ClaudeSessionStart,
-    ClaudePromptSubmit,
     ClaudePreRegister,
     ClaudePostRegister,
     ClaudePostWaitForMessage,
@@ -29,8 +27,8 @@ pub async fn run(action: HookCommand) -> ExitCode {
         HookCommand::AntigravitySessionStart => antigravity::run_session_start().await,
         HookCommand::AntigravityPreRegister => antigravity::run_pre_register().await,
         HookCommand::AntigravityPostRegister => run_sync(SyncHookAction::AntigravityPostRegister),
-        HookCommand::ClaudeSessionStart => run_sync(SyncHookAction::ClaudeSessionStart),
-        HookCommand::ClaudePromptSubmit => run_sync(SyncHookAction::ClaudePromptSubmit),
+        HookCommand::ClaudeSessionStart => claude::run_session_start().await,
+        HookCommand::ClaudePromptSubmit => claude::run_prompt_submit().await,
         HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister),
         HookCommand::ClaudePostRegister => run_sync(SyncHookAction::ClaudePostRegister),
         HookCommand::ClaudePostWaitForMessage => run_sync(SyncHookAction::ClaudePostWaitForMessage),
@@ -62,8 +60,6 @@ fn run_sync_with_io(
     stderr: &mut impl Write,
 ) -> ExitCode {
     match action {
-        SyncHookAction::ClaudeSessionStart => claude::run_session_start(reader, stdout, stderr),
-        SyncHookAction::ClaudePromptSubmit => claude::run_prompt_submit(reader, stderr),
         SyncHookAction::ClaudePreRegister => claude::run_pre_register(reader, stdout, stderr),
         SyncHookAction::ClaudePostRegister => claude::run_post_register(reader, stdout, stderr),
         SyncHookAction::ClaudePostWaitForMessage => {
@@ -98,8 +94,6 @@ mod tests {
     #[test]
     fn sync_hooks_report_stdin_read_errors_instead_of_discarding_them() {
         let actions = [
-            SyncHookAction::ClaudeSessionStart,
-            SyncHookAction::ClaudePromptSubmit,
             SyncHookAction::ClaudePreRegister,
             SyncHookAction::ClaudePostRegister,
             SyncHookAction::ClaudePostWaitForMessage,

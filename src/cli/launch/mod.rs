@@ -2,11 +2,14 @@
 
 mod name_prompt;
 
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use agentelegraph::client::{BrokerClient, EXIT_BROKER_UNAVAILABLE};
+use serde::{Deserialize, Serialize};
+
+use agentelegraph::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT, EXIT_BROKER_UNAVAILABLE};
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy, load_from_environment};
 use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::hooks::antigravity::{
@@ -16,9 +19,10 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
-    ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchSpec, MuxTitleOptions, TtyPromptOutcome,
-    build_direct_launch_spec, build_launch_spec_from_inputs_with_options, exec_direct_launch,
-    exec_launch, extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
+    ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchPromptOptions, LaunchSpec,
+    MuxTitleOptions, TtyPromptOutcome, build_direct_launch_spec,
+    build_launch_spec_from_inputs_with_options, exec_direct_launch, exec_launch,
+    extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
     prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
     should_query_broker_for_prompt, sync_mux_title,
 };
@@ -27,6 +31,8 @@ use agentelegraph::launch::{
     PtyCancelContext, PtyPromptInjection, resolve_mcp_ready_fallback_timeout, run_pty_launch,
     should_use_pty_proxy, snapshot_mcp_tools_listed_count,
 };
+use agentelegraph::protocol::http::RegisterParams;
+use agentelegraph::util::xdg::{app_state_dir, non_empty_trimmed};
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use super::BrokerEndpointArgs;
@@ -44,6 +50,141 @@ pub struct LaunchRequest<'a> {
     pub healthz_timeout_ms: u64,
     pub dry_run: bool,
     pub extra_args: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexCachedState {
+    session_id: String,
+    session_secret: String,
+    mode: String,
+    workspace: String,
+}
+
+fn default_codex_state_dir() -> Option<PathBuf> {
+    app_state_dir().map(|dir| dir.join("codex"))
+}
+
+fn codex_state_file_path(state_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
+        return None;
+    }
+    Some(state_dir.join(format!("{sanitized}.json")))
+}
+
+fn load_codex_cached_state(state_dir: &Path, session_id: &str) -> Option<CodexCachedState> {
+    let path = codex_state_file_path(state_dir, session_id)?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CodexCachedState>(&contents).ok()
+}
+
+fn save_codex_cached_state(
+    state_dir: &Path,
+    state: &CodexCachedState,
+) -> Result<(), std::io::Error> {
+    let Some(path) = codex_state_file_path(state_dir, &state.session_id) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(state_dir)?;
+    restrict_dir_permissions(state_dir)?;
+    let payload = serde_json::to_string_pretty(state)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_file(&path, payload.as_bytes())
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    std::fs::write(path, bytes)
+}
+
+/// Attempts loopback HTTP `POST /sessions/register` for a Codex session before `exec`,
+/// caching returned credentials under `state_dir` (`0o600`).
+///
+/// Returns `true` when pre-registration succeeds; returns `false` cleanly on connectivity
+/// or broker errors so the launcher degrades to the prompt flow.
+async fn pre_register_codex_session(
+    bind_addr: SocketAddr,
+    workspace: &Path,
+    session_name: &str,
+    mode: RegisterMode,
+    state_dir: Option<&Path>,
+) -> bool {
+    let workspace_str = workspace.to_string_lossy().into_owned();
+    let cached_secret = state_dir
+        .and_then(|dir| load_codex_cached_state(dir, session_name))
+        .filter(|cached| cached.session_id == session_name)
+        .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)).map(ToOwned::to_owned));
+
+    let Ok(client) = BrokerClient::from_socket_addr(bind_addr, DEFAULT_REGISTER_TIMEOUT) else {
+        return false;
+    };
+    let params = RegisterParams {
+        session_id: Some(session_name.to_owned()),
+        vendor: "codex".to_owned(),
+        workspace: workspace_str.clone(),
+        description: None,
+        supports_claude_channel: Some(false),
+        session_secret: cached_secret,
+        mode: Some(mode),
+    };
+    let Ok(resp) = client.register_session(&params).await else {
+        return false;
+    };
+    if !resp.is_success() {
+        return false;
+    }
+    let Ok(reg) = resp.body else {
+        return false;
+    };
+
+    if let Some(dir) = state_dir {
+        let cached = CodexCachedState {
+            session_id: reg.session.session_id.as_str().to_owned(),
+            session_secret: reg.session_secret,
+            mode: reg.mode.as_str().to_owned(),
+            workspace: workspace_str,
+        };
+        let _ = save_codex_cached_state(dir, &cached);
+    }
+    true
 }
 
 fn exec_direct_or_dry_run(spec: &LaunchSpec, bin: Option<&Path>, dry_run: bool) -> ExitCode {
@@ -178,12 +319,33 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         }
         Err(code) => return code,
     };
+    let codex_pre_registered = if !req.dry_run
+        && effective.config.launch.hook_pre_register
+        && req.harness == Harness::Codex
+        && let Some(session_name) = final_name.session_name.as_deref()
+    {
+        let codex_state_dir = default_codex_state_dir();
+        pre_register_codex_session(
+            bind_addr,
+            &workspace,
+            session_name,
+            effective_mode,
+            codex_state_dir.as_deref(),
+        )
+        .await
+    } else {
+        false
+    };
+
     let spec = build_launch_spec_from_inputs_with_options(
         inputs,
         final_name,
         effective_mode,
         req.bin,
-        effective.config.launch.hook_pre_register,
+        LaunchPromptOptions {
+            pre_registration_enabled: effective.config.launch.hook_pre_register,
+            codex_pre_registered,
+        },
     );
 
     if req.dry_run {
@@ -441,5 +603,99 @@ mod tests {
                 "expected dry-run success for {harness:?} when check_broker=false"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn codex_pre_register_caches_credentials_with_0600_and_degrades_when_unreachable() {
+        use std::collections::BTreeMap;
+
+        use agentelegraph::broker::BrokerService;
+        use agentelegraph::config::load_config;
+        use agentelegraph::server::build_router;
+        use agentelegraph::storage::InMemoryStore;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = Path::new("/tmp/codex-repo");
+
+        // 1. Pre-register against live broker and cache credentials.
+        assert!(
+            pre_register_codex_session(
+                addr,
+                ws,
+                "codex-alpha",
+                RegisterMode::OnDemand,
+                Some(state_dir.path()),
+            )
+            .await
+        );
+        let cached = load_codex_cached_state(state_dir.path(), "codex-alpha").unwrap();
+        assert_eq!(cached.session_id, "codex-alpha");
+        assert_eq!(cached.mode, "on-demand");
+        assert_eq!(cached.workspace, "/tmp/codex-repo");
+        assert!(!cached.session_secret.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(state_dir.path().join("codex-alpha.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(state_dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // 2. Re-running pre-registration reuses cached secret for idempotent refresh.
+        assert!(
+            pre_register_codex_session(
+                addr,
+                ws,
+                "codex-alpha",
+                RegisterMode::SendOnly,
+                Some(state_dir.path()),
+            )
+            .await
+        );
+        let refreshed = load_codex_cached_state(state_dir.path(), "codex-alpha").unwrap();
+        assert_eq!(refreshed.session_secret, cached.session_secret);
+        assert_eq!(refreshed.mode, "send-only");
+
+        server.abort();
+
+        // 3. Unreachable broker degrades cleanly (returns false).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        assert!(
+            !pre_register_codex_session(
+                closed_addr,
+                ws,
+                "codex-offline",
+                RegisterMode::OnDemand,
+                Some(state_dir.path()),
+            )
+            .await
+        );
     }
 }
