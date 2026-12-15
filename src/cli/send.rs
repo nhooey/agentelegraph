@@ -1,0 +1,478 @@
+//! Zero-LLM `agentelegraph send` CLI fast-path over `POST /messages/send`.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::process::ExitCode;
+
+use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
+use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::core::{
+    CardRenderContext, ClientVendor, DisplayFormat, MessageCard, MultiMessageCard,
+    MultiRecipientItem, RecipientStatus, RegisterMode, RenderTarget, SessionFilter, TimestampMs,
+    format_message_card, format_multi_message_card, format_outbound_confirmation_with_style,
+    format_relative_age,
+};
+use agentelegraph::protocol::http::{SendMessageParams, SendMessageResponse};
+use agentelegraph::util::now_unix_ms;
+
+use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
+
+/// Parsed CLI options for `agentelegraph send`.
+#[derive(Debug, Clone, Default)]
+pub struct SendCliArgs {
+    pub to_session: Option<String>,
+    pub body_positional: Option<String>,
+    pub body_flag: Option<String>,
+    pub stdin: bool,
+    pub to_filter_json: Option<String>,
+    pub filter_session_id: Option<String>,
+    pub filter_vendor: Vec<String>,
+    pub filter_workspace: Option<String>,
+    pub filter_mode: Vec<String>,
+    pub filter_status: Vec<String>,
+    pub exclude_sessions: Vec<String>,
+    pub include_self: bool,
+    pub max_recipients: Option<usize>,
+    pub min_recipients: Option<usize>,
+    pub thread: Option<String>,
+    pub wait_reply: Option<u64>,
+    pub from: Option<String>,
+    pub secret: Option<String>,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+/// Builds a [`SendMessageParams`] payload from CLI arguments, body source, and resolved credentials.
+pub fn build_send_params(
+    args: &SendCliArgs,
+    stdin_body: Option<String>,
+    from_session: Option<String>,
+    session_secret: Option<String>,
+) -> Result<SendMessageParams, String> {
+    let has_filter_facets = args.to_filter_json.is_some()
+        || args.filter_session_id.is_some()
+        || !args.filter_vendor.is_empty()
+        || args.filter_workspace.is_some()
+        || !args.filter_mode.is_empty()
+        || !args.filter_status.is_empty()
+        || !args.exclude_sessions.is_empty()
+        || args.include_self;
+
+    let (to_session, positional_body) = if has_filter_facets {
+        if args.body_positional.is_some() && args.to_session.is_some() {
+            return Err(
+                "cannot combine positional <to_session> with --to-filter / --filter-* flags"
+                    .to_owned(),
+            );
+        }
+        // When filtering, a single positional argument is interpreted as the message body.
+        (
+            None,
+            args.body_positional
+                .clone()
+                .or_else(|| args.to_session.clone()),
+        )
+    } else {
+        (args.to_session.clone(), args.body_positional.clone())
+    };
+
+    let to_filter = if let Some(raw_json) = args.to_filter_json.as_deref() {
+        let mut parsed: SessionFilter = serde_json::from_str(raw_json)
+            .map_err(|err| format!("invalid --to-filter JSON: {err}"))?;
+        apply_filter_facet_overrides(&mut parsed, args)?;
+        Some(parsed)
+    } else if has_filter_facets {
+        let mut filter = SessionFilter::default();
+        apply_filter_facet_overrides(&mut filter, args)?;
+        Some(filter)
+    } else {
+        None
+    };
+
+    let body = if args.stdin {
+        stdin_body.unwrap_or_default()
+    } else if let Some(explicit) = args.body_flag.clone() {
+        explicit
+    } else if let Some(pos) = positional_body {
+        pos
+    } else {
+        return Err("missing message body: pass <body>, --body <text>, or --stdin".to_owned());
+    };
+
+    Ok(SendMessageParams {
+        from_session,
+        to_session,
+        to_filter,
+        max_recipients: args.max_recipients,
+        min_recipients: args.min_recipients,
+        dry_run: args.dry_run,
+        body,
+        thread_id: args.thread.clone(),
+        metadata: BTreeMap::new(),
+        session_secret,
+        wait_reply_seconds: args.wait_reply,
+    })
+}
+
+fn apply_filter_facet_overrides(
+    filter: &mut SessionFilter,
+    args: &SendCliArgs,
+) -> Result<(), String> {
+    if let Some(ref sid) = args.filter_session_id {
+        filter.session_id = Some(sid.clone());
+    }
+    for raw_vendor in &args.filter_vendor {
+        let parsed = ClientVendor::parse(raw_vendor)
+            .map_err(|err| format!("invalid --filter-vendor \"{raw_vendor}\": {err}"))?;
+        filter.vendor.push(parsed);
+    }
+    if let Some(ref ws) = args.filter_workspace {
+        filter.workspace = Some(ws.clone());
+    }
+    for raw_mode in &args.filter_mode {
+        let parsed = RegisterMode::parse(raw_mode)
+            .map_err(|err| format!("invalid --filter-mode \"{raw_mode}\": {err}"))?;
+        filter.mode.push(parsed);
+    }
+    for raw_status in &args.filter_status {
+        let parsed = parse_recipient_status(raw_status)?;
+        filter.status.push(parsed);
+    }
+    filter
+        .exclude_sessions
+        .extend(args.exclude_sessions.iter().cloned());
+    if args.include_self {
+        filter.exclude_self = Some(false);
+    }
+    Ok(())
+}
+
+fn parse_recipient_status(raw: &str) -> Result<RecipientStatus, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "listening" => Ok(RecipientStatus::Listening),
+        "idle" => Ok(RecipientStatus::Idle),
+        "stale" => Ok(RecipientStatus::Stale),
+        other => Err(format!(
+            "invalid --filter-status \"{other}\": expected listening, idle, or stale"
+        )),
+    }
+}
+
+/// Renders a [`SendMessageResponse`] for human terminal output using `display` and `target`.
+pub fn format_send_response(
+    resp: &SendMessageResponse,
+    body: &str,
+    display: &DisplayFormat,
+    target: RenderTarget,
+    now: Option<TimestampMs>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(ref msg) = resp.message {
+        sections.push(format_outbound_confirmation_with_style(
+            &display.outbound_prefix,
+            msg.to_session.as_str(),
+            msg.thread_id.as_deref(),
+            msg.id.as_i64(),
+            display,
+            target,
+        ));
+        if let Some(ref warning) = resp.recipient_warning {
+            sections.push(warning.clone());
+        }
+        if let Some(ref reply) = resp.reply {
+            let sent_age = reply
+                .status
+                .delivered_at()
+                .or(now)
+                .map(|ts| format_relative_age(ts, reply.created_at));
+            let reply_card = format_message_card(
+                &MessageCard {
+                    prefix: &display.inbound_prefix,
+                    peer_session: reply.from_session.as_str(),
+                    thread_id: reply.thread_id.as_deref(),
+                    id: reply.id.as_i64(),
+                    sent_age: sent_age.as_deref(),
+                    body: reply.body.as_deref().unwrap_or(""),
+                },
+                &CardRenderContext {
+                    fmt: display,
+                    target,
+                    terminal_width: None,
+                },
+            );
+            sections.push(reply_card);
+        } else if resp.reply_timed_out {
+            sections.push("Timed out waiting for a reply.".to_owned());
+        }
+    } else if let Some(ref deliveries) = resp.deliveries {
+        let items: Vec<MultiRecipientItem<'_>> = deliveries
+            .iter()
+            .map(|d| MultiRecipientItem {
+                session_id: d.message.to_session.as_str(),
+                message_id: Some(d.message.id.as_i64()),
+            })
+            .collect();
+        let thread = deliveries
+            .first()
+            .and_then(|d| d.message.thread_id.as_deref());
+        sections.push(format_multi_message_card(
+            &MultiMessageCard {
+                prefix: &display.outbound_prefix,
+                recipients: &items,
+                thread_id: thread,
+                body,
+                dry_run: false,
+            },
+            &CardRenderContext {
+                fmt: display,
+                target,
+                terminal_width: None,
+            },
+        ));
+        for delivery in deliveries {
+            if let Some(ref warning) = delivery.recipient_warning {
+                sections.push(warning.clone());
+            }
+        }
+    } else if resp.dry_run {
+        let matched = resp.matched_sessions.as_deref().unwrap_or(&[]);
+        let items: Vec<MultiRecipientItem<'_>> = matched
+            .iter()
+            .map(|id| MultiRecipientItem {
+                session_id: id.as_str(),
+                message_id: None,
+            })
+            .collect();
+        sections.push(format_multi_message_card(
+            &MultiMessageCard {
+                prefix: &display.outbound_prefix,
+                recipients: &items,
+                thread_id: None,
+                body,
+                dry_run: true,
+            },
+            &CardRenderContext {
+                fmt: display,
+                target,
+                terminal_width: None,
+            },
+        ));
+    } else {
+        sections.push(resp.rendered.clone());
+    }
+
+    sections.join("\n")
+}
+
+pub async fn run(
+    config_path: Option<&Path>,
+    flags: &FlagOverrides,
+    args: &SendCliArgs,
+) -> ExitCode {
+    let effective = match load_from_environment(config_path, flags) {
+        Ok(effective) => effective,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bind_addr = match effective.config.bind_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let stdin_body = if args.stdin {
+        let mut buf = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+            eprintln!("send error: failed to read stdin: {err}");
+            return ExitCode::FAILURE;
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    let creds = resolve_credentials_from_env(args.from.as_deref(), args.secret.as_deref());
+    let params = match build_send_params(args, stdin_body, creds.session_id, creds.session_secret) {
+        Ok(params) => params,
+        Err(err) => {
+            eprintln!("send error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let resp = match client.send_message(&params).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("{err}");
+            if err.is_connectivity_error() {
+                eprintln!(
+                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let success = resp.is_success();
+    match (args.json, &resp.body) {
+        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("send error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("send error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (false, Ok(payload)) => {
+            let target = detect_cli_render_target();
+            let now = TimestampMs::new(now_unix_ms()).ok();
+            println!(
+                "{}",
+                format_send_response(
+                    payload,
+                    &params.body,
+                    &effective.config.display,
+                    target,
+                    now
+                )
+            );
+        }
+        (false, Err(api_err)) => {
+            eprintln!("send error (HTTP {}): {}", resp.status_code, api_err.error);
+        }
+    }
+
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use agentelegraph::core::{DeliveryStatus, MessageId, SessionId};
+    use agentelegraph::protocol::mcp::{SentMessageSummary, WaitMessageItem};
+
+    use super::*;
+
+    #[test]
+    fn build_send_params_handles_positional_stdin_and_filter_facets() {
+        // Direct positional send
+        let direct = SendCliArgs {
+            to_session: Some("peer-1".to_owned()),
+            body_positional: Some("hello peer".to_owned()),
+            thread: Some("Greeting".to_owned()),
+            wait_reply: Some(10),
+            ..SendCliArgs::default()
+        };
+        let params =
+            build_send_params(&direct, None, Some("me".to_owned()), Some("sec".to_owned()))
+                .unwrap();
+        assert_eq!(params.to_session.as_deref(), Some("peer-1"));
+        assert_eq!(params.body, "hello peer");
+        assert_eq!(params.thread_id.as_deref(), Some("Greeting"));
+        assert_eq!(params.wait_reply_seconds, Some(10));
+        assert_eq!(params.from_session.as_deref(), Some("me"));
+        assert_eq!(params.session_secret.as_deref(), Some("sec"));
+
+        // Stdin body
+        let stdin_args = SendCliArgs {
+            to_session: Some("peer-1".to_owned()),
+            stdin: true,
+            ..SendCliArgs::default()
+        };
+        let params =
+            build_send_params(&stdin_args, Some("from stdin".to_owned()), None, None).unwrap();
+        assert_eq!(params.body, "from stdin");
+
+        // Filtered send with single positional treated as body
+        let filtered = SendCliArgs {
+            to_session: Some("broadcast body".to_owned()),
+            filter_vendor: vec!["codex".to_owned()],
+            filter_mode: vec!["listen".to_owned()],
+            filter_status: vec!["listening".to_owned()],
+            max_recipients: Some(3),
+            min_recipients: Some(1),
+            dry_run: true,
+            ..SendCliArgs::default()
+        };
+        let params = build_send_params(&filtered, None, None, None).unwrap();
+        assert!(params.to_session.is_none());
+        assert_eq!(params.body, "broadcast body");
+        assert_eq!(params.max_recipients, Some(3));
+        assert_eq!(params.min_recipients, Some(1));
+        assert!(params.dry_run);
+        let filter = params.to_filter.unwrap();
+        assert_eq!(filter.vendor.len(), 1);
+        assert_eq!(filter.mode, vec![RegisterMode::Listen]);
+        assert_eq!(filter.status, vec![RecipientStatus::Listening]);
+    }
+
+    #[test]
+    fn format_send_response_renders_confirmation_and_correlated_reply() {
+        let display = agentelegraph::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let now = TimestampMs::new(1_700_000_005_000).unwrap();
+        let sent = SentMessageSummary {
+            id: MessageId::new(10).unwrap(),
+            from_session: SessionId::parse("me").unwrap(),
+            to_session: SessionId::parse("peer").unwrap(),
+            thread_id: Some("Ping".to_owned()),
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Pending,
+            created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
+        };
+        let reply = WaitMessageItem {
+            id: MessageId::new(11).unwrap(),
+            from_session: SessionId::parse("peer").unwrap(),
+            to_session: SessionId::parse("me").unwrap(),
+            thread_id: Some("Ping".to_owned()),
+            body: Some("pong!".to_owned()),
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Delivered { at: now },
+            created_at: TimestampMs::new(1_700_000_002_000).unwrap(),
+        };
+        let resp = SendMessageResponse {
+            message: Some(sent),
+            pushed_via_claude_channel: Some(false),
+            recipient_status: Some(RecipientStatus::Listening),
+            recipient_last_seen_at: Some(now),
+            recipient_warning: None,
+            deliveries: None,
+            matched_sessions: None,
+            recipients_count: None,
+            dry_run: false,
+            reply: Some(reply),
+            reply_timed_out: false,
+            rendered: String::new(),
+        };
+        let rendered =
+            format_send_response(&resp, "ping", &display, RenderTarget::Plain, Some(now));
+        assert!(rendered.contains("peer"));
+        assert!(rendered.contains("pong!"));
+    }
+}

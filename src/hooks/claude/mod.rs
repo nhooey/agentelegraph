@@ -43,10 +43,12 @@ pub use pre_register::{
 pub use prompt_submit::{
     ClaudePromptSubmitOutcome, handle_prompt_submit_with_dir, handle_prompt_submit_with_env,
 };
-pub use secrets::default_secrets_dir;
+pub use secrets::{
+    CachedSessionState, default_secrets_dir, find_cached_secret_by_session_id, load_cached_secret,
+};
 
 use pre_register::read_transcript_title;
-use secrets::{CachedSessionState, load_cached_secret, save_cached_secret};
+use secrets::save_cached_secret;
 
 /// Environment inputs read by Claude Code hooks (injectable for hermetic tests).
 #[derive(Debug, Clone, Default)]

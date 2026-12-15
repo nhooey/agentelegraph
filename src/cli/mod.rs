@@ -2,15 +2,19 @@
 
 mod cancel_waiter;
 mod config;
+mod credentials;
 mod hook;
 mod launch;
 mod preview;
 mod push_bridge;
+mod revoke;
+mod send;
 mod serve;
 mod session_title;
 mod sessions;
 mod setup;
 mod status;
+mod wait;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -131,6 +135,70 @@ impl From<&BrokerUrlArgs> for FlagOverrides {
     }
 }
 
+#[derive(Debug, Args)]
+pub struct SendCommandArgs {
+    #[command(flatten)]
+    broker: BrokerEndpointArgs,
+    /// Target session ID (or message body when using `--to-filter` / `--filter-*`).
+    to_session: Option<String>,
+    /// Message body text (omit when passing `--body` or `--stdin`).
+    body_positional: Option<String>,
+    /// Explicit message body text (conflicts with `--stdin`).
+    #[arg(long = "body", value_name = "TEXT", conflicts_with = "stdin")]
+    body_flag: Option<String>,
+    /// Read message body from stdin.
+    #[arg(long)]
+    stdin: bool,
+    /// Raw JSON `SessionFilter` object for multi-recipient dispatch.
+    #[arg(long = "to-filter", value_name = "JSON")]
+    to_filter_json: Option<String>,
+    /// Session ID glob facet for filtered sends (`*` / `?`).
+    #[arg(long = "filter-session-id", value_name = "GLOB")]
+    filter_session_id: Option<String>,
+    /// Vendor facet for filtered sends (repeatable or comma-delimited).
+    #[arg(long = "filter-vendor", value_delimiter = ',', value_name = "VENDOR")]
+    filter_vendor: Vec<String>,
+    /// Workspace glob facet for filtered sends (`*` / `?`).
+    #[arg(long = "filter-workspace", value_name = "GLOB")]
+    filter_workspace: Option<String>,
+    /// Registration mode facet for filtered sends (`listen`, `on-demand`, `send-only`).
+    #[arg(long = "filter-mode", value_delimiter = ',', value_name = "MODE")]
+    filter_mode: Vec<String>,
+    /// Live status facet for filtered sends (`listening`, `idle`, `stale`).
+    #[arg(long = "filter-status", value_delimiter = ',', value_name = "STATUS")]
+    filter_status: Vec<String>,
+    /// Session ID to exclude from filtered sends (repeatable).
+    #[arg(long = "exclude-session", value_name = "SESSION_ID")]
+    exclude_sessions: Vec<String>,
+    /// Include the caller's own session in filtered sends (`exclude_self: false`).
+    #[arg(long = "include-self")]
+    include_self: bool,
+    /// Required upper bound on matched recipients for filtered sends.
+    #[arg(long = "max-recipients", value_name = "N")]
+    max_recipients: Option<usize>,
+    /// Optional lower bound on matched recipients for filtered sends (defaults to 1).
+    #[arg(long = "min-recipients", value_name = "N")]
+    min_recipients: Option<usize>,
+    /// Human-readable subject for the message thread.
+    #[arg(long, value_name = "SUBJECT")]
+    thread: Option<String>,
+    /// Wait up to `<SECONDS>` for a correlated reply on a single-recipient send.
+    #[arg(long = "wait-reply", value_name = "SECONDS")]
+    wait_reply: Option<u64>,
+    /// Caller session ID (defaults to env or local conversation/surface cache).
+    #[arg(long, value_name = "SESSION_ID")]
+    from: Option<String>,
+    /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+    #[arg(long, value_name = "SECRET")]
+    secret: Option<String>,
+    /// Preview matched filtered recipients without enqueueing messages.
+    #[arg(long)]
+    dry_run: bool,
+    /// Output raw JSON from the broker's `/messages/send` endpoint.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the local Streamable HTTP MCP broker (default when no subcommand is given).
@@ -152,6 +220,46 @@ pub enum Command {
         #[command(flatten)]
         broker: BrokerEndpointArgs,
         /// Output raw JSON from the broker's /sessions endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a peer message over loopback HTTP in zero LLM turns.
+    Send(Box<SendCommandArgs>),
+    /// Drain or wait for inbound messages over loopback HTTP in zero LLM turns.
+    Wait {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Session ID to drain or wait on (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Wait timeout in seconds (`0` non-blocking drain, `> 0` bounded wait, `-1` block indefinitely).
+        #[arg(
+            long,
+            default_value_t = 0,
+            allow_hyphen_values = true,
+            value_name = "SECONDS"
+        )]
+        timeout: i64,
+        /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SECRET")]
+        secret: Option<String>,
+        /// Output raw JSON from the broker's `/messages/wait` endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an unread message over loopback HTTP in zero LLM turns.
+    Revoke {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Numeric ID of the unread message to revoke.
+        message_id: i64,
+        /// Caller session ID (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SESSION_ID")]
+        from: Option<String>,
+        /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SECRET")]
+        secret: Option<String>,
+        /// Output raw JSON from the broker's `/messages/revoke` endpoint.
         #[arg(long)]
         json: bool,
     },
@@ -393,6 +501,8 @@ pub enum HookCommand {
     AntigravityPreRegister,
     /// Cache `session_id` and `session_secret` after Antigravity `register` (reads PostToolUse JSON from stdin).
     AntigravityPostRegister,
+    /// Opt-in guarded Antigravity `Stop` hook checking whether a `listen`-mode session needs to re-park `wait_for_message`.
+    AntigravityStop,
     /// Verify a Codex rollout JSONL file's title matches `session_id`.
     CodexCheckSession {
         /// Path to the Codex rollout JSONL file.
@@ -486,6 +596,91 @@ pub async fn run(cli: Cli) -> ExitCode {
         Some(Command::Sessions { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
             sessions::run(broker.config.as_deref(), &flags, json).await
+        }
+        Some(Command::Send(send_cmd)) => {
+            let SendCommandArgs {
+                broker,
+                to_session,
+                body_positional,
+                body_flag,
+                stdin,
+                to_filter_json,
+                filter_session_id,
+                filter_vendor,
+                filter_workspace,
+                filter_mode,
+                filter_status,
+                exclude_sessions,
+                include_self,
+                max_recipients,
+                min_recipients,
+                thread,
+                wait_reply,
+                from,
+                secret,
+                dry_run,
+                json,
+            } = *send_cmd;
+            let flags = FlagOverrides::from(&broker);
+            let args = send::SendCliArgs {
+                to_session,
+                body_positional,
+                body_flag,
+                stdin,
+                to_filter_json,
+                filter_session_id,
+                filter_vendor,
+                filter_workspace,
+                filter_mode,
+                filter_status,
+                exclude_sessions,
+                include_self,
+                max_recipients,
+                min_recipients,
+                thread,
+                wait_reply,
+                from,
+                secret,
+                dry_run,
+                json,
+            };
+            send::run(broker.config.as_deref(), &flags, &args).await
+        }
+        Some(Command::Wait {
+            broker,
+            session,
+            timeout,
+            secret,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            wait::run(
+                broker.config.as_deref(),
+                &flags,
+                session.as_deref(),
+                timeout,
+                secret.as_deref(),
+                json,
+            )
+            .await
+        }
+        Some(Command::Revoke {
+            broker,
+            message_id,
+            from,
+            secret,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            revoke::run(
+                broker.config.as_deref(),
+                &flags,
+                message_id,
+                from.as_deref(),
+                secret.as_deref(),
+                json,
+            )
+            .await
         }
         Some(Command::CancelWaiter {
             broker,
@@ -626,6 +821,69 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agentelegraph", "hook", "antigravity-post-register"]).is_ok()
         );
+        assert!(Cli::try_parse_from(["agentelegraph", "hook", "antigravity-stop"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "peer-1",
+                "hello",
+                "--thread",
+                "Greeting",
+                "--wait-reply",
+                "15",
+                "--from",
+                "me",
+                "--secret",
+                "sec",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "--filter-vendor",
+                "codex",
+                "--max-recipients",
+                "3",
+                "--dry-run",
+                "--stdin"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "wait",
+                "--session",
+                "me",
+                "--timeout",
+                "-1",
+                "--secret",
+                "sec",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "wait"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "revoke",
+                "42",
+                "--from",
+                "me",
+                "--secret",
+                "sec",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "revoke"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",

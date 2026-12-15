@@ -1,5 +1,6 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/sessions`, `/sessions/register`, `/waiters/cancel`)
+//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages/send`, `/messages/wait`,
+//! `/messages/revoke`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
 pub mod mcp;
@@ -13,7 +14,9 @@ use tokio::time::Instant;
 use crate::core::SessionId;
 use crate::protocol::http::{
     ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
-    RegisterParams, RegisterResponse, SessionsResponse,
+    RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
+    SendMessageParams, SendMessageResponse, SessionsResponse, WaitForMessageParams,
+    WaitForMessageResponse,
 };
 
 /// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
@@ -146,7 +149,6 @@ impl BrokerClient {
         let connect_timeout = timeout.min(DEFAULT_CONNECT_TIMEOUT);
         let client = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
-            .timeout(timeout)
             .no_proxy()
             .build()
             .map_err(|err| BrokerClientError::Unreachable {
@@ -166,6 +168,7 @@ impl BrokerClient {
         let resp = self
             .client
             .get(&url)
+            .timeout(self.timeout)
             .send()
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;
@@ -202,6 +205,7 @@ impl BrokerClient {
         let resp = self
             .client
             .get(&url)
+            .timeout(self.timeout)
             .send()
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;
@@ -225,6 +229,77 @@ impl BrokerClient {
             .await
             .map_err(|err| map_send_error(&url, request_timeout, &err))?;
         decode_broker_response(url, request_timeout, resp).await
+    }
+
+    /// Sends `POST /messages/send` (supporting single-recipient, `to_filter`, `dry_run`,
+    /// and bounded synchronous `wait_reply_seconds`).
+    pub async fn send_message(
+        &self,
+        params: &SendMessageParams,
+    ) -> Result<BrokerResponse<SendMessageResponse>, BrokerClientError> {
+        let url = format!("{}/messages/send", self.base_url);
+        let request_timeout = match params.wait_reply_seconds.filter(|&secs| secs > 0) {
+            Some(secs) => self
+                .timeout
+                .max(Duration::from_secs(secs.saturating_add(5))),
+            None => self.timeout,
+        };
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(request_timeout)
+            .json(params)
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, request_timeout, &err))?;
+        decode_broker_response(url, request_timeout, resp).await
+    }
+
+    /// Sends `POST /messages/wait` for non-blocking drain (`0`), bounded wait (`> 0`),
+    /// or indefinite blocking wait (`-1` / `None`).
+    pub async fn wait_for_message(
+        &self,
+        params: &WaitForMessageParams,
+    ) -> Result<BrokerResponse<WaitForMessageResponse>, BrokerClientError> {
+        let url = format!("{}/messages/wait", self.base_url);
+        let request_timeout = match params.timeout_seconds {
+            Some(0) => Some(self.timeout),
+            Some(secs) if secs > 0 => {
+                let wait_secs = u64::try_from(secs).unwrap_or(0);
+                Some(
+                    self.timeout
+                        .max(Duration::from_secs(wait_secs.saturating_add(5))),
+                )
+            }
+            Some(_) | None => None,
+        };
+        let mut req = self.client.post(&url).json(params);
+        if let Some(timeout) = request_timeout {
+            req = req.timeout(timeout);
+        }
+        let reported_timeout = request_timeout.unwrap_or(self.timeout);
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, reported_timeout, &err))?;
+        decode_broker_response(url, reported_timeout, resp).await
+    }
+
+    /// Sends `POST /messages/revoke` to revoke an unread message sent by the caller.
+    pub async fn revoke_message(
+        &self,
+        params: &RevokeMessageParams,
+    ) -> Result<BrokerResponse<RevokeMessageResponse>, BrokerClientError> {
+        let url = format!("{}/messages/revoke", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(self.timeout)
+            .json(params)
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
     }
 
     /// Sends `POST /waiters/cancel` for `target`.
@@ -254,6 +329,7 @@ impl BrokerClient {
         let resp = self
             .client
             .post(&url)
+            .timeout(self.timeout)
             .json(payload)
             .send()
             .await
@@ -812,6 +888,228 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "expected fast timeout, took {elapsed:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_reply() {
+        use crate::core::{ClientVendor, RegisterMode, SessionFilter};
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker.clone(), &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+
+        // Register two peers: alice (claude-code) and bob (codex).
+        let alice = client
+            .register_session(&RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        let bob = client
+            .register_session(&RegisterParams {
+                session_id: Some("bob".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+
+        // 1. Auth error checks on /messages/send (401 without secret, 403 with wrong secret).
+        let unauth_resp = client
+            .send_message(&SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                to_session: Some("bob".to_owned()),
+                body: "nope".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status_code, 401);
+
+        let wrong_secret_resp = client
+            .send_message(&SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                to_session: Some("bob".to_owned()),
+                body: "nope".to_owned(),
+                session_secret: Some("bad-secret".to_owned()),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(wrong_secret_resp.status_code, 403);
+
+        // 2. Filtered dry_run send matches bob without enqueueing.
+        let dry_resp = client
+            .send_message(&SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                to_filter: Some(SessionFilter {
+                    vendor: vec![ClientVendor::parse("codex").unwrap()],
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                dry_run: true,
+                body: "preview".to_owned(),
+                session_secret: Some(alice.session_secret.clone()),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(dry_resp.status_code, 200);
+        let dry_body = dry_resp.body.unwrap();
+        assert!(dry_body.dry_run);
+        assert_eq!(
+            dry_body.matched_sessions.unwrap(),
+            vec![SessionId::parse("bob").unwrap()]
+        );
+
+        // 3. Direct send + revoke while unread -> 200 OK, second revoke -> 409 Conflict.
+        let sent_to_revoke = client
+            .send_message(&SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                to_session: Some("bob".to_owned()),
+                body: "mistake".to_owned(),
+                session_secret: Some(alice.session_secret.clone()),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        let msg_id = sent_to_revoke.message.unwrap().id.as_i64();
+
+        let revoked = client
+            .revoke_message(&RevokeMessageParams {
+                message_id: msg_id,
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(revoked.status_code, 200);
+
+        let revoked_again = client
+            .revoke_message(&RevokeMessageParams {
+                message_id: msg_id,
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(revoked_again.status_code, 409);
+
+        // 4. Synchronous send with wait_reply_seconds receives bob's correlated reply.
+        let reply_client = client.clone();
+        let bob_secret = bob.session_secret.clone();
+        let responder = tokio::spawn(async move {
+            let drained = reply_client
+                .wait_for_message(&WaitForMessageParams {
+                    session_id: Some("bob".to_owned()),
+                    timeout_seconds: Some(5),
+                    session_secret: Some(bob_secret.clone()),
+                    ..WaitForMessageParams::default()
+                })
+                .await
+                .unwrap()
+                .body
+                .unwrap();
+            assert_eq!(drained.messages.len(), 1);
+            let _ = reply_client
+                .send_message(&SendMessageParams {
+                    from_session: Some("bob".to_owned()),
+                    to_session: Some("alice".to_owned()),
+                    thread_id: Some("Sync check".to_owned()),
+                    body: "42".to_owned(),
+                    session_secret: Some(bob_secret),
+                    ..SendMessageParams::default()
+                })
+                .await
+                .unwrap();
+        });
+
+        let ask_resp = client
+            .send_message(&SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("Sync check".to_owned()),
+                body: "answer?".to_owned(),
+                session_secret: Some(alice.session_secret.clone()),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ask_resp.status_code, 200);
+        let ask_body = ask_resp.body.unwrap();
+        assert!(!ask_body.reply_timed_out);
+        let reply = ask_body.reply.expect("expected correlated reply");
+        assert_eq!(reply.from_session.as_str(), "bob");
+        assert_eq!(reply.body.as_deref(), Some("42"));
+        responder.await.unwrap();
+
+        // 5. Dropping an in-flight POST /messages/wait request cancels its parked waiter.
+        let wait_client = client.clone();
+        let alice_secret = alice.session_secret.clone();
+        let wait_task = tokio::spawn(async move {
+            let _ = wait_client
+                .wait_for_message(&WaitForMessageParams {
+                    session_id: Some("alice".to_owned()),
+                    timeout_seconds: Some(-1),
+                    session_secret: Some(alice_secret),
+                    ..WaitForMessageParams::default()
+                })
+                .await;
+        });
+
+        let alice_id = SessionId::parse("alice").unwrap();
+        for _ in 0..50 {
+            if broker.has_active_listener(&alice_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(broker.has_active_listener(&alice_id));
+
+        wait_task.abort();
+        for _ in 0..50 {
+            if !broker.has_active_listener(&alice_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !broker.has_active_listener(&alice_id),
+            "dropping HTTP /messages/wait request must cancel the parked waiter"
         );
 
         server.abort();

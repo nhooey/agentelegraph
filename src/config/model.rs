@@ -161,11 +161,13 @@ pub struct LaunchConfig {
 }
 
 /// Harness hook behavior configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HooksConfig {
     /// Opt-in flag allowing Antigravity `PreInvocation` to emit `terminationBehavior: "terminate"` for completed `on-demand` and `send-only` `/agentelegraph register` prompts when the installed `agy` version supports pairing `terminate` with `metadata.user_markdown` (`>= 1.5.29`).
     pub antigravity_pre_invocation_terminate: bool,
+    /// Opt-in guardrail allowing the Antigravity `Stop` hook to emit a single continuation prompt when a `listen`-mode session finishes a turn without an active listener on the broker.
+    pub antigravity_stop_repark: bool,
 }
 
 /// Default per-request RPC timeout in milliseconds for long-lived external storage plugins.

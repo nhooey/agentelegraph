@@ -89,6 +89,41 @@ pub fn load_conversation_state(
     serde_json::from_str::<AntigravityConversationState>(&contents).ok()
 }
 
+/// Scans `state_dir` for the most recently updated [`AntigravityConversationState`] matching
+/// `session_id` with a non-empty `session_secret`.
+pub fn find_conversation_state_by_session_id(
+    state_dir: &Path,
+    session_id: &str,
+) -> Option<AntigravityConversationState> {
+    let target = non_empty_trimmed(Some(session_id))?;
+    let entries = std::fs::read_dir(state_dir).ok()?;
+    let mut best: Option<AntigravityConversationState> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_str::<AntigravityConversationState>(&contents) else {
+            continue;
+        };
+        let matches_id = state.session_id.as_deref().map(str::trim) == Some(target);
+        let has_secret = non_empty_trimmed(state.session_secret.as_deref()).is_some();
+        if !matches_id || !has_secret {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|prev| state.updated_at_ms >= prev.updated_at_ms)
+        {
+            best = Some(state);
+        }
+    }
+    best
+}
+
 /// Atomically merges `update` into `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`
 /// with owner-only (`0o600`) file permissions inside a `0o700` directory.
 pub fn update_conversation_state(

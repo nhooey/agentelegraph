@@ -1,4 +1,4 @@
-//! Antigravity `SessionStart`, `PreInvocation`, `PreToolUse`, and `PostToolUse` hooks for `agentelegraph`.
+//! Antigravity `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop` hooks for `agentelegraph`.
 
 mod client;
 mod post_register;
@@ -6,6 +6,7 @@ mod pre_register;
 mod prompt_submit;
 mod session_start;
 mod state_cache;
+mod stop;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,11 +41,17 @@ pub use session_start::{
 pub use state_cache::{
     AntigravityConversationState, AntigravitySurfaceState, ConversationStateUpdate,
     PRE_INVOCATION_DEDUPE_WINDOW_MS, canonicalize_workspace_path, conversation_state_path,
-    default_state_dir, is_duplicate_pre_invocation_and_record, load_conversation_state,
+    default_state_dir, find_conversation_state_by_session_id,
+    is_duplicate_pre_invocation_and_record, load_conversation_state,
     load_surface_conversation_state, merge_conversation_state, record_conversation_title,
     record_registration_credentials, record_surface_conversation_state,
     resolve_surface_key_from_env, resolve_surface_key_with, surface_state_path,
     update_conversation_state,
+};
+pub use stop::{
+    AntigravityStopContext, AntigravityStopPayload, REPARK_CONTINUE_REASON,
+    STOP_HOOK_BROKER_TIMEOUT, StopHookDecision, decide_stop_action, handle_stop,
+    payload_eligible_for_repark,
 };
 
 #[derive(Debug, Deserialize)]
