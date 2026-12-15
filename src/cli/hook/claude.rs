@@ -8,29 +8,37 @@ use agentelegraph::hooks::{HookDecision, claude, timing};
 use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
 
-use super::stdin::read_stdin_or_report;
+use super::stdin::{read_process_stdin_async, read_stdin_or_report};
 
-pub(super) fn run_session_start(
-    reader: &mut impl Read,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> ExitCode {
-    let Some(input) = read_stdin_or_report(reader, stderr) else {
+pub(super) async fn run_session_start() -> ExitCode {
+    let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
     let env = claude::ClaudeHookEnv::from_env();
-    if let Some(json_out) = claude::evaluate_session_start_with_env(&input, &env) {
-        let _ = writeln!(stdout, "{json_out}");
+    let outcome = claude::handle_session_start_with_env(&input, &env).await;
+    if let Some(title) = outcome.mux_title.as_deref() {
+        sync_mux_title_from_env(title);
+    }
+    if let Some(json_out) = outcome.hook_output {
+        println!("{json_out}");
     }
     ExitCode::SUCCESS
 }
 
-pub(super) fn run_prompt_submit(reader: &mut impl Read, stderr: &mut impl Write) -> ExitCode {
-    let Some(input) = read_stdin_or_report(reader, stderr) else {
+pub(super) async fn run_prompt_submit() -> ExitCode {
+    let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
     let dir = timing::default_register_timing_dir();
-    let _ = claude::handle_prompt_submit_with_dir(&input, dir.as_deref(), now_unix_ms());
+    let env = claude::ClaudeHookEnv::from_env();
+    let outcome =
+        claude::handle_prompt_submit_with_env(&input, dir.as_deref(), &env, now_unix_ms()).await;
+    if let Some(title) = outcome.mux_title.as_deref() {
+        sync_mux_title_from_env(title);
+    }
+    if let Some(json_out) = outcome.hook_output {
+        println!("{json_out}");
+    }
     ExitCode::SUCCESS
 }
 

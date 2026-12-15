@@ -288,6 +288,7 @@ mod tests {
             launch_mode: Some("on-demand".to_owned()),
             launch_name: Some("claude-reviewer".to_owned()),
             secrets_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: None,
         };
 
         // PostToolUse caches the secret and surfaces unread_count > 0.
@@ -461,6 +462,7 @@ mod tests {
             launch_mode: Some("listen".to_owned()),
             launch_name: Some("claude-listener".to_owned()),
             secrets_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: None,
         };
 
         // Cache secret via PostToolUse on an auto-registering wait_for_message response.

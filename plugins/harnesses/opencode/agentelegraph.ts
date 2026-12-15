@@ -1,13 +1,18 @@
 /**
  * OpenCode plugin for `agentelegraph`.
  *
- * 1. `tool.execute.before`: enforces session-name parity before `register`, derives a
- *    default session title when unset, and auto-populates `vendor`, `workspace`, `mode`,
- *    and cached `session_secret`.
- * 2. `tool.execute.after`: caches registration credentials, runs a background secondary
+ * 1. `event` (`session.created` / `session.deleted`): pre-registers new sessions via
+ *    loopback HTTP `POST /sessions/register` when `AGENTELEGRAPH_LAUNCH_NAME` or a
+ *    session title is resolved, synchronizes OpenCode and multiplexer titles, caches
+ *    credentials, shows a registration toast, starts the background listener in `listen`
+ *    mode, and cleans up listeners when an OpenCode session is deleted.
+ * 2. `tool.execute.before`: enforces session-name parity before `register`, derives a
+ *    default session title when unset, and auto-populates missing session identity and
+ *    cached `session_secret` for `register`, `wait_for_message`, `send_message`, and
+ *    `revoke_message`.
+ * 3. `tool.execute.after`: caches registration credentials, runs a background secondary
  *    MCP `wait_for_message` listener in `listen` mode, and displays inbound messages
  *    programmatically via an OpenCode TUI toast (formatted locally from structured messages).
- * 3. `event`: cleans up background listeners when an OpenCode session is deleted.
  */
 
 interface ToolExecuteBeforeInput {
@@ -36,7 +41,7 @@ interface PluginEvent {
   type?: string;
   properties?: {
     sessionID?: string;
-    info?: { id?: string };
+    info?: { id?: string; title?: string };
   };
 }
 
@@ -136,6 +141,7 @@ interface EnvelopeTransition {
 }
 
 const DEFAULT_BROKER_URL = "http://127.0.0.1:7337/mcp";
+const PRE_REGISTER_TIMEOUT_MS = 2_000;
 const LISTENER_POLL_TIMEOUT_SECONDS = 60;
 const LISTENER_INITIAL_RETRY_DELAY_MS = 500;
 const LISTENER_MAX_RETRY_DELAY_MS = 15_000;
@@ -332,6 +338,16 @@ function resolveBrokerUrl(): string {
   return `http://${host}:${port}${normalizedPath}`;
 }
 
+export function resolveBrokerBaseUrl(): string {
+  const mcpUrl = (resolveBrokerUrl() || DEFAULT_BROKER_URL).replace(/\/+$/, "");
+  const mcpPath = (readEnv("AGENTELEGRAPH_MCP_PATH") ?? "/mcp").replace(/\/+$/, "");
+  const normalizedPath = mcpPath.startsWith("/") ? mcpPath : `/${mcpPath}`;
+  if (normalizedPath.length > 1 && mcpUrl.endsWith(normalizedPath)) {
+    return mcpUrl.slice(0, -normalizedPath.length);
+  }
+  return mcpUrl;
+}
+
 function pathBasename(dirPath: string | undefined): string {
   if (!dirPath) {
     return "";
@@ -344,24 +360,30 @@ function pathBasename(dirPath: string | undefined): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
-function isRegisterTool(toolName: string): boolean {
+function matchesToolSuffix(toolName: string, shortName: string): boolean {
   return (
-    toolName === "register" ||
-    toolName.endsWith("__register") ||
-    toolName.endsWith("_register") ||
-    toolName.endsWith(":register") ||
-    toolName.endsWith("/register")
+    toolName === shortName ||
+    toolName.endsWith(`__${shortName}`) ||
+    toolName.endsWith(`_${shortName}`) ||
+    toolName.endsWith(`:${shortName}`) ||
+    toolName.endsWith(`/${shortName}`)
   );
 }
 
+function isRegisterTool(toolName: string): boolean {
+  return matchesToolSuffix(toolName, "register");
+}
+
 function isWaitForMessageTool(toolName: string): boolean {
-  return (
-    toolName === "wait_for_message" ||
-    toolName.endsWith("__wait_for_message") ||
-    toolName.endsWith("_wait_for_message") ||
-    toolName.endsWith(":wait_for_message") ||
-    toolName.endsWith("/wait_for_message")
-  );
+  return matchesToolSuffix(toolName, "wait_for_message");
+}
+
+function isSendMessageTool(toolName: string): boolean {
+  return matchesToolSuffix(toolName, "send_message");
+}
+
+function isRevokeMessageTool(toolName: string): boolean {
+  return matchesToolSuffix(toolName, "revoke_message");
 }
 
 function parseJsonSafe(raw: string): unknown {
@@ -581,12 +603,27 @@ async function openMcpListenerSession(
 export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) => {
   const registrations = new Map<string, CachedRegistration>();
   const activeListeners = new Map<string, AbortController>();
+  const inFlightPreRegistrations = new Map<string, Promise<void>>();
 
   const stopListener = (openCodeSessionId: string) => {
     const existing = activeListeners.get(openCodeSessionId);
     if (existing) {
       existing.abort();
       activeListeners.delete(openCodeSessionId);
+    }
+  };
+
+  const showRegistrationToast = async (reg: CachedRegistration) => {
+    try {
+      await client.tui?.showToast?.({
+        body: {
+          title: "agentelegraph: registered",
+          message: `${reg.session_id} (${reg.mode})`,
+          variant: "success",
+        },
+      });
+    } catch {
+      // Ignore TUI errors in headless mode or if the client method differs.
     }
   };
 
@@ -725,11 +762,169 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
     })();
   };
 
+  const preRegisterSession = async (
+    openCodeSessionId: string,
+    eventTitle?: string,
+  ): Promise<void> => {
+    if (parseEnvBool("AGENTELEGRAPH_DISABLE", false)) {
+      return;
+    }
+    if (registrations.has(openCodeSessionId)) {
+      return;
+    }
+    const existingInFlight = inFlightPreRegistrations.get(openCodeSessionId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const work = (async () => {
+      try {
+        const launchName = readEnv("AGENTELEGRAPH_LAUNCH_NAME") ?? "";
+        let currentTitle = eventTitle?.trim() ?? "";
+        if (!currentTitle) {
+          const res = await client.session
+            .get({ path: { id: openCodeSessionId } })
+            .catch(() => undefined);
+          currentTitle = res?.data?.title?.trim() ?? "";
+        }
+
+        const resolvedName = currentTitle || launchName;
+        if (!resolvedName) {
+          return;
+        }
+
+        const workspace = directory?.trim() || readEnv("PWD") || "";
+        if (!workspace) {
+          return;
+        }
+
+        const mode = resolveLaunchMode();
+        const registerUrl = `${resolveBrokerBaseUrl()}/sessions/register`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), PRE_REGISTER_TIMEOUT_MS);
+
+        let res: Response;
+        try {
+          res = await fetch(registerUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              session_id: resolvedName,
+              vendor: "opencode",
+              workspace,
+              mode,
+              supports_claude_channel: false,
+            }),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (!res.ok) {
+          return;
+        }
+
+        const body = parseJsonSafe(await res.text());
+        const reg = extractRegistration(body);
+        if (!reg) {
+          return;
+        }
+
+        registrations.set(openCodeSessionId, reg);
+        if (currentTitle !== reg.session_id) {
+          await client.session
+            .update({
+              path: { id: openCodeSessionId },
+              body: { title: reg.session_id },
+            })
+            .catch(() => undefined);
+        }
+        await syncMuxTitleBestEffort(reg.session_id);
+        await showRegistrationToast(reg);
+        if (reg.mode === "listen") {
+          startListener(openCodeSessionId, reg);
+        }
+      } catch {
+        // Degrade cleanly when the broker is unreachable or session metadata is unavailable.
+      }
+    })();
+
+    inFlightPreRegistrations.set(openCodeSessionId, work);
+    try {
+      await work;
+    } finally {
+      if (inFlightPreRegistrations.get(openCodeSessionId) === work) {
+        inFlightPreRegistrations.delete(openCodeSessionId);
+      }
+    }
+  };
+
   return {
     "tool.execute.before": async (
       input: ToolExecuteBeforeInput,
       output: ToolExecuteBeforeOutput,
     ) => {
+      if (isWaitForMessageTool(input.tool)) {
+        const cached = registrations.get(input.sessionID);
+        if (cached) {
+          if (
+            typeof output.args.session_id !== "string" ||
+            output.args.session_id.trim().length === 0
+          ) {
+            output.args.session_id = cached.session_id;
+          }
+          if (
+            (typeof output.args.session_secret !== "string" ||
+              output.args.session_secret.trim().length === 0) &&
+            cached.session_secret.length > 0
+          ) {
+            output.args.session_secret = cached.session_secret;
+          }
+          if (typeof output.args.vendor !== "string" || output.args.vendor.trim().length === 0) {
+            output.args.vendor = "opencode";
+          }
+          if (
+            (typeof output.args.workspace !== "string" ||
+              output.args.workspace.trim().length === 0) &&
+            directory &&
+            directory.trim().length > 0
+          ) {
+            output.args.workspace = directory.trim();
+          }
+          if (
+            typeof output.args.mode !== "string" ||
+            normalizeRegisterMode(output.args.mode.trim()) === undefined
+          ) {
+            output.args.mode = cached.mode;
+          }
+        }
+        return;
+      }
+
+      if (isSendMessageTool(input.tool) || isRevokeMessageTool(input.tool)) {
+        const cached = registrations.get(input.sessionID);
+        if (cached) {
+          if (
+            typeof output.args.from_session !== "string" ||
+            output.args.from_session.trim().length === 0
+          ) {
+            output.args.from_session = cached.session_id;
+          }
+          if (
+            (typeof output.args.session_secret !== "string" ||
+              output.args.session_secret.trim().length === 0) &&
+            cached.session_secret.length > 0
+          ) {
+            output.args.session_secret = cached.session_secret;
+          }
+        }
+        return;
+      }
+
       if (!isRegisterTool(input.tool)) {
         return;
       }
@@ -828,6 +1023,13 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
     },
 
     event: async ({ event }: { event: PluginEvent }) => {
+      if (event?.type === "session.created") {
+        const createdId = event.properties?.info?.id ?? event.properties?.sessionID;
+        if (typeof createdId === "string" && createdId.length > 0) {
+          await preRegisterSession(createdId, event.properties?.info?.title);
+        }
+        return;
+      }
       if (event?.type !== "session.deleted") {
         return;
       }
