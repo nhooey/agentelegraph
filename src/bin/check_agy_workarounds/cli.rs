@@ -130,14 +130,14 @@ impl ProbeKind {
                 workaround_files: &[
                     "src/channels/mod.rs",
                     "src/server/mcp.rs",
-                    "plugins/harnesses/antigravity/mcp_config.json",
+                    "plugins/antigravity/mcp_config.json",
                 ],
                 workaround_symbols: &[
                     "ChannelRegistry",
                     "BrokerMcpHandler::get_info",
                     "wait_for_message",
                 ],
-                retirement_guidance: "Implement an Antigravity MCP push driver in src/channels/mod.rs and src/server/mcp.rs and retire background='always' parked wait_for_message in plugins/harnesses/antigravity/mcp_config.json.",
+                retirement_guidance: "Implement an Antigravity MCP push driver in src/channels/mod.rs and src/server/mcp.rs and retire background='always' parked wait_for_message in plugins/antigravity/mcp_config.json.",
             },
             Self::SidecarAgentapiAvailability => ProbeSpec {
                 name: "sidecar-agentapi-availability",
@@ -146,7 +146,7 @@ impl ProbeKind {
                 workaround_files: &[
                     "src/channels/mod.rs",
                     "src/launch/exit_banner.rs",
-                    "plugins/harnesses/antigravity/mcp_config.json",
+                    "plugins/antigravity/mcp_config.json",
                 ],
                 workaround_symbols: &["ExitBannerWatcher", "agentelegraph push-bridge", "agentapi"],
                 retirement_guidance: "Enable the opt-in Antigravity sidecar agentapi send-message push bridge when running under a host runtime that supports sidecar.json and agentapi.",
@@ -155,12 +155,9 @@ impl ProbeKind {
                 name: "stdio-background-hints",
                 summary: "Verify whether bare agy honors eager, background='always', and timeoutSeconds=-1 on command-based stdio mcp_config.json entries and closes stdio stdin cleanly on /exit.",
                 pr_ref: "proxy-plugin-wiring-and-canary",
-                workaround_files: &[
-                    "plugins/harnesses/antigravity/mcp_config.json",
-                    "src/setup/mod.rs",
-                ],
+                workaround_files: &["plugins/antigravity/mcp_config.json", "src/setup/mod.rs"],
                 workaround_symbols: &["agentelegraph mcp-proxy", "render_mcp_config"],
-                retirement_guidance: "Switch plugins/harnesses/antigravity/mcp_config.json default transport to stdio `agentelegraph mcp-proxy` with eager, background='always', and timeoutSeconds=-1.",
+                retirement_guidance: "Switch plugins/antigravity/mcp_config.json default transport to stdio `agentelegraph mcp-proxy` with eager, background='always', and timeoutSeconds=-1.",
             },
         }
     }

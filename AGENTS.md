@@ -4,11 +4,11 @@ This repository holds `agentelegraph`, a lightweight local Streamable HTTP MCP b
 
 ## Layout
 
-- **`flake.nix`:** root Nix flake wiring packages, apps, plugins, modular definitions under `nix/`, and the `dev/` partition (formatter via `treefmt-nix` and dev shell via `numtide/devshell`).
-- **`nix/`:** modular Nix definitions (`nix/modules/` for Darwin and Home Manager service modules plus the `launchd` plist template, `nix/checks/` for flake checks, and `nix/harness-permissions.nix` for harness allow-list exports).
+- **`flake.nix`:** root Nix flake wiring packages, apps, plugins, modular definitions under `nix/`, and the `dev/` partition (checks in `dev/checks/`, formatter via `treefmt-nix`, and dev shell via `numtide/devshell`).
+- **`nix/`:** modular Nix definitions (`nix/modules/` for Darwin and Home Manager service modules plus the `launchd` plist template, `nix/crane.nix` for Rust builds, and `nix/harness-permissions.nix` for harness allow-list exports).
+- **`plugins/`:** harness plugins under `plugins/antigravity/`, `plugins/claude/`, `plugins/codex/`, and `plugins/opencode/`.
 - **`.agents/skills.yaml`:** project AI skill manifest reconciled into `.agents/skills/` via `agent-skills-nix`.
 - **`src/bin/mux_e2e/`:** declarative multiplexer integration test driver (`agentelegraph-mux-e2e --help`).
-- **`handoff.md`:** architectural context and suggested first steps for implementing the broker.
 
 ## Hygiene
 
