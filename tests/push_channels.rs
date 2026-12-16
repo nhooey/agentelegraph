@@ -326,7 +326,7 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
 
     // 3. Validate the tracked Antigravity App sidecar manifest is valid JSON and opt-in only.
     let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("plugins/harnesses/antigravity/sidecars/agentelegraph-push/sidecar.json");
+        .join("plugins/antigravity/sidecars/agentelegraph-push/sidecar.json");
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
     assert_eq!(manifest["command"], "agentelegraph");

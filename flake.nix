@@ -160,7 +160,7 @@
           agent-plugins = {
             claudePlugin = {
               enable = true;
-              src = ./plugins/harnesses/claude;
+              src = ./plugins/claude;
               include = [
                 ".claude-plugin/plugin.json"
                 ".mcp.json"
@@ -176,11 +176,11 @@
 
             antigravityPlugin = {
               enable = true;
-              src = ./plugins/harnesses/antigravity;
+              src = ./plugins/antigravity;
               postPatch = ''
                 substituteInPlace mcp_config.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 substituteInPlace hooks.json --replace-fail '"agentelegraph hook' '"${agentelegraphBin} hook'
-                install -D --mode=u=rw,go=r ${./plugins/harnesses/antigravity/sidecars/agentelegraph-push/sidecar.json} sidecars/agentelegraph-push/sidecar.json
+                install -D --mode=u=rw,go=r ${./plugins/antigravity/sidecars/agentelegraph-push/sidecar.json} sidecars/agentelegraph-push/sidecar.json
                 substituteInPlace sidecars/agentelegraph-push/sidecar.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
@@ -188,7 +188,7 @@
 
             codexPlugin = {
               enable = true;
-              src = ./plugins/harnesses/codex;
+              src = ./plugins/codex;
               postPatch = ''
                 substituteInPlace .mcp.json --replace-fail '"command": "agentelegraph"' '"command": "${agentelegraphBin}"'
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
@@ -197,7 +197,7 @@
 
             openCodePlugin = {
               enable = true;
-              src = ./plugins/harnesses/opencode/agentelegraph.ts;
+              src = ./plugins/opencode/agentelegraph.ts;
               name = "agentelegraph";
               version = "0.1.0";
             };

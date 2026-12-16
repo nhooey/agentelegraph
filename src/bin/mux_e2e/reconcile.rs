@@ -25,18 +25,16 @@ use crate::state::{
 };
 
 const EMBEDDED_SKILL_MD: &str = include_str!("../../../skills/agentelegraph/SKILL.md");
-const EMBEDDED_AGY_MCP_CONFIG: &str =
-    include_str!("../../../plugins/harnesses/antigravity/mcp_config.json");
-const EMBEDDED_AGY_HOOKS: &str = include_str!("../../../plugins/harnesses/antigravity/hooks.json");
+const EMBEDDED_AGY_MCP_CONFIG: &str = include_str!("../../../plugins/antigravity/mcp_config.json");
+const EMBEDDED_AGY_HOOKS: &str = include_str!("../../../plugins/antigravity/hooks.json");
 const EMBEDDED_CLAUDE_PLUGIN_JSON: &str =
-    include_str!("../../../plugins/harnesses/claude/.claude-plugin/plugin.json");
-const EMBEDDED_CLAUDE_HOOKS: &str =
-    include_str!("../../../plugins/harnesses/claude/hooks/hooks.json");
+    include_str!("../../../plugins/claude/.claude-plugin/plugin.json");
+const EMBEDDED_CLAUDE_HOOKS: &str = include_str!("../../../plugins/claude/hooks/hooks.json");
 const EMBEDDED_CODEX_PLUGIN_JSON: &str =
-    include_str!("../../../plugins/harnesses/codex/.codex-plugin/plugin.json");
-const EMBEDDED_CODEX_MCP_JSON: &str = include_str!("../../../plugins/harnesses/codex/.mcp.json");
+    include_str!("../../../plugins/codex/.codex-plugin/plugin.json");
+const EMBEDDED_CODEX_MCP_JSON: &str = include_str!("../../../plugins/codex/.mcp.json");
 const EMBEDDED_OPENCODE_PLUGIN_TS: &str =
-    include_str!("../../../plugins/harnesses/opencode/agentelegraph.ts");
+    include_str!("../../../plugins/opencode/agentelegraph.ts");
 
 const SCRUBBED_ROLE_ENV_VARS: [&str; 21] = [
     "ANTIGRAVITY_CONVERSATION_ID",
@@ -456,7 +454,7 @@ fn op_ensure_config_peer(
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 let mcp_raw = read_asset(
-                    "plugins/harnesses/antigravity/mcp_config.json",
+                    "plugins/antigravity/mcp_config.json",
                     EMBEDDED_AGY_MCP_CONFIG,
                 );
                 let rendered_mcp = agentelegraph::setup::render_mcp_config(
@@ -468,10 +466,7 @@ fn op_ensure_config_peer(
                 std::fs::write(pdir.join("mcp_config.json"), rendered_mcp)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-                let hooks_raw = read_asset(
-                    "plugins/harnesses/antigravity/hooks.json",
-                    EMBEDDED_AGY_HOOKS,
-                );
+                let hooks_raw = read_asset("plugins/antigravity/hooks.json", EMBEDDED_AGY_HOOKS);
                 std::fs::write(
                     pdir.join("hooks.json"),
                     rewrite_hooks_str(&hooks_raw, broker_bin)?,
@@ -511,16 +506,14 @@ fn op_ensure_config_peer(
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 let plugin_json = read_asset(
-                    "plugins/harnesses/claude/.claude-plugin/plugin.json",
+                    "plugins/claude/.claude-plugin/plugin.json",
                     EMBEDDED_CLAUDE_PLUGIN_JSON,
                 );
                 std::fs::write(cdir.join(".claude-plugin/plugin.json"), plugin_json)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-                let hooks_raw = read_asset(
-                    "plugins/harnesses/claude/hooks/hooks.json",
-                    EMBEDDED_CLAUDE_HOOKS,
-                );
+                let hooks_raw =
+                    read_asset("plugins/claude/hooks/hooks.json", EMBEDDED_CLAUDE_HOOKS);
                 std::fs::write(
                     cdir.join("hooks/hooks.json"),
                     rewrite_hooks_str(&hooks_raw, broker_bin)?,
@@ -538,14 +531,13 @@ fn op_ensure_config_peer(
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 let plugin_json = read_asset(
-                    "plugins/harnesses/codex/.codex-plugin/plugin.json",
+                    "plugins/codex/.codex-plugin/plugin.json",
                     EMBEDDED_CODEX_PLUGIN_JSON,
                 );
                 std::fs::write(xdir.join(".codex-plugin/plugin.json"), plugin_json)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-                let mcp_raw =
-                    read_asset("plugins/harnesses/codex/.mcp.json", EMBEDDED_CODEX_MCP_JSON);
+                let mcp_raw = read_asset("plugins/codex/.mcp.json", EMBEDDED_CODEX_MCP_JSON);
                 let rendered_mcp = agentelegraph::setup::render_mcp_config(
                     &mcp_raw,
                     broker_bin,
@@ -566,7 +558,7 @@ fn op_ensure_config_peer(
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
                 let plugin_ts = read_asset(
-                    "plugins/harnesses/opencode/agentelegraph.ts",
+                    "plugins/opencode/agentelegraph.ts",
                     EMBEDDED_OPENCODE_PLUGIN_TS,
                 );
                 std::fs::write(odir.join("plugins/agentelegraph.ts"), plugin_ts)

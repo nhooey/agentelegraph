@@ -46,7 +46,7 @@
         };
       };
 
-      checks = import ../nix/checks {
+      checks = import ./checks {
         inherit
           pkgs
           craneBuild
