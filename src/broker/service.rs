@@ -69,7 +69,7 @@ pub struct HealthMetrics {
 ///   storage read/write and drops the guard before any channel push, timer, or wakeup `.await`.
 /// - **Why documented loopback acceptance over `spawn_blocking` or a dedicated SQLite actor:**
 ///   `agentelegraph` is a single-host loopback daemon serving a small number of local interactive
-///   AI coding agent sessions over WAL-mode SQLite (`journal_mode = WAL`, `synchronous = NORMAL`)
+///   AI coding agent sessions over WAL-mode SQLite (`journal_mode = WAL`, configurable `synchronous`)
 ///   with indexed sub-millisecond queries. Wrapping each call in `tokio::task::spawn_blocking`
 ///   would require `'static` cloning of inputs and `WakeupHub`/`PushChannelRegistry`/`CancellationToken`
 ///   state or splitting atomic check-and-act sequences (`register` + `list_sessions`,

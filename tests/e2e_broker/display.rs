@@ -51,7 +51,12 @@ display:
     };
     let effective = load_config(Some((&config_path, user_yaml)), &BTreeMap::new(), &flags).unwrap();
     let config = effective.config;
-    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )
+    .unwrap();
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
@@ -450,8 +455,12 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     .unwrap()
     .config;
     let never_db_path = dir.path().join("never.sqlite3");
-    let never_store =
-        SqliteStore::open(&never_db_path, never_config.storage.busy_timeout_ms).unwrap();
+    let never_store = SqliteStore::open(
+        &never_db_path,
+        never_config.storage.busy_timeout_ms,
+        never_config.storage.synchronous,
+    )
+    .unwrap();
     let never_broker = BrokerService::with_display_format(
         Box::new(never_store),
         never_config.sessions.clone(),
@@ -501,7 +510,12 @@ async fn legacy_antigravity_broker_returns_echo_rendered_true_under_auto_policy(
     )
     .unwrap()
     .config;
-    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )
+    .unwrap();
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),

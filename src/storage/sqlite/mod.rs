@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
+use crate::config::SqliteSynchronous;
 use crate::core::{
     MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId,
     SessionRecord, SessionSecret, TimestampMs,
@@ -32,8 +33,12 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens or creates a SQLite database at `path` (or `:memory:`), enables WAL mode,
-    /// and applies idempotent migrations.
-    pub fn open(path: &Path, busy_timeout_ms: u64) -> Result<Self, StorageError> {
+    /// configures `PRAGMA synchronous`, and applies idempotent migrations.
+    pub fn open(
+        path: &Path,
+        busy_timeout_ms: u64,
+        synchronous: SqliteSynchronous,
+    ) -> Result<Self, StorageError> {
         let is_memory = path == Path::new(":memory:");
         let conn = if is_memory {
             Connection::open_in_memory()?
@@ -54,7 +59,7 @@ impl SqliteStore {
         conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", synchronous.as_pragma_value())?;
 
         let mut store = Self { conn };
         store.migrate()?;

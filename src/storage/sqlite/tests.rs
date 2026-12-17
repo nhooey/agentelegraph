@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 
+use crate::config::{FlagOverrides, SqliteSynchronous, load_config, load_shipped_defaults};
 use crate::core::{
     ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, RegisterInput, RegisterMode,
     SendMessageInput, SessionId, SessionSecret, TimestampMs,
@@ -28,7 +29,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
     let db_path = dir.path().join("nested").join("broker.sqlite3");
 
     {
-        let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+        let mut store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
         store.health_check().unwrap();
         store
             .register(RegisterInput {
@@ -87,7 +88,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
         assert_eq!(dir_mode, 0o700, "created DB directory must be u=rwx,go=");
     }
 
-    let mut reopened = SqliteStore::open(&db_path, 5000).unwrap();
+    let mut reopened = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
     assert!(
         reopened
             .verify_session_secret(&sid("agy-1"), &SessionSecret::parse("sec-agy-1").unwrap())
@@ -121,7 +122,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
 fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("revoke.sqlite3");
-    let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+    let mut store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
 
     store
         .register(RegisterInput {
@@ -233,7 +234,7 @@ fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
 fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplicates() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("reclaim.sqlite3");
-    let mut store = SqliteStore::open(&db_path, 5000).unwrap();
+    let mut store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
 
     let first = store
         .register(RegisterInput {
@@ -391,11 +392,11 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
     let dir = tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.sqlite3");
     {
-        let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+        let store = SqliteStore::open(&fresh_path, 5000, SqliteSynchronous::Full).unwrap();
         assert_eq!(read_versions(&store.conn), expected_versions);
     }
     {
-        let store = SqliteStore::open(&fresh_path, 5000).unwrap();
+        let store = SqliteStore::open(&fresh_path, 5000, SqliteSynchronous::Full).unwrap();
         assert_eq!(read_versions(&store.conn), expected_versions);
     }
 
@@ -423,7 +424,7 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
         .unwrap();
     }
 
-    let mut upgraded = SqliteStore::open(&v1_path, 5000).unwrap();
+    let mut upgraded = SqliteStore::open(&v1_path, 5000, SqliteSynchronous::Full).unwrap();
     assert_eq!(read_versions(&upgraded.conn), expected_versions);
     let legacy_session = upgraded
         .get_session(&sid("legacy-peer"))
@@ -449,7 +450,7 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
                 .unwrap();
             }
         }
-        let store = SqliteStore::open(&path, 5000).unwrap();
+        let store = SqliteStore::open(&path, 5000, SqliteSynchronous::Full).unwrap();
         assert_eq!(read_versions(&store.conn), expected_versions);
     }
 }
@@ -458,7 +459,12 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
 fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
     use crate::storage::StoredMcpSession;
 
-    let mut store = SqliteStore::open(std::path::Path::new(":memory:"), 5000).unwrap();
+    let mut store = SqliteStore::open(
+        std::path::Path::new(":memory:"),
+        5000,
+        SqliteSynchronous::Full,
+    )
+    .unwrap();
     let mcp_id = "mcp-session-abc123";
     let t1 = TimestampMs::new(1_000).unwrap();
     let t2 = TimestampMs::new(2_000).unwrap();
@@ -509,7 +515,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
     use std::path::Path;
 
     let mut mem = InMemoryStore::new();
-    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000).unwrap();
+    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000, SqliteSynchronous::Full).unwrap();
 
     let sender_id = SessionId::parse("sender").unwrap();
     let worker_id = SessionId::parse("worker").unwrap();
@@ -650,7 +656,7 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
     use std::path::Path;
 
     let mut mem = InMemoryStore::new();
-    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000).unwrap();
+    let mut sql = SqliteStore::open(Path::new(":memory:"), 5000, SqliteSynchronous::Full).unwrap();
 
     let sender = sid("sender");
     let target = sid("target");
@@ -781,5 +787,57 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
     assert_eq!(
         mem.list_sessions(ts(2_500), 3_600).unwrap(),
         sql.list_sessions(ts(2_500), 3_600).unwrap()
+    );
+}
+
+#[test]
+fn sqlite_open_applies_configured_synchronous_pragma() {
+    let dir = tempdir().unwrap();
+
+    // Shipped default is `full` -> SQLite PRAGMA synchronous = 2 (FULL).
+    let defaults = load_shipped_defaults().unwrap().config;
+    assert_eq!(defaults.storage.synchronous, SqliteSynchronous::Full);
+    let full_path = dir.path().join("full.sqlite3");
+    let full_store = SqliteStore::open(
+        &full_path,
+        defaults.storage.busy_timeout_ms,
+        defaults.storage.synchronous,
+    )
+    .unwrap();
+    let full_pragma: i64 = full_store
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        full_pragma, 2,
+        "shipped default must set PRAGMA synchronous = FULL (2)"
+    );
+
+    // Sparse YAML override `storage.synchronous: normal` -> SQLite PRAGMA synchronous = 1 (NORMAL).
+    let normal_cfg = load_config(
+        Some((
+            std::path::Path::new("user.yaml"),
+            "storage:\n  synchronous: normal\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap()
+    .config;
+    assert_eq!(normal_cfg.storage.synchronous, SqliteSynchronous::Normal);
+    let normal_path = dir.path().join("normal.sqlite3");
+    let normal_store = SqliteStore::open(
+        &normal_path,
+        normal_cfg.storage.busy_timeout_ms,
+        normal_cfg.storage.synchronous,
+    )
+    .unwrap();
+    let normal_pragma: i64 = normal_store
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        normal_pragma, 1,
+        "override `normal` must set PRAGMA synchronous = NORMAL (1)"
     );
 }

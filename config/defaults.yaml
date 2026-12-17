@@ -16,6 +16,8 @@ storage:
   db_path: "~/.local/share/agentelegraph/broker.sqlite3"
   # SQLite busy timeout in milliseconds when waiting for a write lock.
   busy_timeout_ms: 5000
+  # SQLite PRAGMA synchronous durability mode (`full` for strict power-loss ACID durability, or `normal`).
+  synchronous: full
 
 sessions:
   # Duration in seconds after a session's last heartbeat before it is pruned from active listings.
@@ -104,6 +106,8 @@ plugins:
           db_path: "~/.local/share/agentelegraph/broker.sqlite3"
           # SQLite busy timeout in milliseconds when waiting for a write lock.
           busy_timeout_ms: 5000
+          # SQLite PRAGMA synchronous durability mode (`full` for strict power-loss ACID durability, or `normal`).
+          synchronous: full
   # Multiplexer plugin ordering, fallback behavior, and named plugin definitions.
   multiplexer:
     # Synchronizes the terminal or multiplexer title with the resolved session name.

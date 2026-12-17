@@ -51,6 +51,41 @@ pub struct ServerConfig {
     pub mcp_path: String,
 }
 
+/// SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SqliteSynchronous {
+    /// Strict power-loss ACID durability (`PRAGMA synchronous = FULL`).
+    #[default]
+    Full,
+    /// Faster WAL commits with crash safety against process exit (`PRAGMA synchronous = NORMAL`).
+    Normal,
+}
+
+impl SqliteSynchronous {
+    /// Returns the lowercase configuration string representation of this durability mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Normal => "normal",
+        }
+    }
+
+    /// Returns the uppercase SQLite `PRAGMA synchronous` value.
+    pub const fn as_pragma_value(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::Normal => "NORMAL",
+        }
+    }
+}
+
+impl fmt::Display for SqliteSynchronous {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// SQLite persistence configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +96,8 @@ pub struct StorageConfig {
     /// SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
     #[schemars(range(min = 1))]
     pub busy_timeout_ms: u64,
+    /// SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
+    pub synchronous: SqliteSynchronous,
 }
 
 /// Session liveness and `wait_for_message` configuration.
@@ -225,6 +262,9 @@ pub struct SqliteBackendOptions {
     /// SQLite busy timeout in milliseconds when waiting for a write lock (>= 1).
     #[schemars(range(min = 1))]
     pub busy_timeout_ms: u64,
+    /// SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
+    #[serde(default)]
+    pub synchronous: SqliteSynchronous,
 }
 
 /// Named storage backend definition under `plugins.storage.backends.<alias>`.

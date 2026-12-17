@@ -400,10 +400,23 @@ $defs:
         description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
         type: string
         minLength: 1
+      synchronous:
+        description: SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
+        $ref: '#/$defs/SqliteSynchronous'
+        default: full
     additionalProperties: false
     required:
     - db_path
     - busy_timeout_ms
+  SqliteSynchronous:
+    description: SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.
+    oneOf:
+    - description: Strict power-loss ACID durability (`PRAGMA synchronous = FULL`).
+      type: string
+      const: full
+    - description: Faster WAL commits with crash safety against process exit (`PRAGMA synchronous = NORMAL`).
+      type: string
+      const: normal
   StartupMode:
     description: Startup policy for long-lived supervised external plugins.
     oneOf:
@@ -488,10 +501,14 @@ $defs:
         description: Path to the WAL-mode SQLite database file (absolute path, "~/"-prefixed path, or ":memory:").
         type: string
         minLength: 1
+      synchronous:
+        description: SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
+        $ref: '#/$defs/SqliteSynchronous'
     additionalProperties: false
     required:
     - db_path
     - busy_timeout_ms
+    - synchronous
   StoragePluginDomainConfig:
     description: Storage plugin domain configuration under `plugins.storage`.
     type: object
