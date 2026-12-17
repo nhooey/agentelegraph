@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Upstream-workaround retirement canaries.
 //!
 //! Each test constructs a bare upstream component **without** `agentelegraph`'s

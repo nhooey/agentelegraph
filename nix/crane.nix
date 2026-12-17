@@ -23,38 +23,55 @@ let
     pkgs.tmux
   ]
   ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+  craneBuild = cli-plugins.lib.mkCraneChecks {
+    inherit pkgs lib craneLib;
+    root = ../.;
+    pname = "agentelegraph";
+    extraFilesets = [
+      ../config
+      ../migrations
+      ../nix/modules/launchd-agent.plist.in
+      ../plugins
+      ../skills/agentelegraph/SKILL.md
+      ../tests/fixtures
+    ];
+    cargoExtraArgs = "--no-default-features";
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.sqlite ];
+    extraCommonArgs = {
+      inherit cargoVendorDir;
+    };
+    extraPackageArgs = {
+      cargoExtraArgs = "-p agentelegraph --no-default-features";
+      meta.mainProgram = "agentelegraph";
+      postInstall = ''
+        install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
+        install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
+        install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
+      '';
+    };
+    clippyArgs = "--workspace --all-targets -- --deny warnings";
+    nextestArgs = "--workspace --no-fail-fast --retries 2";
+    extraNextestArgs = {
+      preBuild = ''
+        export PATH="$PATH:${lib.makeBinPath testRuntimeInputs}"
+      '';
+    };
+    includeBuildCheck = false;
+  };
+
+  checkAgyWorkarounds = craneLib.buildPackage (
+    craneBuild.commonArgs
+    // {
+      pname = "check-agy-workarounds";
+      cargoArtifacts = craneBuild.releaseCargoArtifacts;
+      cargoExtraArgs = "-p agentelegraph-workarounds-antigravity --bin check-agy-workarounds";
+      doCheck = false;
+      meta.mainProgram = "check-agy-workarounds";
+    }
+  );
 in
-cli-plugins.lib.mkCraneChecks {
-  inherit pkgs lib craneLib;
-  root = ../.;
-  pname = "agentelegraph";
-  extraFilesets = [
-    ../config
-    ../migrations
-    ../nix/modules/launchd-agent.plist.in
-    ../plugins
-    ../skills/agentelegraph/SKILL.md
-    ../tests/fixtures
-  ];
-  cargoExtraArgs = "--no-default-features";
-  nativeBuildInputs = [ pkgs.pkg-config ];
-  buildInputs = [ pkgs.sqlite ];
-  extraCommonArgs = {
-    inherit cargoVendorDir;
-  };
-  extraPackageArgs = {
-    meta.mainProgram = "agentelegraph";
-    postInstall = ''
-      install -D --mode=u=rw,go=r config/defaults.yaml "$out/share/agentelegraph/defaults.yaml"
-      install -D --mode=u=rw,go=r config/schema.yaml "$out/share/agentelegraph/schema.yaml"
-      install -D --mode=u=rw,go=r nix/modules/launchd-agent.plist.in "$out/share/agentelegraph/launchd-agent.plist.in"
-    '';
-  };
-  nextestArgs = "--no-fail-fast --retries 2";
-  extraNextestArgs = {
-    preBuild = ''
-      export PATH="$PATH:${lib.makeBinPath testRuntimeInputs}"
-    '';
-  };
-  includeBuildCheck = false;
+craneBuild
+// {
+  inherit checkAgyWorkarounds;
 }

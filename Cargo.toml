@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "workarounds/harness/antigravity"]
+resolver = "3"
+
 [package]
 name = "agentelegraph"
 version = "0.1.0"
@@ -18,10 +22,6 @@ name = "agentelegraph-live-test"
 path = "src/bin/live_agents_test.rs"
 
 [[bin]]
-name = "check-agy-workarounds"
-path = "src/bin/check_agy_workarounds/main.rs"
-
-[[bin]]
 name = "agentelegraph-mux-e2e"
 path = "src/bin/mux_e2e/main.rs"
 
@@ -30,6 +30,7 @@ default = ["bundled-sqlite"]
 bundled-sqlite = ["rusqlite/bundled"]
 
 [dependencies]
+agentelegraph-workarounds-antigravity = { path = "workarounds/harness/antigravity" }
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
@@ -71,11 +72,14 @@ rustix = { version = "1", features = ["process", "termios"] }
 [dev-dependencies]
 proptest = "1"
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 wildcard_enum_match_arm = "deny"
+
+[lints]
+workspace = true
