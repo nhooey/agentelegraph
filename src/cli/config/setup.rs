@@ -9,7 +9,7 @@ use agentelegraph::setup::{
 };
 use agentelegraph::util::shell_quote;
 
-use super::BrokerUrlArgs;
+use crate::cli::BrokerUrlArgs;
 
 pub fn run(
     broker: &BrokerUrlArgs,

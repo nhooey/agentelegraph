@@ -4,7 +4,7 @@ use agentelegraph::config::{
     FlagOverrides, SHIPPED_DEFAULTS, SHIPPED_SCHEMA, load_from_environment,
 };
 
-use super::ConfigCommand;
+use crate::cli::ConfigCommand;
 
 pub fn run(action: ConfigCommand) -> ExitCode {
     match action {

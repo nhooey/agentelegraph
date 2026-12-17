@@ -4,7 +4,7 @@ use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::proxy::state::ProxyRetryPolicy;
 use agentelegraph::proxy::{ProxyEndpoint, run_stdio_proxy};
 
-use super::BrokerUrlArgs;
+use crate::cli::BrokerUrlArgs;
 
 pub async fn run(broker: &BrokerUrlArgs, reconnect_timeout_seconds: Option<u64>) -> ExitCode {
     let mut flags = FlagOverrides::from(broker);

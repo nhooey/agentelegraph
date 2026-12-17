@@ -8,7 +8,7 @@ use agentelegraph::core::{
 };
 use agentelegraph::util::detect_terminal_width;
 
-use super::PreviewFormatArg;
+use crate::cli::PreviewFormatArg;
 
 pub fn run(config_path: Option<&Path>, format: PreviewFormatArg) -> ExitCode {
     let effective = match load_from_environment(config_path, &FlagOverrides::default()) {

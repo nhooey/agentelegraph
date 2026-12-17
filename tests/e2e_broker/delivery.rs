@@ -1,0 +1,1135 @@
+#[allow(unused_imports)]
+use std::collections::BTreeMap;
+#[allow(unused_imports)]
+use std::path::Path;
+#[allow(unused_imports)]
+use std::time::Duration;
+
+#[allow(unused_imports)]
+use futures_util::StreamExt;
+#[allow(unused_imports)]
+use reqwest::Client;
+#[allow(unused_imports)]
+use serde_json::{Value, json};
+#[allow(unused_imports)]
+use tempfile::tempdir;
+#[allow(unused_imports)]
+use tokio::net::TcpListener;
+#[allow(unused_imports)]
+use tokio::sync::oneshot;
+
+#[allow(unused_imports)]
+use agentelegraph::broker::BrokerService;
+#[allow(unused_imports)]
+use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp_envelope};
+#[allow(unused_imports)]
+use agentelegraph::config::{FlagOverrides, load_config};
+#[allow(unused_imports)]
+use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
+#[allow(unused_imports)]
+use agentelegraph::storage::sqlite::SqliteStore;
+
+use crate::support::{McpHttpClient, TestServer};
+
+#[tokio::test]
+async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e.sqlite3");
+
+    let server = TestServer::start(&db_path).await;
+
+    // 1. Verify /healthz endpoint.
+    let health: Value = Client::new()
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["active_sessions"], 0);
+    assert_eq!(health["pending_messages"], 0);
+    assert_eq!(health["channel_subscribers"], 0);
+
+    // 2. Connect Antigravity and Claude Code clients and register both.
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity-cli").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-code").await;
+
+    let agy_reg = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-main",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph",
+                "description": "implementing broker"
+            }),
+        )
+        .await;
+    assert_eq!(agy_reg["created"], true);
+    let agy_secret = agy_reg["session_secret"]
+        .as_str()
+        .expect("register must return session_secret")
+        .to_owned();
+
+    // Open Claude Code's GET SSE stream before registering so push notifications stream live.
+    let claude_sse = claude.open_sse_stream().await;
+    let claude_reg = claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-reviewer",
+                "vendor": "claude-code",
+                "workspace": "/workspace/agentelegraph",
+                "description": "reviewing diffs"
+            }),
+        )
+        .await;
+    assert_eq!(claude_reg["session"]["supports_claude_channel"], true);
+    let claude_secret = claude_reg["session_secret"]
+        .as_str()
+        .expect("register must return session_secret")
+        .to_owned();
+
+    // 2b. Verify anti-spoofing and unbound-session rejection.
+    let spoof_send = claude
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "from_session": "agy-main",
+                "to_session": "agy-main",
+                "body": "spoofed sender"
+            }),
+        )
+        .await;
+    assert_eq!(spoof_send["isError"], true);
+    assert!(
+        spoof_send["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unauthorized")
+    );
+
+    let spoof_wait = agy
+        .call_tool_raw(
+            "wait_for_message",
+            json!({
+                "session_id": "claude-reviewer",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(spoof_wait["isError"], true);
+
+    let mut unbound = McpHttpClient::connect(&server.base_url, "unbound-client").await;
+    let unbound_send = unbound
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "agy-main",
+                "body": "without register"
+            }),
+        )
+        .await;
+    assert_eq!(unbound_send["isError"], true);
+
+    // 3. Discover peers via list_sessions (bound Antigravity session uses programmatic display).
+    let listed = agy.call_tool("list_sessions", json!({})).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["echo_rendered"], false);
+    assert!(listed.get("rendered").is_none());
+
+    // 4. Park Antigravity on indefinite wait_for_message (-1) from a secondary connection using session_secret.
+    let mut agy_waiter = McpHttpClient::connect(&server.base_url, "antigravity-bg").await;
+    let agy_secret_for_wait = agy_secret.clone();
+    let wait_task = tokio::spawn(async move {
+        agy_waiter
+            .call_tool(
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-main",
+                    "session_secret": agy_secret_for_wait,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+
+    claude
+        .wait_for_session_status("agy-main", "listening", true)
+        .await;
+    let send_to_agy = claude
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-main",
+                "thread_id": "pr-1",
+                "body": "Please run nix flake check"
+            }),
+        )
+        .await;
+    assert_eq!(send_to_agy["pushed_via_claude_channel"], false);
+    assert_eq!(send_to_agy["message"]["from_session"], "claude-reviewer");
+    assert!(
+        send_to_agy["message"].get("body").is_none(),
+        "send_message must not echo outbound body in message"
+    );
+    let _send_id = send_to_agy["message"]["id"].as_i64().unwrap();
+    assert_eq!(send_to_agy["echo_rendered"], false);
+    assert!(send_to_agy.get("rendered").is_none());
+
+    let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("parked wait_for_message should wake immediately")
+        .unwrap();
+    assert_eq!(wait_result["timed_out"], false);
+    assert_eq!(wait_result["echo_rendered"], false);
+    assert!(wait_result.get("rendered").is_none());
+    assert_eq!(
+        wait_result["messages"][0]["body"],
+        "Please run nix flake check"
+    );
+    assert!(
+        wait_result.get("rendered_plain").is_none(),
+        "wait_for_message must omit rendered_plain by default"
+    );
+
+    // 5. Send from Antigravity to Claude Code and verify live notifications/claude/channel SSE push.
+    let sse_reader = tokio::spawn(async move {
+        let mut stream = claude_sse.bytes_stream();
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.unwrap();
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            for line in buffer.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let trimmed = data.trim();
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && val["method"] == "notifications/claude/channel"
+                    {
+                        return val;
+                    }
+                }
+            }
+        }
+        panic!("SSE stream closed without notifications/claude/channel event");
+    });
+
+    let send_to_claude = agy
+        .call_tool(
+            "send_message",
+            json!({
+                "from_session": "agy-main",
+                "to_session": "claude-reviewer",
+                "thread_id": "pr-1",
+                "body": "All checks are green",
+                "metadata": { "status": "passed" }
+            }),
+        )
+        .await;
+    assert_eq!(send_to_claude["pushed_via_claude_channel"], true);
+
+    let channel_event = tokio::time::timeout(Duration::from_secs(3), sse_reader)
+        .await
+        .expect("Claude SSE stream should receive notifications/claude/channel")
+        .unwrap();
+    let expected_msg_id = send_to_claude["message"]["id"].as_i64().unwrap();
+    assert_eq!(
+        channel_event["params"]["content"],
+        format!("📩 ❮❮❮ 🤖·agy-main  🧵·\"pr-1\"  🔖·{expected_msg_id}\nAll checks are green")
+    );
+    assert_eq!(channel_event["params"]["meta"]["from_session"], "agy-main");
+    assert_eq!(channel_event["params"]["meta"]["status"], "passed");
+
+    // 6. Queue one more message, verify /healthz metrics, restart the broker on the same SQLite DB, and verify durability.
+    agy.call_tool(
+        "send_message",
+        json!({
+            "from_session": "agy-main",
+            "to_session": "claude-reviewer",
+            "body": "Survives broker restart"
+        }),
+    )
+    .await;
+
+    let health_loaded: Value = Client::new()
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_loaded["status"], "ok");
+    assert_eq!(health_loaded["active_sessions"], 2);
+    assert_eq!(health_loaded["pending_messages"], 2);
+    assert_eq!(health_loaded["channel_subscribers"], 1);
+
+    let sessions_resp: Value = Client::new()
+        .get(format!("{}/sessions", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions_arr = sessions_resp["sessions"].as_array().unwrap();
+    assert_eq!(sessions_arr.len(), 2);
+    for entry in sessions_arr {
+        assert!(entry.get("session_id").and_then(Value::as_str).is_some());
+        assert!(entry.get("vendor").and_then(Value::as_str).is_some());
+        assert!(entry.get("workspace").and_then(Value::as_str).is_some());
+        assert!(entry.get("unread_count").and_then(Value::as_u64).is_some());
+        assert!(entry.get("last_seen_at").and_then(Value::as_i64).is_some());
+        assert!(entry.get("expires_at").and_then(Value::as_i64).is_some());
+        assert!(
+            entry.get("session_secret").is_none(),
+            "/sessions must never expose session_secret"
+        );
+    }
+
+    server.stop().await;
+
+    let restarted = TestServer::start(&db_path).await;
+    let mut codex_after_restart = McpHttpClient::connect(&restarted.base_url, "codex").await;
+    let drained = codex_after_restart
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "claude-reviewer",
+                "session_secret": claude_secret,
+                "timeout_seconds": 1
+            }),
+        )
+        .await;
+    assert_eq!(drained["timed_out"], false);
+    let bodies: Vec<&str> = drained["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert!(bodies.contains(&"Survives broker restart"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "SQLite DB file must stay u=rw,go= after restart"
+        );
+    }
+
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("auto-register.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-auto").await;
+    let mut opencode = McpHttpClient::connect(&server.base_url, "opencode-peer").await;
+
+    // 1. Register opencode peer and verify canonical vendor string + enriched fields.
+    let oc_reg = opencode
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "oc-peer",
+                "vendor": "opencode",
+                "workspace": "agentelegraph",
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    assert_eq!(oc_reg["session"]["vendor"], "opencode");
+    assert_eq!(oc_reg["mode"], "on-demand");
+    assert_eq!(oc_reg["echo_rendered"], false);
+    assert_eq!(oc_reg["echo_inbound_rendered"], false);
+    assert!(oc_reg.get("rendered").is_none());
+    assert_eq!(oc_reg["active_peers"].as_array().unwrap().len(), 1);
+
+    // 2. Unbound agy client auto-registers + drains in a single wait_for_message call.
+    let auto_wait = agy
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "agy-single-call",
+                "vendor": "antigravity",
+                "workspace": "agentelegraph",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(auto_wait["timed_out"], true);
+    assert_eq!(auto_wait["echo_rendered"], false);
+    assert!(auto_wait["session_secret"].as_str().is_some());
+
+    // 3. Connection is now bound: agy can send directly without calling register.
+    let unknown_err = agy
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "missing-peer",
+                "body": "ping"
+            }),
+        )
+        .await;
+    assert_eq!(unknown_err["isError"], true);
+    let err_text = unknown_err["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("missing-peer"), "got: {err_text}");
+    assert!(err_text.contains("oc-peer"), "got: {err_text}");
+    assert!(err_text.contains("agy-single-call"), "got: {err_text}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("liveness-revoke.sqlite3");
+
+    // Start a broker with a 1-second session TTL so we can observe both Idle and Stale statuses.
+    let flags = FlagOverrides {
+        host: Some("127.0.0.1".to_owned()),
+        port: Some(7337),
+        db_path: Some(db_path.display().to_string()),
+        ttl_seconds: Some(1),
+        ..FlagOverrides::default()
+    };
+    let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
+    let config = effective.config;
+    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        serve_with_sse_keep_alive(
+            listener,
+            broker,
+            &config,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut sender = McpHttpClient::connect(&base_url, "agy-sender").await;
+    let mut receiver = McpHttpClient::connect(&base_url, "codex-receiver").await;
+
+    // 1. Verify `revoke_message` is exposed in tools/list.
+    let listed_tools = sender.list_tools().await;
+    let tools = listed_tools["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|t| t["name"] == "revoke_message"),
+        "revoke_message must be listed in tools/list"
+    );
+
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-sender",
+                "vendor": "codex",
+                "workspace": "agentelegraph"
+            }),
+        )
+        .await;
+    receiver
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-receiver",
+                "vendor": "codex",
+                "workspace": "agentelegraph"
+            }),
+        )
+        .await;
+
+    // 2. Wait until the 1s TTL expires and codex-receiver is classified as stale.
+    sender
+        .wait_for_session_status("codex-receiver", "stale", true)
+        .await;
+
+    let stale_sent = sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "codex-receiver",
+                "thread_id": "Stale check",
+                "body": "Are you still there?"
+            }),
+        )
+        .await;
+    assert_eq!(stale_sent["recipient_status"], "stale");
+    assert!(stale_sent["recipient_last_seen_at"].as_i64().is_some());
+    let warning = stale_sent["recipient_warning"]
+        .as_str()
+        .expect("stale send must include recipient_warning");
+    assert!(
+        warning.contains("⚠️ 🤖·codex-receiver is not active (last seen ")
+            && warning.contains("UTC) — message queued; call revoke_message to cancel."),
+        "unexpected stale warning: {warning}"
+    );
+    let sent_rendered = stale_sent["rendered"].as_str().unwrap();
+    assert!(
+        sent_rendered.ends_with(&format!("\n\n{warning}")),
+        "rendered must place warning in a separate paragraph below blockquote: {sent_rendered:?}"
+    );
+    let stale_msg_id = stale_sent["message"]["id"].as_i64().unwrap();
+
+    // 3. Receiver cannot revoke sender's message.
+    let unauth_revoke = receiver
+        .call_tool_raw("revoke_message", json!({ "message_id": stale_msg_id }))
+        .await;
+    assert_eq!(unauth_revoke["isError"], true);
+
+    // 4. Sender revokes the pending message.
+    let revoked = sender
+        .call_tool("revoke_message", json!({ "message_id": stale_msg_id }))
+        .await;
+    assert_eq!(revoked["message"]["state"], "revoked");
+    assert!(revoked["message"]["revoked_at"].as_i64().is_some());
+    assert_eq!(
+        revoked["rendered"],
+        format!("↩️ ❯ 🤖·`codex-receiver`  🔖·`{stale_msg_id}` revoked")
+    );
+
+    // 5. Receiver drains unread: revoked message is never delivered.
+    let empty_drain = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(empty_drain["timed_out"], true);
+    assert!(empty_drain["messages"].as_array().unwrap().is_empty());
+
+    // 6. Send another message (now receiver is Idle because drain refreshed last_seen_at), deliver it,
+    //    and verify revoking an already-delivered message fails with a clear error.
+    let idle_sent = sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "codex-receiver",
+                "body": "Delivered message"
+            }),
+        )
+        .await;
+    assert_eq!(idle_sent["recipient_status"], "idle");
+    let idle_warning = idle_sent["recipient_warning"]
+        .as_str()
+        .expect("idle send must include recipient_warning");
+    assert!(
+        idle_warning.contains("ℹ️ 🤖·codex-receiver is not currently listening (last seen "),
+        "unexpected idle warning: {idle_warning}"
+    );
+    let delivered_msg_id = idle_sent["message"]["id"].as_i64().unwrap();
+
+    let delivered = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(delivered["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(delivered["messages"][0]["id"], delivered_msg_id);
+
+    let revoke_delivered = sender
+        .call_tool_raw("revoke_message", json!({ "message_id": delivered_msg_id }))
+        .await;
+    assert_eq!(revoke_delivered["isError"], true);
+    let err_text = revoke_delivered["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("cannot be revoked") && err_text.contains("delivered"),
+        "unexpected revoke-delivered error: {err_text}"
+    );
+
+    // 7. Verify the revoked row is still preserved in SQLite for auditing.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (state_str, revoked_at_ms): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT delivery_state, revoked_at_ms FROM messages WHERE id = ?1",
+            [stale_msg_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state_str, "revoked");
+    assert!(revoked_at_ms.is_some());
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("e2e-faceted.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut coord = McpHttpClient::connect(&server.base_url, "coord").await;
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-worker").await;
+    let mut codex = McpHttpClient::connect(&server.base_url, "codex-worker").await;
+    let mut other = McpHttpClient::connect(&server.base_url, "other-worker").await;
+
+    coord
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "coord",
+                "vendor": "codex",
+                "workspace": "/git/agentelegraph",
+                "mode": "send-only"
+            }),
+        )
+        .await;
+    claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-claude",
+                "vendor": "claude-code",
+                "workspace": "/git/agentelegraph",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    codex
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-codex",
+                "vendor": "codex",
+                "workspace": "/git/agentelegraph",
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    other
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-other",
+                "vendor": "opencode",
+                "workspace": "/git/other-repo",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // 1. Faceted list_sessions query: workspace glob + mode list + exclude_self.
+    let listed = coord
+        .call_tool(
+            "list_sessions",
+            json!({
+                "filter": {
+                    "session_id": "worker-*",
+                    "workspace": "*/agentelegraph",
+                    "mode": ["listen", "on-demand"],
+                    "exclude_self": true
+                }
+            }),
+        )
+        .await;
+    let listed_ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, vec!["worker-claude", "worker-codex"]);
+
+    // 2. Mutual exclusion and missing max_recipients return structured tool errors.
+    let both_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_session": "worker-codex",
+                "to_filter": { "session_id": "worker-*" },
+                "max_recipients": 2,
+                "body": "invalid"
+            }),
+        )
+        .await;
+    assert_eq!(both_err["isError"], true);
+    assert!(
+        both_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not both")
+    );
+
+    let no_max_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_filter": { "workspace": "*/agentelegraph" },
+                "body": "unbounded"
+            }),
+        )
+        .await;
+    assert_eq!(no_max_err["isError"], true);
+    assert!(
+        no_max_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("max_recipients")
+    );
+
+    // 3. Exceeding max_recipients fails atomically with ZERO rows inserted in SQLite.
+    let guard_err = coord
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "to_filter": { "workspace": "*/agentelegraph" },
+                "max_recipients": 1,
+                "body": "must not persist"
+            }),
+        )
+        .await;
+    assert_eq!(guard_err["isError"], true);
+    let guard_text = guard_err["content"][0]["text"].as_str().unwrap();
+    assert!(guard_text.contains("matched 2 sessions"));
+    assert!(guard_text.contains("worker-claude"));
+    assert!(guard_text.contains("worker-codex"));
+
+    // 4. dry_run returns matched sessions without inserting any messages.
+    let dry = coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_filter": {
+                    "workspace": "*/agentelegraph",
+                    "vendor": ["claude-code", "codex"]
+                },
+                "max_recipients": 2,
+                "dry_run": true,
+                "thread_id": "Dry run check",
+                "body": "Preview line 1\nPreview line 2"
+            }),
+        )
+        .await;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["recipients_count"], 2);
+    assert_eq!(
+        dry["matched_sessions"],
+        json!(["worker-claude", "worker-codex"])
+    );
+    assert!(dry["rendered"].as_str().unwrap().contains("[dry-run]"));
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        count_before, 0,
+        "guard failure and dry_run must enqueue zero messages"
+    );
+
+    // 5. Real multi-recipient send delivers to both workers and preserves newlines.
+    let sent = coord
+        .call_tool(
+            "send_message",
+            json!({
+                "to_filter": {
+                    "workspace": "*/agentelegraph",
+                    "exclude_sessions": ["worker-other"]
+                },
+                "max_recipients": 2,
+                "thread_id": "Broadcast test",
+                "body": "First line\nSecond line"
+            }),
+        )
+        .await;
+    assert!(sent.get("dry_run").is_none());
+    assert_eq!(sent["recipients_count"], 2);
+    assert_eq!(sent["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sent["matched_sessions"],
+        json!(["worker-claude", "worker-codex"])
+    );
+    let rendered = sent["rendered"].as_str().unwrap();
+    let multi_lines: Vec<&str> = rendered.lines().collect();
+    assert!(
+        multi_lines[0].starts_with("📤 ❯❯❯ 🤖·`2 recipients`"),
+        "expected concise multi-recipient confirmation header: {rendered:?}"
+    );
+    assert!(
+        multi_lines[1].starts_with("Recipients: `worker-claude`"),
+        "expected recipients summary line: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("First line"),
+        "multi-recipient send_message must not echo outbound body: {rendered:?}"
+    );
+
+    let claude_inbox = claude
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(claude_inbox["echo_rendered"], false);
+    assert!(claude_inbox.get("rendered").is_none());
+    assert_eq!(claude_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        claude_inbox["messages"][0]["body"],
+        "First line\nSecond line"
+    );
+
+    let codex_inbox = codex
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(codex_inbox["echo_rendered"], true);
+    assert_eq!(codex_inbox["messages"].as_array().unwrap().len(), 1);
+    assert!(codex_inbox["messages"][0].get("body").is_none());
+    assert!(
+        codex_inbox["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("> First line\n> Second line")
+    );
+
+    let other_inbox = other
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(other_inbox["messages"].as_array().unwrap().is_empty());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() {
+    use agentelegraph::storage::BrokerStore;
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("broker.db");
+    let server = TestServer::start(&db_path).await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-sender",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+
+    // 1. Concurrent `register` + bare `wait_for_message` on the same `Mcp-Session-Id`.
+    //    Hold a short SQLite write lock so `register` is guaranteed to be inside BindBarrier
+    //    when the sibling bare `wait_for_message` arrives.
+    let mut agy_bare = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let bare_mcp_id = agy_bare.session_id().to_owned();
+    let bare_wait_req_id = agy_bare.next_request_id();
+    let mut agy_bare_reg = agy_bare.clone();
+    let agy_bare_wait = agy_bare.clone();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let bare_reg_task = tokio::spawn(async move {
+        agy_bare_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-bare-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let bare_wait_task = tokio::spawn(async move {
+        let resp = agy_bare_wait
+            .post_tool_call_stream(
+                bare_wait_req_id,
+                "wait_for_message",
+                json!({ "timeout_seconds": -1 }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let bare_reg_resp = tokio::time::timeout(Duration::from_secs(3), bare_reg_task)
+        .await
+        .expect("parallel register must complete")
+        .unwrap();
+    assert_eq!(bare_reg_resp["session"]["session_id"], "agy-bare-parallel");
+
+    // Wait until bare `wait_for_message` is parked (`status == "listening"`).
+    sender
+        .wait_for_session_status("agy-bare-parallel", "listening", true)
+        .await;
+    assert!(
+        !bare_wait_task.is_finished(),
+        "bare parallel wait_for_message must park instead of failing with SessionNotBound"
+    );
+
+    // SQLite `mcp_sessions.bound_session_id` must already be durable while parked.
+    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let stored_bare = inspect_store
+        .load_mcp_session(&bare_mcp_id)
+        .unwrap()
+        .expect("stored MCP session must exist");
+    assert_eq!(
+        stored_bare
+            .bound_session_id
+            .as_ref()
+            .map(agentelegraph::core::SessionId::as_str),
+        Some("agy-bare-parallel")
+    );
+    drop(inspect_store);
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-bare-parallel",
+                "body": "waking bare parallel waiter"
+            }),
+        )
+        .await;
+    let bare_wait_env = tokio::time::timeout(Duration::from_secs(3), bare_wait_task)
+        .await
+        .expect("bare parallel waiter must wake on send")
+        .unwrap();
+    assert_ne!(
+        bare_wait_env["result"]["isError"].as_bool(),
+        Some(true),
+        "bare parallel wait_for_message must succeed, got: {bare_wait_env}"
+    );
+    let bare_wait_text = bare_wait_env["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let bare_wait_payload: Value = serde_json::from_str(bare_wait_text).unwrap();
+    assert_eq!(bare_wait_payload["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(bare_wait_payload["echo_rendered"], false);
+    assert_eq!(
+        bare_wait_payload["messages"][0]["body"],
+        "waking bare parallel waiter"
+    );
+
+    // 2. Concurrent `register` + duplicate-metadata `wait_for_message` on the same `Mcp-Session-Id`,
+    //    plus conflicting-session rejection on the bound connection.
+    let mut agy_dup = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let dup_wait_req_id = agy_dup.next_request_id();
+    let mut agy_dup_reg = agy_dup.clone();
+    let agy_dup_wait = agy_dup.clone();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let dup_reg_task = tokio::spawn(async move {
+        agy_dup_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-dup-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let dup_wait_task = tokio::spawn(async move {
+        let resp = agy_dup_wait
+            .post_tool_call_stream(
+                dup_wait_req_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-dup-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let dup_reg_resp = tokio::time::timeout(Duration::from_secs(3), dup_reg_task)
+        .await
+        .expect("duplicate-metadata register must complete")
+        .unwrap();
+    assert_eq!(dup_reg_resp["session"]["session_id"], "agy-dup-parallel");
+
+    sender
+        .wait_for_session_status("agy-dup-parallel", "listening", true)
+        .await;
+    assert!(
+        !dup_wait_task.is_finished(),
+        "duplicate-metadata wait_for_message must park without SessionAlreadyActive"
+    );
+
+    // Conflicting session_id on the bound connection must still fail with unauthorized error.
+    let conflict_raw = agy_dup
+        .call_tool_raw(
+            "wait_for_message",
+            json!({
+                "session_id": "conflicting-session",
+                "vendor": "antigravity",
+                "workspace": "/repo/agentelegraph",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(conflict_raw["isError"], true);
+    let conflict_text = conflict_raw["content"][0]["text"].as_str().unwrap();
+    assert!(
+        conflict_text.contains("unauthorized access to session \"conflicting-session\""),
+        "expected unauthorized session error, got: {conflict_text}"
+    );
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-dup-parallel",
+                "body": "waking duplicate-metadata waiter"
+            }),
+        )
+        .await;
+    let dup_wait_env = tokio::time::timeout(Duration::from_secs(3), dup_wait_task)
+        .await
+        .expect("duplicate-metadata waiter must wake on send")
+        .unwrap();
+    assert_ne!(dup_wait_env["result"]["isError"].as_bool(), Some(true));
+
+    // 3. Concurrent `register` + bare `send_message` on the same `Mcp-Session-Id`.
+    let mut agy_send = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut agy_send_reg = agy_send.clone();
+    let _ = agy_send.next_request_id();
+
+    let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+    lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let send_reg_task = tokio::spawn(async move {
+        agy_send_reg
+            .call_tool(
+                "register",
+                json!({
+                    "session_id": "agy-send-parallel",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "send-only"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let send_msg_task = tokio::spawn(async move {
+        agy_send
+            .call_tool(
+                "send_message",
+                json!({
+                    "to_session": "peer-sender",
+                    "body": "parallel send after register barrier"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    let (send_reg_res, send_msg_res) = tokio::time::timeout(Duration::from_secs(3), async move {
+        tokio::join!(send_reg_task, send_msg_task)
+    })
+    .await
+    .expect("parallel register + send_message must complete");
+    let send_reg_resp = send_reg_res.unwrap();
+    let send_msg_resp = send_msg_res.unwrap();
+    assert_eq!(send_reg_resp["session"]["session_id"], "agy-send-parallel");
+    assert_eq!(
+        send_msg_resp["message"]["from_session"],
+        "agy-send-parallel"
+    );
+
+    // 4. Unbound auto-registering `wait_for_message` persists SQLite `bound_session_id` before parking.
+    let mut agy_auto = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let auto_mcp_id = agy_auto.session_id().to_owned();
+    let auto_wait_req_id = agy_auto.next_request_id();
+    let agy_auto_wait = agy_auto.clone();
+
+    let auto_wait_task = tokio::spawn(async move {
+        let resp = agy_auto_wait
+            .post_tool_call_stream(
+                auto_wait_req_id,
+                "wait_for_message",
+                json!({
+                    "session_id": "agy-auto-durable",
+                    "vendor": "antigravity",
+                    "workspace": "/repo/agentelegraph",
+                    "mode": "listen",
+                    "timeout_seconds": -1
+                }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+
+    sender
+        .wait_for_session_status("agy-auto-durable", "listening", true)
+        .await;
+
+    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let stored_auto = inspect_store
+        .load_mcp_session(&auto_mcp_id)
+        .unwrap()
+        .expect("stored auto-registered MCP session must exist");
+    assert_eq!(
+        stored_auto
+            .bound_session_id
+            .as_ref()
+            .map(agentelegraph::core::SessionId::as_str),
+        Some("agy-auto-durable"),
+        "auto-registering wait_for_message must persist bound_session_id before parking"
+    );
+    drop(inspect_store);
+
+    sender
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agy-auto-durable",
+                "body": "waking durable auto waiter"
+            }),
+        )
+        .await;
+    let auto_wait_env = tokio::time::timeout(Duration::from_secs(3), auto_wait_task)
+        .await
+        .expect("auto-registered waiter must wake on send")
+        .unwrap();
+    assert_ne!(auto_wait_env["result"]["isError"].as_bool(), Some(true));
+
+    server.stop().await;
+}
