@@ -79,11 +79,7 @@ impl BrokerService {
                 now.as_i64(),
             )
         });
-        let echo_rendered = stored
-            .session
-            .vendor
-            .display_capability()
-            .should_echo_rendered(self.display.programmatic_render);
+        let echo_rendered = self.should_echo_rendered_for_vendor(&stored.session.vendor);
         let rendered = echo_rendered.then(|| {
             format_registration_with_style_and_duration(
                 stored.session.session_id.as_str(),

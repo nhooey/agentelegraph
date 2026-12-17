@@ -27,10 +27,11 @@ use self::state::{
 };
 use self::transport::{
     SseFrameParser, UpstreamTransport, lookup_cached_session_secret,
-    maybe_enqueue_antigravity_display_card,
+    maybe_handle_antigravity_display_card,
 };
 
 const JSONRPC_SERVER_ERROR: i64 = -32000;
+const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 
 /// Target broker endpoints for [`run_stdio_proxy`] and [`run_proxy_io`].
@@ -205,6 +206,16 @@ impl ProxyRuntime {
 
         if method == "initialize" {
             self.handle_initialize(downstream_id, params).await;
+            return;
+        }
+
+        if method == "server/discover" && self.state.lock().await.upstream_mcp_session_id.is_none()
+        {
+            let _ = self.stdout_tx.send(jsonrpc_error_envelope(
+                downstream_id,
+                JSONRPC_METHOD_NOT_FOUND,
+                "method not found: server/discover",
+            ));
             return;
         }
 
@@ -479,7 +490,7 @@ impl ProxyRuntime {
                     }
 
                     if let Some(ref name) = tool_name
-                        && let Some(tool_result) = envelope.get("result")
+                        && let Some(tool_result) = envelope.get_mut("result")
                     {
                         let (should_sse, observed_vendor, observed_session_id) = {
                             let mut guard = self.state.lock().await;
@@ -490,7 +501,7 @@ impl ProxyRuntime {
                                 guard.identity.session_id.clone(),
                             )
                         };
-                        maybe_enqueue_antigravity_display_card(
+                        let _ = maybe_handle_antigravity_display_card(
                             name,
                             tool_result,
                             observed_vendor.as_deref(),

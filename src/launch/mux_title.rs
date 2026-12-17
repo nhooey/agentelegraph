@@ -6,12 +6,15 @@
 //! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window <title>`.
 //! 3. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::config::{FlagOverrides, LaunchConfig, load_from_environment};
 
 /// Environment variable identifying the active `cmux` surface (tab/pane).
 pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
+/// Environment variable overriding the `cmux` control socket path.
+pub const ENV_CMUX_SOCKET_PATH: &str = "CMUX_SOCKET_PATH";
 /// Environment variable set inside a `tmux` session.
 pub const ENV_TMUX: &str = "TMUX";
 /// Environment variable identifying the active `tmux` pane (e.g. `%0`).
@@ -244,8 +247,39 @@ impl SystemMuxTitleSink {
     }
 }
 
+/// Resolves the `cmux` Unix socket path from `CMUX_SOCKET_PATH`, falling back to
+/// `$XDG_STATE_HOME/cmux/cmux.sock` and then `$HOME/.local/state/cmux/cmux.sock`.
+#[must_use]
+pub fn resolve_cmux_socket_path<F>(lookup: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |key: &str| {
+        lookup(key)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(explicit) = non_empty(ENV_CMUX_SOCKET_PATH) {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(xdg_state) = non_empty("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg_state).join("cmux/cmux.sock"));
+    }
+    non_empty("HOME").map(|home| PathBuf::from(home).join(".local/state/cmux/cmux.sock"))
+}
+
 impl MuxTitleSink for SystemMuxTitleSink {
     fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error> {
+        if command.program == "cmux"
+            && let Some(socket_path) = resolve_cmux_socket_path(|key| std::env::var(key).ok())
+            && !socket_path.exists()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cmux socket not found at {}", socket_path.display()),
+            ));
+        }
+
         let mut child = std::process::Command::new(&command.program)
             .args(&command.args)
             .stdin(std::process::Stdio::null())
@@ -598,5 +632,35 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "expected bounded timeout, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolve_cmux_socket_path_follows_explicit_xdg_and_home_precedence() {
+        let explicit = BTreeMap::from([
+            (ENV_CMUX_SOCKET_PATH, " /tmp/custom-cmux.sock ".to_owned()),
+            ("XDG_STATE_HOME", "/tmp/state".to_owned()),
+            ("HOME", "/tmp/home".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_cmux_socket_path(|k| explicit.get(k).cloned()),
+            Some(PathBuf::from("/tmp/custom-cmux.sock"))
+        );
+
+        let xdg = BTreeMap::from([
+            ("XDG_STATE_HOME", "/tmp/state".to_owned()),
+            ("HOME", "/tmp/home".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_cmux_socket_path(|k| xdg.get(k).cloned()),
+            Some(PathBuf::from("/tmp/state/cmux/cmux.sock"))
+        );
+
+        let home_only = BTreeMap::from([("HOME", "/tmp/home".to_owned())]);
+        assert_eq!(
+            resolve_cmux_socket_path(|k| home_only.get(k).cloned()),
+            Some(PathBuf::from("/tmp/home/.local/state/cmux/cmux.sock"))
+        );
+
+        assert_eq!(resolve_cmux_socket_path(|_| None), None);
     }
 }

@@ -13,7 +13,7 @@ use clap::Parser;
 use crate::cli::{Cli, ProbeKind, expand_checks};
 use crate::mock_server::run_internal_stdio_mock_server;
 use crate::probes::{
-    run_exit_hang_probe, run_hook_conversation_service_env_probe,
+    run_exit_hang_probe, run_hook_conversation_service_env_probe, run_hook_user_markdown_probe,
     run_mcp_push_channel_capability_probe, run_pre_invocation_terminate_user_markdown_probe,
     run_pre_tool_use_overwrite_probe, run_sidecar_agentapi_availability_probe,
     run_stdio_background_hints_probe, run_turn1_mcp_race_probe,
@@ -80,6 +80,9 @@ async fn main() -> ExitCode {
             }
             ProbeKind::PreToolUseOverwrite => {
                 run_pre_tool_use_overwrite_probe(&agy_path, cli.timeout_seconds).await
+            }
+            ProbeKind::HookUserMarkdown => {
+                run_hook_user_markdown_probe(&agy_path, cli.timeout_seconds).await
             }
             ProbeKind::PreInvocationTerminateUserMarkdown => {
                 run_pre_invocation_terminate_user_markdown_probe(&agy_path, cli.timeout_seconds)

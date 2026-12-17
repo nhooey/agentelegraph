@@ -8,6 +8,7 @@ pub(crate) const CANARY_PARK_TOOL: &str = "canary_park";
 pub(crate) const CANARY_PING_TOOL: &str = "canary_ping";
 pub(crate) const CANARY_MUTATED_TOKEN: &str = "mutated-by-hook";
 pub(crate) const CANARY_USER_MARKDOWN_MARKER: &str = "CANARY_PRE_INVOCATION_USER_MARKDOWN";
+pub(crate) const CANARY_PLAIN_USER_MARKDOWN_MARKER: &str = "CANARY_HOOK_USER_MARKDOWN";
 pub(crate) const CANARY_LLM_FALLBACK_MARKER: &str = "CANARY_LLM_FALLBACK_EXECUTED";
 pub(crate) const CANARY_PUSH_NOTIFICATION_METHOD: &str = "notifications/agentelegraph/canary_push";
 pub(crate) const CANARY_PUSH_NOTIFICATION_MARKER: &str = "CANARY_MCP_PUSH_RECEIVED";
@@ -22,6 +23,7 @@ pub(crate) enum CheckSelection {
     Turn1McpRace,
     HookConversationServiceEnv,
     PreToolUseOverwrite,
+    HookUserMarkdown,
     PreInvocationTerminateUserMarkdown,
     McpPushChannelCapability,
     SidecarAgentapiAvailability,
@@ -34,6 +36,7 @@ pub(crate) enum ProbeKind {
     Turn1McpRace,
     HookConversationServiceEnv,
     PreToolUseOverwrite,
+    HookUserMarkdown,
     PreInvocationTerminateUserMarkdown,
     McpPushChannelCapability,
     SidecarAgentapiAvailability,
@@ -47,6 +50,7 @@ impl ProbeKind {
             Self::Turn1McpRace => "turn1-mcp-race",
             Self::HookConversationServiceEnv => "hook-conversation-service-env",
             Self::PreToolUseOverwrite => "pre-tool-use-overwrite",
+            Self::HookUserMarkdown => "hook-user-markdown",
             Self::PreInvocationTerminateUserMarkdown => "pre-invocation-terminate-user-markdown",
             Self::McpPushChannelCapability => "mcp-push-channel-capability",
             Self::SidecarAgentapiAvailability => "sidecar-agentapi-availability",
@@ -60,6 +64,7 @@ impl ProbeKind {
             | Self::Turn1McpRace
             | Self::HookConversationServiceEnv
             | Self::PreToolUseOverwrite
+            | Self::HookUserMarkdown
             | Self::PreInvocationTerminateUserMarkdown
             | Self::McpPushChannelCapability
             | Self::StdioBackgroundHints => true,
@@ -111,6 +116,25 @@ impl ProbeKind {
                     "format_resumed_session_start_system_message",
                 ],
                 retirement_guidance: "Adopt PreToolUse overwrite argument injection in src/hooks/mod.rs and simplify resumed Antigravity SessionStart prose in src/hooks/antigravity/session_start.rs.",
+            },
+            Self::HookUserMarkdown => ProbeSpec {
+                name: "hook-user-markdown",
+                summary: "Verify whether bare agy handles plain hook systemMessage.metadata.user_markdown (without terminationBehavior='terminate') without ScrubInternalFields protobuf panics.",
+                pr_ref: "optimize-agy-workflows",
+                workaround_files: &[
+                    "src/hooks/antigravity/version.rs",
+                    "src/hooks/antigravity/session_start.rs",
+                    "src/hooks/antigravity/prompt_submit.rs",
+                    "src/hooks/antigravity/post_invocation.rs",
+                    "src/proxy/transport.rs",
+                    "src/broker/service.rs",
+                ],
+                workaround_symbols: &[
+                    "MIN_SAFE_USER_MARKDOWN_AGY_VERSION",
+                    "is_user_markdown_safe",
+                    "with_antigravity_user_markdown_safe",
+                ],
+                retirement_guidance: "Remove the pre-1.5.29 metadata.user_markdown version gate in src/hooks/antigravity/version.rs, src/broker/service.rs, and src/proxy/transport.rs once all supported agy builds render metadata.user_markdown without panicking.",
             },
             Self::PreInvocationTerminateUserMarkdown => ProbeSpec {
                 name: "pre-invocation-terminate-user-markdown",
@@ -232,6 +256,7 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
             ProbeKind::Turn1McpRace,
             ProbeKind::HookConversationServiceEnv,
             ProbeKind::PreToolUseOverwrite,
+            ProbeKind::HookUserMarkdown,
             ProbeKind::PreInvocationTerminateUserMarkdown,
             ProbeKind::McpPushChannelCapability,
             ProbeKind::SidecarAgentapiAvailability,
@@ -243,6 +268,7 @@ pub(crate) fn expand_checks(selection: CheckSelection) -> Vec<ProbeKind> {
             vec![ProbeKind::HookConversationServiceEnv]
         }
         CheckSelection::PreToolUseOverwrite => vec![ProbeKind::PreToolUseOverwrite],
+        CheckSelection::HookUserMarkdown => vec![ProbeKind::HookUserMarkdown],
         CheckSelection::PreInvocationTerminateUserMarkdown => {
             vec![ProbeKind::PreInvocationTerminateUserMarkdown]
         }

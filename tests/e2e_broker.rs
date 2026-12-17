@@ -3106,3 +3106,198 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
+
+#[tokio::test]
+async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("rebind.sqlite3");
+    let server = TestServer::start(&db_path).await;
+
+    let mut alpha = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    alpha
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-alpha",
+                "vendor": "antigravity",
+                "workspace": "/repo/alpha",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // Beta initially binds to `work-beta`.
+    let mut beta = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    beta.call_tool(
+        "register",
+        json!({
+            "session_id": "work-beta",
+            "vendor": "antigravity",
+            "workspace": "/repo/beta",
+            "mode": "listen"
+        }),
+    )
+    .await;
+
+    // Hook pre-registers the renamed session `opt-beta` over loopback HTTP.
+    let http = reqwest::Client::new();
+    let pre_reg: Value = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "opt-beta",
+            "vendor": "antigravity",
+            "workspace": "/repo/beta",
+            "mode": "listen"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let opt_beta_secret = pre_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // Beta skips `register` and switches via `wait_for_message` with `opt-beta`'s valid secret.
+    let switched_wait = beta
+        .call_tool(
+            "wait_for_message",
+            json!({
+                "session_id": "opt-beta",
+                "session_secret": opt_beta_secret,
+                "vendor": "antigravity",
+                "workspace": "/repo/beta",
+                "mode": "listen",
+                "timeout_seconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(switched_wait["timed_out"], true);
+
+    // Subsequent `send_message` without `from_session` MUST default to `opt-beta` (not `work-beta`).
+    let default_from = beta
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "peer-alpha",
+                "body": "reply after rename"
+            }),
+        )
+        .await;
+    assert_eq!(default_from["message"]["from_session"], "opt-beta");
+
+    // Explicit `from_session: "opt-beta"` without `session_secret` also succeeds on the rebound connection.
+    let explicit_from = beta
+        .call_tool(
+            "send_message",
+            json!({
+                "from_session": "opt-beta",
+                "to_session": "peer-alpha",
+                "body": "explicit reply after rename"
+            }),
+        )
+        .await;
+    assert_eq!(explicit_from["message"]["from_session"], "opt-beta");
+
+    // Calling `send_message` as the old `work-beta` without `work-beta`'s secret is rejected.
+    let old_from_raw = beta
+        .call_tool_raw(
+            "send_message",
+            json!({
+                "from_session": "work-beta",
+                "to_session": "peer-alpha",
+                "body": "stale sender"
+            }),
+        )
+        .await;
+    assert_eq!(old_from_raw["isError"], true);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_antigravity_broker_returns_echo_rendered_true_under_auto_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-agy.sqlite3");
+    let config = load_config(
+        None,
+        &BTreeMap::new(),
+        &FlagOverrides {
+            db_path: Some(db_path.display().to_string()),
+            ..FlagOverrides::default()
+        },
+    )
+    .unwrap()
+    .config;
+    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        config.sessions.clone(),
+        config.display.clone(),
+    )
+    .with_antigravity_user_markdown_safe(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = agentelegraph::server::build_router(broker, &config);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut alpha = McpHttpClient::connect(&base_url, "antigravity").await;
+    let reg_alpha = alpha
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "legacy-alpha",
+                "vendor": "antigravity",
+                "workspace": "/repo/legacy"
+            }),
+        )
+        .await;
+    assert_eq!(reg_alpha["echo_rendered"], true);
+    assert_eq!(reg_alpha["echo_inbound_rendered"], true);
+    assert!(reg_alpha["rendered"].as_str().is_some());
+
+    let mut beta = McpHttpClient::connect(&base_url, "antigravity").await;
+    beta.call_tool(
+        "register",
+        json!({
+            "session_id": "legacy-beta",
+            "vendor": "antigravity",
+            "workspace": "/repo/legacy"
+        }),
+    )
+    .await;
+
+    let sent = alpha
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "legacy-beta",
+                "thread_id": "Check",
+                "body": "hello legacy agy"
+            }),
+        )
+        .await;
+    assert_eq!(sent["echo_rendered"], true);
+    assert!(sent["rendered"].as_str().unwrap().contains("legacy-beta"));
+
+    let waited = beta
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(waited["echo_rendered"], true);
+    assert!(
+        waited["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("hello legacy agy")
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

@@ -7,7 +7,11 @@ use serde_json::{Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
-use crate::core::{RegisterMode, RenderTarget, format_registration_with_style_and_duration};
+use crate::core::{
+    ProgrammaticRenderPolicy, RegisterMode, RenderTarget,
+    format_registration_with_style_and_duration,
+};
+use crate::hooks::timing::parse_register_prompt;
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
@@ -19,15 +23,19 @@ use super::client::{
 };
 use super::state_cache::{
     AntigravityConversationState, ConversationStateUpdate, default_state_dir,
-    load_conversation_state, merge_conversation_state, record_conversation_title,
-    record_registration_credentials, record_surface_conversation_state, resolve_surface_key_with,
+    is_duplicate_pre_invocation_and_record, load_conversation_state, merge_conversation_state,
+    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
+    resolve_surface_key_with,
 };
+use super::version::{detect_agy_version, detect_agy_version_with, is_user_markdown_safe};
 
 /// Antigravity `SessionStart` hook payload received on stdin.
 #[derive(Debug, Default, Deserialize)]
 pub struct AntigravitySessionStartPayload {
     #[serde(default, rename = "conversationId", alias = "conversation_id")]
     pub conversation_id: Option<String>,
+    #[serde(default, rename = "lastUserInput", alias = "last_user_input")]
+    pub last_user_input: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
@@ -46,6 +54,7 @@ pub struct AntigravitySessionStartEnv {
     pub surface_key: Option<String>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
+    pub agy_version: Option<String>,
 }
 
 impl AntigravitySessionStartEnv {
@@ -61,6 +70,7 @@ impl AntigravitySessionStartEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
+        let agy_version = detect_agy_version_with(&lookup);
         Self {
             launch_name: clean(ENV_LAUNCH_NAME),
             launch_mode,
@@ -71,6 +81,7 @@ impl AntigravitySessionStartEnv {
             surface_key,
             cwd: None,
             broker_base_url: None,
+            agy_version,
         }
     }
 
@@ -78,11 +89,14 @@ impl AntigravitySessionStartEnv {
     /// multiplexer surface variables, the current working directory, the XDG state directory,
     /// and the configured loopback broker URL from the process environment.
     pub fn from_env() -> Self {
+        let base = Self::from_lookup(|key| std::env::var(key).ok());
+        let agy_version = base.agy_version.clone().or_else(detect_agy_version);
         Self {
             state_dir: default_state_dir(),
             cwd: std::env::current_dir().ok(),
             broker_base_url: default_broker_base_url(),
-            ..Self::from_lookup(|key| std::env::var(key).ok())
+            agy_version,
+            ..base
         }
     }
 
@@ -154,19 +168,18 @@ pub fn format_active_peers_summary(resp: &RegisterResponse) -> String {
     }
 }
 
-/// Resolves the Markdown registration card for `resp`, preferring `resp.rendered`
-/// when present and otherwise formatting locally with the effective [`DisplayFormat`]
-/// (falling back to shipped defaults) so `metadata.user_markdown` stays populated when
-/// `echo_rendered` is `false`.
-pub(super) fn resolve_registration_markdown(resp: &RegisterResponse) -> Option<String> {
-    if let Some(rendered) = non_empty_trimmed(resp.rendered.as_deref()) {
-        return Some(rendered.to_owned());
-    }
+fn resolve_registration_display(
+    resp: &RegisterResponse,
+) -> Option<(String, ProgrammaticRenderPolicy)> {
     let display = load_from_environment(None, &FlagOverrides::default())
         .or_else(|_| load_shipped_defaults())
         .ok()?
         .config
         .display;
+    let policy = display.programmatic_render;
+    if let Some(rendered) = non_empty_trimmed(resp.rendered.as_deref()) {
+        return Some((rendered.to_owned(), policy));
+    }
     let formatted = format_registration_with_style_and_duration(
         resp.session.session_id.as_str(),
         resp.mode,
@@ -174,38 +187,59 @@ pub(super) fn resolve_registration_markdown(resp: &RegisterResponse) -> Option<S
         &display,
         RenderTarget::Markdown,
     );
-    non_empty_trimmed(Some(formatted.as_str())).map(ToOwned::to_owned)
+    non_empty_trimmed(Some(formatted.as_str())).map(|md| (md.to_owned(), policy))
 }
 
-/// Builds the Antigravity `injectSteps` payload for a session pre-registered over loopback HTTP.
+/// Resolves the Markdown registration card for `resp`, preferring `resp.rendered`
+/// when present and otherwise formatting locally with the effective [`DisplayFormat`]
+/// (falling back to shipped defaults) so `metadata.user_markdown` stays populated when
+/// `echo_rendered` is `false`.
+pub(super) fn resolve_registration_markdown(resp: &RegisterResponse) -> Option<String> {
+    resolve_registration_display(resp).map(|(md, _)| md)
+}
+
+/// Builds the Antigravity `injectSteps` payload for a session pre-registered over loopback HTTP,
+/// gating `metadata.user_markdown` on `user_markdown_safe` (`agy >= 1.5.29`).
 ///
-/// Emits a concise model-facing `systemMessage` confirming `session_id`, `mode`, `unread_count`,
-/// and compact `active_peers` (never leaking `session_secret`), paired with
-/// `metadata.user_markdown` carrying the formatted registration status card when non-empty.
+/// - When `user_markdown_safe` is `true`, emits `metadata.user_markdown` for zero-echo inline UI
+///   rendering alongside a concise model-facing `systemMessage`.
+/// - When `user_markdown_safe` is `false` (`agy < 1.5.29`), omits `metadata` completely so
+///   `agy`'s `ScrubInternalFields` never panics and drops the step, and includes the formatted
+///   registration status line in the model-facing `systemMessage` (unless
+///   `display.programmatic_render` is `always`).
+/// - When `title_synced` is `false`, directs the model to run `agentelegraph session-title --set`
+///   and `wait_for_message(timeout_seconds: -1)` in parallel in one turn so startup stays single-turn.
 #[must_use]
-pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced: bool) -> Value {
+pub fn format_pre_registered_inject_steps_with_options(
+    resp: &RegisterResponse,
+    title_synced: bool,
+    user_markdown_safe: bool,
+) -> Value {
     let sid = resp.session.session_id.as_str();
     let mode = resp.mode.as_str();
     let unread = resp.unread_count;
     let peers_summary = format_active_peers_summary(resp);
-    let title_note = if title_synced {
-        " Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`."
-    } else {
-        ""
-    };
-    let next_step = match resp.mode {
-        RegisterMode::Listen => {
-            "Skip calling `register` and proceed directly to a single `wait_for_message(timeout_seconds: -1)` call."
+    let action_guidance = match (title_synced, resp.mode) {
+        (true, RegisterMode::Listen) => {
+            "Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`. Skip calling `register` and proceed directly to a single `wait_for_message(timeout_seconds: -1)` call.".to_owned()
         }
-        RegisterMode::OnDemand | RegisterMode::SendOnly => {
-            "Skip calling `register` completely; this session is already registered."
+        (true, RegisterMode::OnDemand | RegisterMode::SendOnly) => {
+            "Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`. Skip calling `register` completely; this session is already registered.".to_owned()
         }
+        (false, RegisterMode::Listen) => format!(
+            "Skip calling `register` completely; run `agentelegraph session-title --set {sid:?}` (with `BypassSandbox: true`) and `wait_for_message(timeout_seconds: -1)` in parallel in this single turn (hooks inject `session_id`, `vendor`, `workspace`, `mode`, and `session_secret` automatically)."
+        ),
+        (false, RegisterMode::OnDemand | RegisterMode::SendOnly) => format!(
+            "Skip calling `register` completely; this session is already registered. Run `agentelegraph session-title --set {sid:?}` (with `BypassSandbox: true`) to synchronize the Antigravity conversation title."
+        ),
     };
-    let message = format!(
-        "Session already pre-registered with agentelegraph as {sid:?} (mode: {mode}, unread_count: {unread}, active_peers: {peers_summary}).{title_note} {next_step}"
+
+    let display_card = resolve_registration_display(resp);
+    let mut message = format!(
+        "Session already pre-registered with agentelegraph as {sid:?} (mode: {mode}, unread_count: {unread}, active_peers: {peers_summary}). {action_guidance}"
     );
 
-    let step = if let Some(user_md) = resolve_registration_markdown(resp) {
+    let step = if user_markdown_safe && let Some((user_md, _)) = display_card {
         json!({
             "systemMessage": {
                 "systemMessage": message,
@@ -215,6 +249,14 @@ pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced:
             }
         })
     } else {
+        if let Some((user_md, policy)) = display_card
+            && policy != ProgrammaticRenderPolicy::Always
+        {
+            message.push_str(
+                "\nDisplay this registration status verbatim once in your final reply:\n",
+            );
+            message.push_str(&user_md);
+        }
         json!({
             "systemMessage": {
                 "systemMessage": message
@@ -225,6 +267,13 @@ pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced:
     json!({
         "injectSteps": [step]
     })
+}
+
+/// Builds the Antigravity `injectSteps` payload for a session pre-registered over loopback HTTP
+/// with `metadata.user_markdown` enabled (for `agy >= 1.5.29`).
+#[must_use]
+pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced: bool) -> Value {
+    format_pre_registered_inject_steps_with_options(resp, title_synced, true)
 }
 
 pub(super) fn default_broker_base_url() -> Option<String> {
@@ -310,7 +359,7 @@ pub fn format_resumed_session_start_system_message(
     };
 
     let secret_note = if has_secret {
-        " A cached `session_secret` is stored locally and injected automatically by `PreToolUse` `updatedInput` when supported by `agy`; if upstream `agy` does not yet apply `updatedInput` and `register` rejects a live duplicate, pass your retained `session_secret` or wait for TTL expiry."
+        " A cached `session_secret` is stored locally and injected automatically by `PreToolUse` `overwrite` (`updatedInput`)."
     } else {
         ""
     };
@@ -397,6 +446,23 @@ fn record_session_start_surface(
         record_surface_conversation_state(state_dir, surface_key, cwd, conv_id, session_id, now_ms);
 }
 
+fn claim_turn_one_register_prompt(
+    state_dir: Option<&Path>,
+    conv_id: Option<&str>,
+    last_user_input: Option<&str>,
+    now_ms: i64,
+) -> bool {
+    let (Some(dir), Some(cid), Some(prompt)) =
+        (state_dir, conv_id, non_empty_trimmed(last_user_input))
+    else {
+        return true;
+    };
+    if parse_register_prompt(prompt).is_none() {
+        return true;
+    }
+    !is_duplicate_pre_invocation_and_record(dir, cid, prompt, now_ms)
+}
+
 async fn handle_resumed_session_start_at(
     payload: &AntigravitySessionStartPayload,
     env: &AntigravitySessionStartEnv,
@@ -468,10 +534,24 @@ async fn handle_resumed_session_start_at(
             );
         }
         record_session_start_surface(env, payload, Some(confirmed_sid), now_ms);
+        let hook_output = if claim_turn_one_register_prompt(
+            env.state_dir.as_deref(),
+            conv_id,
+            payload.last_user_input.as_deref(),
+            now_ms,
+        ) {
+            format_pre_registered_inject_steps_with_options(
+                &reg_resp,
+                title_synced,
+                is_user_markdown_safe(env.agy_version.as_deref()),
+            )
+        } else {
+            json!({})
+        };
         return SessionStartOutcome {
             mux_title: Some(confirmed_sid.to_owned()),
             title_updated: false,
-            hook_output: format_pre_registered_inject_steps(&reg_resp, title_synced),
+            hook_output,
         };
     }
 
@@ -570,10 +650,24 @@ pub async fn handle_session_start_at(
             );
         }
         record_session_start_surface(env, &payload, Some(confirmed_sid), now_ms);
+        let hook_output = if claim_turn_one_register_prompt(
+            env.state_dir.as_deref(),
+            conv_id,
+            payload.last_user_input.as_deref(),
+            now_ms,
+        ) {
+            format_pre_registered_inject_steps_with_options(
+                &reg_resp,
+                title_synced,
+                is_user_markdown_safe(env.agy_version.as_deref()),
+            )
+        } else {
+            json!({})
+        };
         return SessionStartOutcome {
             mux_title: Some(confirmed_sid.to_owned()),
             title_updated,
-            hook_output: format_pre_registered_inject_steps(&reg_resp, title_synced),
+            hook_output,
         };
     }
 
@@ -1060,6 +1154,7 @@ mod tests {
             title: None,
             session_id: Some("agy-sid-only".to_owned()),
             session_secret: None,
+            last_resume_token: None,
             updated_at_ms: 4_000,
         };
         let sid_only_msg = format_resumed_session_start_system_message(&sid_only_state).unwrap();
@@ -1183,13 +1278,15 @@ mod tests {
         })
         .to_string();
 
-        // 1. Fresh on-demand launch pre-registers over HTTP, caches secret, and injects peers.
+        // 1. Fresh on-demand launch on agy >= 1.5.29 pre-registers over HTTP, caches secret,
+        // injects peers, and includes metadata.user_markdown.
         let fresh_env = AntigravitySessionStartEnv {
             launch_name: Some("agy-pre-1".to_owned()),
             launch_mode: Some(RegisterMode::OnDemand),
             state_dir: Some(state_dir.path().to_path_buf()),
             surface_key: Some("cmux:surface:99".to_owned()),
             broker_base_url: Some(format!("http://{broker_addr}")),
+            agy_version: Some("cli-1.5.29".to_owned()),
             ..Default::default()
         };
         let fresh = handle_session_start_at(&stdin_json, &fresh_env, 50_000).await;
@@ -1266,6 +1363,47 @@ mod tests {
             !resumed_msg.contains(&secret),
             "secret leaked on resumed pre-register: {resumed_msg}"
         );
+
+        // 2b. Pre-1.5.29 fresh listen launch omits metadata.user_markdown (preventing protobuf
+        // panics), directs parallel session-title + wait_for_message, and deduplicates Turn 1.
+        let legacy_stdin = json!({
+            "conversationId": "conv-legacy-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "SessionStart",
+            "lastUserInput": "/agentelegraph-e2e:agentelegraph register as \"agy-legacy\""
+        })
+        .to_string();
+        let legacy_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-legacy".to_owned()),
+            launch_mode: Some(RegisterMode::Listen),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: Some(format!("http://{broker_addr}")),
+            agy_version: Some("cli-1.5.26".to_owned()),
+            ..Default::default()
+        };
+        let legacy = handle_session_start_at(&legacy_stdin, &legacy_env, 51_500).await;
+        let legacy_step = &legacy.hook_output["injectSteps"][0]["systemMessage"];
+        assert!(
+            legacy_step.get("metadata").is_none(),
+            "agy < 1.5.29 must never emit metadata.user_markdown: {legacy_step}"
+        );
+        let legacy_msg = legacy_step["systemMessage"].as_str().unwrap();
+        assert!(legacy_msg.contains("agy-legacy"), "got: {legacy_msg}");
+        assert!(
+            legacy_msg.contains("session-title --set \"agy-legacy\""),
+            "got: {legacy_msg}"
+        );
+        assert!(
+            legacy_msg.contains("wait_for_message(timeout_seconds: -1)"),
+            "got: {legacy_msg}"
+        );
+        assert!(
+            legacy_msg.contains("Display this registration status verbatim"),
+            "got: {legacy_msg}"
+        );
+        // Duplicate SessionStart for the same Turn 1 prompt returns {} (and PreInvocation also skips).
+        let legacy_dup = handle_session_start_at(&legacy_stdin, &legacy_env, 51_600).await;
+        assert_eq!(legacy_dup.hook_output, json!({}));
 
         // 3. Broker down degrades cleanly to {} (or cached resumed injectSteps) without failing.
         server.abort();

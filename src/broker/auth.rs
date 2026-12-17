@@ -66,12 +66,23 @@ impl BrokerService {
                 Some(raw) => {
                     let parsed = SessionId::parse(raw)?;
                     if parsed == *bound {
-                        Ok(parsed)
-                    } else {
-                        Err(BrokerError::Domain(DomainError::UnauthorizedSession {
-                            session_id: parsed,
-                        }))
+                        return Ok(parsed);
                     }
+                    // Allow switching a bound connection to a renamed/pre-registered target
+                    // session only when the caller proves ownership with a valid session_secret.
+                    if let Some(raw_secret) = provided_secret.filter(|s| !s.trim().is_empty()) {
+                        let secret = SessionSecret::parse(raw_secret)?;
+                        let valid = {
+                            let store = self.store.lock().await;
+                            store.verify_session_secret(&parsed, &secret)?
+                        };
+                        if valid {
+                            return Ok(parsed);
+                        }
+                    }
+                    Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                        session_id: parsed,
+                    }))
                 }
             },
             None => {

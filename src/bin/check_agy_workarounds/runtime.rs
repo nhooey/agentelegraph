@@ -6,7 +6,10 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::cli::{CANARY_MUTATED_TOKEN, CANARY_PING_TOOL, CANARY_USER_MARKDOWN_MARKER};
+use crate::cli::{
+    CANARY_MUTATED_TOKEN, CANARY_PING_TOOL, CANARY_PLAIN_USER_MARKDOWN_MARKER,
+    CANARY_USER_MARKDOWN_MARKER,
+};
 
 #[cfg(unix)]
 pub(crate) fn is_executable(path: &Path) -> bool {
@@ -305,6 +308,52 @@ pub(crate) fn init_overwrite_probe_workspace(
     .map_err(|err| format!("failed to write hooks.json: {err}"))?;
 
     let marker_path = plugin_dir.join("pre-tool-use-fired.txt");
+    Ok((dir, marker_path))
+}
+
+pub(crate) fn init_hook_user_markdown_probe_workspace() -> Result<(TempDir, PathBuf), String> {
+    let (dir, plugin_dir) = init_git_temp_workspace()?;
+    let script_path = plugin_dir.join("pre-invocation-user-markdown.sh");
+    let hook_response = serde_json::to_string(&json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "Plain metadata.user_markdown canary step.",
+                    "metadata": {
+                        "user_markdown": CANARY_PLAIN_USER_MARKDOWN_MARKER
+                    }
+                }
+            }
+        ]
+    }))
+    .map_err(|err| format!("failed to serialize hook-user-markdown response: {err}"))?;
+
+    let script = format!(
+        "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/hook-user-markdown-fired.txt\"\nprintf '%s\\n' '{hook_response}'\n"
+    );
+    fs::write(&script_path, script)
+        .map_err(|err| format!("failed to write pre-invocation-user-markdown.sh: {err}"))?;
+    make_executable(&script_path)?;
+
+    let hooks_config = json!({
+        "hooks": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": "./pre-invocation-user-markdown.sh",
+                    "timeout": 5
+                }
+            ]
+        }
+    });
+    fs::write(
+        plugin_dir.join("hooks.json"),
+        serde_json::to_string_pretty(&hooks_config)
+            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
+    )
+    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+
+    let marker_path = plugin_dir.join("hook-user-markdown-fired.txt");
     Ok((dir, marker_path))
 }
 

@@ -75,6 +75,18 @@ pub(crate) struct PreToolUseOverwriteObservation {
 }
 
 /// Read-only JSON telemetry view serialized under `ProbeResult::signals`
+/// for the `hook-user-markdown` probe (plain `metadata.user_markdown` without `terminate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct HookUserMarkdownObservation {
+    pub(crate) hook_fired: bool,
+    pub(crate) user_markdown_rendered: bool,
+    pub(crate) turn_completed: bool,
+    pub(crate) panic_or_error_seen: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) auth_or_network_error: Option<&'static str>,
+}
+
+/// Read-only JSON telemetry view serialized under `ProbeResult::signals`
 /// for the `pre-invocation-terminate-user-markdown` probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PreInvocationTerminateUserMarkdownObservation {

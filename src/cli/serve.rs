@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 
 use agentelegraph::broker::BrokerService;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
 use agentelegraph::server::serve;
 use agentelegraph::storage::sqlite::SqliteStore;
 
@@ -39,11 +40,14 @@ async fn run_server(
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let db_path = config.resolved_db_path(home.as_deref());
     let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms)?;
+    let agy_version = detect_agy_version();
+    let antigravity_user_markdown_safe = is_user_markdown_safe(agy_version.as_deref());
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
         config.display.clone(),
-    );
+    )
+    .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe);
 
     let bind_addr = config.bind_addr()?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
@@ -63,6 +67,8 @@ async fn run_server(
         addr = %local_addr,
         mcp_path = %config.server.mcp_path,
         db_path = %db_path.display(),
+        agy_version = agy_version.as_deref().unwrap_or("unknown"),
+        antigravity_user_markdown_safe,
         "agentelegraph broker listening"
     );
 

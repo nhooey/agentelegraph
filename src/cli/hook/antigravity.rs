@@ -158,8 +158,13 @@ pub(super) fn run_post_invocation(
     };
     let state_dir = antigravity::default_state_dir();
     let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    let output =
-        antigravity::handle_post_invocation(&input, state_dir.as_deref(), env_conv_id.as_deref());
+    let agy_version = antigravity::detect_agy_version_from_env();
+    let output = antigravity::handle_post_invocation_with_version(
+        &input,
+        state_dir.as_deref(),
+        env_conv_id.as_deref(),
+        agy_version.as_deref(),
+    );
     let _ = writeln!(stdout, "{output}");
     ExitCode::SUCCESS
 }

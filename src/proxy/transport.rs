@@ -14,11 +14,12 @@ use crate::client::BrokerClient;
 use crate::client::mcp::{parse_mcp_response_body, unwrap_tool_call_result};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{
-    DisplayCapability, DisplayFormat, RenderTarget, SessionId, display_capability,
-    format_tool_result_card,
+    DisplayCapability, DisplayFormat, ProgrammaticRenderPolicy, RenderTarget, SessionId,
+    display_capability, format_tool_result_card,
 };
 use crate::hooks::antigravity::{
-    default_state_dir as default_antigravity_state_dir, enqueue_display_card,
+    default_state_dir as default_antigravity_state_dir, detect_agy_version_from_env,
+    enqueue_display_card, is_user_markdown_safe,
 };
 use crate::hooks::claude::default_secrets_dir as default_claude_secrets_dir;
 use crate::util::now_unix_ms;
@@ -630,8 +631,151 @@ pub fn enqueue_antigravity_display_card_with_context(
     enqueue_display_card(dir, &conv_id, &card, ctx.now_ms).unwrap_or(false)
 }
 
-/// Process-environment wrapper around [`enqueue_antigravity_display_card_with_context`]
+/// Outcome of applying Antigravity display handling to a completed MCP tool response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityDisplayAction {
+    /// No Antigravity display action applied (non-Antigravity vendor, `echo_rendered: true`,
+    /// empty wait result, or `programmatic_render: always`).
+    None,
+    /// Card enqueued into Antigravity's pending-display queue (`agy >= 1.5.29`).
+    EnqueuedInlineCard,
+    /// Rewrote `echo_rendered: false` -> `true` with formatted `rendered` Markdown so
+    /// pre-`1.5.29` `agy` sessions display cards visibly without triggering hook panics.
+    RewroteFallbackEcho,
+}
+
+fn is_antigravity_session(
+    vendor: Option<&str>,
+    env_conv_id: Option<&str>,
+    agy_version: Option<&str>,
+) -> bool {
+    match vendor.and_then(|v| non_empty_trimmed(Some(v))) {
+        Some(v) => display_capability(v) == DisplayCapability::ProgrammaticInlineMarkdown,
+        None => {
+            non_empty_trimmed(env_conv_id).is_some() || non_empty_trimmed(agy_version).is_some()
+        }
+    }
+}
+
+/// Rewrites an Antigravity MCP `tools/call` result in-place from `echo_rendered: false`
+/// to `echo_rendered: true` with a canonical formatted `rendered` Markdown card when
+/// `display.programmatic_render` is `Auto` and `agy < 1.5.29` cannot safely emit
+/// `metadata.user_markdown`.
+pub fn rewrite_antigravity_fallback_echo(
+    tool_name: &str,
+    tool_result: &mut Value,
+    display: &DisplayFormat,
+    now_ms: i64,
+) -> bool {
+    if display.programmatic_render != ProgrammaticRenderPolicy::Auto {
+        return false;
+    }
+    let Ok(Value::Object(mut envelope_obj)) = unwrap_tool_call_result(tool_result) else {
+        return false;
+    };
+    if envelope_obj.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    let envelope_value = Value::Object(envelope_obj.clone());
+    let Some(card) = format_tool_result_card(
+        tool_name,
+        &envelope_value,
+        display,
+        RenderTarget::Markdown,
+        now_ms,
+    ) else {
+        return false;
+    };
+
+    envelope_obj.insert("echo_rendered".to_owned(), Value::Bool(true));
+    if envelope_obj.contains_key("echo_inbound_rendered") {
+        envelope_obj.insert("echo_inbound_rendered".to_owned(), Value::Bool(true));
+    }
+    envelope_obj.insert("rendered".to_owned(), Value::String(card));
+    let updated_value = Value::Object(envelope_obj);
+    let Ok(serialized) = serde_json::to_string(&updated_value) else {
+        return false;
+    };
+
+    let mut updated_any = false;
+    if let Some(items) = tool_result.get_mut("content").and_then(Value::as_array_mut) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(obj) = item.as_object_mut()
+                && obj.get("text").and_then(Value::as_str).is_some()
+            {
+                obj.insert("text".to_owned(), Value::String(serialized.clone()));
+                updated_any = true;
+                break;
+            }
+        }
+    }
+    if let Some(obj) = tool_result.as_object_mut()
+        && obj.contains_key("structuredContent")
+    {
+        obj.insert("structuredContent".to_owned(), updated_value);
+        updated_any = true;
+    }
+    updated_any
+}
+
+/// Applies version-aware Antigravity display handling to a completed MCP `tools/call` response:
+/// - On `agy >= 1.5.29`: enqueues a Markdown card into Antigravity's pending-display queue
+///   (zero-echo programmatic display).
+/// - On `agy < 1.5.29` (or unknown version): skips queue writes so hooks never panic inside
+///   `ScrubInternalFields`, and rewrites `echo_rendered: false` -> `true` with `rendered`
+///   Markdown under `display.programmatic_render: auto`.
+pub fn handle_antigravity_display_with_context(
+    tool_name: &str,
+    tool_result: &mut Value,
+    ctx: &AntigravityDisplayQueueContext<'_>,
+    agy_version: Option<&str>,
+) -> AntigravityDisplayAction {
+    if !is_antigravity_session(ctx.vendor, ctx.env_conv_id, agy_version) {
+        return AntigravityDisplayAction::None;
+    }
+    if is_user_markdown_safe(agy_version) {
+        if enqueue_antigravity_display_card_with_context(tool_name, tool_result, ctx) {
+            AntigravityDisplayAction::EnqueuedInlineCard
+        } else {
+            AntigravityDisplayAction::None
+        }
+    } else if rewrite_antigravity_fallback_echo(tool_name, tool_result, ctx.display, ctx.now_ms) {
+        AntigravityDisplayAction::RewroteFallbackEcho
+    } else {
+        AntigravityDisplayAction::None
+    }
+}
+
+/// Process-environment wrapper around [`handle_antigravity_display_with_context`]
 /// used by `agentelegraph mcp-proxy`.
+pub fn maybe_handle_antigravity_display_card(
+    tool_name: &str,
+    tool_result: &mut Value,
+    vendor: Option<&str>,
+    session_id: Option<&str>,
+) -> AntigravityDisplayAction {
+    let state_dir = default_antigravity_state_dir();
+    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    let agy_version = detect_agy_version_from_env();
+    let Ok(effective) =
+        load_from_environment(None, &FlagOverrides::default()).or_else(|_| load_shipped_defaults())
+    else {
+        return AntigravityDisplayAction::None;
+    };
+    let ctx = AntigravityDisplayQueueContext {
+        vendor,
+        session_id,
+        state_dir: state_dir.as_deref(),
+        env_conv_id: env_conv_id.as_deref(),
+        display: &effective.config.display,
+        now_ms: now_unix_ms(),
+    };
+    handle_antigravity_display_with_context(tool_name, tool_result, &ctx, agy_version.as_deref())
+}
+
+/// Process-environment wrapper around [`enqueue_antigravity_display_card_with_context`]
+/// retained for direct queue-only callers.
 pub fn maybe_enqueue_antigravity_display_card(
     tool_name: &str,
     tool_result: &Value,
@@ -798,5 +942,100 @@ mod tests {
         assert!(drained.contains("📤 ❯❯❯ 🤖·`claude-1`"), "got: {drained}");
         assert!(drained.contains("Zero echo"), "got: {drained}");
         assert!(drained.contains("🔖·`7`"), "got: {drained}");
+    }
+
+    #[test]
+    fn handle_antigravity_display_rewrites_fallback_echo_pre_1_5_29_and_enqueues_on_1_5_29_plus() {
+        use crate::hooks::antigravity::drain_display_cards;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+        let display = load_shipped_defaults().unwrap().config.display;
+        let ctx = AntigravityDisplayQueueContext {
+            vendor: Some("antigravity"),
+            session_id: Some("agy-1"),
+            state_dir: Some(&state_dir),
+            env_conv_id: Some("conv-ver"),
+            display: &display,
+            now_ms: 2_000,
+        };
+
+        let make_send_result = || {
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": json!({
+                        "message": {
+                            "id": 11,
+                            "from_session": "agy-1",
+                            "to_session": "peer-2",
+                            "thread_id": "Card check",
+                            "state": "pending",
+                            "created_at": 1_500
+                        },
+                        "echo_rendered": false
+                    }).to_string()
+                }],
+                "isError": false
+            })
+        };
+
+        // Pre-1.5.29 rewrites echo_rendered -> true with rendered card and writes zero queue files.
+        let mut legacy_result = make_send_result();
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "send_message",
+                &mut legacy_result,
+                &ctx,
+                Some("cli-1.5.26"),
+            ),
+            AntigravityDisplayAction::RewroteFallbackEcho
+        );
+        assert_eq!(drain_display_cards(&state_dir, "conv-ver"), None);
+        let rewritten = unwrap_tool_call_result(&legacy_result).unwrap();
+        assert_eq!(rewritten["echo_rendered"], true);
+        let rendered = rewritten["rendered"].as_str().unwrap();
+        assert!(rendered.contains("📤 ❯❯❯"), "got: {rendered}");
+        assert!(rendered.contains("peer-2"), "got: {rendered}");
+        assert!(rendered.contains("Card check"), "got: {rendered}");
+
+        // 1.5.29+ leaves echo_rendered: false intact and enqueues into Antigravity's display queue.
+        let mut modern_result = make_send_result();
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "send_message",
+                &mut modern_result,
+                &ctx,
+                Some("cli-1.5.29"),
+            ),
+            AntigravityDisplayAction::EnqueuedInlineCard
+        );
+        let unchanged = unwrap_tool_call_result(&modern_result).unwrap();
+        assert_eq!(unchanged["echo_rendered"], false);
+        assert!(unchanged.get("rendered").is_none());
+        let drained = drain_display_cards(&state_dir, "conv-ver").unwrap();
+        assert!(drained.contains("📤 ❯❯❯"), "got: {drained}");
+
+        // Empty wait_for_message timeout/cancel is left untouched even pre-1.5.29.
+        let mut empty_wait = json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "messages": [],
+                    "timed_out": true,
+                    "echo_rendered": false
+                }).to_string()
+            }],
+            "isError": false
+        });
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "wait_for_message",
+                &mut empty_wait,
+                &ctx,
+                Some("cli-1.5.26"),
+            ),
+            AntigravityDisplayAction::None
+        );
     }
 }
