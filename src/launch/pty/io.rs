@@ -26,7 +26,8 @@ use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
 use crate::util::now_unix_ms;
 
 use super::state_machine::{
-    CancelPhase, PromptPhase, PtyEffect, PtyEvent, format_pty_prompt_payload, step_pty,
+    CancelPhase, PromptPhase, PtyEffect, PtyEvent, UserInputWatcher, format_pty_prompt_payload,
+    step_pty,
 };
 use super::{
     DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PtyCancelContext,
@@ -244,9 +245,10 @@ fn exit_status_to_code(status: &portable_pty::ExitStatus) -> ExitCode {
 fn inject_prompt_into_pty(
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     injected: &AtomicBool,
+    user_input_seen: Arc<AtomicBool>,
     prompt: String,
 ) -> Option<tokio::task::JoinHandle<bool>> {
-    if injected.swap(true, Ordering::AcqRel) {
+    if user_input_seen.load(Ordering::Acquire) || injected.swap(true, Ordering::AcqRel) {
         return None;
     }
     Some(tokio::spawn(async move {
@@ -256,6 +258,9 @@ fn inject_prompt_into_pty(
             let mut guard = writer_for_text
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if user_input_seen.load(Ordering::Acquire) {
+                return false;
+            }
             guard.write_all(&payload).is_ok() && guard.flush().is_ok()
         })
         .await
@@ -376,7 +381,9 @@ pub async fn run_pty_launch(
     let (banner_tx, mut banner_rx) = oneshot::channel::<String>();
     let (prompt_ready_tx, mut prompt_ready_rx) = oneshot::channel::<()>();
     let (mcp_ready_tx, mut mcp_ready_rx) = oneshot::channel::<()>();
+    let (user_input_tx, mut user_input_rx) = oneshot::channel::<()>();
     let (reader_done_tx, reader_done_rx) = oneshot::channel::<()>();
+    let user_input_seen = Arc::new(AtomicBool::new(false));
 
     let watch_prompt = prompt_injection.is_some();
     std::thread::Builder::new()
@@ -418,21 +425,34 @@ pub async fn run_pty_launch(
         })?;
 
     let stdin_writer = Arc::clone(&writer);
+    let stdin_user_input_seen = Arc::clone(&user_input_seen);
     std::thread::Builder::new()
         .name("agy-pty-stdin".to_owned())
         .spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 1024];
+            let mut input_watcher = watch_prompt.then(UserInputWatcher::new);
+            let mut user_input_tx = watch_prompt.then_some(user_input_tx);
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let chunk = &buf[..n];
+                        let detected_user_input = input_watcher
+                            .as_mut()
+                            .is_some_and(|watcher| watcher.feed(chunk));
                         let write_ok = {
                             let mut guard = stdin_writer
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.write_all(&buf[..n]).is_ok() && guard.flush().is_ok()
+                            if detected_user_input {
+                                stdin_user_input_seen.store(true, Ordering::Release);
+                            }
+                            guard.write_all(chunk).is_ok() && guard.flush().is_ok()
                         };
+                        if detected_user_input && let Some(tx) = user_input_tx.take() {
+                            let _ = tx.send(());
+                        }
                         if !write_ok {
                             break;
                         }
@@ -478,9 +498,11 @@ pub async fn run_pty_launch(
 
     let exit_result = loop {
         let event = tokio::select! {
+            biased;
             res = &mut exit_rx => {
                 break res.unwrap_or_else(|_| Err(std::io::Error::other("child wait task dropped")));
             }
+            _ = &mut user_input_rx, if prompt_phase.is_waiting() => Some(PtyEvent::UserInput),
             _ = &mut prompt_ready_rx, if prompt_phase.wants_tui_ready() => Some(PtyEvent::TuiReady),
             _ = &mut mcp_ready_rx, if prompt_phase.wants_mcp_ready() => Some(PtyEvent::McpReady),
             () = async {
@@ -518,7 +540,12 @@ pub async fn run_pty_launch(
                     }
                 }
                 PtyEffect::InjectPrompt(prompt) => {
-                    let _ = inject_prompt_into_pty(Arc::clone(&writer), &prompt_injected, prompt);
+                    let _ = inject_prompt_into_pty(
+                        Arc::clone(&writer),
+                        &prompt_injected,
+                        Arc::clone(&user_input_seen),
+                        prompt,
+                    );
                 }
                 PtyEffect::TriggerCancel { conversation_id } => {
                     if let Some(conv_id) = conversation_id.as_deref() {
@@ -668,6 +695,7 @@ mod tests {
                 title: Some("agy-resumed"),
                 session_id: Some("agy-resumed"),
                 session_secret: Some("sec-resumed"),
+                ..ConversationStateUpdate::default()
             },
             1_000,
         )
@@ -679,6 +707,7 @@ mod tests {
                 title: Some("agy-renamed"),
                 session_id: Some("agy-renamed"),
                 session_secret: Some("sec-renamed"),
+                ..ConversationStateUpdate::default()
             },
             1_000,
         )
@@ -885,17 +914,31 @@ mod tests {
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(SharedBuf(Arc::clone(&captured)))));
         let injected = AtomicBool::new(false);
+        let user_input_seen = Arc::new(AtomicBool::new(false));
         let prompt = "/agentelegraph register as \"peer\"\n> (hint)";
 
-        let first = inject_prompt_into_pty(Arc::clone(&writer), &injected, prompt.to_owned())
-            .expect("first injection must spawn");
+        let first = inject_prompt_into_pty(
+            Arc::clone(&writer),
+            &injected,
+            Arc::clone(&user_input_seen),
+            prompt.to_owned(),
+        )
+        .expect("first injection must spawn");
         // Second call while first is in flight must be rejected synchronously by AtomicBool.
         assert!(
-            inject_prompt_into_pty(Arc::clone(&writer), &injected, prompt.to_owned()).is_none()
+            inject_prompt_into_pty(
+                Arc::clone(&writer),
+                &injected,
+                Arc::clone(&user_input_seen),
+                prompt.to_owned(),
+            )
+            .is_none()
         );
         assert!(first.await.unwrap());
         // Third call after completion must also be rejected.
-        assert!(inject_prompt_into_pty(writer, &injected, prompt.to_owned()).is_none());
+        assert!(
+            inject_prompt_into_pty(writer, &injected, user_input_seen, prompt.to_owned()).is_none()
+        );
 
         let mut expected = format_pty_prompt_payload(prompt);
         expected.push(b'\r');
@@ -920,6 +963,7 @@ mod tests {
                 title: Some("cached-title"),
                 session_id: Some("cached-sid"),
                 session_secret: None,
+                ..ConversationStateUpdate::default()
             },
             1_000,
         )
@@ -1073,5 +1117,49 @@ mod tests {
         broker.cancel_all_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), sibling_waiter).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn inject_prompt_into_pty_writes_nothing_when_user_input_already_seen() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(buf.clone())));
+        let injected = AtomicBool::new(false);
+        let user_input_seen = Arc::new(AtomicBool::new(true));
+
+        let handle = inject_prompt_into_pty(
+            Arc::clone(&writer),
+            &injected,
+            Arc::clone(&user_input_seen),
+            "/agentelegraph register".to_owned(),
+        );
+        assert!(handle.is_none());
+        assert!(buf.0.lock().unwrap().is_empty());
+
+        // When user_input_seen is false, injection writes the prompt followed by CR.
+        user_input_seen.store(false, Ordering::Release);
+        let handle = inject_prompt_into_pty(
+            writer,
+            &injected,
+            user_input_seen,
+            "/agentelegraph register".to_owned(),
+        )
+        .unwrap();
+        assert!(handle.await.unwrap());
+        assert_eq!(
+            buf.0.lock().unwrap().as_slice(),
+            b"/agentelegraph register\r"
+        );
     }
 }

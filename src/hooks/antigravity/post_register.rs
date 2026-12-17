@@ -10,7 +10,9 @@ use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
 use super::state_cache::{
-    load_conversation_state, record_registration_credentials, record_surface_conversation_state,
+    antigravity_app_data_dir_from_env, detect_antigravity_host_runtime_from_env,
+    load_conversation_state, record_registration_credentials_with_provenance,
+    record_surface_conversation_state,
 };
 use super::{AntigravityToolCall, is_broker_server_name};
 
@@ -22,6 +24,8 @@ struct AntigravityPostToolUsePayload {
     cwd: Option<String>,
     #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     workspace_paths: Vec<String>,
+    #[serde(default, rename = "transcriptPath", alias = "transcript_path")]
+    transcript_path: Option<String>,
     #[serde(default, rename = "toolCall", alias = "tool_call")]
     tool_call: Option<AntigravityToolCall>,
     #[serde(default, alias = "toolName")]
@@ -89,13 +93,21 @@ pub fn evaluate_post_register_with_surface(
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
     let registered_id = resolve_registered_session_id(&envelope, &payload, cached_state.as_ref())?;
 
+    let host_runtime = detect_antigravity_host_runtime_from_env(payload.transcript_path.as_deref());
+    let app_data_dir = antigravity_app_data_dir_from_env();
     let cached = match (state_dir, conv_id) {
-        (Some(dir), Some(cid)) => {
-            record_registration_credentials(dir, cid, &registered_id, session_secret, now_ms)
-                .ok()
-                .flatten()
-                .is_some()
-        }
+        (Some(dir), Some(cid)) => record_registration_credentials_with_provenance(
+            dir,
+            cid,
+            &registered_id,
+            session_secret,
+            host_runtime,
+            app_data_dir.as_deref(),
+            now_ms,
+        )
+        .ok()
+        .flatten()
+        .is_some(),
         _ => false,
     };
 

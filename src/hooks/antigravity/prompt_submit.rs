@@ -31,9 +31,12 @@ use super::session_start::{
     resolve_registration_markdown,
 };
 use super::state_cache::{
-    default_state_dir, drain_display_cards, is_duplicate_pre_invocation_and_record,
-    load_conversation_state, record_conversation_title, record_registration_credentials,
-    record_registration_credentials_clearing_stale_title, record_resume_token_handled,
+    AntigravityHostRuntime, ENV_ANTIGRAVITY_APP_DATA_DIR, default_state_dir,
+    detect_antigravity_host_runtime, detect_antigravity_host_runtime_with, drain_display_cards,
+    inspect_transcript_tail, is_duplicate_pre_invocation_with_step_and_record, is_non_user_wakeup,
+    load_conversation_state, record_conversation_title,
+    record_registration_credentials_clearing_stale_title_with_provenance,
+    record_registration_credentials_with_provenance, record_resume_token_handled,
     record_surface_conversation_state, resolve_surface_key_with,
 };
 pub use super::version::{
@@ -54,8 +57,12 @@ pub struct AntigravityPreInvocationPayload {
     pub cwd: Option<String>,
     #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     pub workspace_paths: Vec<String>,
+    #[serde(default, rename = "transcriptPath", alias = "transcript_path")]
+    pub transcript_path: Option<String>,
     #[serde(default, rename = "invocationNum", alias = "invocation_num")]
     pub invocation_num: Option<u64>,
+    #[serde(default, rename = "initialNumSteps", alias = "initial_num_steps")]
+    pub initial_num_steps: Option<u64>,
 }
 
 /// Environment inputs read by the Antigravity `PreInvocation` hook (injectable for hermetic tests).
@@ -73,6 +80,8 @@ pub struct AntigravityPromptSubmitEnv {
     pub broker_base_url: Option<String>,
     pub allow_terminate: bool,
     pub agy_version: Option<String>,
+    pub host_runtime: Option<AntigravityHostRuntime>,
+    pub app_data_dir: Option<String>,
 }
 
 impl AntigravityPromptSubmitEnv {
@@ -89,6 +98,8 @@ impl AntigravityPromptSubmitEnv {
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
         let agy_version = detect_agy_version_with(&lookup);
+        let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
+        let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
         Self {
             launch_mode,
             launch_resume_token: clean(ENV_LAUNCH_RESUME_TOKEN),
@@ -102,6 +113,8 @@ impl AntigravityPromptSubmitEnv {
             broker_base_url: None,
             allow_terminate: false,
             agy_version,
+            host_runtime,
+            app_data_dir,
         }
     }
 
@@ -305,11 +318,25 @@ pub async fn handle_prompt_submit_at(
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
 
+    let transcript_tail = payload
+        .transcript_path
+        .as_deref()
+        .and_then(|path| non_empty_trimmed(Some(path)))
+        .map(Path::new)
+        .and_then(inspect_transcript_tail);
+    let non_user_wakeup = transcript_tail
+        .as_ref()
+        .is_some_and(|tail| is_non_user_wakeup(tail, payload.initial_num_steps));
+
     let prompt_text = payload
         .last_user_input
         .as_deref()
         .or(payload.prompt.as_deref());
-    let prompt_match = prompt_text.and_then(parse_register_prompt);
+    let prompt_match = if non_user_wakeup {
+        None
+    } else {
+        prompt_text.and_then(parse_register_prompt)
+    };
     let resume_token = non_empty_trimmed(env.launch_resume_token.as_deref());
     let resume_token_unused = resume_token.is_some_and(|tok| {
         cached_state.as_ref().is_some_and(|state| {
@@ -340,10 +367,19 @@ pub async fn handle_prompt_submit_at(
         };
     };
 
+    let user_step_index = transcript_tail
+        .as_ref()
+        .and_then(|tail| tail.last_user_step_index);
     if matched_via_prompt
         && let (Some(state_dir), Some(cid), Some(prompt)) =
             (env.state_dir.as_deref(), conv_id, prompt_text)
-        && is_duplicate_pre_invocation_and_record(state_dir, cid, prompt, now_ms)
+        && is_duplicate_pre_invocation_with_step_and_record(
+            state_dir,
+            cid,
+            prompt,
+            user_step_index,
+            now_ms,
+        )
     {
         return PromptSubmitOutcome {
             hook_output: prepend_pending_display_step(
@@ -354,6 +390,16 @@ pub async fn handle_prompt_submit_at(
             ..PromptSubmitOutcome::noop()
         };
     }
+
+    let effective_host_runtime = env.host_runtime.or_else(|| {
+        detect_antigravity_host_runtime(
+            env.agy_version.as_deref(),
+            env.app_data_dir.as_deref(),
+            payload.transcript_path.as_deref(),
+            None,
+            env.launch_mode.map(RegisterMode::as_str),
+        )
+    });
 
     if let (Some(state_dir), Some(cid), Some(tok)) =
         (env.state_dir.as_deref(), conv_id, resume_token)
@@ -474,19 +520,23 @@ pub async fn handle_prompt_submit_at(
         }
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
             let _ = if matched.session_id.is_some() && !title_synced {
-                record_registration_credentials_clearing_stale_title(
+                record_registration_credentials_clearing_stale_title_with_provenance(
                     dir,
                     cid,
                     &confirmed_sid,
                     &reg_resp.session_secret,
+                    effective_host_runtime,
+                    env.app_data_dir.as_deref(),
                     now_ms,
                 )
             } else {
-                record_registration_credentials(
+                record_registration_credentials_with_provenance(
                     dir,
                     cid,
                     &confirmed_sid,
                     &reg_resp.session_secret,
+                    effective_host_runtime,
+                    env.app_data_dir.as_deref(),
                     now_ms,
                 )
             };
@@ -612,6 +662,7 @@ mod tests {
     use crate::server::build_router;
     use crate::storage::InMemoryStore;
 
+    use super::super::state_cache::record_registration_credentials;
     use super::*;
 
     #[test]
@@ -795,6 +846,7 @@ mod tests {
             broker_base_url: Some(format!("http://{broker_addr}")),
             allow_terminate: false,
             agy_version: Some("1.5.29".to_owned()),
+            ..AntigravityPromptSubmitEnv::default()
         };
 
         // 1. invocationNum > 0 is gated immediately with zero RPCs.
@@ -1201,6 +1253,112 @@ mod tests {
         let later_turn =
             handle_prompt_submit_at(&stale_continue_payload, &resume_env, 9_999_000).await;
         assert_eq!(later_turn, PromptSubmitOutcome::noop());
+
+        broker_server.abort();
+    }
+
+    #[tokio::test]
+    async fn prompt_submit_ignores_timer_and_task_wakeups_on_stale_register_input() {
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let broker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = broker_listener.local_addr().unwrap();
+        let broker_app = build_router(broker, &config);
+        let broker_server = tokio::spawn(async move {
+            let _ = axum::serve(broker_listener, broker_app).await;
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let transcript_dir = tempfile::tempdir().unwrap();
+        let cli_root = transcript_dir.path().join("antigravity-cli");
+        std::fs::create_dir_all(&cli_root).unwrap();
+        let transcript_path = cli_root.join("transcript.jsonl");
+
+        // 1. Real user turn at step 0: PreInvocation pre-registers and records CLI provenance.
+        std::fs::write(
+            &transcript_path,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+        )
+        .unwrap();
+        let env = AntigravityPromptSubmitEnv {
+            state_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: Some(format!("http://{broker_addr}")),
+            agy_version: Some("1.5.26".to_owned()),
+            app_data_dir: Some(cli_root.to_string_lossy().into_owned()),
+            ..AntigravityPromptSubmitEnv::default()
+        };
+        let register_payload = json!({
+            "conversationId": "conv-wakeup-guard",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "/agentelegraph register as \"worker-1\"",
+            "transcriptPath": transcript_path.to_string_lossy(),
+            "invocationNum": 0,
+            "initialNumSteps": 1
+        })
+        .to_string();
+
+        let first = handle_prompt_submit_at(&register_payload, &env, 1_000).await;
+        assert!(first.pre_registered);
+        let cached = load_conversation_state(state_dir.path(), "conv-wakeup-guard").unwrap();
+        assert_eq!(cached.host_runtime, Some(AntigravityHostRuntime::Cli));
+        assert_eq!(
+            cached.app_data_dir.as_deref(),
+            Some(cli_root.to_string_lossy().as_ref())
+        );
+
+        // 2. Background task / timer wakeup 10 minutes later (> 60s dedupe window) with the
+        // same stale lastUserInput after PLANNER_RESPONSE (step 5) MUST be a no-op!
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+                "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
+            ),
+        )
+        .unwrap();
+        let wakeup_payload = json!({
+            "conversationId": "conv-wakeup-guard",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "/agentelegraph register as \"worker-1\"",
+            "transcriptPath": transcript_path.to_string_lossy(),
+            "invocationNum": 0,
+            "initialNumSteps": 6
+        })
+        .to_string();
+
+        let wakeup = handle_prompt_submit_at(&wakeup_payload, &env, 600_000).await;
+        assert_eq!(wakeup, PromptSubmitOutcome::noop());
+
+        // 3. A genuine new USER_INPUT /agentelegraph register at step 10 (even 2s after step 0)
+        // MUST execute normally.
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
+                "{\"step_index\":10,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+            ),
+        )
+        .unwrap();
+        let explicit_rerun_payload = json!({
+            "conversationId": "conv-wakeup-guard",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "/agentelegraph register as \"worker-1\"",
+            "transcriptPath": transcript_path.to_string_lossy(),
+            "invocationNum": 0,
+            "initialNumSteps": 11
+        })
+        .to_string();
+
+        let rerun = handle_prompt_submit_at(&explicit_rerun_payload, &env, 3_000).await;
+        assert!(rerun.pre_registered);
 
         broker_server.abort();
     }

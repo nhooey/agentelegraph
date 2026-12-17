@@ -455,6 +455,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             title: Some("agy-resumed-renamed"),
             session_id: Some("agy-resumed-renamed"),
             session_secret: Some("sec-resumed"),
+            ..ConversationStateUpdate::default()
         },
         1_000,
     )
@@ -1022,6 +1023,207 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
             "prompt_received:/agentelegraph register",
             "prompt_received_cont:> (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
         ]
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_terminal_replies() {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+
+    use portable_pty::{PtySize, native_pty_system};
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::launch::ENV_MCP_READY_FALLBACK_MS;
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
+    assert!(fixture.exists());
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. User/script pastes `/agentelegraph register as "custom-peer"` before Enter and
+    //    waits past the 200ms fallback timeout -> PTY proxy MUST cancel its own injection so the
+    //    resumed `/agentelegraph register\n> (...)` prompt is never spliced onto the user's input.
+    let ws1 = tempfile::tempdir().unwrap();
+    let argv1 = ws1.path().join("argv.txt");
+    let log1 = ws1.path().join("events.log");
+    let fixture_str = fixture.to_string_lossy().into_owned();
+    let port_str = addr.port().to_string();
+    let ws1_path = ws1.path().to_path_buf();
+    let argv1_clone = argv1.clone();
+    let log1_clone = log1.clone();
+    let fixture_clone = fixture_str.clone();
+    let port_clone = port_str.clone();
+
+    let (exit_code_1, pty_output_1) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_clone,
+                "--port",
+                &port_clone,
+                "--",
+                "--continue",
+            ]);
+            cmd.cwd(ws1_path);
+            cmd.env(ENV_MCP_READY_FALLBACK_MS, "200");
+            cmd.env("MOCK_AGY_ARGV_FILE", argv1_clone);
+            cmd.env("MOCK_AGY_EVENT_LOG", log1_clone);
+            cmd.env("MOCK_AGY_DO_MCP_DISCOVERY", "0");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            std::thread::sleep(Duration::from_millis(60));
+            // Write pasted user command WITHOUT Enter yet, then sleep past the 200ms fallback.
+            writer
+                .write_all(b"\x1b[200~/agentelegraph register as \"custom-peer\"\x1b[201~")
+                .unwrap();
+            writer.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+            writer.write_all(b"\r").unwrap();
+            writer.flush().unwrap();
+
+            let status = child.wait().unwrap();
+            drop(writer);
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("user-input cancellation test timed out")
+    .unwrap();
+    assert_eq!(exit_code_1, 0, "pty_output={pty_output_1:?}");
+    let events1: Vec<String> = std::fs::read_to_string(&log1)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events1,
+        vec![
+            "bracketed_paste:1".to_owned(),
+            "prompt_received:/agentelegraph register as \"custom-peer\"".to_owned(),
+        ]
+    );
+
+    // 2. Control: terminal protocol startup responses alone (DA1, OSC 11, XTVERSION DCS, Kitty
+    //    query reply) MUST NOT cancel auto-injection.
+    let ws2 = tempfile::tempdir().unwrap();
+    let argv2 = ws2.path().join("argv.txt");
+    let log2 = ws2.path().join("events.log");
+    let ws2_path = ws2.path().to_path_buf();
+    let argv2_clone = argv2.clone();
+    let log2_clone = log2.clone();
+
+    let (exit_code_2, pty_output_2) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = agentelegraph_pty_cmd();
+            cmd.env_remove(ENV_LAUNCH_NAME);
+            cmd.env_remove(ENV_LAUNCH_MODE);
+            cmd.args([
+                "launch",
+                "agy",
+                "--bin",
+                &fixture_str,
+                "--port",
+                &port_str,
+                "--",
+                "--continue",
+            ]);
+            cmd.cwd(ws2_path);
+            cmd.env(ENV_MCP_READY_FALLBACK_MS, "200");
+            cmd.env("MOCK_AGY_ARGV_FILE", argv2_clone);
+            cmd.env("MOCK_AGY_EVENT_LOG", log2_clone);
+            cmd.env("MOCK_AGY_DO_MCP_DISCOVERY", "0");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            let drain = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+
+            std::thread::sleep(Duration::from_millis(60));
+            writer
+                .write_all(
+                    b"\x1b[?62;1c\x1b[?0u\x1b]11;rgb:0000/0000/0000\x1b\\\x1bP>|rex 1.0.1\x1b\\",
+                )
+                .unwrap();
+            writer.flush().unwrap();
+
+            let status = child.wait().unwrap();
+            drop(writer);
+            drop(pair.master);
+            let output = drain.join().unwrap();
+            (status.exit_code(), output)
+        }),
+    )
+    .await
+    .expect("terminal-reply control test timed out")
+    .unwrap();
+    assert_eq!(exit_code_2, 0, "pty_output={pty_output_2:?}");
+    let events2_raw = std::fs::read_to_string(&log2).unwrap();
+    assert!(
+        events2_raw.contains("\x1b[200~/agentelegraph register"),
+        "expected fallback injection to proceed after terminal protocol replies, got: {events2_raw:?}"
     );
 
     server.abort();
