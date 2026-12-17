@@ -14,7 +14,6 @@ use crate::cli::{
     Backend, CheckpointSpec, DriverError, RunConfig, Scenario, TransportArg, WorkflowKind,
     canonicalize_missing,
 };
-use crate::mux_cmux;
 use crate::mux_tmux;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,17 +24,12 @@ pub(crate) enum DesiredMuxSpec {
         session_name: String,
         target: String,
     },
-    Cmux {
-        workspace_title: String,
-        workspace_description: String,
-        target: String,
-    },
 }
 
 impl DesiredMuxSpec {
     pub(crate) fn target(&self) -> &str {
         match self {
-            Self::Tmux { target, .. } | Self::Cmux { target, .. } => target,
+            Self::Tmux { target, .. } => target,
         }
     }
 }
@@ -266,10 +260,9 @@ pub(crate) struct ReconcilePlan {
     pub(crate) summary: PlanSummary,
 }
 
-pub(crate) fn pane_title_for(backend: Backend, run_id: &str, prefix: &str, role: &str) -> String {
+pub(crate) fn pane_title_for(backend: Backend, _run_id: &str, prefix: &str, role: &str) -> String {
     match backend {
         Backend::Tmux => format!("{prefix}:{role}"),
-        Backend::Cmux => format!("agentelegraph-e2e ({run_id}): {role}"),
     }
 }
 
@@ -281,15 +274,6 @@ pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> Desired
             socket_name: prefix.clone(),
             session_name: prefix.clone(),
             target: format!("tmux:{prefix}"),
-        },
-        Backend::Cmux => DesiredMuxSpec::Cmux {
-            workspace_title: format!("agentelegraph-e2e ({})", cfg.run_id),
-            workspace_description: format!(
-                "agentelegraph-e2e run={} scenario={}",
-                cfg.run_id,
-                cfg.scenario.as_str()
-            ),
-            target: format!("cmux:agentelegraph-e2e ({})", cfg.run_id),
         },
     };
 
@@ -914,7 +898,6 @@ pub(crate) fn session_is_listening(sessions: &[SessionSummaryDto], session_id: &
 pub(crate) fn mux_observe_for(cfg: &RunConfig) -> MuxObservedState {
     match cfg.backend {
         Backend::Tmux => mux_tmux::observe(&cfg.run_id),
-        Backend::Cmux => mux_cmux::observe(&cfg.run_id, &cfg.run_dir),
     }
 }
 

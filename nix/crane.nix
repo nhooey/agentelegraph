@@ -19,7 +19,6 @@ let
     pkgs.curl
     pkgs.git
     pkgs.jq
-    pkgs.python3
     pkgs.sqlite
     pkgs.tmux
   ]

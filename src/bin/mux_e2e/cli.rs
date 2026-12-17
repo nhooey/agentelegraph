@@ -34,14 +34,12 @@ impl DriverError {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Backend {
     Tmux,
-    Cmux,
 }
 
 impl Backend {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Tmux => "tmux",
-            Self::Cmux => "cmux",
         }
     }
 }

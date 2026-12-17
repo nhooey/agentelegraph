@@ -59,7 +59,7 @@ in
       ''
         agentelegraph-mux-e2e --help > /dev/null
         agentelegraph-mux-e2e plan --backend tmux --scenario mock --run-id check-tmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "tmux"' > /dev/null
-        agentelegraph-mux-e2e plan --backend cmux --scenario live --agents agy,claude --run-id check-cmux --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "cmux"' > /dev/null
+        agentelegraph-mux-e2e plan --backend tmux --scenario live --agents agy,claude --run-id check-tmux-live --state-dir "$TMPDIR" --json | jq --exit-status '.summary.total_ops == 8 and .backend == "tmux" and .scenario == "live"' > /dev/null
         agentelegraph-mux-e2e --dry-run --backend tmux --scenario mock --run-id check-dry --state-dir "$TMPDIR" > /dev/null
         touch "$out"
       '';

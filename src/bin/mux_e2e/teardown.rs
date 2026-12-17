@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::cli::{Backend, DriverError, EXIT_FAIL, EXIT_OK, RunConfig};
-use crate::mux_cmux;
 use crate::mux_tmux;
 use crate::reconcile::{cmd_apply, execute_apply};
 use crate::state::{
@@ -106,7 +105,6 @@ pub(crate) async fn execute_teardown(cfg: &RunConfig) -> Result<TeardownReport, 
 
     match cfg.backend {
         Backend::Tmux => mux_tmux::teardown_run(&cfg.run_id).await?,
-        Backend::Cmux => mux_cmux::teardown_run(&cfg.run_id, &cfg.run_dir)?,
     }
 
     let mut run_dir_removed = false;
