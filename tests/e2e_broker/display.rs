@@ -289,10 +289,10 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
         (4_200..=15_000).contains(&duration_ms),
         "unexpected duration_ms: {duration_ms}"
     );
-    let expected_humantime = agentelegraph::core::format_humantime_ms(duration_ms);
-    let expected_rendered =
-        format!("📡 ❯ 🤖·`agentelegraph` listening for inbound messages ({expected_humantime})");
-    assert_eq!(reg["rendered"].as_str(), Some(expected_rendered.as_str()));
+    assert_eq!(
+        reg["rendered"].as_str(),
+        Some("📡 ❯ 🤖·`agentelegraph` listening for inbound messages")
+    );
 
     // 2. Subsequent register without a new prompt-submit timestamp omits duration_ms (consume-once).
     let reg_again = client

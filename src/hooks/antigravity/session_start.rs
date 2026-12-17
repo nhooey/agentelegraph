@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{
-    ProgrammaticRenderPolicy, RegisterMode, RenderTarget,
-    format_registration_with_style_and_duration,
+    ProgrammaticRenderPolicy, RegisterMode, RenderTarget, format_registration_with_style,
 };
 use crate::hooks::timing::parse_register_prompt;
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
@@ -191,10 +190,9 @@ fn resolve_registration_display(
     if let Some(rendered) = non_empty_trimmed(resp.rendered.as_deref()) {
         return Some((rendered.to_owned(), policy));
     }
-    let formatted = format_registration_with_style_and_duration(
+    let formatted = format_registration_with_style(
         resp.session.session_id.as_str(),
         resp.mode,
-        resp.duration_ms,
         &display,
         RenderTarget::Markdown,
     );
