@@ -259,6 +259,10 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
             state_dir.path().to_str().unwrap(),
         ])
         .env("PATH", empty_bin.path())
+        .env_remove("ANTIGRAVITY_LS_VERSION")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("AGY_WRAPPED")
+        .env_remove("AGENTELEGRAPH_LAUNCH_MODE")
         .output()
         .await
         .unwrap();
@@ -303,8 +307,12 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
             state_dir.path().to_str().unwrap(),
             "--once",
         ])
-        .env("PATH", joined_path)
+        .env("PATH", &joined_path)
         .env("MOCK_AGENTAPI_LOG", &log_file)
+        .env_remove("ANTIGRAVITY_LS_VERSION")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("AGY_WRAPPED")
+        .env_remove("AGENTELEGRAPH_LAUNCH_MODE")
         .output()
         .await
         .unwrap();
@@ -316,12 +324,43 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
 
     let logged = std::fs::read_to_string(&log_file).unwrap();
     assert!(
+        logged.contains("get-conversation-metadata conv-sidecar-99"),
+        "expected non-destructive ownership check before drain, got: {logged}"
+    );
+    assert!(
         logged.contains("send-message conv-sidecar-99"),
         "expected `send-message conv-sidecar-99`, got: {logged}"
     );
     assert!(
         logged.contains("Sidecar integration message"),
         "expected message body in agentapi invocation, got: {logged}"
+    );
+
+    // 2b. When launched inside a CLI host runtime, `push-bridge --harness antigravity-app`
+    //     exits cleanly without draining CLI sessions.
+    let cli_runtime_output = Command::new(agentelegraph_bin())
+        .args([
+            "push-bridge",
+            "--harness",
+            "antigravity-app",
+            "--host",
+            &addr.ip().to_string(),
+            "--port",
+            &addr.port().to_string(),
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--once",
+        ])
+        .env("PATH", &joined_path)
+        .env("ANTIGRAVITY_LS_VERSION", "cli-1.5.26")
+        .output()
+        .await
+        .unwrap();
+    assert!(cli_runtime_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_runtime_output.stderr).contains("non-App Antigravity runtime"),
+        "expected diagnostic mentioning non-App Antigravity runtime, got: {}",
+        String::from_utf8_lossy(&cli_runtime_output.stderr)
     );
 
     // 3. Validate the tracked Antigravity App sidecar manifest is valid JSON and opt-in only.

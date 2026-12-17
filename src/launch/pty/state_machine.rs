@@ -27,6 +27,142 @@ pub fn format_pty_prompt_payload(prompt: &str) -> Vec<u8> {
     }
 }
 
+/// Incremental, single-shot classifier for raw terminal `stdin` chunks that
+/// distinguishes intentional user or pasted input from terminal-emulator
+/// startup protocol responses (DA1/DA2, CPR, DECRQM, OSC 10/11 color replies,
+/// XTVERSION DCS / APC strings, focus reports, and Kitty keyboard query replies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinScanState {
+    Normal,
+    Escape,
+    Csi { first_param: Option<u8> },
+    Osc,
+    OscEscape,
+    StringSeq,
+    StringEscape,
+    Charset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UserInputWatcher {
+    state: StdinScanState,
+    triggered: bool,
+}
+
+impl Default for UserInputWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UserInputWatcher {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            state: StdinScanState::Normal,
+            triggered: false,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn is_triggered(&self) -> bool {
+        self.triggered
+    }
+
+    /// Feeds raw `stdin` bytes across arbitrary read boundaries and returns `true`
+    /// once intentional user or bracketed-pasted input has been observed.
+    pub(super) fn feed(&mut self, chunk: &[u8]) -> bool {
+        if self.triggered {
+            return true;
+        }
+        for &byte in chunk {
+            if self.step(byte) {
+                self.triggered = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step(&mut self, byte: u8) -> bool {
+        match self.state {
+            StdinScanState::Normal => match byte {
+                0x1b => {
+                    self.state = StdinScanState::Escape;
+                    false
+                }
+                0x20..=0xff | b'\r' | b'\n' | b'\t' | 0x03 | 0x04 | 0x08 | 0x15 | 0x17 => true,
+                _ => false,
+            },
+            StdinScanState::Escape => {
+                self.state = match byte {
+                    b'[' => StdinScanState::Csi { first_param: None },
+                    b']' => StdinScanState::Osc,
+                    b'P' | b'_' | b'^' | b'X' => StdinScanState::StringSeq,
+                    b'(' | b')' | b'*' | b'+' | b'O' => StdinScanState::Charset,
+                    _ => StdinScanState::Normal,
+                };
+                false
+            }
+            StdinScanState::Csi { first_param } => match byte {
+                0x20..=0x3f => {
+                    self.state = StdinScanState::Csi {
+                        first_param: first_param.or(Some(byte)),
+                    };
+                    false
+                }
+                0x40..=0x7e => {
+                    self.state = StdinScanState::Normal;
+                    byte == b'u' && first_param.is_some_and(|b| b.is_ascii_digit())
+                }
+                0x1b => {
+                    self.state = StdinScanState::Escape;
+                    false
+                }
+                _ => {
+                    self.state = StdinScanState::Normal;
+                    false
+                }
+            },
+            StdinScanState::Osc => {
+                match byte {
+                    0x07 => self.state = StdinScanState::Normal,
+                    0x1b => self.state = StdinScanState::OscEscape,
+                    _ => {}
+                }
+                false
+            }
+            StdinScanState::OscEscape => {
+                match byte {
+                    b'\\' => self.state = StdinScanState::Normal,
+                    0x1b => self.state = StdinScanState::OscEscape,
+                    _ => self.state = StdinScanState::Osc,
+                }
+                false
+            }
+            StdinScanState::StringSeq => {
+                if byte == 0x1b {
+                    self.state = StdinScanState::StringEscape;
+                }
+                false
+            }
+            StdinScanState::StringEscape => {
+                match byte {
+                    b'\\' => self.state = StdinScanState::Normal,
+                    0x1b => self.state = StdinScanState::StringEscape,
+                    _ => self.state = StdinScanState::StringSeq,
+                }
+                false
+            }
+            StdinScanState::Charset => {
+                self.state = StdinScanState::Normal;
+                false
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PromptPhase {
     Disabled,
@@ -53,6 +189,13 @@ impl PromptPhase {
     pub(super) const fn wants_mcp_ready(&self) -> bool {
         matches!(self, Self::WaitingBoth { .. } | Self::WaitingMcp { .. })
     }
+
+    pub(super) const fn is_waiting(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitingBoth { .. } | Self::WaitingMcp { .. } | Self::WaitingTui { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +215,7 @@ pub(super) enum PtyEvent {
     TuiReady,
     McpReady,
     FallbackExpired,
+    UserInput,
     ExitBanner { conversation_id: String },
     SigTerm,
     SigHup,
@@ -131,6 +275,10 @@ pub(super) fn step_pty(
 ) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
     match ev {
         PtyEvent::SigWinch => (prompt, cancel, vec![PtyEffect::ResizePty]),
+        PtyEvent::UserInput => {
+            let (next_prompt, effects) = cancel_prompt_phase(prompt);
+            (next_prompt, cancel, effects)
+        }
         PtyEvent::ExitBanner { conversation_id } => {
             step_cancel(prompt, cancel, Some(conversation_id), None)
         }
@@ -351,6 +499,16 @@ mod tests {
                         self.injected_prompts.push(prompt);
                     }
                 }
+                PtyEvent::UserInput => {
+                    if self.pending_prompt.is_none() {
+                        return;
+                    }
+                    self.pending_prompt = None;
+                    self.prompt_ready_pending = false;
+                    self.mcp_ready_pending = false;
+                    self.fallback_active = false;
+                    self.mcp_poll_active = false;
+                }
                 PtyEvent::ExitBanner { conversation_id } => {
                     if !self.banner_pending {
                         return;
@@ -461,6 +619,7 @@ mod tests {
                 PtyEvent::TuiReady => self.prompt_phase.wants_tui_ready(),
                 PtyEvent::McpReady => self.prompt_phase.wants_mcp_ready(),
                 PtyEvent::FallbackExpired => self.fallback_active,
+                PtyEvent::UserInput => self.prompt_phase.is_waiting(),
                 PtyEvent::ExitBanner { .. } => self.cancel_phase.is_armed(),
                 PtyEvent::SigTerm | PtyEvent::SigHup | PtyEvent::SigWinch => true,
             };
@@ -495,6 +654,7 @@ mod tests {
             proptest::strategy::Just(PtyEvent::TuiReady),
             proptest::strategy::Just(PtyEvent::McpReady),
             proptest::strategy::Just(PtyEvent::FallbackExpired),
+            proptest::strategy::Just(PtyEvent::UserInput),
             proptest::strategy::Just(PtyEvent::ExitBanner {
                 conversation_id: "conv-prop-1".to_owned(),
             }),
@@ -734,5 +894,90 @@ mod tests {
                 conversation_id: Some("conv-xyz-99".to_owned()),
             }]
         );
+    }
+
+    #[test]
+    fn user_input_watcher_ignores_terminal_protocol_responses_across_chunks() {
+        let mut watcher = UserInputWatcher::new();
+        let responses = concat!(
+            "\x1b[?62;1;2;6;22c",               // DA1
+            "\x1b[>1;10;0c",                    // DA2
+            "\x1b[24;1R",                       // CPR
+            "\x1b[?2026;2$y",                   // DECRQM
+            "\x1b[?0u",                         // Kitty keyboard query response
+            "\x1b[I\x1b[O",                     // Focus in / focus out
+            "\x1b]10;rgb:ffff/ffff/ffff\x07",   // OSC 10 BEL
+            "\x1b]11;rgb:0000/0000/0000\x1b\\", // OSC 11 ST
+            "\x1bP>|rex 1.0.1\x1b\\",           // XTVERSION DCS
+            "\x1b_Gi=1;OK\x1b\\",               // APC
+            "\x1b[200~\x1b[201~",               // Empty bracketed paste
+            "\x00\x11\x13",                     // NUL / XON / XOFF
+        );
+        // Feed one byte at a time to exercise every split chunk boundary.
+        for byte in responses.as_bytes() {
+            assert!(!watcher.feed(&[*byte]));
+        }
+        assert!(!watcher.is_triggered());
+
+        // Real pasted text after bracketed paste start triggers immediately.
+        assert!(watcher.feed(b"\x1b[200~/agentelegraph register as \"peer\"\x1b[201~"));
+        assert!(watcher.is_triggered());
+    }
+
+    #[test]
+    fn user_input_watcher_detects_typing_control_keys_and_kitty_key_events() {
+        for sample in [
+            b"/".as_slice(),
+            b"\r".as_slice(),
+            b"\x03".as_slice(),
+            b"\x1b[97u".as_slice(),
+            b"\x1b[13;1u".as_slice(),
+            "你好".as_bytes(),
+        ] {
+            let mut watcher = UserInputWatcher::new();
+            assert!(
+                watcher.feed(sample),
+                "expected sample {sample:?} to trigger UserInputWatcher"
+            );
+        }
+    }
+
+    #[test]
+    fn step_pty_user_input_cancels_pending_injection_without_firing_cancel() {
+        let (p, c, fx) = step_pty(
+            PromptPhase::WaitingMcp {
+                prompt: "/agentelegraph register".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::UserInput,
+        );
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(c, CancelPhase::Armed);
+        assert_eq!(
+            fx,
+            vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller]
+        );
+
+        let (p2, c2, fx2) = step_pty(
+            PromptPhase::WaitingBoth {
+                prompt: "/agentelegraph register".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::UserInput,
+        );
+        assert_eq!(p2, PromptPhase::Done);
+        assert_eq!(c2, CancelPhase::Armed);
+        assert_eq!(fx2, vec![PtyEffect::AbortMcpPoller]);
+
+        let (p3, c3, fx3) = step_pty(
+            PromptPhase::WaitingTui {
+                prompt: "/agentelegraph register".to_owned(),
+            },
+            CancelPhase::Armed,
+            PtyEvent::UserInput,
+        );
+        assert_eq!(p3, PromptPhase::Done);
+        assert_eq!(c3, CancelPhase::Armed);
+        assert!(fx3.is_empty());
     }
 }

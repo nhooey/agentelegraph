@@ -1,8 +1,10 @@
 //! Shared streaming and slice-based ANSI escape sequence stripper.
 //!
 //! Strips CSI (`\x1b[...`), OSC (`\x1b]...\x07` and `\x1b]...\x1b\\`),
-//! charset designation (`\x1b(`, `\x1b)`, `\x1b*`, `\x1b+`), and two-byte
-//! escape sequences without allocating or assuming chunk alignment.
+//! ST-terminated control strings (DCS `\x1bP`, APC `\x1b_`, PM `\x1b^`,
+//! SOS `\x1bX` ending in `\x1b\\`), charset designation (`\x1b(`, `\x1b)`,
+//! `\x1b*`, `\x1b+`), and two-byte escape sequences without allocating or
+//! assuming chunk alignment.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnsiState {
@@ -11,6 +13,8 @@ enum AnsiState {
     Csi,
     Osc,
     OscEscape,
+    StringSeq,
+    StringEscape,
     Charset,
 }
 
@@ -52,6 +56,7 @@ impl AnsiStripper {
                 self.state = match byte {
                     b'[' => AnsiState::Csi,
                     b']' => AnsiState::Osc,
+                    b'P' | b'_' | b'^' | b'X' => AnsiState::StringSeq,
                     b'(' | b')' | b'*' | b'+' => AnsiState::Charset,
                     _ => AnsiState::Normal,
                 };
@@ -79,6 +84,20 @@ impl AnsiStripper {
                     b'\\' => self.state = AnsiState::Normal,
                     0x1b => self.state = AnsiState::OscEscape,
                     _ => self.state = AnsiState::Osc,
+                }
+                None
+            }
+            AnsiState::StringSeq => {
+                if byte == 0x1b {
+                    self.state = AnsiState::StringEscape;
+                }
+                None
+            }
+            AnsiState::StringEscape => {
+                match byte {
+                    b'\\' => self.state = AnsiState::Normal,
+                    0x1b => self.state = AnsiState::StringEscape,
+                    _ => self.state = AnsiState::StringSeq,
                 }
                 None
             }
@@ -150,5 +169,26 @@ mod tests {
             String::from_utf8(streamed).ok().as_deref(),
             Some("中文 link ⚠️ warning\r\n")
         );
+    }
+
+    #[test]
+    fn strip_ansi_removes_dcs_apc_pm_and_sos_control_strings() {
+        let raw = concat!(
+            "\x1bP>|rex 1.0.1\x1b\\",
+            "before",
+            "\x1b_Gi=1;OK\x1b\\",
+            "\x1b^private\x1b\\",
+            "\x1bXstart-of-string\x1b\\",
+            "after",
+        );
+        assert_eq!(strip_ansi(raw), "beforeafter");
+
+        let mut stripper = AnsiStripper::new();
+        let streamed: Vec<u8> = raw
+            .as_bytes()
+            .iter()
+            .filter_map(|&b| stripper.step(b))
+            .collect();
+        assert_eq!(streamed, b"beforeafter");
     }
 }

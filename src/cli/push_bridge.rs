@@ -22,9 +22,13 @@ use tokio_util::sync::CancellationToken;
 use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::core::{DisplayFormat, SessionId};
-use agentelegraph::hooks::antigravity::{AntigravityConversationState, default_state_dir};
+use agentelegraph::core::{DisplayFormat, RecipientStatus, RegisterMode, SessionId};
+use agentelegraph::hooks::antigravity::{
+    AntigravityConversationState, AntigravityHostRuntime, antigravity_app_data_dir_from_env,
+    default_state_dir, detect_antigravity_host_runtime_from_env,
+};
 use agentelegraph::protocol::http::SessionSummaryDto;
+use agentelegraph::util::xdg::non_empty_trimmed;
 
 /// Executable name injected on `PATH` by Antigravity App's sidecar runtime.
 pub const AGENTAPI_EXECUTABLE: &str = "agentapi";
@@ -51,6 +55,8 @@ pub struct PushBridgeConfig {
     pub base_url: String,
     pub mcp_url: String,
     pub state_dir: Option<PathBuf>,
+    pub bridge_host_runtime: Option<AntigravityHostRuntime>,
+    pub bridge_app_data_dir: Option<String>,
     pub display: DisplayFormat,
     pub poll_interval: Duration,
     pub agentapi_timeout: Duration,
@@ -72,10 +78,24 @@ pub enum AgentApiError {
     },
 }
 
-/// Injectable command-runner seam for `agentapi` discovery and `send-message` invocation.
+/// Injectable command-runner seam for `agentapi` discovery, ownership verification,
+/// and `send-message` invocation.
 pub trait AgentApiRunner: Send + Sync {
     /// Resolves the `agentapi` executable path from `PATH`, or returns `None` when absent.
     fn resolve_executable(&self) -> Option<PathBuf>;
+
+    /// Verifies non-destructively (via `agentapi get-conversation-metadata <conversation_id>`)
+    /// whether this Antigravity App host owns `conversation_id` before draining broker unread
+    /// messages.
+    ///
+    /// Returns `Ok(true)` when confirmed owned by this App host, `Ok(false)` when unknown or
+    /// owned by a CLI runtime, and `Err(...)` on transient execution/transport errors.
+    fn verify_conversation<'a>(
+        &'a self,
+        executable: &'a Path,
+        conversation_id: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, AgentApiError>> + Send + 'a>>;
 
     /// Invokes `<executable> send-message <conversation_id> <message>` with a bounded timeout.
     fn send_message<'a>(
@@ -87,6 +107,66 @@ pub trait AgentApiRunner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentApiError>> + Send + 'a>>;
 }
 
+fn is_not_found_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not_found")
+        || lower.contains("notfound")
+        || lower.contains("trajectory not found")
+}
+
+/// Classifies `agentapi get-conversation-metadata <conversation_id>` output into
+/// `Ok(true)` (owned by this Antigravity App host), `Ok(false)` (not owned or CLI
+/// conversation), or `Err(reason)` (transient RPC/transport failure).
+pub fn parse_agentapi_conversation_ownership(
+    exit_success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<bool, String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout) {
+        if let Some(error_msg) = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+        {
+            if is_not_found_error_text(error_msg) {
+                return Ok(false);
+            }
+            return Err(error_msg.to_owned());
+        }
+        if exit_success {
+            let Some(conv_meta) = parsed
+                .get("response")
+                .and_then(|resp| resp.get("conversationMetadata"))
+                .filter(|meta| !meta.is_null())
+            else {
+                return Ok(false);
+            };
+            let is_cli_project = conv_meta
+                .get("metadata")
+                .and_then(|meta| meta.get("projectId"))
+                .and_then(Value::as_str)
+                .is_some_and(|project_id| project_id == "default-cli-project");
+            return Ok(!is_cli_project);
+        }
+    }
+
+    if exit_success {
+        return Ok(false);
+    }
+
+    if is_not_found_error_text(stdout) || is_not_found_error_text(stderr) {
+        return Ok(false);
+    }
+
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    Err(detail.to_owned())
+}
+
 /// Production [`AgentApiRunner`] resolving `agentapi` from `PATH` and executing it directly.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemAgentApiRunner;
@@ -95,6 +175,55 @@ impl AgentApiRunner for SystemAgentApiRunner {
     fn resolve_executable(&self) -> Option<PathBuf> {
         let path_env = std::env::var_os("PATH")?;
         find_executable_in_path(AGENTAPI_EXECUTABLE, &path_env)
+    }
+
+    fn verify_conversation<'a>(
+        &'a self,
+        executable: &'a Path,
+        conversation_id: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, AgentApiError>> + Send + 'a>> {
+        let executable = executable.to_path_buf();
+        let conversation_id = conversation_id.to_owned();
+        Box::pin(async move {
+            let exe_display = executable.display().to_string();
+            let child = Command::new(&executable)
+                .args(["get-conversation-metadata", &conversation_id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|err| AgentApiError::SpawnFailed {
+                    executable: exe_display.clone(),
+                    message: err.to_string(),
+                })?;
+
+            let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(AgentApiError::SpawnFailed {
+                        executable: exe_display,
+                        message: err.to_string(),
+                    });
+                }
+                Err(_) => {
+                    return Err(AgentApiError::TimedOut {
+                        executable: exe_display,
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+            };
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            parse_agentapi_conversation_ownership(output.status.success(), &stdout, &stderr)
+                .map_err(|detail| AgentApiError::NonZeroExit {
+                    executable: exe_display,
+                    code: output.status.code(),
+                    stderr: detail,
+                })
+        })
     }
 
     fn send_message<'a>(
@@ -184,11 +313,13 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Cached local mapping linking a registered `antigravity` broker session to its
-/// Antigravity `conversation_id` and authentication `session_secret`.
+/// Antigravity `conversation_id`, authentication `session_secret`, and host provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationTarget {
     pub conversation_id: String,
     pub session_secret: String,
+    pub host_runtime: Option<AntigravityHostRuntime>,
+    pub app_data_dir: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -198,6 +329,7 @@ pub struct BridgeTarget {
     pub session_id: SessionId,
     pub conversation_id: String,
     pub session_secret: String,
+    pub updated_at_ms: i64,
 }
 
 /// Pure exponential backoff state with bounded ceiling.
@@ -303,6 +435,8 @@ pub fn load_antigravity_session_mappings(
                 ConversationTarget {
                     conversation_id: conv_id.to_owned(),
                     session_secret: secret.to_owned(),
+                    host_runtime: state.host_runtime,
+                    app_data_dir: state.app_data_dir,
                     updated_at_ms: state.updated_at_ms,
                 },
             );
@@ -312,22 +446,48 @@ pub fn load_antigravity_session_mappings(
     mappings
 }
 
-/// Matches active `antigravity` broker sessions with unread messages against local
-/// `conversation_id` mappings.
+/// Matches active `antigravity` `listen`-mode broker sessions with unread messages
+/// against local `conversation_id` mappings eligible for an Antigravity App push bridge.
+///
+/// Excludes `on-demand`/`send-only` sessions, sessions with an active parked
+/// `wait_for_message` listener (`RecipientStatus::Listening`), sessions tagged as
+/// `cli`/`ide` host runtimes, and sessions whose recorded `app_data_dir` differs
+/// from `bridge_app_data_dir`.
 #[must_use]
 pub fn match_antigravity_targets(
     sessions: &[SessionSummaryDto],
     mappings: &BTreeMap<SessionId, ConversationTarget>,
+    bridge_app_data_dir: Option<&str>,
 ) -> Vec<BridgeTarget> {
+    let clean_bridge_dir = non_empty_trimmed(bridge_app_data_dir);
     sessions
         .iter()
-        .filter(|session| session.vendor == "antigravity" && session.unread_count > 0)
+        .filter(|session| {
+            session.vendor == "antigravity"
+                && session.unread_count > 0
+                && session.mode.unwrap_or(RegisterMode::Listen) == RegisterMode::Listen
+                && session.status != Some(RecipientStatus::Listening)
+        })
         .filter_map(|session| {
             let target = mappings.get(&session.session_id)?;
+            if matches!(
+                target.host_runtime,
+                Some(AntigravityHostRuntime::Cli | AntigravityHostRuntime::Ide)
+            ) {
+                return None;
+            }
+            if let (Some(bridge_dir), Some(mapped_dir)) = (
+                clean_bridge_dir,
+                non_empty_trimmed(target.app_data_dir.as_deref()),
+            ) && bridge_dir != mapped_dir
+            {
+                return None;
+            }
             Some(BridgeTarget {
                 session_id: session.session_id.clone(),
                 conversation_id: target.conversation_id.clone(),
                 session_secret: target.session_secret.clone(),
+                updated_at_ms: target.updated_at_ms,
             })
         })
         .collect()
@@ -455,6 +615,8 @@ pub async fn run(
         base_url,
         mcp_url,
         state_dir: state_dir.or_else(default_state_dir),
+        bridge_host_runtime: detect_antigravity_host_runtime_from_env(None),
+        bridge_app_data_dir: antigravity_app_data_dir_from_env(),
         display: effective.config.display,
         poll_interval: Duration::from_millis(poll_interval_ms),
         agentapi_timeout: Duration::from_millis(agentapi_timeout_ms),
@@ -478,6 +640,20 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
     runner: &R,
     shutdown: CancellationToken,
 ) -> ExitCode {
+    if cfg.harness == PushBridgeHarness::AntigravityApp
+        && matches!(
+            cfg.bridge_host_runtime,
+            Some(AntigravityHostRuntime::Cli | AntigravityHostRuntime::Ide)
+        )
+    {
+        eprintln!(
+            "agentelegraph push-bridge ({:?}): detected non-App Antigravity runtime ({:?}); \
+             exiting cleanly so CLI/IDE parked `wait_for_message` listeners are never drained",
+            cfg.harness, cfg.bridge_host_runtime
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let Some(executable) = runner.resolve_executable() else {
         eprintln!(
             "agentelegraph push-bridge ({:?}): `{AGENTAPI_EXECUTABLE}` executable not found on PATH; \
@@ -497,6 +673,7 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
     };
 
     let mut mcp_clients: BTreeMap<SessionId, McpHttpClient> = BTreeMap::new();
+    let mut ownership_cache: BTreeMap<(String, i64), bool> = BTreeMap::new();
     let mut backoff = BackoffState::new(cfg.poll_interval, MAX_BACKOFF_DELAY);
 
     loop {
@@ -504,8 +681,15 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
             return ExitCode::SUCCESS;
         }
 
-        let report =
-            run_single_cycle(cfg, &broker_client, &mut mcp_clients, runner, &executable).await;
+        let report = run_single_cycle(
+            cfg,
+            &broker_client,
+            &mut mcp_clients,
+            &mut ownership_cache,
+            runner,
+            &executable,
+        )
+        .await;
 
         if cfg.once {
             return if report.failed == 0 {
@@ -524,11 +708,12 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
     }
 }
 
-/// Runs one broker poll + unread drain + `agentapi send-message` delivery cycle.
+/// Runs one broker poll + ownership check + unread drain + `agentapi send-message` delivery cycle.
 pub async fn run_single_cycle<R: AgentApiRunner>(
     cfg: &PushBridgeConfig,
     broker_client: &BrokerClient,
     mcp_clients: &mut BTreeMap<SessionId, McpHttpClient>,
+    ownership_cache: &mut BTreeMap<(String, i64), bool>,
     runner: &R,
     executable: &Path,
 ) -> CycleReport {
@@ -569,9 +754,45 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
         return report;
     };
     let mappings = load_antigravity_session_mappings(state_dir);
-    let targets = match_antigravity_targets(&sessions_resp, &mappings);
+    let targets = match_antigravity_targets(
+        &sessions_resp,
+        &mappings,
+        cfg.bridge_app_data_dir.as_deref(),
+    );
 
     for target in targets {
+        let cache_key = (target.conversation_id.clone(), target.updated_at_ms);
+        let owned = match ownership_cache.get(&cache_key).copied() {
+            Some(cached) => cached,
+            None => match runner
+                .verify_conversation(executable, &target.conversation_id, cfg.agentapi_timeout)
+                .await
+            {
+                Ok(is_owned) => {
+                    ownership_cache.insert(cache_key, is_owned);
+                    is_owned
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %target.session_id,
+                        conversation_id = %target.conversation_id,
+                        error = %err,
+                        "push-bridge: failed to verify conversation ownership via agentapi; skipping drain"
+                    );
+                    report.failed += 1;
+                    continue;
+                }
+            },
+        };
+        if !owned {
+            tracing::debug!(
+                session_id = %target.session_id,
+                conversation_id = %target.conversation_id,
+                "push-bridge: conversation is not owned by this Antigravity App host; skipping drain"
+            );
+            continue;
+        }
+
         let client =
             match get_or_connect_mcp_client(mcp_clients, &target.session_id, &cfg.mcp_url).await {
                 Ok(client) => client,
@@ -690,6 +911,8 @@ mod tests {
     struct MockAgentApiRunner {
         executable: Option<PathBuf>,
         calls: Arc<Mutex<Vec<(String, String)>>>,
+        verify_calls: Arc<Mutex<Vec<String>>>,
+        unowned_conversations: Arc<Mutex<std::collections::BTreeSet<String>>>,
         fail_next: Arc<Mutex<bool>>,
     }
 
@@ -698,6 +921,8 @@ mod tests {
             Self {
                 executable: None,
                 calls: Arc::new(Mutex::new(Vec::new())),
+                verify_calls: Arc::new(Mutex::new(Vec::new())),
+                unowned_conversations: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
                 fail_next: Arc::new(Mutex::new(false)),
             }
         }
@@ -706,18 +931,46 @@ mod tests {
             Self {
                 executable: Some(PathBuf::from("/mock/bin/agentapi")),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                verify_calls: Arc::new(Mutex::new(Vec::new())),
+                unowned_conversations: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
                 fail_next: Arc::new(Mutex::new(false)),
             }
         }
 
+        fn mark_unowned(&self, conversation_id: &str) {
+            self.unowned_conversations
+                .lock()
+                .unwrap()
+                .insert(conversation_id.to_owned());
+        }
+
         fn recorded_calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn recorded_verify_calls(&self) -> Vec<String> {
+            self.verify_calls.lock().unwrap().clone()
         }
     }
 
     impl AgentApiRunner for MockAgentApiRunner {
         fn resolve_executable(&self) -> Option<PathBuf> {
             self.executable.clone()
+        }
+
+        fn verify_conversation<'a>(
+            &'a self,
+            _executable: &'a Path,
+            conversation_id: &'a str,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, AgentApiError>> + Send + 'a>> {
+            let verify_calls = self.verify_calls.clone();
+            let unowned = self.unowned_conversations.clone();
+            let conv = conversation_id.to_owned();
+            Box::pin(async move {
+                verify_calls.lock().unwrap().push(conv.clone());
+                Ok(!unowned.lock().unwrap().contains(&conv))
+            })
         }
 
         fn send_message<'a>(
@@ -833,6 +1086,8 @@ mod tests {
             base_url: "http://127.0.0.1:1".to_owned(),
             mcp_url: "http://127.0.0.1:1/mcp".to_owned(),
             state_dir: None,
+            bridge_host_runtime: Some(AntigravityHostRuntime::App),
+            bridge_app_data_dir: None,
             display: default_display_format(),
             poll_interval: Duration::from_millis(50),
             agentapi_timeout: Duration::from_secs(2),
@@ -926,6 +1181,8 @@ mod tests {
             base_url: format!("http://{addr}"),
             mcp_url: format!("http://{addr}{}", config.server.mcp_path),
             state_dir: Some(state_dir.path().to_path_buf()),
+            bridge_host_runtime: Some(AntigravityHostRuntime::App),
+            bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
             display: config.display.clone(),
             poll_interval: Duration::from_millis(50),
             agentapi_timeout: Duration::from_secs(2),
@@ -948,6 +1205,288 @@ mod tests {
             "expected formatted payload to contain sender, got: {}",
             calls[0].1
         );
+
+        server.abort();
+    }
+
+    #[test]
+    fn parse_agentapi_conversation_ownership_classifies_app_cli_not_found_and_errors() {
+        assert_eq!(
+            parse_agentapi_conversation_ownership(
+                true,
+                r#"{"response":{"conversationMetadata":{"metadata":{"projectId":"desktop-app"}}}}"#,
+                "",
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_agentapi_conversation_ownership(
+                true,
+                r#"{"response":{"conversationMetadata":{"metadata":{"projectId":"default-cli-project"}}}}"#,
+                "",
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_agentapi_conversation_ownership(
+                false,
+                r#"{"response":{},"error":"rpc error: code = NotFound desc = not_found: trajectory not found: abc"}"#,
+                "",
+            ),
+            Ok(false)
+        );
+        assert!(
+            parse_agentapi_conversation_ownership(
+                false,
+                r#"{"response":{},"error":"rpc error: code = Unavailable desc = connection refused"}"#,
+                "",
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_bridge_exits_cleanly_under_cli_runtime_and_never_drains_cli_or_unowned_sessions()
+    {
+        use agentelegraph::hooks::antigravity::record_registration_credentials_with_provenance;
+        use agentelegraph::protocol::mcp::WaitForMessageParams;
+
+        // 1. Running push-bridge under a CLI host runtime exits cleanly immediately.
+        let cli_runner = MockAgentApiRunner::available();
+        let cli_cfg = PushBridgeConfig {
+            harness: PushBridgeHarness::AntigravityApp,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            mcp_url: "http://127.0.0.1:1/mcp".to_owned(),
+            state_dir: None,
+            bridge_host_runtime: Some(AntigravityHostRuntime::Cli),
+            bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity-cli".to_owned()),
+            display: default_display_format(),
+            poll_interval: Duration::from_millis(50),
+            agentapi_timeout: Duration::from_secs(2),
+            once: false,
+        };
+        assert_eq!(
+            run_bridge_with_runner(&cli_cfg, &cli_runner, CancellationToken::new()).await,
+            ExitCode::SUCCESS
+        );
+        assert!(cli_runner.recorded_verify_calls().is_empty());
+
+        // 2. Live broker with 3 Antigravity sessions that all have unread messages:
+        //    - agy-cli-tagged: tagged host_runtime=Cli -> skipped in memory (zero verify calls!)
+        //    - agy-cli-legacy: legacy untagged state -> verify_conversation returns false -> NOT drained!
+        //    - agy-on-demand: mode=on-demand -> skipped in memory!
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let sender = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("peer-sender".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::SendOnly),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let cli_tagged = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-cli-tagged".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let cli_legacy = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-cli-legacy".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let on_demand = broker
+            .register(
+                RegisterParams {
+                    session_id: Some("agy-on-demand".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::OnDemand),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        for target in ["agy-cli-tagged", "agy-cli-legacy", "agy-on-demand"] {
+            broker
+                .send_message(
+                    SendMessageParams {
+                        from_session: Some("peer-sender".to_owned()),
+                        to_session: Some(target.to_owned()),
+                        body: format!("message for {target}"),
+                        session_secret: Some(sender.session_secret.clone()),
+                        ..SendMessageParams::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let state_dir = tempfile::tempdir().unwrap();
+        record_registration_credentials_with_provenance(
+            state_dir.path(),
+            "conv-cli-tagged",
+            "agy-cli-tagged",
+            &cli_tagged.session_secret,
+            Some(AntigravityHostRuntime::Cli),
+            Some("/Users/dev/.gemini/antigravity-cli"),
+            1_000,
+        )
+        .unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-cli-legacy",
+            "agy-cli-legacy",
+            &cli_legacy.session_secret,
+            1_000,
+        )
+        .unwrap();
+        record_registration_credentials_with_provenance(
+            state_dir.path(),
+            "conv-on-demand",
+            "agy-on-demand",
+            &on_demand.session_secret,
+            Some(AntigravityHostRuntime::App),
+            Some("/Users/dev/.gemini/antigravity"),
+            1_000,
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker.clone(), &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let runner = MockAgentApiRunner::available();
+        runner.mark_unowned("conv-cli-legacy");
+        let cfg = PushBridgeConfig {
+            harness: PushBridgeHarness::AntigravityApp,
+            base_url: format!("http://{addr}"),
+            mcp_url: format!("http://{addr}{}", config.server.mcp_path),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            bridge_host_runtime: Some(AntigravityHostRuntime::App),
+            bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
+            display: config.display.clone(),
+            poll_interval: Duration::from_millis(50),
+            agentapi_timeout: Duration::from_secs(2),
+            once: true,
+        };
+
+        let broker_client =
+            BrokerClient::from_base_url(&cfg.base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
+        let mut mcp_clients = BTreeMap::new();
+        let mut ownership_cache = BTreeMap::new();
+        let exe = PathBuf::from("/mock/bin/agentapi");
+
+        // Run two cycles to verify ownership_cache prevents repeated verify_conversation spawns.
+        let r1 = run_single_cycle(
+            &cfg,
+            &broker_client,
+            &mut mcp_clients,
+            &mut ownership_cache,
+            &runner,
+            &exe,
+        )
+        .await;
+        let r2 = run_single_cycle(
+            &cfg,
+            &broker_client,
+            &mut mcp_clients,
+            &mut ownership_cache,
+            &runner,
+            &exe,
+        )
+        .await;
+        assert_eq!(
+            r1,
+            CycleReport {
+                delivered: 0,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            r2,
+            CycleReport {
+                delivered: 0,
+                failed: 0
+            }
+        );
+        assert!(runner.recorded_calls().is_empty());
+        assert_eq!(
+            runner.recorded_verify_calls(),
+            vec!["conv-cli-legacy".to_owned()]
+        );
+
+        // Every session's unread message MUST still be intact in the broker!
+        for (sid, secret) in [
+            ("agy-cli-tagged", cli_tagged.session_secret),
+            ("agy-cli-legacy", cli_legacy.session_secret),
+            ("agy-on-demand", on_demand.session_secret),
+        ] {
+            let (_bound, drained) = broker
+                .wait_for_message(
+                    WaitForMessageParams {
+                        session_id: Some(sid.to_owned()),
+                        session_secret: Some(secret),
+                        timeout_seconds: Some(0),
+                        ..WaitForMessageParams::default()
+                    },
+                    None,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                drained.messages.len(),
+                1,
+                "message for {sid} must not have been drained by push-bridge"
+            );
+        }
 
         server.abort();
     }

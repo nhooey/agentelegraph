@@ -22,9 +22,12 @@ use super::client::{
     update_conversation_title,
 };
 use super::state_cache::{
-    AntigravityConversationState, ConversationStateUpdate, default_state_dir,
-    is_duplicate_pre_invocation_and_record, load_conversation_state, merge_conversation_state,
-    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
+    AntigravityConversationState, AntigravityHostRuntime, ConversationStateUpdate,
+    ENV_ANTIGRAVITY_APP_DATA_DIR, default_state_dir, detect_antigravity_host_runtime,
+    detect_antigravity_host_runtime_with, inspect_transcript_tail,
+    is_duplicate_pre_invocation_with_step_and_record, load_conversation_state,
+    merge_conversation_state, record_conversation_title,
+    record_registration_credentials_with_provenance, record_surface_conversation_state,
     resolve_surface_key_with,
 };
 use super::version::{detect_agy_version, detect_agy_version_with, is_user_markdown_safe};
@@ -40,6 +43,8 @@ pub struct AntigravitySessionStartPayload {
     pub cwd: Option<String>,
     #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     pub workspace_paths: Vec<String>,
+    #[serde(default, rename = "transcriptPath", alias = "transcript_path")]
+    pub transcript_path: Option<String>,
 }
 
 /// Environment inputs read by the Antigravity `SessionStart` hook (injectable for hermetic tests).
@@ -55,6 +60,8 @@ pub struct AntigravitySessionStartEnv {
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub agy_version: Option<String>,
+    pub host_runtime: Option<AntigravityHostRuntime>,
+    pub app_data_dir: Option<String>,
 }
 
 impl AntigravitySessionStartEnv {
@@ -71,6 +78,8 @@ impl AntigravitySessionStartEnv {
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
         let agy_version = detect_agy_version_with(&lookup);
+        let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
+        let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
         Self {
             launch_name: clean(ENV_LAUNCH_NAME),
             launch_mode,
@@ -82,6 +91,8 @@ impl AntigravitySessionStartEnv {
             cwd: None,
             broker_base_url: None,
             agy_version,
+            host_runtime,
+            app_data_dir,
         }
     }
 
@@ -446,10 +457,26 @@ fn record_session_start_surface(
         record_surface_conversation_state(state_dir, surface_key, cwd, conv_id, session_id, now_ms);
 }
 
+fn resolve_session_start_host_runtime(
+    env: &AntigravitySessionStartEnv,
+    payload: &AntigravitySessionStartPayload,
+) -> Option<AntigravityHostRuntime> {
+    env.host_runtime.or_else(|| {
+        detect_antigravity_host_runtime(
+            env.agy_version.as_deref(),
+            env.app_data_dir.as_deref(),
+            payload.transcript_path.as_deref(),
+            None,
+            env.launch_mode.map(RegisterMode::as_str),
+        )
+    })
+}
+
 fn claim_turn_one_register_prompt(
     state_dir: Option<&Path>,
     conv_id: Option<&str>,
     last_user_input: Option<&str>,
+    transcript_path: Option<&str>,
     now_ms: i64,
 ) -> bool {
     let (Some(dir), Some(cid), Some(prompt)) =
@@ -460,7 +487,11 @@ fn claim_turn_one_register_prompt(
     if parse_register_prompt(prompt).is_none() {
         return true;
     }
-    !is_duplicate_pre_invocation_and_record(dir, cid, prompt, now_ms)
+    let user_step_index = non_empty_trimmed(transcript_path)
+        .map(Path::new)
+        .and_then(inspect_transcript_tail)
+        .and_then(|tail| tail.last_user_step_index);
+    !is_duplicate_pre_invocation_with_step_and_record(dir, cid, prompt, user_step_index, now_ms)
 }
 
 async fn handle_resumed_session_start_at(
@@ -497,8 +528,7 @@ async fn handle_resumed_session_start_at(
                 &conv_env.conversation_id,
                 ConversationStateUpdate {
                     title: Some(&live_title),
-                    session_id: None,
-                    session_secret: None,
+                    ..ConversationStateUpdate::default()
                 },
                 now_ms,
             )
@@ -524,12 +554,15 @@ async fn handle_resumed_session_start_at(
         attempt_http_pre_register(broker_url, sid, ws, env.launch_mode, state.as_ref()).await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str();
+        let effective_host_runtime = resolve_session_start_host_runtime(env, payload);
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
-            let _ = record_registration_credentials(
+            let _ = record_registration_credentials_with_provenance(
                 dir,
                 cid,
                 confirmed_sid,
                 &reg_resp.session_secret,
+                effective_host_runtime,
+                env.app_data_dir.as_deref(),
                 now_ms,
             );
         }
@@ -538,6 +571,7 @@ async fn handle_resumed_session_start_at(
             env.state_dir.as_deref(),
             conv_id,
             payload.last_user_input.as_deref(),
+            payload.transcript_path.as_deref(),
             now_ms,
         ) {
             format_pre_registered_inject_steps_with_options(
@@ -640,12 +674,15 @@ pub async fn handle_session_start_at(
     .await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str();
+        let effective_host_runtime = resolve_session_start_host_runtime(env, &payload);
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
-            let _ = record_registration_credentials(
+            let _ = record_registration_credentials_with_provenance(
                 dir,
                 cid,
                 confirmed_sid,
                 &reg_resp.session_secret,
+                effective_host_runtime,
+                env.app_data_dir.as_deref(),
                 now_ms,
             );
         }
@@ -654,6 +691,7 @@ pub async fn handle_session_start_at(
             env.state_dir.as_deref(),
             conv_id,
             payload.last_user_input.as_deref(),
+            payload.transcript_path.as_deref(),
             now_ms,
         ) {
             format_pre_registered_inject_steps_with_options(
@@ -1155,6 +1193,8 @@ mod tests {
             session_id: Some("agy-sid-only".to_owned()),
             session_secret: None,
             last_resume_token: None,
+            host_runtime: None,
+            app_data_dir: None,
             updated_at_ms: 4_000,
         };
         let sid_only_msg = format_resumed_session_start_system_message(&sid_only_state).unwrap();

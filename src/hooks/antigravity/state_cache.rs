@@ -1,23 +1,125 @@
 //! Local per-conversation state cache persistence for Antigravity hooks.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::launch::{ENV_CMUX_SURFACE_ID, ENV_TMUX_PANE};
+use crate::launch::{ENV_CMUX_SURFACE_ID, ENV_LAUNCH_MODE, ENV_TMUX_PANE};
 use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_component};
+
+use super::version::ENV_ANTIGRAVITY_LS_VERSION;
 
 static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SURFACE_STATE_SUBDIR: &str = "surfaces";
 const PRE_INVOCATION_DEDUPE_SUBDIR: &str = "pre-invocation";
 const DISPLAY_QUEUE_SUBDIR: &str = "display";
-/// Per-turn deduplication window in milliseconds for identical `(conversationId, prompt)` pairs.
+/// Environment variable naming the Antigravity product app-data directory
+/// (for example `~/.gemini/antigravity-cli` vs `~/.gemini/antigravity`).
+pub const ENV_ANTIGRAVITY_APP_DATA_DIR: &str = "ANTIGRAVITY_APP_DATA_DIR";
+const ENV_AGY_WRAPPED: &str = "AGY_WRAPPED";
+/// Per-turn deduplication window in milliseconds for identical `(conversationId, prompt)` pairs
+/// when transcript step indices are unavailable.
 pub const PRE_INVOCATION_DEDUPE_WINDOW_MS: i64 = 60_000;
+const TRANSCRIPT_TAIL_WINDOWS: [u64; 3] = [65_536, 262_144, 1_048_576];
 const MAX_SURFACE_PREFIX_LEN: usize = 64;
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+/// Identifies which Antigravity host runtime owns a persisted conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AntigravityHostRuntime {
+    Cli,
+    App,
+    Ide,
+}
+
+fn path_has_segment(path: &str, segment: &str) -> bool {
+    Path::new(path)
+        .components()
+        .any(|component| component.as_os_str().to_str() == Some(segment))
+}
+
+/// Classifies the active Antigravity host runtime (`cli`, `app`, or `ide`) from
+/// environment variables and/or hook payload `transcriptPath`.
+#[must_use]
+pub fn detect_antigravity_host_runtime(
+    ls_version: Option<&str>,
+    app_data_dir: Option<&str>,
+    transcript_path: Option<&str>,
+    agy_wrapped: Option<&str>,
+    launch_mode: Option<&str>,
+) -> Option<AntigravityHostRuntime> {
+    let clean_version = non_empty_trimmed(ls_version);
+    let clean_app_data = non_empty_trimmed(app_data_dir);
+    let clean_transcript = non_empty_trimmed(transcript_path);
+    let is_cli = clean_version
+        .is_some_and(|v| v.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cli-")))
+        || clean_app_data.is_some_and(|p| path_has_segment(p, "antigravity-cli"))
+        || clean_transcript.is_some_and(|p| path_has_segment(p, "antigravity-cli"))
+        || non_empty_trimmed(agy_wrapped) == Some("1")
+        || non_empty_trimmed(launch_mode).is_some();
+    if is_cli {
+        return Some(AntigravityHostRuntime::Cli);
+    }
+
+    let is_ide = clean_app_data.is_some_and(|p| path_has_segment(p, "antigravity-ide"))
+        || clean_transcript.is_some_and(|p| path_has_segment(p, "antigravity-ide"));
+    if is_ide {
+        return Some(AntigravityHostRuntime::Ide);
+    }
+
+    let is_app = clean_app_data.is_some_and(|p| path_has_segment(p, "antigravity"))
+        || clean_transcript.is_some_and(|p| path_has_segment(p, "antigravity"))
+        || clean_version.is_some();
+    if is_app {
+        return Some(AntigravityHostRuntime::App);
+    }
+
+    None
+}
+
+/// Resolves [`AntigravityHostRuntime`] using an injectable environment lookup and
+/// optional hook payload `transcript_path`.
+#[must_use]
+pub fn detect_antigravity_host_runtime_with<F>(
+    lookup: F,
+    transcript_path: Option<&str>,
+) -> Option<AntigravityHostRuntime>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let ls_version = lookup(ENV_ANTIGRAVITY_LS_VERSION);
+    let app_data_dir = lookup(ENV_ANTIGRAVITY_APP_DATA_DIR);
+    let agy_wrapped = lookup(ENV_AGY_WRAPPED);
+    let launch_mode = lookup(ENV_LAUNCH_MODE);
+    detect_antigravity_host_runtime(
+        ls_version.as_deref(),
+        app_data_dir.as_deref(),
+        transcript_path,
+        agy_wrapped.as_deref(),
+        launch_mode.as_deref(),
+    )
+}
+
+/// Resolves [`AntigravityHostRuntime`] from the current process environment and
+/// optional hook payload `transcript_path`.
+#[must_use]
+pub fn detect_antigravity_host_runtime_from_env(
+    transcript_path: Option<&str>,
+) -> Option<AntigravityHostRuntime> {
+    detect_antigravity_host_runtime_with(|key| std::env::var(key).ok(), transcript_path)
+}
+
+/// Reads `ANTIGRAVITY_APP_DATA_DIR` from the current process environment when non-empty.
+#[must_use]
+pub fn antigravity_app_data_dir_from_env() -> Option<String> {
+    let raw = std::env::var(ENV_ANTIGRAVITY_APP_DATA_DIR).ok();
+    non_empty_trimmed(raw.as_deref()).map(ToOwned::to_owned)
+}
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/antigravity`
 /// (falling back to `$HOME/.local/state/agentelegraph/antigravity`).
@@ -38,6 +140,10 @@ pub struct AntigravityConversationState {
     pub session_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_resume_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_runtime: Option<AntigravityHostRuntime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_data_dir: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -47,6 +153,8 @@ pub struct ConversationStateUpdate<'a> {
     pub title: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub session_secret: Option<&'a str>,
+    pub host_runtime: Option<AntigravityHostRuntime>,
+    pub app_data_dir: Option<&'a str>,
 }
 
 /// Resolves the sanitized per-conversation state file path under `state_dir`.
@@ -74,6 +182,12 @@ pub fn merge_conversation_state(
         .or_else(|| existing.as_ref().and_then(|s| s.session_secret.clone()));
 
     let last_resume_token = existing.as_ref().and_then(|s| s.last_resume_token.clone());
+    let host_runtime = update
+        .host_runtime
+        .or_else(|| existing.as_ref().and_then(|s| s.host_runtime));
+    let app_data_dir = non_empty_trimmed(update.app_data_dir)
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|s| s.app_data_dir.clone()));
 
     Some(AntigravityConversationState {
         conversation_id: conv_id.to_owned(),
@@ -81,6 +195,8 @@ pub fn merge_conversation_state(
         session_id,
         session_secret,
         last_resume_token,
+        host_runtime,
+        app_data_dir,
         updated_at_ms: now_ms,
     })
 }
@@ -169,8 +285,7 @@ pub fn record_conversation_title(
         conversation_id,
         ConversationStateUpdate {
             title: Some(clean_title),
-            session_id: None,
-            session_secret: None,
+            ..ConversationStateUpdate::default()
         },
         now_ms,
     )
@@ -183,6 +298,28 @@ pub fn record_registration_credentials(
     conversation_id: &str,
     session_id: &str,
     session_secret: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    record_registration_credentials_with_provenance(
+        state_dir,
+        conversation_id,
+        session_id,
+        session_secret,
+        None,
+        None,
+        now_ms,
+    )
+}
+
+/// Persists `session_id`, `session_secret`, and optional host runtime provenance
+/// (`host_runtime`, `app_data_dir`) in one atomic update.
+pub fn record_registration_credentials_with_provenance(
+    state_dir: &Path,
+    conversation_id: &str,
+    session_id: &str,
+    session_secret: &str,
+    host_runtime: Option<AntigravityHostRuntime>,
+    app_data_dir: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<AntigravityConversationState>, std::io::Error> {
     let (Some(clean_sid), Some(clean_secret)) = (
@@ -198,6 +335,8 @@ pub fn record_registration_credentials(
             title: None,
             session_id: Some(clean_sid),
             session_secret: Some(clean_secret),
+            host_runtime,
+            app_data_dir,
         },
         now_ms,
     )
@@ -211,6 +350,28 @@ pub fn record_registration_credentials_clearing_stale_title(
     conversation_id: &str,
     session_id: &str,
     session_secret: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    record_registration_credentials_clearing_stale_title_with_provenance(
+        state_dir,
+        conversation_id,
+        session_id,
+        session_secret,
+        None,
+        None,
+        now_ms,
+    )
+}
+
+/// Variant of [`record_registration_credentials_clearing_stale_title`] that also
+/// records `host_runtime` and `app_data_dir` in the same atomic write.
+pub fn record_registration_credentials_clearing_stale_title_with_provenance(
+    state_dir: &Path,
+    conversation_id: &str,
+    session_id: &str,
+    session_secret: &str,
+    host_runtime: Option<AntigravityHostRuntime>,
+    app_data_dir: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<AntigravityConversationState>, std::io::Error> {
     let (Some(clean_sid), Some(clean_secret)) = (
@@ -235,6 +396,8 @@ pub fn record_registration_credentials_clearing_stale_title(
             title: None,
             session_id: Some(clean_sid),
             session_secret: Some(clean_secret),
+            host_runtime,
+            app_data_dir,
         },
         now_ms,
     ) else {
@@ -448,9 +611,116 @@ pub fn record_surface_conversation_state(
     Ok(Some(record))
 }
 
+/// Summary extracted from the tail of an Antigravity `transcript.jsonl` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptTail {
+    /// Highest `step_index` observed in the transcript tail.
+    pub last_step_index: u64,
+    /// `type` of the most recent step whose `source` is not `"SYSTEM_SDK"`
+    /// (skipping hook-injected steps).
+    pub last_non_sdk_type: Option<String>,
+    /// `step_index` of the most recent `"USER_INPUT"` step visible in the tail.
+    pub last_user_step_index: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptStepHeader {
+    step_index: u64,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, rename = "type")]
+    step_type: Option<String>,
+}
+
+/// Parses complete JSONL step records from the tail of a `transcript.jsonl` byte slice.
+///
+/// When `started_at_bof` is `false`, the leading slice before the first `\n` is skipped
+/// because seeking into the middle of a file lands inside a partial line.
+#[must_use]
+pub fn parse_transcript_tail_lines(
+    tail_bytes: &[u8],
+    started_at_bof: bool,
+) -> Option<TranscriptTail> {
+    let slice = if started_at_bof {
+        tail_bytes
+    } else {
+        let first_nl = tail_bytes.iter().position(|&b| b == b'\n')?;
+        tail_bytes.get(first_nl + 1..)?
+    };
+
+    let mut last_step_index: Option<u64> = None;
+    let mut last_non_sdk_type: Option<String> = None;
+    let mut last_user_step_index: Option<u64> = None;
+
+    for raw_line in slice.split(|&b| b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(header) = serde_json::from_slice::<TranscriptStepHeader>(trimmed) else {
+            continue;
+        };
+        last_step_index = Some(header.step_index);
+        if header.source.as_deref() != Some("SYSTEM_SDK") {
+            last_non_sdk_type = header.step_type.clone();
+        }
+        if header.step_type.as_deref() == Some("USER_INPUT") {
+            last_user_step_index = Some(header.step_index);
+        }
+    }
+
+    Some(TranscriptTail {
+        last_step_index: last_step_index?,
+        last_non_sdk_type,
+        last_user_step_index,
+    })
+}
+
+/// Reads the tail of an Antigravity `transcript.jsonl` file using bounded backward
+/// seeks (up to 1 MiB) and extracts [`TranscriptTail`] metadata.
+#[must_use]
+pub fn inspect_transcript_tail(path: &Path) -> Option<TranscriptTail> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    for window in TRANSCRIPT_TAIL_WINDOWS {
+        let offset = file_len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        if let Some(tail) = parse_transcript_tail_lines(&buf, offset == 0) {
+            return Some(tail);
+        }
+        if offset == 0 {
+            break;
+        }
+    }
+    None
+}
+
+/// Returns `true` when `tail` proves the current `PreInvocation` turn was woken by a
+/// non-user event (such as a completed background `wait_for_message` task or scheduled
+/// timer) rather than a new `USER_INPUT` step.
+#[must_use]
+pub fn is_non_user_wakeup(tail: &TranscriptTail, initial_num_steps: Option<u64>) -> bool {
+    tail.last_non_sdk_type
+        .as_deref()
+        .is_some_and(|step_type| step_type != "USER_INPUT")
+        && initial_num_steps.is_none_or(|steps| tail.last_step_index.saturating_add(1) >= steps)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PreInvocationDedupeRecord {
     prompt_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_step_index: Option<u64>,
     handled_at_ms: i64,
 }
 
@@ -466,6 +736,29 @@ pub fn is_duplicate_pre_invocation_and_record(
     prompt: &str,
     now_ms: i64,
 ) -> bool {
+    is_duplicate_pre_invocation_with_step_and_record(
+        state_dir,
+        conversation_id,
+        prompt,
+        None,
+        now_ms,
+    )
+}
+
+/// Step-aware variant of [`is_duplicate_pre_invocation_and_record`].
+///
+/// - When both the persisted record and the current invocation supply a `user_step_index`,
+///   matching indices always deduplicate (regardless of elapsed wall-clock time) and distinct
+///   indices always proceed (even within 60 seconds, such as after `/rename`).
+/// - When either side lacks `user_step_index`, falls back to the `(prompt_hash, 60s)` window
+///   and backfills `user_step_index` when available so later wakeups remain deduplicated.
+pub fn is_duplicate_pre_invocation_with_step_and_record(
+    state_dir: &Path,
+    conversation_id: &str,
+    prompt: &str,
+    user_step_index: Option<u64>,
+    now_ms: i64,
+) -> bool {
     let Some(clean_conv_id) = non_empty_trimmed(Some(conversation_id)) else {
         return false;
     };
@@ -476,28 +769,48 @@ pub fn is_duplicate_pre_invocation_and_record(
     let path = dedupe_dir.join(format!("{stem}.json"));
     let prompt_hash = format!("{:032x}", fnv1a_128(&[prompt.trim().as_bytes()]));
 
+    let write_record = |record: &PreInvocationDedupeRecord| {
+        if std::fs::create_dir_all(&dedupe_dir).is_ok()
+            && restrict_dir_permissions(state_dir).is_ok()
+            && restrict_dir_permissions(&dedupe_dir).is_ok()
+            && let Ok(payload) = serde_json::to_vec(record)
+        {
+            let _ = write_owner_only_atomic(&dedupe_dir, &path, &payload);
+        }
+    };
+
     if let Ok(contents) = std::fs::read_to_string(&path)
         && let Ok(existing) = serde_json::from_str::<PreInvocationDedupeRecord>(&contents)
     {
-        let age_ms = now_ms.saturating_sub(existing.handled_at_ms);
-        if existing.prompt_hash == prompt_hash
-            && (0..=PRE_INVOCATION_DEDUPE_WINDOW_MS).contains(&age_ms)
-        {
-            return true;
+        match (existing.user_step_index, user_step_index) {
+            (Some(prev_step), Some(curr_step)) => {
+                if prev_step == curr_step {
+                    return true;
+                }
+            }
+            _ => {
+                let age_ms = now_ms.saturating_sub(existing.handled_at_ms);
+                if existing.prompt_hash == prompt_hash
+                    && (0..=PRE_INVOCATION_DEDUPE_WINDOW_MS).contains(&age_ms)
+                {
+                    if existing.user_step_index.is_none() && user_step_index.is_some() {
+                        write_record(&PreInvocationDedupeRecord {
+                            prompt_hash,
+                            user_step_index,
+                            handled_at_ms: existing.handled_at_ms,
+                        });
+                    }
+                    return true;
+                }
+            }
         }
     }
 
-    let record = PreInvocationDedupeRecord {
+    write_record(&PreInvocationDedupeRecord {
         prompt_hash,
+        user_step_index,
         handled_at_ms: now_ms,
-    };
-    if std::fs::create_dir_all(&dedupe_dir).is_ok()
-        && restrict_dir_permissions(state_dir).is_ok()
-        && restrict_dir_permissions(&dedupe_dir).is_ok()
-        && let Ok(payload) = serde_json::to_vec(&record)
-    {
-        let _ = write_owner_only_atomic(&dedupe_dir, &path, &payload);
-    }
+    });
     false
 }
 
@@ -679,6 +992,8 @@ mod tests {
                 session_id: None,
                 session_secret: None,
                 last_resume_token: None,
+                host_runtime: None,
+                app_data_dir: None,
                 updated_at_ms: 1_000,
             }
         );
@@ -930,5 +1245,144 @@ mod tests {
         assert_eq!(renamed.title, None);
         assert_eq!(renamed.session_id.as_deref(), Some("new-name"));
         assert_eq!(renamed.session_secret.as_deref(), Some("sec-new"));
+    }
+
+    #[test]
+    fn detect_antigravity_host_runtime_distinguishes_cli_app_and_ide() {
+        assert_eq!(
+            detect_antigravity_host_runtime(Some("cli-1.5.26"), None, None, None, None),
+            Some(AntigravityHostRuntime::Cli)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(
+                None,
+                Some("/Users/dev/.gemini/antigravity-cli"),
+                None,
+                None,
+                None,
+            ),
+            Some(AntigravityHostRuntime::Cli)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(
+                None,
+                None,
+                Some(
+                    "/Users/dev/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"
+                ),
+                None,
+                None,
+            ),
+            Some(AntigravityHostRuntime::Cli)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(None, None, None, Some("1"), None),
+            Some(AntigravityHostRuntime::Cli)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(
+                None,
+                Some("/Users/dev/.gemini/antigravity-ide"),
+                None,
+                None,
+                None,
+            ),
+            Some(AntigravityHostRuntime::Ide)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(
+                Some("1.5.26"),
+                Some("/Users/dev/.gemini/antigravity"),
+                None,
+                None,
+                None,
+            ),
+            Some(AntigravityHostRuntime::App)
+        );
+        assert_eq!(
+            detect_antigravity_host_runtime(None, None, None, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn transcript_tail_and_step_dedupe_suppress_non_user_wakeups_and_allow_new_user_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+        let transcript = dir.path().join("transcript.jsonl");
+
+        // 1. Fresh USER_INPUT step 0 -> not a non-user wakeup; first call proceeds, repeat deduplicates.
+        std::fs::write(
+            &transcript,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+        )
+        .unwrap();
+        let tail0 = inspect_transcript_tail(&transcript).unwrap();
+        assert_eq!(tail0.last_step_index, 0);
+        assert_eq!(tail0.last_non_sdk_type.as_deref(), Some("USER_INPUT"));
+        assert_eq!(tail0.last_user_step_index, Some(0));
+        assert!(!is_non_user_wakeup(&tail0, Some(1)));
+
+        // SessionStart before transcript flush (user_step_index = None) followed by PreInvocation (Some(0)).
+        assert!(!is_duplicate_pre_invocation_with_step_and_record(
+            &state_dir,
+            "conv-wake",
+            "/agentelegraph register",
+            None,
+            1_000,
+        ));
+        assert!(is_duplicate_pre_invocation_with_step_and_record(
+            &state_dir,
+            "conv-wake",
+            "/agentelegraph register",
+            Some(0),
+            1_050,
+        ));
+        // Even 15 minutes later (> 60s window), same user_step_index = 0 still deduplicates.
+        assert!(is_duplicate_pre_invocation_with_step_and_record(
+            &state_dir,
+            "conv-wake",
+            "/agentelegraph register",
+            Some(0),
+            1_000_000,
+        ));
+
+        // 2. After PLANNER_RESPONSE (step 5), a timer or task wakeup at initialNumSteps=6 is detected.
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+                "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
+            ),
+        )
+        .unwrap();
+        let tail5 = inspect_transcript_tail(&transcript).unwrap();
+        assert_eq!(tail5.last_step_index, 5);
+        assert_eq!(tail5.last_non_sdk_type.as_deref(), Some("PLANNER_RESPONSE"));
+        assert_eq!(tail5.last_user_step_index, Some(0));
+        assert!(is_non_user_wakeup(&tail5, Some(6)));
+
+        // 3. A brand-new USER_INPUT at step 10 (even within 5s, with identical prompt) proceeds!
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
+                "{\"step_index\":10,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+                "{\"step_index\":11,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
+            ),
+        )
+        .unwrap();
+        let tail10 = inspect_transcript_tail(&transcript).unwrap();
+        assert_eq!(tail10.last_non_sdk_type.as_deref(), Some("USER_INPUT"));
+        assert_eq!(tail10.last_user_step_index, Some(10));
+        assert!(!is_non_user_wakeup(&tail10, Some(12)));
+        assert!(!is_duplicate_pre_invocation_with_step_and_record(
+            &state_dir,
+            "conv-wake",
+            "/agentelegraph register",
+            Some(10),
+            2_000,
+        ));
     }
 }

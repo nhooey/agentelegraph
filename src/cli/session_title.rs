@@ -7,8 +7,9 @@ use serde::Serialize;
 
 use agentelegraph::hooks::HookError;
 use agentelegraph::hooks::antigravity::{
-    ConversationServiceEnv, conversation_service_client, default_state_dir, get_conversation_title,
-    record_conversation_title, update_conversation_title,
+    ConversationServiceEnv, ConversationStateUpdate, antigravity_app_data_dir_from_env,
+    conversation_service_client, default_state_dir, detect_antigravity_host_runtime_from_env,
+    get_conversation_title, update_conversation_state, update_conversation_title,
 };
 use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
@@ -65,7 +66,19 @@ async fn execute_title_action_with_client(
     };
 
     if let (Some(dir), Some(title)) = (state_dir, output.title.as_deref()) {
-        let _ = record_conversation_title(dir, &env.conversation_id, title, now_ms);
+        let host_runtime = detect_antigravity_host_runtime_from_env(None);
+        let app_data_dir = antigravity_app_data_dir_from_env();
+        let _ = update_conversation_state(
+            dir,
+            &env.conversation_id,
+            ConversationStateUpdate {
+                title: Some(title),
+                host_runtime,
+                app_data_dir: app_data_dir.as_deref(),
+                ..ConversationStateUpdate::default()
+            },
+            now_ms,
+        );
     }
 
     Ok(output)
