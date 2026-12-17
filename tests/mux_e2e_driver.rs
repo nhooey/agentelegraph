@@ -91,6 +91,8 @@ fn cli_help_and_usage_validation_follow_long_option_contract() {
         "--run-id",
         "--timeout-seconds",
         "--checkpoints",
+        "--transport",
+        "--workflows",
         "--broker-bin",
         "--state-dir",
         "--keep-temp",
@@ -143,6 +145,12 @@ fn cli_help_and_usage_validation_follow_long_option_contract() {
         &["--checkpoints", ",1s"],
         &["--checkpoints", "-5s"],
         &["--checkpoints", "10"],
+        &["--transport", "bogus"],
+        &["--workflows", ""],
+        &["--workflows", "bogus"],
+        &["--workflows", "core,"],
+        &["--workflows", ",core"],
+        &["--workflows", "core,,restart"],
         &["unexpected-positional"],
     ];
 
@@ -179,6 +187,8 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
     let tmux_plan = parse_json_stdout(&tmux_plan_out, "tmux plan");
     assert_eq!(tmux_plan["run_id"], "plan-tmux-01");
     assert_eq!(tmux_plan["backend"], "tmux");
+    assert_eq!(tmux_plan["transport"], "stdio-proxy");
+    assert_eq!(tmux_plan["workflows"], serde_json::json!(["core"]));
     assert_eq!(tmux_plan["summary"]["converged"], false);
     assert_eq!(tmux_plan["summary"]["total_ops"], 8);
     assert_eq!(tmux_plan["summary"]["pending_ops"], 8);
@@ -200,6 +210,10 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
         "agy,claude",
         "--checkpoints",
         "10s,1m",
+        "--transport",
+        "direct-http",
+        "--workflows",
+        "all",
         "--run-id",
         "plan-cmux-01",
         "--state-dir",
@@ -209,6 +223,11 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
     let cmux_plan = parse_json_stdout(&cmux_plan_out, "cmux live plan");
     assert_eq!(cmux_plan["backend"], "cmux");
     assert_eq!(cmux_plan["scenario"], "live");
+    assert_eq!(cmux_plan["transport"], "direct-http");
+    assert_eq!(
+        cmux_plan["workflows"],
+        serde_json::json!(["core", "sync-reply", "restart", "continue"])
+    );
     assert_eq!(
         cmux_plan["checkpoints"],
         serde_json::json!([
@@ -1380,4 +1399,167 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         secret_2, secret_1,
         "reclaimed session must rotate session_secret"
     );
+}
+
+#[test]
+fn tmux_mock_workflows_all_populates_benchmarks_in_json_and_human_table() {
+    assert!(
+        required_tools_present(),
+        "required test tools (tmux, git) must be on PATH"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().to_str().unwrap();
+
+    // 1. JSON mode with default stdio-proxy transport and `--workflows all`.
+    let json_run_id = format!("rust-e2e-bench-json-{}", std::process::id());
+    let json_out = run_driver(&[
+        "run",
+        "--backend",
+        "tmux",
+        "--scenario",
+        "mock",
+        "--transport",
+        "stdio-proxy",
+        "--workflows",
+        "all",
+        "--run-id",
+        &json_run_id,
+        "--state-dir",
+        state_dir,
+        "--broker-bin",
+        broker_bin_path(),
+        "--timeout-seconds",
+        "45",
+        "--json",
+    ]);
+    let report = parse_json_stdout(&json_out, "mock --workflows all --json");
+
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["transport"], "stdio-proxy");
+    assert_eq!(
+        report["workflows"],
+        serde_json::json!(["core", "sync-reply", "restart", "continue"])
+    );
+    assert!(report["total_run_ms"].is_u64());
+
+    // Apply timings and per-peer startup timings.
+    let apply = &report["apply"];
+    assert_eq!(apply["converged"], true);
+    assert!(apply["total_apply_ms"].is_u64());
+    let apply_ops = apply["operations"].as_array().unwrap();
+    assert_eq!(apply_ops.len(), 8);
+    for op in apply_ops {
+        assert!(op["duration_ms"].is_u64(), "missing duration_ms on op {op}");
+    }
+    let startup = apply["peer_startup"].as_array().unwrap();
+    assert_eq!(startup.len(), 2);
+    for row in startup {
+        assert!(row["role"].is_string());
+        assert_eq!(row["harness"], "mock");
+        assert!(row["session_id"].is_string());
+        assert!(row["pane_spawn_ms"].is_u64());
+        assert!(row["registered_ms"].is_u64());
+    }
+
+    // Verify timings covering core, sync-reply, broker restart, and continue/resume.
+    let timings = &report["verify"]["timings"];
+    assert!(timings["mcp_probe_ms"].is_u64());
+    assert!(timings["total_verify_ms"].is_u64());
+    assert!(timings["revoke_ms"].is_u64());
+    assert!(timings["tools_audit_ms"]["peer-alpha"].is_u64());
+    assert!(timings["tools_audit_ms"]["peer-beta"].is_u64());
+
+    let round_trips = timings["round_trips"].as_array().unwrap();
+    assert_eq!(round_trips.len(), 1);
+    assert_eq!(round_trips[0]["from_role"], "peer-alpha");
+    assert_eq!(round_trips[0]["to_role"], "peer-beta");
+    assert!(round_trips[0]["total_ms"].is_u64());
+    assert!(round_trips[0]["ping_broker_delivery_ms"].is_i64());
+    assert!(round_trips[0]["pong_broker_delivery_ms"].is_i64());
+    assert!(round_trips[0]["turn_around_ms"].is_i64());
+
+    let sync_reply = &timings["sync_reply"];
+    assert_eq!(sync_reply["from_role"], "peer-alpha");
+    assert_eq!(sync_reply["to_role"], "peer-beta");
+    assert!(sync_reply["total_ms"].is_u64());
+    assert!(sync_reply["ping_broker_delivery_ms"].is_i64());
+    assert!(sync_reply["pong_broker_delivery_ms"].is_i64());
+    assert_eq!(sync_reply["listener_preserved"], true);
+
+    let broker_restart = &timings["broker_restart"];
+    assert!(broker_restart["broker_restart_ms"].is_u64());
+    assert!(broker_restart["post_restart_round_trip_ms"].is_u64());
+    assert_eq!(broker_restart["sessions_preserved"], 2);
+    assert!(broker_restart["ping_broker_delivery_ms"].is_i64());
+    assert!(broker_restart["pong_broker_delivery_ms"].is_i64());
+
+    let continue_resume = timings["continue_resume"].as_array().unwrap();
+    assert_eq!(continue_resume.len(), 2);
+    for row in continue_resume {
+        assert!(row["skipped_reason"].is_null());
+        assert!(row["exit_ms"].is_u64());
+        assert!(row["relaunch_registered_ms"].is_u64());
+        assert!(row["relaunch_listener_ms"].is_u64());
+        assert_eq!(row["session_id_preserved"], true);
+        assert!(row["post_resume_round_trip_ms"].is_u64());
+        assert!(row["ping_broker_delivery_ms"].is_i64());
+        assert!(row["pong_broker_delivery_ms"].is_i64());
+    }
+
+    // Top-level benchmarks summary mirrors startup + verify timings and total_run_ms.
+    let benchmarks = &report["benchmarks"];
+    assert_eq!(benchmarks["total_run_ms"], report["total_run_ms"]);
+    assert_eq!(benchmarks["total_apply_ms"], apply["total_apply_ms"]);
+    assert_eq!(benchmarks["peer_startup"].as_array().unwrap().len(), 2);
+    assert_eq!(benchmarks["verify"], report["verify"]["timings"]);
+
+    // 2. Human mode with direct-http transport and `--workflows all` renders all aligned tables.
+    let human_run_id = format!("rust-e2e-bench-human-{}", std::process::id());
+    let human_out = run_driver(&[
+        "run",
+        "--backend",
+        "tmux",
+        "--scenario",
+        "mock",
+        "--transport",
+        "direct-http",
+        "--workflows",
+        "all",
+        "--run-id",
+        &human_run_id,
+        "--state-dir",
+        state_dir,
+        "--broker-bin",
+        broker_bin_path(),
+        "--timeout-seconds",
+        "45",
+    ]);
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(
+        human_out.status.success(),
+        "human --workflows all failed (status={:?})\nstdout:\n{human_stdout}\nstderr:\n{human_stderr}",
+        human_out.status
+    );
+    for needle in [
+        "Benchmark Summary",
+        "transport: direct-http",
+        "workflows: core,sync-reply,restart,continue",
+        "Total run:",
+        "Peer Startup",
+        "Tools Audit",
+        "Core Round-Trips",
+        "Sync-Reply",
+        "Broker Restart",
+        "Continue Resume",
+        "peer-alpha",
+        "peer-beta",
+        " ms",
+    ] {
+        assert!(
+            human_stdout.contains(needle),
+            "human output missing benchmark table token {needle:?}:\n{human_stdout}"
+        );
+    }
 }

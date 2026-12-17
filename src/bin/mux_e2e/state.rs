@@ -4,12 +4,16 @@ use std::process::Command;
 use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
+use agentelegraph::core::RecipientStatus;
 use agentelegraph::protocol::http::{HealthResponse, SessionSummaryDto};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cli::{Backend, CheckpointSpec, DriverError, RunConfig, Scenario, canonicalize_missing};
+use crate::cli::{
+    Backend, CheckpointSpec, DriverError, RunConfig, Scenario, TransportArg, WorkflowKind,
+    canonicalize_missing,
+};
 use crate::mux_cmux;
 use crate::mux_tmux;
 
@@ -66,6 +70,8 @@ pub(crate) struct DesiredSpec {
     pub(crate) prefix: String,
     pub(crate) backend: Backend,
     pub(crate) scenario: Scenario,
+    pub(crate) transport: TransportArg,
+    pub(crate) workflows: Vec<WorkflowKind>,
     pub(crate) run_dir: String,
     pub(crate) db_path: String,
     pub(crate) host: String,
@@ -75,6 +81,16 @@ pub(crate) struct DesiredSpec {
     pub(crate) mux: DesiredMuxSpec,
     pub(crate) broker: DesiredBrokerSpec,
     pub(crate) peers: Vec<DesiredPeerSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerStartupTiming {
+    pub(crate) role: String,
+    pub(crate) harness: String,
+    pub(crate) session_id: String,
+    pub(crate) pane_spawn_ms: u64,
+    pub(crate) registered_ms: u64,
+    pub(crate) listener_parked_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +183,7 @@ pub(crate) struct PeerObserved {
     pub(crate) pid_alive: bool,
     pub(crate) pid_matches_run: bool,
     pub(crate) registered_in_http: bool,
+    pub(crate) listening_in_http: bool,
     pub(crate) registered_in_sqlite: bool,
 }
 
@@ -242,6 +259,8 @@ pub(crate) struct ReconcilePlan {
     pub(crate) run_id: String,
     pub(crate) backend: Backend,
     pub(crate) scenario: Scenario,
+    pub(crate) transport: TransportArg,
+    pub(crate) workflows: Vec<WorkflowKind>,
     pub(crate) checkpoints: Vec<CheckpointSpec>,
     pub(crate) operations: Vec<PlanOperation>,
     pub(crate) summary: PlanSummary,
@@ -305,6 +324,8 @@ pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> Desired
         prefix,
         backend: cfg.backend,
         scenario: cfg.scenario,
+        transport: cfg.transport,
+        workflows: cfg.workflows.kinds(),
         run_dir: run_dir.clone(),
         db_path: format!("{run_dir}/broker.sqlite3"),
         host: "127.0.0.1".to_owned(),
@@ -497,6 +518,8 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
         run_id: desired.run_id.clone(),
         backend: desired.backend,
         scenario: desired.scenario,
+        transport: desired.transport,
+        workflows: desired.workflows.clone(),
         checkpoints: desired.checkpoints.clone(),
         operations,
         summary: PlanSummary {
@@ -511,10 +534,16 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
 pub(crate) fn render_plan_human(plan: &ReconcilePlan, checkpoints_raw: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Plan: agentelegraph-e2e (run-id: {}, backend: {}, scenario: {})\n",
+        "Plan: agentelegraph-e2e (run-id: {}, backend: {}, scenario: {}, transport: {}, workflows: {})\n",
         plan.run_id,
         plan.backend.as_str(),
-        plan.scenario.as_str()
+        plan.scenario.as_str(),
+        plan.transport.as_str(),
+        plan.workflows
+            .iter()
+            .map(|w| w.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
     ));
     if !checkpoints_raw.is_empty() {
         out.push_str(&format!("Checkpoints: 0s (initial), {checkpoints_raw}\n"));
@@ -668,6 +697,32 @@ pub(crate) fn require_broker_bin_ready(resolved: &str) -> Result<PathBuf, Driver
     Ok(canonicalize_missing(path))
 }
 
+pub(crate) fn elapsed_ms(since: tokio::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn send_signal_to_pid(pid: u32, force: bool) {
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return;
+        };
+        let Some(rpid) = rustix::process::Pid::from_raw(raw_pid) else {
+            return;
+        };
+        let sig = if force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        let _ = rustix::process::kill_process(rpid, sig);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, force);
+    }
+}
+
 pub(crate) fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -807,6 +862,55 @@ pub(crate) fn query_sqlite_summary(db_path: &Path) -> SqliteSummary {
     }
 }
 
+/// Returns `(last_seen_at_ms, exited_at_ms)` for `session_id` from SQLite, if present.
+pub(crate) fn query_sqlite_session_liveness(
+    db_path: &Path,
+    session_id: &str,
+) -> Option<(i64, Option<i64>)> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    conn.query_row(
+        "SELECT last_seen_at_ms, exited_at_ms FROM sessions WHERE session_id = ?1",
+        [session_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )
+    .ok()
+}
+
+/// Returns `(created_at_ms, delivered_at_ms)` for the most recent delivered message matching
+/// `(from_session, to_session, body_like)`.
+pub(crate) fn query_sqlite_delivered_message_timing(
+    db_path: &Path,
+    from_session: &str,
+    to_session: &str,
+    body_like: &str,
+) -> Option<(i64, i64)> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    conn.query_row(
+        "SELECT created_at_ms, delivered_at_ms FROM messages \
+         WHERE from_session = ?1 AND to_session = ?2 AND delivery_state = 'delivered' \
+           AND delivered_at_ms IS NOT NULL AND body LIKE ?3 \
+         ORDER BY id DESC LIMIT 1",
+        rusqlite::params![from_session, to_session, body_like],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// Returns true if `session_id` currently reports `status == RecipientStatus::Listening` on `GET /sessions`.
+pub(crate) fn session_is_listening(sessions: &[SessionSummaryDto], session_id: &str) -> bool {
+    sessions.iter().any(|s| {
+        s.session_id.as_str() == session_id && s.status == Some(RecipientStatus::Listening)
+    })
+}
+
 pub(crate) fn mux_observe_for(cfg: &RunConfig) -> MuxObservedState {
     match cfg.backend {
         Backend::Tmux => mux_tmux::observe(&cfg.run_id),
@@ -879,6 +983,7 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
                 .sessions
                 .iter()
                 .any(|s| s.session_id.as_str() == p.session_id);
+            let listening_in_http = session_is_listening(&broker.sessions, &p.session_id);
             let registered_in_sqlite = sqlite.sessions.iter().any(|s| s.session_id == p.session_id);
 
             PeerObserved {
@@ -892,6 +997,7 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
                 pid_alive: pid_state.alive,
                 pid_matches_run: pid_state.matches_run,
                 registered_in_http,
+                listening_in_http,
                 registered_in_sqlite,
             }
         })

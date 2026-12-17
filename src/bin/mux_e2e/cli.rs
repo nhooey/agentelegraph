@@ -62,6 +62,75 @@ impl Scenario {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum TransportArg {
+    #[default]
+    #[value(name = "stdio-proxy")]
+    StdioProxy,
+    #[value(name = "direct-http")]
+    DirectHttp,
+}
+
+impl TransportArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::StdioProxy => "stdio-proxy",
+            Self::DirectHttp => "direct-http",
+        }
+    }
+
+    pub(crate) const fn to_setup_mode(self) -> agentelegraph::setup::McpTransportMode {
+        match self {
+            Self::StdioProxy => agentelegraph::setup::McpTransportMode::StdioProxy,
+            Self::DirectHttp => agentelegraph::setup::McpTransportMode::DirectHttp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum WorkflowKind {
+    Core,
+    SyncReply,
+    Restart,
+    Continue,
+}
+
+impl WorkflowKind {
+    pub(crate) const ALL: [Self; 4] = [Self::Core, Self::SyncReply, Self::Restart, Self::Continue];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::SyncReply => "sync-reply",
+            Self::Restart => "restart",
+            Self::Continue => "continue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkflowSet {
+    kinds: BTreeSet<WorkflowKind>,
+}
+
+impl WorkflowSet {
+    pub(crate) fn core_only() -> Self {
+        Self {
+            kinds: BTreeSet::from([WorkflowKind::Core]),
+        }
+    }
+
+    pub(crate) fn has(&self, kind: WorkflowKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    pub(crate) fn kinds(&self) -> Vec<WorkflowKind> {
+        self.kinds.iter().copied().collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandKind {
     Run,
@@ -122,6 +191,14 @@ pub(crate) struct CommonOpts {
     #[arg(long = "checkpoints")]
     pub(crate) checkpoints: Option<String>,
 
+    /// MCP transport mode for harness plugins: stdio-proxy or direct-http (default: stdio-proxy)
+    #[arg(long = "transport", value_enum, default_value_t = TransportArg::StdioProxy)]
+    pub(crate) transport: TransportArg,
+
+    /// Comma-separated verification workflows: core, sync-reply, restart, continue, all (default: core)
+    #[arg(long = "workflows")]
+    pub(crate) workflows: Option<String>,
+
     /// Path to agentelegraph binary (default: resolve agentelegraph on PATH)
     #[arg(long = "broker-bin")]
     pub(crate) broker_bin: Option<String>,
@@ -171,7 +248,7 @@ pub(crate) struct MockPeerArgs {
     pub(crate) role: String,
 
     #[arg(long = "session-id")]
-    pub(crate) session_id: String,
+    pub(crate) session_id: Option<String>,
 
     #[arg(long = "vendor", default_value = "mock")]
     pub(crate) vendor: String,
@@ -181,6 +258,18 @@ pub(crate) struct MockPeerArgs {
 
     #[arg(long = "mcp-url")]
     pub(crate) mcp_url: String,
+
+    #[arg(long = "transport", value_enum, default_value_t = TransportArg::DirectHttp)]
+    pub(crate) transport: TransportArg,
+
+    #[arg(long = "broker-bin")]
+    pub(crate) broker_bin: Option<String>,
+
+    #[arg(long = "state-file")]
+    pub(crate) state_file: Option<PathBuf>,
+
+    #[arg(long = "resume")]
+    pub(crate) resume: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -271,6 +360,8 @@ pub(crate) struct RunConfig {
     pub(crate) command: CommandKind,
     pub(crate) backend: Backend,
     pub(crate) scenario: Scenario,
+    pub(crate) transport: TransportArg,
+    pub(crate) workflows: WorkflowSet,
     pub(crate) run_id: String,
     pub(crate) timeout_seconds: u64,
     pub(crate) checkpoints: Vec<CheckpointSpec>,
@@ -341,6 +432,11 @@ pub(crate) fn resolve_cli(cli: Cli) -> Result<ParsedAction, DriverError> {
     let checkpoints_raw = opts.checkpoints.unwrap_or_default();
     let checkpoints = parse_checkpoints(&checkpoints_raw)?;
 
+    let workflows = match opts.workflows {
+        Some(raw) => parse_workflows(&raw)?,
+        None => WorkflowSet::core_only(),
+    };
+
     let state_dir_raw = opts.state_dir.unwrap_or_else(default_state_dir);
     let state_dir_real = canonicalize_missing(&state_dir_raw);
     let run_dir = state_dir_real.join(format!("agentelegraph-e2e-{run_id}"));
@@ -349,6 +445,8 @@ pub(crate) fn resolve_cli(cli: Cli) -> Result<ParsedAction, DriverError> {
         command,
         backend: opts.backend,
         scenario: opts.scenario,
+        transport: opts.transport,
+        workflows,
         run_id,
         timeout_seconds,
         checkpoints,
@@ -605,6 +703,54 @@ pub(crate) fn parse_checkpoints(raw_checkpoints: &str) -> Result<Vec<CheckpointS
     Ok(specs)
 }
 
+pub(crate) fn parse_workflows(raw: &str) -> Result<WorkflowSet, DriverError> {
+    if raw.trim().is_empty() {
+        return Err(DriverError::Usage(
+            "--workflows must not be empty (expected comma-separated: core, sync-reply, restart, continue, all)"
+                .to_owned(),
+        ));
+    }
+    if raw.starts_with(',') || raw.ends_with(',') || raw.contains(",,") {
+        return Err(DriverError::Usage(format!(
+            "--workflows contains an empty entry: {raw}"
+        )));
+    }
+
+    let mut kinds = BTreeSet::new();
+    for raw_item in raw.split(',') {
+        let item = raw_item.trim().to_ascii_lowercase();
+        match item.as_str() {
+            "core" => {
+                kinds.insert(WorkflowKind::Core);
+            }
+            "sync-reply" => {
+                kinds.insert(WorkflowKind::SyncReply);
+            }
+            "restart" => {
+                kinds.insert(WorkflowKind::Restart);
+            }
+            "continue" => {
+                kinds.insert(WorkflowKind::Continue);
+            }
+            "all" => {
+                kinds.extend(WorkflowKind::ALL);
+            }
+            "" => {
+                return Err(DriverError::Usage(format!(
+                    "--workflows contains an empty entry: {raw}"
+                )));
+            }
+            other => {
+                return Err(DriverError::Usage(format!(
+                    "unsupported --workflows entry '{other}' (expected: core, sync-reply, restart, continue, all)"
+                )));
+            }
+        }
+    }
+
+    Ok(WorkflowSet { kinds })
+}
+
 fn generate_default_run_id() -> String {
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let pid = std::process::id();
@@ -690,6 +836,46 @@ mod tests {
         assert!(validate_run_id("plan-tmux-01").is_ok());
         assert!(validate_run_id("../escape").is_err());
         assert!(validate_run_id("").is_err());
+    }
+
+    #[test]
+    fn parse_workflows_accepts_valid_sets_and_rejects_bad() {
+        let core = parse_workflows("core").unwrap();
+        assert_eq!(core.kinds(), vec![WorkflowKind::Core]);
+        assert!(core.has(WorkflowKind::Core));
+        assert!(!core.has(WorkflowKind::SyncReply));
+
+        let all = parse_workflows("all").unwrap();
+        assert_eq!(
+            all.kinds(),
+            vec![
+                WorkflowKind::Core,
+                WorkflowKind::SyncReply,
+                WorkflowKind::Restart,
+                WorkflowKind::Continue,
+            ]
+        );
+
+        let subset = parse_workflows("continue, sync-reply").unwrap();
+        assert_eq!(
+            subset.kinds(),
+            vec![WorkflowKind::SyncReply, WorkflowKind::Continue]
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "bogus",
+            "core,",
+            ",core",
+            "core,,restart",
+            "core, ",
+        ] {
+            assert!(
+                parse_workflows(bad).is_err(),
+                "expected error for workflows {bad:?}"
+            );
+        }
     }
 
     #[test]
