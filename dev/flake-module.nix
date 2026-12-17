@@ -27,7 +27,7 @@
       checkAgyWorkaroundsApp = pkgs.writeShellApplication {
         name = "check-agy-workarounds";
         runtimeInputs = [
-          agentelegraph
+          craneBuild.checkAgyWorkarounds
           pkgs.git
           pkgs.tmux
         ];

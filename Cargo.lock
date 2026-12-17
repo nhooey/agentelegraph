@@ -6,6 +6,7 @@ version = 4
 name = "agentelegraph"
 version = "0.1.0"
 dependencies = [
+ "agentelegraph-workarounds-antigravity",
  "axum",
  "chrono",
  "clap",
@@ -30,6 +31,21 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width",
  "uuid",
+]
+
+[[package]]
+name = "agentelegraph-workarounds-antigravity"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

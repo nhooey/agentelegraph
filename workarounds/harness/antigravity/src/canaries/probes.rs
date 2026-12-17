@@ -29,7 +29,41 @@ use crate::runtime::{
 };
 
 pub(crate) fn strip_ansi(raw: &str) -> String {
-    agentelegraph::util::ansi::strip_ansi(raw).replace('\r', "")
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch != '\r' {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub(crate) fn detect_exit_banner(screen_text: &str) -> bool {
