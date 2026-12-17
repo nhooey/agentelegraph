@@ -103,6 +103,10 @@ struct Cli {
     /// Emit machine-readable benchmark telemetry JSON on stdout (progress logs go to stderr).
     #[arg(long)]
     json: bool,
+
+    /// Also benchmark resuming each supported harness (`agy`, `claude`, `opencode`) via `--continue`.
+    #[arg(long)]
+    test_continue: bool,
 }
 
 struct SpawnedAgent {
@@ -171,6 +175,24 @@ struct HopBenchmark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ContinueResumeBenchmark {
+    agent: String,
+    session_id: String,
+    supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relaunch_register_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wall_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id_preserved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct BenchmarkReport {
     nonce: String,
     broker_startup_ms: u64,
@@ -179,6 +201,15 @@ struct BenchmarkReport {
     total_wall_ms: u64,
     agents: Vec<AgentBenchmark>,
     hops: Vec<HopBenchmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continue_resume: Vec<ContinueResumeBenchmark>,
+}
+
+const fn continue_resume_support(harness: Harness) -> Result<(), &'static str> {
+    match harness {
+        Harness::ClaudeCode | Harness::Antigravity | Harness::OpenCode => Ok(()),
+        Harness::Codex => Err("codex CLI does not support --continue resume flag"),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -196,6 +227,7 @@ struct BenchmarkInputs<'a> {
     run_outputs: &'a [AgentRunOutput],
     sessions: &'a [StoredSessionRow],
     messages: &'a [StoredMessageRow],
+    continue_resume: &'a [ContinueResumeBenchmark],
 }
 
 fn log_info(json_mode: bool, msg: &str) {
@@ -317,6 +349,7 @@ async fn run_test_in_dir(
             &mcp_url,
             &prompt,
             cli.timeout_seconds,
+            cli.test_continue,
         )?;
         tasks.push(spawn_collector(
             agent,
@@ -368,6 +401,7 @@ async fn run_test_in_dir(
         &mcp_url,
         &initiator_prompt,
         cli.timeout_seconds,
+        cli.test_continue,
     )?;
     tasks.push(spawn_collector(
         initiator,
@@ -387,11 +421,6 @@ async fn run_test_in_dir(
         .map_err(LiveTestError::AgentExitTimeout)??;
         results.push(output);
     }
-
-    // Stop the broker cleanly before verifying SQLite.
-    let _ = broker.start_kill();
-    let _ = broker.wait().await;
-    let total_wall_ms = elapsed_ms(run_start);
 
     for res in &results {
         log_info(
@@ -413,6 +442,8 @@ async fn run_test_in_dir(
         .map(|r| r.harness.binary_name())
         .collect();
     if !failed_agents.is_empty() {
+        let _ = broker.start_kill();
+        let _ = broker.wait().await;
         return Err(format!(
             "one or more agent CLIs exited non-zero: {}",
             failed_agents.join(", ")
@@ -421,6 +452,35 @@ async fn run_test_in_dir(
     }
 
     let (sessions, messages) = read_sqlite_telemetry(&db_path)?;
+
+    // 5. Optionally benchmark `--continue` resume per harness while the broker is still up.
+    let continue_resume = if cli.test_continue {
+        let res = run_continue_resume_phase(
+            &agents,
+            root,
+            &logs_dir,
+            &db_path,
+            &mcp_url,
+            &nonce,
+            cli.timeout_seconds,
+            cli.json,
+        )
+        .await;
+        if let Err(err) = res {
+            let _ = broker.start_kill();
+            let _ = broker.wait().await;
+            return Err(err);
+        }
+        res?
+    } else {
+        Vec::new()
+    };
+
+    // Stop the broker cleanly after all phases complete.
+    let _ = broker.start_kill();
+    let _ = broker.wait().await;
+    let total_wall_ms = elapsed_ms(run_start);
+
     let report = build_benchmark_report(&BenchmarkInputs {
         nonce: &nonce,
         agents_order: &agents,
@@ -430,6 +490,7 @@ async fn run_test_in_dir(
         run_outputs: &results,
         sessions: &sessions,
         messages: &messages,
+        continue_resume: &continue_resume,
     })?;
     Ok(report)
 }
@@ -540,10 +601,15 @@ fn spawn_agent(
     mcp_url: &str,
     prompt: &str,
     timeout_seconds: u64,
+    keep_unarchived_for_continue: bool,
 ) -> Result<SpawnedAgent, Box<dyn std::error::Error>> {
     let workdir = root.join(format!("work-{}", harness.binary_name()));
     std::fs::create_dir_all(&workdir)?;
     init_git_repo(&workdir)?;
+    let xdg_state = root.join(format!("xdg-state-{}", harness.binary_name()));
+    let xdg_cache = root.join(format!("xdg-cache-{}", harness.binary_name()));
+    std::fs::create_dir_all(&xdg_state)?;
+    std::fs::create_dir_all(&xdg_cache)?;
 
     let mut cmd = match harness {
         Harness::ClaudeCode => {
@@ -560,6 +626,8 @@ fn spawn_agent(
 
             let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
                 .arg("--mcp-config")
                 .arg(&mcp_config_path)
                 .arg("--strict-mcp-config")
@@ -592,6 +660,9 @@ fn spawn_agent(
 
             let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
+                .env("AGY_WRAPPED", "1")
                 .arg("--dangerously-skip-permissions")
                 .arg("--disable-slash-commands")
                 .arg("--print-timeout")
@@ -603,6 +674,8 @@ fn spawn_agent(
         Harness::Codex => {
             let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
                 .arg("exec")
                 .arg("--ignore-user-config")
                 .arg("--ephemeral")
@@ -624,15 +697,19 @@ fn spawn_agent(
             });
             let mut c = Command::new(harness.binary_name());
             c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
                 .env(
                     "OPENCODE_CONFIG_CONTENT",
                     serde_json::to_string(&oc_config)?,
                 )
                 .arg("run")
                 .arg("--standalone")
-                .arg("--auto")
-                .arg("--archived")
-                .arg(prompt);
+                .arg("--auto");
+            if !keep_unarchived_for_continue {
+                c.arg("--archived");
+            }
+            c.arg(prompt);
             c
         }
     };
@@ -655,6 +732,210 @@ fn spawn_agent(
         spawn_epoch_ms,
         spawn_instant,
     })
+}
+
+fn build_continue_prompt(harness: Harness, workspace: &Path, continue_nonce: &str) -> String {
+    format!(
+        "You are resuming an automated agentelegraph MCP integration test with --continue. \
+         Preserve your existing session identity ({:?}) and perform these exact steps in order:\n\
+         1. Call `register` with session_id={:?}, vendor={:?}, workspace={:?}.\n\
+         2. Call `list_sessions` to confirm you are active on the broker.\n\
+         3. Respond with `CONTINUE_OK {continue_nonce}` and stop immediately.",
+        test_session_id(harness),
+        test_session_id(harness),
+        harness.canonical_vendor_label(),
+        workspace.display().to_string(),
+    )
+}
+
+fn spawn_continue_agent(
+    harness: Harness,
+    root: &Path,
+    logs_dir: &Path,
+    mcp_url: &str,
+    prompt: &str,
+    timeout_seconds: u64,
+) -> Result<SpawnedAgent, Box<dyn std::error::Error>> {
+    let workdir = root.join(format!("work-{}", harness.binary_name()));
+    let xdg_state = root.join(format!("xdg-state-{}", harness.binary_name()));
+    let xdg_cache = root.join(format!("xdg-cache-{}", harness.binary_name()));
+
+    let mut cmd = match harness {
+        Harness::ClaudeCode => {
+            let mcp_config_path = root.join("claude-mcp.json");
+            let mut c = Command::new(harness.binary_name());
+            c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
+                .arg("--continue")
+                .arg("--mcp-config")
+                .arg(&mcp_config_path)
+                .arg("--strict-mcp-config")
+                .arg("--dangerously-skip-permissions")
+                .arg("--output-format")
+                .arg("text")
+                .arg("-p")
+                .arg(prompt);
+            c
+        }
+        Harness::Antigravity => {
+            let mut c = Command::new(harness.binary_name());
+            c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
+                .env("AGY_WRAPPED", "1")
+                .arg("--continue")
+                .arg("--dangerously-skip-permissions")
+                .arg("--disable-slash-commands")
+                .arg("--print-timeout")
+                .arg(format!("{timeout_seconds}s"))
+                .arg("--print")
+                .arg(prompt);
+            c
+        }
+        Harness::OpenCode => {
+            let oc_config = json!({
+                "mcp": {
+                    "agentelegraph": {
+                        "type": "remote",
+                        "url": mcp_url,
+                        "enabled": true
+                    }
+                }
+            });
+            let mut c = Command::new(harness.binary_name());
+            c.current_dir(&workdir)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CACHE_HOME", &xdg_cache)
+                .env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    serde_json::to_string(&oc_config)?,
+                )
+                .arg("run")
+                .arg("--continue")
+                .arg("--standalone")
+                .arg("--auto")
+                .arg(prompt);
+            c
+        }
+        Harness::Codex => {
+            return Err("codex CLI does not support --continue resume flag".into());
+        }
+    };
+
+    let stdout_file = std::fs::File::create(
+        logs_dir.join(format!("{}.continue.stdout.log", harness.binary_name())),
+    )?;
+    let stderr_file = std::fs::File::create(
+        logs_dir.join(format!("{}.continue.stderr.log", harness.binary_name())),
+    )?;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .kill_on_drop(true);
+
+    let spawn_epoch_ms = now_unix_ms();
+    let spawn_instant = Instant::now();
+    let child = cmd.spawn()?;
+    Ok(SpawnedAgent {
+        child,
+        spawn_epoch_ms,
+        spawn_instant,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_continue_resume_phase(
+    agents: &[Harness],
+    root: &Path,
+    logs_dir: &Path,
+    db_path: &Path,
+    mcp_url: &str,
+    nonce: &str,
+    timeout_seconds: u64,
+    json_mode: bool,
+) -> Result<Vec<ContinueResumeBenchmark>, Box<dyn std::error::Error>> {
+    let mut rows = Vec::with_capacity(agents.len());
+
+    for &harness in agents {
+        let session_id = test_session_id(harness);
+        if let Err(reason) = continue_resume_support(harness) {
+            log_info(
+                json_mode,
+                &format!(
+                    "  [continue:{:8}] skipped ({reason})",
+                    harness.binary_name()
+                ),
+            );
+            rows.push(ContinueResumeBenchmark {
+                agent: harness.binary_name().to_owned(),
+                session_id: session_id.to_owned(),
+                supported: false,
+                skipped_reason: Some(reason.to_owned()),
+                relaunch_register_ms: None,
+                wall_ms: None,
+                session_id_preserved: None,
+                exit_code: None,
+                success: true,
+            });
+            continue;
+        }
+
+        let continue_nonce = format!("{nonce}-cont-{}", harness.binary_name());
+        let prompt = build_continue_prompt(harness, root, &continue_nonce);
+        log_info(
+            json_mode,
+            &format!(
+                "  [continue:{:8}] resuming session {session_id} via --continue",
+                harness.binary_name()
+            ),
+        );
+
+        let mut spawned =
+            spawn_continue_agent(harness, root, logs_dir, mcp_url, &prompt, timeout_seconds)?;
+        let status = tokio::time::timeout(
+            Duration::from_secs(timeout_seconds.saturating_add(30)),
+            spawned.child.wait(),
+        )
+        .await
+        .map_err(LiveTestError::AgentExitTimeout)??;
+        let wall_ms = elapsed_ms(spawned.spawn_instant);
+
+        let (post_sessions, _) = read_sqlite_telemetry(db_path)?;
+        let matched = post_sessions
+            .iter()
+            .find(|row| row.session_id == session_id);
+        let session_id_preserved =
+            matched.is_some_and(|row| row.last_seen_at_ms >= spawned.spawn_epoch_ms);
+        let relaunch_register_ms = matched
+            .filter(|row| row.last_seen_at_ms >= spawned.spawn_epoch_ms)
+            .map(|row| row.last_seen_at_ms.saturating_sub(spawned.spawn_epoch_ms));
+        let success = status.success() && session_id_preserved;
+
+        rows.push(ContinueResumeBenchmark {
+            agent: harness.binary_name().to_owned(),
+            session_id: session_id.to_owned(),
+            supported: true,
+            skipped_reason: None,
+            relaunch_register_ms,
+            wall_ms: Some(wall_ms),
+            session_id_preserved: Some(session_id_preserved),
+            exit_code: status.code(),
+            success,
+        });
+
+        if !success {
+            return Err(format!(
+                "--continue resume failed for {} (exit={:?}, session_id_preserved={session_id_preserved})",
+                harness.binary_name(),
+                status.code()
+            )
+            .into());
+        }
+    }
+
+    Ok(rows)
 }
 
 fn init_git_repo(dir: &Path) -> Result<(), std::io::Error> {
@@ -816,6 +1097,7 @@ fn build_benchmark_report(inputs: &BenchmarkInputs<'_>) -> Result<BenchmarkRepor
         run_outputs,
         sessions,
         messages,
+        continue_resume,
     } = *inputs;
     let session_by_id: BTreeMap<&str, &StoredSessionRow> = sessions
         .iter()
@@ -906,6 +1188,7 @@ fn build_benchmark_report(inputs: &BenchmarkInputs<'_>) -> Result<BenchmarkRepor
         total_wall_ms,
         agents,
         hops,
+        continue_resume: continue_resume.to_vec(),
     })
 }
 
@@ -919,6 +1202,10 @@ fn format_ms_u64(ms: u64) -> String {
 
 fn format_optional_ms(ms: Option<i64>) -> String {
     ms.map_or_else(|| "-".to_string(), format_ms_i64)
+}
+
+fn format_optional_u64_ms(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "-".to_string(), format_ms_u64)
 }
 
 fn render_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
@@ -1002,6 +1289,52 @@ fn format_benchmark_tables(report: &BenchmarkReport) -> String {
         &[true, false, true, true],
     );
 
+    let continue_section = if report.continue_resume.is_empty() {
+        String::new()
+    } else {
+        let continue_rows: Vec<Vec<String>> = report
+            .continue_resume
+            .iter()
+            .map(|row| {
+                let (status, detail) = match row.skipped_reason.as_deref() {
+                    Some(reason) => ("skipped".to_string(), reason.to_string()),
+                    None => (
+                        if row.success { "ok" } else { "fail" }.to_string(),
+                        "-".to_string(),
+                    ),
+                };
+                let preserved = match row.session_id_preserved {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "-",
+                };
+                vec![
+                    row.agent.clone(),
+                    row.session_id.clone(),
+                    status,
+                    format_optional_ms(row.relaunch_register_ms),
+                    format_optional_u64_ms(row.wall_ms),
+                    preserved.to_string(),
+                    detail,
+                ]
+            })
+            .collect();
+        let continue_table = render_table(
+            &[
+                "Agent",
+                "Session",
+                "Status",
+                "Re-Register",
+                "Wall Time",
+                "Preserved",
+                "Detail",
+            ],
+            &continue_rows,
+            &[false, false, false, true, true, false, false],
+        );
+        format!("\nContinue / Resume Timings\n{continue_table}\n")
+    };
+
     format!(
         "Benchmark Summary (nonce: {})\n\
          \x20 Broker startup:          {:>9}\n\
@@ -1013,7 +1346,8 @@ fn format_benchmark_tables(report: &BenchmarkReport) -> String {
          {agents_table}\n\
          \n\
          Ring Relay Hops\n\
-         {hops_table}\n",
+         {hops_table}\n\
+         {continue_section}",
         report.nonce,
         format_ms_u64(report.broker_startup_ms),
         format_ms_u64(report.peer_registration_phase_ms),
@@ -1135,6 +1469,7 @@ mod tests {
             run_outputs: &run_outputs,
             sessions: &sessions,
             messages: &messages,
+            continue_resume: &[],
         })
         .expect("benchmark report should succeed");
 
@@ -1178,6 +1513,7 @@ mod tests {
             run_outputs: &run_outputs,
             sessions: &sessions,
             messages: &messages,
+            continue_resume: &[],
         })
         .expect_err("missing hop must fail");
 
@@ -1200,6 +1536,7 @@ mod tests {
             run_outputs: &run_outputs,
             sessions: &sessions,
             messages: &messages,
+            continue_resume: &[],
         })
         .expect("benchmark report should succeed");
 
@@ -1236,5 +1573,130 @@ mod tests {
             assert_eq!(server["tools"][tool]["eager"], true);
             assert!(server["tools"][tool].get("background").is_none());
         }
+    }
+
+    #[test]
+    fn cli_parses_test_continue_flag_and_continue_support_classifies_harnesses() {
+        let default_cli = Cli::try_parse_from(["agentelegraph-live-test"]).unwrap();
+        assert!(!default_cli.test_continue);
+
+        let enabled_cli =
+            Cli::try_parse_from(["agentelegraph-live-test", "--test-continue"]).unwrap();
+        assert!(enabled_cli.test_continue);
+
+        assert!(continue_resume_support(Harness::Antigravity).is_ok());
+        assert!(continue_resume_support(Harness::ClaudeCode).is_ok());
+        assert!(continue_resume_support(Harness::OpenCode).is_ok());
+        let codex_reason = continue_resume_support(Harness::Codex).unwrap_err();
+        assert!(codex_reason.contains("codex"));
+        assert!(codex_reason.contains("--continue"));
+    }
+
+    #[test]
+    fn continue_resume_benchmarks_serialize_and_render_aligned_table_with_codex_skipped() {
+        let agents_order = [Harness::ClaudeCode, Harness::Antigravity, Harness::Codex];
+        let run_outputs = sample_run_outputs();
+        let sessions = sample_sessions();
+        let messages = sample_messages();
+        let continue_rows = vec![
+            ContinueResumeBenchmark {
+                agent: "claude".to_owned(),
+                session_id: "claude-test".to_owned(),
+                supported: true,
+                skipped_reason: None,
+                relaunch_register_ms: Some(1_850),
+                wall_ms: Some(4_200),
+                session_id_preserved: Some(true),
+                exit_code: Some(0),
+                success: true,
+            },
+            ContinueResumeBenchmark {
+                agent: "agy".to_owned(),
+                session_id: "agy-test".to_owned(),
+                supported: true,
+                skipped_reason: None,
+                relaunch_register_ms: Some(2_100),
+                wall_ms: Some(5_100),
+                session_id_preserved: Some(true),
+                exit_code: Some(0),
+                success: true,
+            },
+            ContinueResumeBenchmark {
+                agent: "opencode".to_owned(),
+                session_id: "opencode-test".to_owned(),
+                supported: true,
+                skipped_reason: None,
+                relaunch_register_ms: Some(980),
+                wall_ms: Some(2_400),
+                session_id_preserved: Some(true),
+                exit_code: Some(0),
+                success: true,
+            },
+            ContinueResumeBenchmark {
+                agent: "codex".to_owned(),
+                session_id: "codex-test".to_owned(),
+                supported: false,
+                skipped_reason: Some(
+                    "codex CLI does not support --continue resume flag".to_owned(),
+                ),
+                relaunch_register_ms: None,
+                wall_ms: None,
+                session_id_preserved: None,
+                exit_code: None,
+                success: true,
+            },
+        ];
+
+        let report = build_benchmark_report(&BenchmarkInputs {
+            nonce: "relay-abc12345",
+            agents_order: &agents_order,
+            broker_startup_ms: 45,
+            peer_registration_phase_ms: 8_900,
+            total_wall_ms: 40_200,
+            run_outputs: &run_outputs,
+            sessions: &sessions,
+            messages: &messages,
+            continue_resume: &continue_rows,
+        })
+        .expect("benchmark report with continue_resume should succeed");
+
+        assert_eq!(report.continue_resume.len(), 4);
+        let rendered = format_benchmark_tables(&report);
+        for needle in [
+            "Continue / Resume Timings",
+            "Re-Register",
+            "Preserved",
+            "claude",
+            "1850 ms",
+            "4200 ms",
+            "agy",
+            "2100 ms",
+            "opencode",
+            "980 ms",
+            "codex",
+            "skipped",
+            "codex CLI does not support --continue resume flag",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "expected {needle:?} in rendered continue table:\n{rendered}"
+            );
+        }
+
+        let json_val: serde_json::Value =
+            serde_json::to_value(&report).expect("serialize benchmark report");
+        let cont_arr = json_val["continue_resume"].as_array().unwrap();
+        assert_eq!(cont_arr.len(), 4);
+        assert_eq!(cont_arr[0]["agent"], "claude");
+        assert_eq!(cont_arr[0]["relaunch_register_ms"], 1_850);
+        assert_eq!(cont_arr[0]["session_id_preserved"], true);
+        assert_eq!(cont_arr[1]["agent"], "agy");
+        assert_eq!(cont_arr[2]["agent"], "opencode");
+        assert_eq!(cont_arr[3]["agent"], "codex");
+        assert_eq!(cont_arr[3]["supported"], false);
+        assert_eq!(
+            cont_arr[3]["skipped_reason"],
+            "codex CLI does not support --continue resume flag"
+        );
     }
 }

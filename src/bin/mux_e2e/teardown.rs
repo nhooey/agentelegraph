@@ -12,10 +12,13 @@ use crate::mux_cmux;
 use crate::mux_tmux;
 use crate::reconcile::{cmd_apply, execute_apply};
 use crate::state::{
-    build_plan, compute_desired_spec, observe_state, pid_is_alive, read_broker_port, read_pid_file,
-    read_process_cmdline, render_plan_human, to_pretty_json, value_to_pretty_json,
+    build_plan, compute_desired_spec, elapsed_ms, observe_state, pid_is_alive, read_broker_port,
+    read_pid_file, read_process_cmdline, render_plan_human, send_signal_to_pid, to_pretty_json,
+    value_to_pretty_json,
 };
-use crate::verify::{cmd_verify, emit_soak_summary, execute_verify_single};
+use crate::verify::{
+    RunBenchmarks, cmd_verify, emit_soak_summary, execute_verify_single, print_verify_human_report,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TeardownReport {
@@ -38,28 +41,6 @@ struct TeardownDryRunReport {
     would_stop_pids_in: String,
     would_teardown_mux: bool,
     would_remove_run_dir: bool,
-}
-
-fn send_signal_to_pid(pid: u32, force: bool) {
-    #[cfg(unix)]
-    {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            return;
-        };
-        let Some(rpid) = rustix::process::Pid::from_raw(raw_pid) else {
-            return;
-        };
-        let sig = if force {
-            rustix::process::Signal::KILL
-        } else {
-            rustix::process::Signal::TERM
-        };
-        let _ = rustix::process::kill_process(rpid, sig);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, force);
-    }
 }
 
 async fn terminate_recorded_pid(cfg: &RunConfig, pid_file: &Path) {
@@ -267,6 +248,8 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
         return Ok(rc);
     }
 
+    let run_started = Instant::now();
+
     if cfg.json {
         let work = async {
             let desired = compute_desired_spec(cfg, resolved_broker_bin);
@@ -274,12 +257,12 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
             let plan = build_plan(&desired, &obs);
             let plan_val = serde_json::to_value(&plan).unwrap_or(Value::Null);
 
-            let mut apply_val = Value::Null;
-            let mut verify_val = Value::Null;
+            let mut apply_report_opt = None;
+            let mut verify_report_opt = None;
 
             let mut rc = match execute_apply(cfg, resolved_broker_bin).await {
                 Ok((report, code)) => {
-                    apply_val = serde_json::to_value(&report).unwrap_or(Value::Null);
+                    apply_report_opt = Some(report);
                     code
                 }
                 Err(err) => {
@@ -291,7 +274,7 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
             if rc == EXIT_OK {
                 match execute_verify_single(cfg, resolved_broker_bin).await {
                     Ok(report) => {
-                        verify_val = serde_json::to_value(&report).unwrap_or(Value::Null);
+                        verify_report_opt = Some(report);
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
@@ -300,18 +283,39 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
                 }
             }
 
-            (rc, plan_val, apply_val, verify_val)
+            (rc, plan_val, apply_report_opt, verify_report_opt)
         };
 
-        let (rc, plan_val, apply_val, verify_val) = tokio::select! {
+        let (rc, plan_val, apply_report_opt, verify_report_opt) = tokio::select! {
             res = work => res,
-            _ = wait_termination_signal() => (EXIT_FAIL, Value::Null, Value::Null, Value::Null),
+            _ = wait_termination_signal() => (EXIT_FAIL, Value::Null, None, None),
         };
 
         let td_val = match execute_teardown(cfg).await {
             Ok(report) => serde_json::to_value(&report).unwrap_or(Value::Null),
             Err(_) => Value::Null,
         };
+        let total_run_ms = elapsed_ms(run_started);
+
+        let benchmarks = RunBenchmarks {
+            total_run_ms,
+            total_apply_ms: apply_report_opt.as_ref().map(|r| r.total_apply_ms),
+            peer_startup: apply_report_opt
+                .as_ref()
+                .map(|r| r.peer_startup.clone())
+                .unwrap_or_default(),
+            verify: verify_report_opt.as_ref().map(|r| r.timings.clone()),
+        };
+
+        let apply_val = apply_report_opt
+            .as_ref()
+            .and_then(|r| serde_json::to_value(r).ok())
+            .unwrap_or(Value::Null);
+        let verify_val = verify_report_opt
+            .as_ref()
+            .and_then(|r| serde_json::to_value(r).ok())
+            .unwrap_or(Value::Null);
+        let benchmarks_val = serde_json::to_value(&benchmarks).unwrap_or(Value::Null);
 
         let combined = json!({
             "ok": rc == EXIT_OK,
@@ -319,9 +323,13 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
             "run_id": cfg.run_id,
             "backend": cfg.backend,
             "scenario": cfg.scenario,
+            "transport": cfg.transport,
+            "workflows": cfg.workflows.kinds(),
+            "total_run_ms": total_run_ms,
             "plan": plan_val,
             "apply": apply_val,
             "verify": verify_val,
+            "benchmarks": benchmarks_val,
             "teardown": td_val
         });
         println!("{}", value_to_pretty_json(&combined)?);
@@ -334,21 +342,57 @@ pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Resul
         let plan = build_plan(&desired, &obs);
         print!("{}", render_plan_human(&plan, &cfg.checkpoints_raw));
 
-        let mut rc = match cmd_apply(cfg, resolved_broker_bin).await {
-            Ok(code) => code,
-            Err(err) => {
-                eprintln!("error: {err}");
-                err.exit_code()
-            }
-        };
-        if rc == EXIT_OK {
-            rc = match cmd_verify(cfg, resolved_broker_bin).await {
+        if !cfg.checkpoints.is_empty() {
+            let mut rc = match cmd_apply(cfg, resolved_broker_bin).await {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("error: {err}");
                     err.exit_code()
                 }
             };
+            if rc == EXIT_OK {
+                rc = match cmd_verify(cfg, resolved_broker_bin).await {
+                    Ok(code) => code,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        err.exit_code()
+                    }
+                };
+            }
+            return rc;
+        }
+
+        let (apply_report, mut rc) = match execute_apply(cfg, resolved_broker_bin).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return err.exit_code();
+            }
+        };
+        println!(
+            "Apply completed: run-id={} converged={} transport={} total_apply_ms={}",
+            cfg.run_id,
+            apply_report.converged,
+            apply_report.transport.as_str(),
+            apply_report.total_apply_ms
+        );
+        if rc == EXIT_OK {
+            match execute_verify_single(cfg, resolved_broker_bin).await {
+                Ok(verify_report) => {
+                    let total_run_ms = elapsed_ms(run_started);
+                    print_verify_human_report(
+                        cfg,
+                        &verify_report,
+                        Some(total_run_ms),
+                        Some(apply_report.total_apply_ms),
+                        &apply_report.peer_startup,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    rc = err.exit_code();
+                }
+            }
         }
         rc
     };

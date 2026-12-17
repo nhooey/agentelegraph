@@ -1,13 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentelegraph::client::mcp::McpHttpClient;
+use agentelegraph::client::mcp::{McpClientError, McpHttpClient, unwrap_tool_call_result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command as TokioCommand};
+use tokio::sync::{Mutex, oneshot};
 
-use crate::cli::{EXIT_FAIL, EXIT_OK, MockPeerArgs};
+use crate::cli::{EXIT_FAIL, EXIT_OK, MockPeerArgs, TransportArg};
 
 pub(crate) const EXPECTED_MCP_TOOLS: [&str; 5] = [
     "list_sessions",
@@ -40,10 +46,330 @@ pub(crate) enum PeerCommand {
     Quit,
     Ping,
     List,
-    Wait { timeout_arg: String, tag: String },
-    Send { target: String, body: String },
-    Revoke { arg: String },
+    Wait {
+        timeout_arg: String,
+        tag: String,
+    },
+    BgWait {
+        timeout_arg: String,
+        tag: String,
+    },
+    Send {
+        target: String,
+        body: String,
+    },
+    SendSync {
+        target: String,
+        wait_reply_seconds: u64,
+        body: String,
+    },
+    Revoke {
+        arg: String,
+    },
     Error(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MockPeerStateFile {
+    session_id: String,
+    session_secret: String,
+}
+
+#[derive(Clone)]
+struct StdioProxyClient {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<Value>>>>,
+    next_id: Arc<AtomicU64>,
+    _child: Arc<Mutex<Child>>,
+}
+
+impl StdioProxyClient {
+    async fn spawn(broker_bin: &str, mcp_url: &str, client_name: &str) -> Result<Self, String> {
+        let proxy_args = agentelegraph::setup::proxy_args_for_broker_url(mcp_url);
+        let mut child = TokioCommand::new(broker_bin)
+            .args(&proxy_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("spawn {broker_bin} mcp-proxy failed: {err}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "mcp-proxy missing stdin pipe".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "mcp-proxy missing stdout pipe".to_owned())?;
+
+        let pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let reader_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(id) = val.get("id").and_then(Value::as_u64)
+                    && let Some(tx) = reader_pending.lock().await.remove(&id)
+                {
+                    let _ = tx.send(val);
+                }
+            }
+            reader_pending.lock().await.clear();
+        });
+
+        let client = Self {
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            pending,
+            next_id: Arc::new(AtomicU64::new(1)),
+            _child: Arc::new(Mutex::new(child)),
+        };
+
+        let _ = client
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": agentelegraph::client::mcp::DEFAULT_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": client_name,
+                        "version": agentelegraph::client::mcp::DEFAULT_CLIENT_VERSION,
+                    }
+                }),
+                Some(Duration::from_secs(15)),
+            )
+            .await?;
+
+        client
+            .send_notification("notifications/initialized", None)
+            .await?;
+
+        Ok(client)
+    }
+
+    async fn write_frame(&self, frame: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(frame).map_err(|err| err.to_string())?;
+        line.push('\n');
+        let mut guard = self.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            return Err("mcp-proxy stdin is closed".to_owned());
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| format!("write to mcp-proxy stdin: {err}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|err| format!("flush mcp-proxy stdin: {err}"))
+    }
+
+    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), String> {
+        let mut payload = Map::new();
+        payload.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+        payload.insert("method".to_owned(), Value::String(method.to_owned()));
+        if let Some(p) = params {
+            payload.insert("params".to_owned(), p);
+        }
+        self.write_frame(&Value::Object(payload)).await
+    }
+
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.write_frame(&payload).await {
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
+
+        let envelope = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, rx).await {
+                Ok(Ok(val)) => val,
+                Ok(Err(_)) => return Err("mcp-proxy closed before responding".to_owned()),
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    return Err(format!("mcp-proxy request `{method}` timed out"));
+                }
+            },
+            None => rx
+                .await
+                .map_err(|_| "mcp-proxy closed before responding".to_owned())?,
+        };
+
+        if let Some(err) = envelope.get("error")
+            && !err.is_null()
+        {
+            return Err(format!("JSON-RPC error: {err}"));
+        }
+        envelope
+            .get("result")
+            .cloned()
+            .ok_or_else(|| format!("missing result in JSON-RPC response: {envelope:?}"))
+    }
+
+    async fn list_tools(&self) -> Result<Value, String> {
+        self.send_request("tools/list", json!({}), Some(Duration::from_secs(15)))
+            .await
+    }
+
+    async fn call_tool_with_timeout(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let result = self
+            .send_request(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments,
+                }),
+                timeout,
+            )
+            .await?;
+        unwrap_tool_call_result(&result)
+    }
+
+    async fn shutdown(&self) {
+        let mut guard = self.stdin.lock().await;
+        let _ = guard.take();
+        drop(guard);
+        let mut child = self._child.lock().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
+#[derive(Clone)]
+enum PeerTransport {
+    DirectHttp {
+        mcp_url: String,
+        client_name: String,
+        client: Arc<Mutex<McpHttpClient>>,
+    },
+    StdioProxy(StdioProxyClient),
+}
+
+impl PeerTransport {
+    async fn connect(args: &MockPeerArgs, client_name: &str) -> Result<Self, String> {
+        match args.transport {
+            TransportArg::StdioProxy => {
+                let broker_bin = args.broker_bin.as_deref().unwrap_or("agentelegraph");
+                let proxy = StdioProxyClient::spawn(broker_bin, &args.mcp_url, client_name).await?;
+                Ok(Self::StdioProxy(proxy))
+            }
+            TransportArg::DirectHttp => {
+                let (mcp, _) = McpHttpClient::connect_with_timeout(
+                    &args.mcp_url,
+                    client_name,
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+                Ok(Self::DirectHttp {
+                    mcp_url: args.mcp_url.clone(),
+                    client_name: client_name.to_owned(),
+                    client: Arc::new(Mutex::new(mcp)),
+                })
+            }
+        }
+    }
+
+    async fn list_tools(&self) -> Result<Value, String> {
+        match self {
+            Self::StdioProxy(proxy) => proxy.list_tools().await,
+            Self::DirectHttp { client, .. } => {
+                let mut cloned = {
+                    let mut guard = client.lock().await;
+                    let _ = guard.next_request_id();
+                    guard.clone()
+                };
+                cloned.list_tools().await.map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    async fn call_tool_with_timeout(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        match self {
+            Self::StdioProxy(proxy) => proxy.call_tool_with_timeout(name, arguments, timeout).await,
+            Self::DirectHttp {
+                mcp_url,
+                client_name,
+                client,
+            } => {
+                let mut cloned = {
+                    let mut guard = client.lock().await;
+                    let _ = guard.next_request_id();
+                    guard.clone()
+                };
+                match cloned
+                    .call_tool_with_timeout(name, arguments.clone(), timeout)
+                    .await
+                {
+                    Ok(val) => Ok(val),
+                    Err(
+                        McpClientError::Transport { .. }
+                        | McpClientError::HttpStatus {
+                            status_code: 404, ..
+                        },
+                    ) => {
+                        let (mut fresh, _) = McpHttpClient::connect_with_timeout(
+                            mcp_url,
+                            client_name,
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        .map_err(|err| err.to_string())?;
+                        let res = fresh
+                            .call_tool_with_timeout(name, arguments, timeout)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        *client.lock().await = fresh;
+                        Ok(res)
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+        }
+    }
+
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.call_tool_with_timeout(name, arguments, Some(Duration::from_secs(15)))
+            .await
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Self::StdioProxy(proxy) => proxy.shutdown().await,
+            Self::DirectHttp { .. } => {}
+        }
+    }
 }
 
 pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
@@ -208,6 +534,12 @@ pub(crate) fn parse_peer_command(raw_line: &str) -> PeerCommand {
             let tag = tokens.get(2).copied().unwrap_or("").to_owned();
             PeerCommand::Wait { timeout_arg, tag }
         }
+        "bg-wait" => {
+            let tokens: Vec<&str> = stripped.split_whitespace().collect();
+            let timeout_arg = tokens.get(1).copied().unwrap_or("30").to_owned();
+            let tag = tokens.get(2).copied().unwrap_or("").to_owned();
+            PeerCommand::BgWait { timeout_arg, tag }
+        }
         "send" => match (rest1, rest2) {
             (Some(target), Some(body)) if !target.is_empty() && !body.is_empty() => {
                 PeerCommand::Send {
@@ -217,6 +549,30 @@ pub(crate) fn parse_peer_command(raw_line: &str) -> PeerCommand {
             }
             _ => PeerCommand::Error("usage: send <to_session> <body>".to_owned()),
         },
+        "send-sync" => {
+            let mut parts = stripped.splitn(4, char::is_whitespace);
+            let _ = parts.next();
+            let target = parts.next().map(str::trim);
+            let wait_raw = parts.next().map(str::trim);
+            let body = parts.next().map(str::trim_start);
+            match (target, wait_raw, body) {
+                (Some(t), Some(w), Some(b)) if !t.is_empty() && !b.is_empty() => {
+                    match w.parse::<u64>() {
+                        Ok(wait_reply_seconds) if wait_reply_seconds > 0 => PeerCommand::SendSync {
+                            target: t.to_owned(),
+                            wait_reply_seconds,
+                            body: b.to_owned(),
+                        },
+                        _ => PeerCommand::Error(format!(
+                            "invalid wait_reply_seconds for send-sync: {w}"
+                        )),
+                    }
+                }
+                _ => PeerCommand::Error(
+                    "usage: send-sync <to_session> <wait_reply_seconds> <body>".to_owned(),
+                ),
+            }
+        }
         "revoke" => {
             let tokens: Vec<&str> = stripped.split_whitespace().collect();
             match tokens.get(1) {
@@ -237,7 +593,7 @@ pub(crate) fn resolve_revoke_message_id(arg: &str, last_sent_id: Option<i64>) ->
     arg.parse::<i64>().ok()
 }
 
-pub(crate) fn format_received_lines(messages: &[Value]) -> Vec<String> {
+pub(crate) fn format_received_lines_with_prefix(prefix: &str, messages: &[Value]) -> Vec<String> {
     messages
         .iter()
         .filter_map(Value::as_object)
@@ -250,7 +606,7 @@ pub(crate) fn format_received_lines(messages: &[Value]) -> Vec<String> {
                 .and_then(Value::as_str)
                 .unwrap_or("None");
             let body = msg.get("body").and_then(Value::as_str).unwrap_or("");
-            format!("[RECV] id={id} from={from} body={body}")
+            format!("[{prefix}] id={id} from={from} body={body}")
         })
         .collect()
 }
@@ -261,17 +617,58 @@ fn emit_line(text: &str) {
     let _ = stdout.flush();
 }
 
+fn emit_wait_payload(prefix: &str, session_id: &str, payload: &Map<String, Value>) {
+    if payload.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        emit_line(&format!("[{prefix}_CANCELLED] session_id={session_id}"));
+        return;
+    }
+    if payload.get("broker_restarting").and_then(Value::as_bool) == Some(true) {
+        emit_line(&format!("[{prefix}_RESTARTING] session_id={session_id}"));
+        return;
+    }
+    let messages: Vec<Value> = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if payload.get("timed_out").and_then(Value::as_bool) == Some(true) && messages.is_empty() {
+        emit_line(&format!("[{prefix}_TIMEOUT] session_id={session_id}"));
+        return;
+    }
+    let recv_prefix = if prefix == "BG_WAIT" {
+        "BG_RECV"
+    } else {
+        "RECV"
+    };
+    let rendered = payload.get("rendered").and_then(Value::as_str);
+    for line in format_received_lines_with_prefix(recv_prefix, &messages) {
+        emit_line(&line);
+    }
+    if let Some(rendered_text) = rendered
+        && messages.iter().any(|m| m.get("body").is_none())
+    {
+        for line in rendered_text.lines() {
+            emit_line(line);
+        }
+    }
+}
+
 struct PeerState {
-    mcp: McpHttpClient,
+    transport: PeerTransport,
     session_id: String,
     session_secret: String,
     last_sent_id: Option<i64>,
+    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, bool) {
     match cmd {
         PeerCommand::Noop => (state, false),
         PeerCommand::Quit => {
+            for handle in state.bg_tasks.drain(..) {
+                handle.abort();
+            }
+            state.transport.shutdown().await;
             emit_line(&format!("[BYE] {}", state.session_id));
             (state, true)
         }
@@ -284,7 +681,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
             (state, false)
         }
         PeerCommand::List => {
-            let res = state.mcp.call_tool("list_sessions", json!({})).await;
+            let res = state.transport.call_tool("list_sessions", json!({})).await;
             match res {
                 Ok(Value::Object(payload)) => {
                     let mut ids: Vec<String> = payload
@@ -312,11 +709,12 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
         }
         PeerCommand::Send { target, body } => {
             let res = state
-                .mcp
+                .transport
                 .call_tool(
                     "send_message",
                     json!({
                         "from_session": state.session_id,
+                        "session_secret": state.session_secret,
                         "to_session": target,
                         "body": body,
                     }),
@@ -351,17 +749,85 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
                 }
             }
         }
+        PeerCommand::SendSync {
+            target,
+            wait_reply_seconds,
+            body,
+        } => {
+            let http_timeout = Duration::from_secs(wait_reply_seconds.saturating_add(15));
+            let res = state
+                .transport
+                .call_tool_with_timeout(
+                    "send_message",
+                    json!({
+                        "from_session": state.session_id,
+                        "session_secret": state.session_secret,
+                        "to_session": target,
+                        "body": body,
+                        "wait_reply_seconds": wait_reply_seconds,
+                    }),
+                    Some(http_timeout),
+                )
+                .await;
+            match res {
+                Ok(Value::Object(payload)) => {
+                    let msg_id = payload
+                        .get("message")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_i64);
+                    state.last_sent_id = msg_id.or(state.last_sent_id);
+
+                    if payload.get("reply_timed_out").and_then(Value::as_bool) == Some(true) {
+                        emit_line(&format!("[SYNC_TIMEOUT] to={target}"));
+                        return (state, false);
+                    }
+                    if let Some(reply) = payload.get("reply").and_then(Value::as_object) {
+                        let reply_id = reply
+                            .get("id")
+                            .map_or_else(|| "None".to_owned(), Value::to_string);
+                        let reply_from = reply
+                            .get("from_session")
+                            .and_then(Value::as_str)
+                            .unwrap_or("None");
+                        let reply_body = reply.get("body").and_then(Value::as_str).unwrap_or("");
+                        emit_line(&format!(
+                            "[SYNC_REPLY] id={reply_id} from={reply_from} body={reply_body}"
+                        ));
+                        if reply.get("body").is_none()
+                            && let Some(rendered) = payload.get("rendered").and_then(Value::as_str)
+                        {
+                            for line in rendered.lines() {
+                                emit_line(line);
+                            }
+                        }
+                    } else {
+                        emit_line("[ERR] send-sync returned without reply or timeout");
+                    }
+                    (state, false)
+                }
+                Ok(_) => {
+                    emit_line("[ERR] send-sync failed: unexpected payload");
+                    (state, false)
+                }
+                Err(err) => {
+                    emit_line(&format!("[ERR] send-sync failed: {err}"));
+                    (state, false)
+                }
+            }
+        }
         PeerCommand::Revoke { arg } => {
             let Some(resolved_id) = resolve_revoke_message_id(&arg, state.last_sent_id) else {
                 emit_line(&format!("[ERR] invalid message id for revoke: {arg}"));
                 return (state, false);
             };
             let res = state
-                .mcp
+                .transport
                 .call_tool(
                     "revoke_message",
                     json!({
                         "from_session": state.session_id,
+                        "session_secret": state.session_secret,
                         "message_id": resolved_id,
                     }),
                 )
@@ -401,7 +867,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
                 Duration::from_secs(u64::try_from(wait_seconds).unwrap_or(0) + 15)
             };
             let res = state
-                .mcp
+                .transport
                 .call_tool_with_timeout(
                     "wait_for_message",
                     json!({
@@ -414,39 +880,71 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
                 .await;
             match res {
                 Ok(Value::Object(payload)) => {
-                    if payload.get("cancelled").and_then(Value::as_bool) == Some(true) {
-                        emit_line(&format!("[WAIT_CANCELLED] session_id={}", state.session_id));
-                        return (state, false);
-                    }
-                    let messages: Vec<Value> = payload
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    if payload.get("timed_out").and_then(Value::as_bool) == Some(true)
-                        && messages.is_empty()
-                    {
-                        emit_line(&format!("[WAIT_TIMEOUT] session_id={}", state.session_id));
-                        return (state, false);
-                    }
-                    let rendered = payload.get("rendered").and_then(Value::as_str);
-                    for line in format_received_lines(&messages) {
-                        emit_line(&line);
-                    }
-                    if let Some(rendered_text) = rendered
-                        && messages.iter().any(|m| m.get("body").is_none())
-                    {
-                        for line in rendered_text.lines() {
-                            emit_line(line);
-                        }
-                    }
+                    emit_wait_payload("WAIT", &state.session_id, &payload);
                 }
                 Ok(_) => emit_line("[ERR] wait_for_message failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] wait_for_message failed: {err}")),
             }
             (state, false)
         }
+        PeerCommand::BgWait { timeout_arg, tag } => {
+            let Ok(wait_seconds) = timeout_arg.parse::<i64>() else {
+                emit_line(&format!("[ERR] invalid bg-wait timeout: {timeout_arg}"));
+                return (state, false);
+            };
+            let tag_suffix = if tag.is_empty() {
+                String::new()
+            } else {
+                format!(" tag={tag}")
+            };
+            emit_line(&format!(
+                "[BG_WAIT_BEGIN] session_id={} timeout={wait_seconds}{tag_suffix}",
+                state.session_id
+            ));
+            let http_timeout = if wait_seconds < 0 {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_secs(u64::try_from(wait_seconds).unwrap_or(0) + 15)
+            };
+            let transport = state.transport.clone();
+            let session_id = state.session_id.clone();
+            let session_secret = state.session_secret.clone();
+            let handle = tokio::spawn(async move {
+                let res = transport
+                    .call_tool_with_timeout(
+                        "wait_for_message",
+                        json!({
+                            "session_id": session_id,
+                            "session_secret": session_secret,
+                            "timeout_seconds": wait_seconds,
+                        }),
+                        Some(http_timeout),
+                    )
+                    .await;
+                match res {
+                    Ok(Value::Object(payload)) => {
+                        emit_wait_payload("BG_WAIT", &session_id, &payload);
+                    }
+                    Ok(_) => emit_line("[BG_ERR] wait_for_message failed: unexpected payload"),
+                    Err(err) => emit_line(&format!("[BG_ERR] wait_for_message failed: {err}")),
+                }
+            });
+            state.bg_tasks.push(handle);
+            (state, false)
+        }
     }
+}
+
+fn load_state_file(path: &Path) -> Result<MockPeerStateFile, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("read mock state {}: {err}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|err| format!("parse mock state {}: {err}", path.display()))
+}
+
+fn save_state_file(path: &Path, state: &MockPeerStateFile) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(state).map_err(|err| err.to_string())?;
+    std::fs::write(path, format!("{serialized}\n"))
+        .map_err(|err| format!("write mock state {}: {err}", path.display()))
 }
 
 pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
@@ -457,30 +955,49 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         }
     }
 
+    let (resolved_session_id, cached_secret) = if args.resume {
+        let Some(state_path) = args.state_file.as_deref() else {
+            emit_line("[FATAL] --resume requires --state-file");
+            return EXIT_FAIL;
+        };
+        match load_state_file(state_path) {
+            Ok(saved) => (saved.session_id, Some(saved.session_secret)),
+            Err(err) => {
+                emit_line(&format!("[FATAL] resume load failed: {err}"));
+                return EXIT_FAIL;
+            }
+        }
+    } else {
+        match args.session_id.clone() {
+            Some(sid) if !sid.trim().is_empty() => (sid, None),
+            _ => {
+                emit_line("[FATAL] --session-id is required unless --resume is set");
+                return EXIT_FAIL;
+            }
+        }
+    };
+
     emit_line(&format!(
-        "[BANNER] agentelegraph-e2e={} role={} session_id={} mcp_url={}",
-        args.run_id, args.role, args.session_id, args.mcp_url
+        "[BANNER] agentelegraph-e2e={} role={} session_id={} mcp_url={} transport={}",
+        args.run_id,
+        args.role,
+        resolved_session_id,
+        args.mcp_url,
+        args.transport.as_str()
     ));
 
     let client_name = format!("agentelegraph-e2e-{}-{}", args.run_id, args.role);
-    let (mut mcp, _) = match McpHttpClient::connect_with_timeout(
-        &args.mcp_url,
-        &client_name,
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        Ok(pair) => pair,
+    let transport = match PeerTransport::connect(&args, &client_name).await {
+        Ok(t) => t,
         Err(err) => {
             emit_line(&format!("[FATAL] MCP initialize failed: {err}"));
             return EXIT_FAIL;
         }
     };
 
-    let tools_res = mcp
+    let tools_res = transport
         .list_tools()
         .await
-        .map_err(|err| err.to_string())
         .and_then(|res| extract_tools_list(&res));
     let tools = match tools_res {
         Ok(t) => t,
@@ -500,17 +1017,27 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     }
     emit_line(&format!("[TOOLS] {}", validation.present.join(",")));
 
-    let reg_res = mcp
-        .call_tool(
-            "register",
-            json!({
-                "session_id": args.session_id,
-                "vendor": args.vendor,
-                "workspace": args.workspace,
-                "mode": "listen",
-                "description": format!("agentelegraph-e2e {} {}", args.run_id, args.role),
-            }),
-        )
+    let mut reg_args = Map::new();
+    reg_args.insert(
+        "session_id".to_owned(),
+        Value::String(resolved_session_id.clone()),
+    );
+    reg_args.insert("vendor".to_owned(), Value::String(args.vendor.clone()));
+    reg_args.insert(
+        "workspace".to_owned(),
+        Value::String(args.workspace.clone()),
+    );
+    reg_args.insert("mode".to_owned(), Value::String("listen".to_owned()));
+    reg_args.insert(
+        "description".to_owned(),
+        Value::String(format!("agentelegraph-e2e {} {}", args.run_id, args.role)),
+    );
+    if let Some(secret) = cached_secret {
+        reg_args.insert("session_secret".to_owned(), Value::String(secret));
+    }
+
+    let reg_res = transport
+        .call_tool("register", Value::Object(reg_args))
         .await;
 
     let reg_payload = match reg_res {
@@ -535,6 +1062,19 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         return EXIT_FAIL;
     }
 
+    if let Some(state_path) = args.state_file.as_deref()
+        && let Err(err) = save_state_file(
+            state_path,
+            &MockPeerStateFile {
+                session_id: resolved_session_id.clone(),
+                session_secret: session_secret.clone(),
+            },
+        )
+    {
+        emit_line(&format!("[FATAL] save state failed: {err}"));
+        return EXIT_FAIL;
+    }
+
     let mut peer_ids: Vec<String> = reg_payload
         .get("active_peers")
         .and_then(Value::as_array)
@@ -552,18 +1092,27 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    emit_line(&format!(
-        "[REGISTERED] session_id={} created={created} peers={}",
-        args.session_id,
-        peer_ids.join(",")
-    ));
-    emit_line(&format!("[READY] {}", args.session_id));
+    if args.resume {
+        emit_line(&format!(
+            "[RESUMED] session_id={} created={created} peers={}",
+            resolved_session_id,
+            peer_ids.join(",")
+        ));
+    } else {
+        emit_line(&format!(
+            "[REGISTERED] session_id={} created={created} peers={}",
+            resolved_session_id,
+            peer_ids.join(",")
+        ));
+    }
+    emit_line(&format!("[READY] {}", resolved_session_id));
 
     let mut state = PeerState {
-        mcp,
-        session_id: args.session_id,
+        transport,
+        session_id: resolved_session_id,
         session_secret,
         last_sent_id: None,
+        bg_tasks: Vec::new(),
     };
 
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
@@ -604,6 +1153,7 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         let next_line = tokio::select! {
             item = line_rx.recv() => item.flatten(),
             _ = tokio::signal::ctrl_c() => {
+                state.transport.shutdown().await;
                 emit_line("[SIGNAL] shutting down");
                 return EXIT_OK;
             }
@@ -617,12 +1167,14 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
                 #[cfg(not(unix))]
                 std::future::pending::<()>().await;
             } => {
+                state.transport.shutdown().await;
                 emit_line("[SIGNAL] shutting down");
                 return EXIT_OK;
             }
         };
 
         let Some(raw_line) = next_line else {
+            state.transport.shutdown().await;
             emit_line(&format!("[EOF] {}", state.session_id));
             return EXIT_OK;
         };
@@ -678,12 +1230,35 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_peer_command("bg-wait 45 park-1"),
+            PeerCommand::BgWait {
+                timeout_arg: "45".to_owned(),
+                tag: "park-1".to_owned()
+            }
+        );
+        assert_eq!(
             parse_peer_command("send peer-b hello world"),
             PeerCommand::Send {
                 target: "peer-b".to_owned(),
                 body: "hello world".to_owned()
             }
         );
+        assert_eq!(
+            parse_peer_command("send-sync peer-b 20 SYNC_PING nonce-1"),
+            PeerCommand::SendSync {
+                target: "peer-b".to_owned(),
+                wait_reply_seconds: 20,
+                body: "SYNC_PING nonce-1".to_owned()
+            }
+        );
+        assert!(matches!(
+            parse_peer_command("send-sync peer-b 0 body"),
+            PeerCommand::Error(_)
+        ));
+        assert!(matches!(
+            parse_peer_command("send-sync peer-b abc body"),
+            PeerCommand::Error(_)
+        ));
         assert_eq!(
             parse_peer_command("revoke last"),
             PeerCommand::Revoke {

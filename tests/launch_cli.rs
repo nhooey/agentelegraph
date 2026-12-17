@@ -2041,3 +2041,218 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
         "expected fallback register prompt when broker unreachable, got: {offline_stdout:?}"
     );
 }
+
+#[test]
+fn launch_continue_preserves_resumed_title_and_omits_name_across_all_supported_harnesses() {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path().join("demo-continue-ws");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // 1. Listen mode `--continue` and `-c` across `agy`, `claude`, and `opencode`.
+    for harness in ["agy", "claude", "opencode"] {
+        for flag in ["--continue", "-c"] {
+            let out = agentelegraph_cmd()
+                .current_dir(&workdir)
+                .env_remove(ENV_LAUNCH_NAME)
+                .env_remove(ENV_LAUNCH_MODE)
+                .args(["launch", "--dry-run", harness, "--", flag])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{harness} {flag} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(&format!(" {flag}")),
+                "expected {harness} to forward {flag}, got: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("AGENTELEGRAPH_LAUNCH_NAME="),
+                "{harness} {flag} must not force AGENTELEGRAPH_LAUNCH_NAME: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("--name"),
+                "{harness} {flag} must not force --name: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("demo-continue-ws"),
+                "{harness} {flag} must not default to workspace basename: {stdout:?}"
+            );
+            if matches!(harness, "agy" | "claude") {
+                assert!(
+                    stdout.contains("preserving resumed session title"),
+                    "{harness} {flag} listen mode must preserve resumed session title: {stdout:?}"
+                );
+            }
+        }
+    }
+
+    // 2. OpenCode with `hook_pre_register=false` still preserves resumed title without forcing `--name`.
+    let oc_legacy = agentelegraph_cmd()
+        .current_dir(&workdir)
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("AGENTELEGRAPH__LAUNCH__HOOK_PRE_REGISTER", "false")
+        .args(["launch", "--dry-run", "opencode", "--", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        oc_legacy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&oc_legacy.stderr)
+    );
+    let oc_legacy_stdout = String::from_utf8_lossy(&oc_legacy.stdout);
+    assert!(
+        oc_legacy_stdout.contains("opencode --continue --prompt "),
+        "expected opencode --continue with --prompt when hook_pre_register=false: {oc_legacy_stdout:?}"
+    );
+    assert!(
+        oc_legacy_stdout.contains("preserving resumed session title"),
+        "expected opencode resumed title hint: {oc_legacy_stdout:?}"
+    );
+    assert!(
+        !oc_legacy_stdout.contains("AGENTELEGRAPH_LAUNCH_NAME=")
+            && !oc_legacy_stdout.contains("--name"),
+        "opencode --continue must not force name: {oc_legacy_stdout:?}"
+    );
+
+    // 3. On-demand mode `--continue` across all three harnesses omits `--name` and forwards `--continue`.
+    for harness in ["agy", "claude", "opencode"] {
+        let out = agentelegraph_cmd()
+            .current_dir(&workdir)
+            .env_remove(ENV_LAUNCH_NAME)
+            .env_remove(ENV_LAUNCH_MODE)
+            .args([
+                "launch",
+                "--dry-run",
+                "--mode",
+                "on-demand",
+                harness,
+                "--",
+                "--continue",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim(),
+            format!("AGENTELEGRAPH_LAUNCH_MODE=on-demand {harness} --continue"),
+            "unexpected on-demand --continue dry-run for {harness}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_continue_surface_rewrite_applies_only_to_agy_and_execs_cleanly() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let state_root = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let target_bin =
+        copy_executable_fixture(bin_dir.path(), "mock-cli", "launch/launch_target_ok.sh");
+    let target_str = target_bin.to_string_lossy().into_owned();
+
+    // Seed a surface conversation mapping in XDG_STATE_HOME for CMUX_SURFACE_ID + ws.
+    let mut start_child = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:continue-all")
+        .env(ENV_LAUNCH_NAME, "resumed-peer")
+        .args(["hook", "antigravity-session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    start_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "conversationId": "conv-continue-all",
+                "cwd": ws.path().to_string_lossy(),
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let start_out = start_child.wait_with_output().unwrap();
+    assert!(
+        start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // 1. `agy -- --continue` rewrites to `--conversation=conv-continue-all` when exec'd.
+    let agy_exec = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .env_remove(ENV_LAUNCH_NAME)
+        .env_remove(ENV_LAUNCH_MODE)
+        .env("XDG_STATE_HOME", state_root.path())
+        .env("CMUX_SURFACE_ID", "surface:continue-all")
+        .args(["launch", "agy", "--bin", &target_str, "--", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        agy_exec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&agy_exec.stderr)
+    );
+    let agy_stdout = String::from_utf8_lossy(&agy_exec.stdout);
+    assert!(
+        agy_stdout.contains("--conversation=conv-continue-all"),
+        "expected agy --continue to rewrite to --conversation=conv-continue-all: {agy_stdout:?}"
+    );
+    assert!(
+        !agy_stdout.contains("--continue") && !agy_stdout.contains("--name"),
+        "expected bare --continue replaced and no --name: {agy_stdout:?}"
+    );
+    assert!(
+        agy_stdout.contains("preserving resumed session title"),
+        "expected resumed title preservation for agy: {agy_stdout:?}"
+    );
+
+    // 2. `claude -- --continue` and `opencode -- --continue` keep `--continue` untouched and omit `--name`.
+    for harness in ["claude", "opencode"] {
+        let exec_out = agentelegraph_cmd()
+            .current_dir(ws.path())
+            .env_remove(ENV_LAUNCH_NAME)
+            .env_remove(ENV_LAUNCH_MODE)
+            .env("XDG_STATE_HOME", state_root.path())
+            .env("CMUX_SURFACE_ID", "surface:continue-all")
+            .args(["launch", harness, "--bin", &target_str, "--", "--continue"])
+            .output()
+            .unwrap();
+        assert!(
+            exec_out.status.success(),
+            "{harness} exec failed: {}",
+            String::from_utf8_lossy(&exec_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&exec_out.stdout);
+        assert!(
+            stdout.contains("TARGET_OK:--continue"),
+            "expected {harness} to receive literal --continue: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("--conversation=") && !stdout.contains("--name"),
+            "{harness} must not rewrite --continue or force --name: {stdout:?}"
+        );
+        if harness == "claude" {
+            assert!(
+                stdout.contains("preserving resumed session title"),
+                "expected resumed title preservation for claude: {stdout:?}"
+            );
+        }
+    }
+}
