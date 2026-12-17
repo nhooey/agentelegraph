@@ -1,0 +1,21 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# Release hosting backend
+hosting = "github"
+# The installers to generate for each app
+installers = ["homebrew"]
+# A GitHub repo to push Homebrew formulas to
+tap = "nhooey/homebrew-tap"
+# Publish jobs to run
+publish-jobs = ["homebrew"]
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-apple-darwin"]
+
+# Only distribute the primary broker binary
+[dist.binaries]
+"*" = ["agentelegraph"]

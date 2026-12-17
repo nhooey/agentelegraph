@@ -8,6 +8,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Lightweight local Streamable HTTP MCP broker for peer-to-peer messaging across interactive AI coding agent sessions"
 license = "MIT"
+repository = "https://github.com/nhooey/agentelegraph"
+homepage = "https://github.com/nhooey/agentelegraph"
 
 [lib]
 name = "agentelegraph"
@@ -83,3 +85,8 @@ wildcard_enum_match_arm = "deny"
 
 [lints]
 workspace = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
