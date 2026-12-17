@@ -17,7 +17,7 @@ use super::format::{DisplayFormat, RenderTarget, format_relative_age};
 use super::table::{SessionRow, format_sessions_with_style};
 use super::{
     InboundMessageSummary, format_inbound_batch_plain_summaries_with_style,
-    format_registration_with_style_and_duration, format_revoke_with_style,
+    format_registration_with_style, format_revoke_with_style,
 };
 
 /// Formats a structured broker MCP tool response JSON envelope into a human-readable
@@ -82,13 +82,8 @@ fn format_register_envelope(
     let mode = non_empty_str(envelope.get("mode"))
         .and_then(|raw| RegisterMode::parse(raw).ok())
         .unwrap_or_default();
-    let duration_ms = envelope.get("duration_ms").and_then(Value::as_u64);
-    Some(format_registration_with_style_and_duration(
-        session_id,
-        mode,
-        duration_ms,
-        fmt,
-        target,
+    Some(format_registration_with_style(
+        session_id, mode, fmt, target,
     ))
 }
 

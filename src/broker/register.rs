@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
     ClientVendor, RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
-    format_registration_with_style_and_duration,
+    format_registration_with_style,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
@@ -81,10 +81,9 @@ impl BrokerService {
         });
         let echo_rendered = self.should_echo_rendered_for_vendor(&stored.session.vendor);
         let rendered = echo_rendered.then(|| {
-            format_registration_with_style_and_duration(
+            format_registration_with_style(
                 stored.session.session_id.as_str(),
                 mode,
-                duration_ms,
                 &self.display,
                 RenderTarget::Markdown,
             )
