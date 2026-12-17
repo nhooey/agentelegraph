@@ -10,7 +10,7 @@ use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_saf
 use agentelegraph::server::serve;
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use super::ServeOverrides;
+use crate::cli::ServeOverrides;
 
 pub async fn run(overrides: &ServeOverrides) -> ExitCode {
     let flags = FlagOverrides::from(overrides);

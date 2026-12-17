@@ -1,21 +1,9 @@
 //! Command-line argument definitions and subcommand dispatch.
 
-mod cancel_waiter;
+mod broker;
 mod config;
-mod credentials;
-mod hook;
-mod launch;
-mod mcp_proxy;
-mod preview;
-mod push_bridge;
-mod revoke;
-mod send;
-mod serve;
-mod session_title;
-mod sessions;
-mod setup;
-mod status;
-mod wait;
+mod daemon;
+mod harness;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -393,7 +381,7 @@ pub enum Command {
         /// Poll interval in milliseconds between broker inbox checks.
         #[arg(
             long = "poll-interval-ms",
-            default_value_t = push_bridge::DEFAULT_POLL_INTERVAL_MS,
+            default_value_t = daemon::push_bridge::DEFAULT_POLL_INTERVAL_MS,
             value_parser = clap::value_parser!(u64).range(10..),
             value_name = "MS"
         )]
@@ -401,7 +389,7 @@ pub enum Command {
         /// Bounded timeout in milliseconds for each `agentapi send-message` invocation.
         #[arg(
             long = "agentapi-timeout-ms",
-            default_value_t = push_bridge::DEFAULT_AGENTAPI_TIMEOUT_MS,
+            default_value_t = daemon::push_bridge::DEFAULT_AGENTAPI_TIMEOUT_MS,
             value_parser = clap::value_parser!(u64).range(100..),
             value_name = "MS"
         )]
@@ -418,7 +406,7 @@ pub enum PushBridgeHarnessArg {
     AntigravityApp,
 }
 
-impl From<PushBridgeHarnessArg> for push_bridge::PushBridgeHarness {
+impl From<PushBridgeHarnessArg> for daemon::push_bridge::PushBridgeHarness {
     fn from(value: PushBridgeHarnessArg) -> Self {
         match value {
             PushBridgeHarnessArg::AntigravityApp => Self::AntigravityApp,
@@ -535,8 +523,8 @@ pub enum HookCommand {
 /// Dispatches the parsed CLI invocation and returns the process exit code.
 pub async fn run(cli: Cli) -> ExitCode {
     match cli.command {
-        Some(Command::Config { action }) => config::run(action),
-        Some(Command::Hook { action }) => hook::run(action).await,
+        Some(Command::Config { action }) => config::manage::run(action),
+        Some(Command::Hook { action }) => harness::hook::run(action).await,
         Some(Command::Setup {
             broker,
             dry_run,
@@ -546,7 +534,7 @@ pub async fn run(cli: Cli) -> ExitCode {
         }) => {
             let harnesses =
                 clients.map(|items| items.into_iter().map(Harness::from).collect::<Vec<_>>());
-            setup::run(&broker, dry_run, harnesses, service, direct_http)
+            config::setup::run(&broker, dry_run, harnesses, service, direct_http)
         }
         Some(Command::Launch {
             harness,
@@ -569,7 +557,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             } else {
                 None
             };
-            launch::run(launch::LaunchRequest {
+            harness::launch::run(harness::launch::LaunchRequest {
                 harness: harness.into(),
                 broker: &broker,
                 bin: bin.as_deref(),
@@ -587,10 +575,12 @@ pub async fn run(cli: Cli) -> ExitCode {
         Some(Command::McpProxy {
             broker,
             reconnect_timeout_seconds,
-        }) => mcp_proxy::run(&broker, reconnect_timeout_seconds).await,
-        Some(Command::Preview { config, format }) => preview::run(config.as_deref(), format),
+        }) => daemon::mcp_proxy::run(&broker, reconnect_timeout_seconds).await,
+        Some(Command::Preview { config, format }) => {
+            config::preview::run(config.as_deref(), format)
+        }
         Some(Command::SessionTitle { set, ensure, json }) => {
-            session_title::run(set.as_deref(), ensure.as_deref(), json).await
+            harness::session_title::run(set.as_deref(), ensure.as_deref(), json).await
         }
         Some(Command::PushBridge {
             harness,
@@ -601,7 +591,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             once,
         }) => {
             let flags = FlagOverrides::from(&broker);
-            push_bridge::run(
+            daemon::push_bridge::run(
                 harness.into(),
                 broker.config.as_deref(),
                 &flags,
@@ -614,11 +604,11 @@ pub async fn run(cli: Cli) -> ExitCode {
         }
         Some(Command::Status { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
-            status::run(broker.config.as_deref(), &flags, json).await
+            broker::status::run(broker.config.as_deref(), &flags, json).await
         }
         Some(Command::Sessions { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
-            sessions::run(broker.config.as_deref(), &flags, json).await
+            broker::sessions::run(broker.config.as_deref(), &flags, json).await
         }
         Some(Command::Send(send_cmd)) => {
             let SendCommandArgs {
@@ -645,7 +635,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 json,
             } = *send_cmd;
             let flags = FlagOverrides::from(&broker);
-            let args = send::SendCliArgs {
+            let args = broker::send::SendCliArgs {
                 to_session,
                 body_positional,
                 body_flag,
@@ -667,7 +657,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 dry_run,
                 json,
             };
-            send::run(broker.config.as_deref(), &flags, &args).await
+            broker::send::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Wait {
             broker,
@@ -677,7 +667,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             json,
         }) => {
             let flags = FlagOverrides::from(&broker);
-            wait::run(
+            broker::wait::run(
                 broker.config.as_deref(),
                 &flags,
                 session.as_deref(),
@@ -695,7 +685,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             json,
         }) => {
             let flags = FlagOverrides::from(&broker);
-            revoke::run(
+            broker::revoke::run(
                 broker.config.as_deref(),
                 &flags,
                 message_id,
@@ -712,7 +702,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             json,
         }) => {
             let flags = FlagOverrides::from(&broker);
-            cancel_waiter::run(
+            broker::cancel_waiter::run(
                 broker.config.as_deref(),
                 &flags,
                 session_id.as_deref(),
@@ -721,8 +711,8 @@ pub async fn run(cli: Cli) -> ExitCode {
             )
             .await
         }
-        Some(Command::Serve { overrides }) => serve::run(&overrides).await,
-        None => serve::run(&cli.serve).await,
+        Some(Command::Serve { overrides }) => daemon::serve::run(&overrides).await,
+        None => daemon::serve::run(&cli.serve).await,
     }
 }
 

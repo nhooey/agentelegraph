@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use super::HookCommand;
+use crate::cli::HookCommand;
 
 enum SyncHookAction {
     ClaudePreRegister,

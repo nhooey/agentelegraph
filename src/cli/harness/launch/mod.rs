@@ -35,7 +35,7 @@ use agentelegraph::protocol::http::RegisterParams;
 use agentelegraph::util::xdg::{app_state_dir, non_empty_trimmed};
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
-use super::BrokerEndpointArgs;
+use crate::cli::BrokerEndpointArgs;
 use name_prompt::{LaunchNameResolution, resolve_final_launch_name};
 
 pub struct LaunchRequest<'a> {
