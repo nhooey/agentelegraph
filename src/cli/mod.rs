@@ -13,6 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use agentelegraph::client::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy};
 use agentelegraph::core::{Harness, PreviewMode, RegisterMode};
+use agentelegraph::setup::SetupClient;
 
 #[derive(Debug, Parser)]
 #[command(name = "agentelegraph", version, about)]
@@ -283,9 +284,9 @@ pub enum Command {
         /// Preview planned writes without modifying disk.
         #[arg(long)]
         dry_run: bool,
-        /// Clients to configure (auto-detects installed CLIs on PATH when omitted).
+        /// Clients to configure (auto-detects installed CLIs on PATH and Claude Desktop when omitted).
         #[arg(long, value_delimiter = ',')]
-        clients: Option<Vec<HarnessArg>>,
+        clients: Option<Vec<SetupClientArg>>,
         /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
         #[arg(long)]
         service: bool,
@@ -434,6 +435,28 @@ impl From<HarnessArg> for Harness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SetupClientArg {
+    Agy,
+    Claude,
+    #[value(name = "claude-desktop")]
+    ClaudeDesktop,
+    Codex,
+    Opencode,
+}
+
+impl From<SetupClientArg> for SetupClient {
+    fn from(value: SetupClientArg) -> Self {
+        match value {
+            SetupClientArg::Agy => Self::Harness(Harness::Antigravity),
+            SetupClientArg::Claude => Self::Harness(Harness::ClaudeCode),
+            SetupClientArg::ClaudeDesktop => Self::ClaudeDesktop,
+            SetupClientArg::Codex => Self::Harness(Harness::Codex),
+            SetupClientArg::Opencode => Self::Harness(Harness::OpenCode),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RegisterModeArg {
     Listen,
     OnDemand,
@@ -532,9 +555,9 @@ pub async fn run(cli: Cli) -> ExitCode {
             service,
             direct_http,
         }) => {
-            let harnesses =
-                clients.map(|items| items.into_iter().map(Harness::from).collect::<Vec<_>>());
-            config::setup::run(&broker, dry_run, harnesses, service, direct_http)
+            let setup_clients =
+                clients.map(|items| items.into_iter().map(SetupClient::from).collect::<Vec<_>>());
+            config::setup::run(&broker, dry_run, setup_clients, service, direct_http)
         }
         Some(Command::Launch {
             harness,
@@ -758,6 +781,25 @@ mod tests {
                 "--mcp-path",
                 "/custom",
                 "--direct-http"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "setup",
+                "--clients",
+                "claude-desktop",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "setup",
+                "--clients",
+                "claude,claude-desktop,agy,codex,opencode"
             ])
             .is_ok()
         );

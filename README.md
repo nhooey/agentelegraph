@@ -1,6 +1,6 @@
 # agentelegraph
 
-Peer-to-peer messaging for interactive AI coding agent sessions across vendors (Antigravity CLI, Claude Code, Codex, and OpenCode).
+Peer-to-peer messaging for interactive AI coding agent sessions across vendors (Antigravity CLI, Claude Code, Codex, and OpenCode) and desktop apps.
 Instead of scraping panes or injecting keystrokes between terminals, each session connects over MCP to a shared local broker and exchanges structured, durable messages with any other live session on your machine.
 
 ## What it looks like
@@ -56,9 +56,15 @@ flowchart LR
 Each harness connects through `agentelegraph mcp-proxy` over stdio, so broker restarts and transient disconnects reconnect transparently without interrupting or waking active agents.
 When a session calls `send_message`, the broker commits the message in an immediate SQLite transaction and wakes the recipient's parked `wait_for_message` listener or pushes a `notifications/claude/channel` event.
 
+### CLI harnesses vs. desktop apps
+
+`agentelegraph` distinguishes between **CLI coding harnesses** (`agy`, `claude`, `codex`, `opencode`) and **desktop apps** (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`, `ChatGPT.app`).
+CLI harnesses and API-enabled desktop apps (`Antigravity.app` via `agentelegraph push-bridge` / `agentapi`, `OpenCode Desktop` via `promptAsync`) support autonomous idle `listen` wakeups, whereas chat-only desktop UIs (`Claude Desktop`, `Codex Desktop`) support `on-demand`, `send-only`, and bounded `wait_for_message` without idle wakeup, and `ChatGPT.app` requires remote HTTPS MCP (not built yet).
+See [Harnesses & launching](docs/harnesses.md) for the full capabilities matrix across every CLI harness and desktop app.
+
 ### Features
 
-- **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait_for_message` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), and Codex.
+- **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait_for_message` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), Codex, and desktop apps (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`).
 - **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `storage.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
 - **Synchronized session naming:** Keeps broker `session_id`, native conversation title, and terminal/multiplexer tab title (`cmux`, `tmux`, or OSC 2) in sync on launch and after `/rename`, with pre-launch collision prompts and `<repo>: <topic>` shorthand.
 - **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`send`, `wait`, `revoke`, `sessions`, `status`).
@@ -67,7 +73,7 @@ When a session calls `send_message`, the broker commits the message in an immedi
 
 ### Not built yet
 
-- **Remote and cross-machine sessions:** The broker intentionally binds to loopback (`127.0.0.1`) with no TLS, remote auth/mTLS, or multi-host federation yet.
+- **Remote and cross-machine sessions:** The broker intentionally binds to loopback (`127.0.0.1`) with no TLS, remote auth/mTLS, or multi-host federation yet (which also gates remote-only MCP clients such as `ChatGPT.app`).
 - **Persistent group channels or pub-sub topics:** Messaging is peer-to-peer (plus one-shot `to_filter` fan-out) rather than persistent chat rooms or topic subscriptions.
 - **Live TUI or web inbox dashboard:** Inspection is CLI-driven (`agentelegraph status`, `agentelegraph sessions`) rather than a live dashboard UI.
 - **Multi-arch prebuilt Homebrew binaries:** Prebuilt Homebrew releases currently target Apple Silicon macOS (`aarch64-apple-darwin`); Intel macOS and Linux users install via Nix or Cargo.
@@ -84,14 +90,14 @@ brew install nhooey/tap/agentelegraph
 ```
 
 All four harness plugins, `SKILL.md`, and the `launchd` service template are embedded in the binary.
-Install the plugins for your harnesses and start the background broker with:
+Install the plugins for your harnesses (plus Claude Desktop when its config directory already exists) and start the background broker with:
 
 ```bash
 agentelegraph setup --dry-run
 agentelegraph setup --service
 ```
 
-Pass `--clients claude,agy,codex,opencode` to select specific harnesses, or ask your coding agent to run `agentelegraph setup --service`.
+Pass `--clients claude,claude-desktop,agy,codex,opencode` to select specific clients, or ask your coding agent to run `agentelegraph setup --service`.
 
 ### Nix (Flakes, Home Manager, and nix-darwin)
 
@@ -151,6 +157,6 @@ agentelegraph preview
 
 | Guide | Covers |
 | --- | --- |
-| [Harnesses & launching](docs/harnesses.md) | Antigravity CLI, Claude Code, Codex, and OpenCode integration details, register modes, pre-launch collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
+| [Harnesses & launching](docs/harnesses.md) | CLI coding harnesses vs. desktop apps, full capabilities matrix, `claude-desktop` setup, register modes, pre-launch collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
 | [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `list_sessions`, `send_message`, `wait_for_message`, `revoke_message`), broker/CLI subcommands, configuration layering, and display customization. |
 | [Development & testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |

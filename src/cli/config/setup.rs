@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::core::Harness;
 use agentelegraph::setup::{
-    McpTransportMode, apply_plan, detect_installed_clients, is_temporary_build_path,
+    McpTransportMode, SetupClient, apply_plan, detect_installed_clients, is_temporary_build_path,
     launchd_plist_path, plan_setup,
 };
 use agentelegraph::util::shell_quote;
@@ -14,7 +13,7 @@ use crate::cli::BrokerUrlArgs;
 pub fn run(
     broker: &BrokerUrlArgs,
     dry_run: bool,
-    clients: Option<Vec<Harness>>,
+    clients: Option<Vec<SetupClient>>,
     service: bool,
     direct_http: bool,
 ) -> ExitCode {
@@ -57,14 +56,35 @@ pub fn run(
             "warning: --service generates a macOS launchd plist, which is not used on this OS"
         );
     }
-    let selected =
-        clients.unwrap_or_else(|| detect_installed_clients(std::env::var_os("PATH").as_deref()));
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let selected = clients.unwrap_or_else(|| {
+        detect_installed_clients(
+            std::env::var_os("PATH").as_deref(),
+            &home,
+            xdg_config_home.as_deref(),
+        )
+    });
+    if direct_http && selected.contains(&SetupClient::ClaudeDesktop) {
+        eprintln!(
+            "warning: Claude Desktop only supports stdio MCP servers; writing `agentelegraph mcp-proxy` instead of --direct-http for claude-desktop"
+        );
+    }
     let transport = if direct_http {
         McpTransportMode::DirectHttp
     } else {
         McpTransportMode::StdioProxy
     };
-    let files = match plan_setup(&selected, service, &home, &bin_path, &broker_url, transport) {
+    let files = match plan_setup(
+        &selected,
+        service,
+        &home,
+        xdg_config_home.as_deref(),
+        &bin_path,
+        &broker_url,
+        transport,
+    ) {
         Ok(files) => files,
         Err(err) => {
             if let Some(source) = std::error::Error::source(&err) {
@@ -77,7 +97,7 @@ pub fn run(
     };
     if files.is_empty() {
         println!(
-            "No clients detected or selected; pass --clients claude,agy,codex,opencode or --service."
+            "No clients detected or selected; pass --clients claude,claude-desktop,agy,codex,opencode or --service."
         );
         return ExitCode::SUCCESS;
     }
