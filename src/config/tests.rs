@@ -11,6 +11,10 @@ fn shipped_defaults_parse_cleanly() {
     assert_eq!(effective.config.server.host, "127.0.0.1");
     assert_eq!(effective.config.server.port, 7337);
     assert_eq!(effective.config.server.mcp_path, "/mcp");
+    assert_eq!(
+        effective.config.storage.synchronous,
+        SqliteSynchronous::Full
+    );
     assert_eq!(effective.config.logging.level, LogLevel::Info);
     assert_eq!(
         effective.config.launch.prompt_name,
@@ -361,6 +365,49 @@ fn rejects_invalid_env_types_and_value_invariants() {
         inverted_backoff,
         ConfigError::InvalidValue { ref key, .. } if key == "proxy.max_backoff_ms"
     ));
+
+    let invalid_sync = load_config(
+        Some((Path::new("user.yaml"), "storage:\n  synchronous: off\n")),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        invalid_sync,
+        ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+    ));
+
+    let invalid_sync_env = BTreeMap::from([(
+        "AGENTELEGRAPH__STORAGE__SYNCHRONOUS".to_owned(),
+        "extra".to_owned(),
+    )]);
+    assert!(load_config(None, &invalid_sync_env, &FlagOverrides::default()).is_err());
+}
+
+#[test]
+fn storage_synchronous_override_parses_normal_and_full() {
+    let normal = load_config(
+        Some((Path::new("user.yaml"), "storage:\n  synchronous: normal\n")),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(normal.config.storage.synchronous, SqliteSynchronous::Normal);
+
+    let full_env = BTreeMap::from([(
+        "AGENTELEGRAPH__STORAGE__SYNCHRONOUS".to_owned(),
+        "full".to_owned(),
+    )]);
+    let overridden = load_config(
+        Some((Path::new("user.yaml"), "storage:\n  synchronous: normal\n")),
+        &full_env,
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        overridden.config.storage.synchronous,
+        SqliteSynchronous::Full
+    );
 }
 
 #[test]

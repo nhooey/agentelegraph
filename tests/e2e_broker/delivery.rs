@@ -23,7 +23,7 @@ use agentelegraph::broker::BrokerService;
 #[allow(unused_imports)]
 use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp_envelope};
 #[allow(unused_imports)]
-use agentelegraph::config::{FlagOverrides, load_config};
+use agentelegraph::config::{FlagOverrides, SqliteSynchronous, load_config};
 #[allow(unused_imports)]
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
@@ -403,7 +403,12 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     };
     let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
     let config = effective.config;
-    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms).unwrap();
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )
+    .unwrap();
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
@@ -883,7 +888,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
     );
 
     // SQLite `mcp_sessions.bound_session_id` must already be durable while parked.
-    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let inspect_store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
     let stored_bare = inspect_store
         .load_mcp_session(&bare_mcp_id)
         .unwrap()
@@ -1101,7 +1106,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         .wait_for_session_status("agy-auto-durable", "listening", true)
         .await;
 
-    let inspect_store = SqliteStore::open(&db_path, 5000).unwrap();
+    let inspect_store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
     let stored_auto = inspect_store
         .load_mcp_session(&auto_mcp_id)
         .unwrap()

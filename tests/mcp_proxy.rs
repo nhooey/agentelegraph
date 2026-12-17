@@ -45,7 +45,12 @@ impl RestartableBroker {
             ..FlagOverrides::default()
         };
         let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
-        let store = SqliteStore::open(db_path, config.storage.busy_timeout_ms).unwrap();
+        let store = SqliteStore::open(
+            db_path,
+            config.storage.busy_timeout_ms,
+            config.storage.synchronous,
+        )
+        .unwrap();
         let broker = BrokerService::with_display_format(
             Box::new(store),
             config.sessions.clone(),

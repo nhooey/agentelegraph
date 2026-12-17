@@ -39,7 +39,11 @@ async fn run_server(
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let db_path = config.resolved_db_path(home.as_deref());
-    let store = SqliteStore::open(&db_path, config.storage.busy_timeout_ms)?;
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )?;
     let agy_version = detect_agy_version();
     let antigravity_user_markdown_safe = is_user_markdown_safe(agy_version.as_deref());
     let broker = BrokerService::with_display_format(
