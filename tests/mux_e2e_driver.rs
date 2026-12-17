@@ -200,10 +200,10 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
         assert_eq!(op["status"], "pending");
     }
 
-    let cmux_plan_out = run_driver(&[
+    let live_plan_out = run_driver(&[
         "plan",
         "--backend",
-        "cmux",
+        "tmux",
         "--scenario",
         "live",
         "--agents",
@@ -215,29 +215,29 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
         "--workflows",
         "all",
         "--run-id",
-        "plan-cmux-01",
+        "plan-live-01",
         "--state-dir",
         state_dir,
         "--json",
     ]);
-    let cmux_plan = parse_json_stdout(&cmux_plan_out, "cmux live plan");
-    assert_eq!(cmux_plan["backend"], "cmux");
-    assert_eq!(cmux_plan["scenario"], "live");
-    assert_eq!(cmux_plan["transport"], "direct-http");
+    let live_plan = parse_json_stdout(&live_plan_out, "tmux live plan");
+    assert_eq!(live_plan["backend"], "tmux");
+    assert_eq!(live_plan["scenario"], "live");
+    assert_eq!(live_plan["transport"], "direct-http");
     assert_eq!(
-        cmux_plan["workflows"],
+        live_plan["workflows"],
         serde_json::json!(["core", "sync-reply", "restart", "continue"])
     );
     assert_eq!(
-        cmux_plan["checkpoints"],
+        live_plan["checkpoints"],
         serde_json::json!([
             {"label": "10s", "seconds": 10},
             {"label": "1m", "seconds": 60}
         ])
     );
     assert_eq!(
-        cmux_plan["operations"][1]["target"],
-        "cmux:agentelegraph-e2e (plan-cmux-01)"
+        live_plan["operations"][1]["target"],
+        "tmux:agentelegraph-e2e-plan-live-01"
     );
 
     // Default --scenario live without --agents plans all 4 supported harnesses (4 base + 4*2 peer ops = 12).
@@ -275,153 +275,6 @@ fn plan_and_dry_run_emit_declarative_graph_without_side_effects() {
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
 
-#[test]
-fn cmux_backend_adapter_scopes_operations_and_teardown_to_run_workspace_only() {
-    let temp = tempfile::tempdir().unwrap();
-    let fake_bin = temp.path().join("bin");
-    let state_dir = temp.path().join("state");
-    let state_file = temp.path().join("cmux-fake-server.json");
-    std::fs::create_dir_all(&fake_bin).unwrap();
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    // Seed fake cmux state with a pre-existing user workspace that MUST NEVER be touched,
-    // plus a run-scoped workspace belonging to `cmux-shim`.
-    std::fs::write(
-        &state_file,
-        serde_json::json!({
-            "next_id": 3,
-            "commands": [],
-            "workspaces": [
-                {
-                    "id": "USER-PREEXISTING-WS",
-                    "ref": "workspace:1",
-                    "title": "User Main Session",
-                    "description": null,
-                    "panes": [
-                        {
-                            "ref": "pane:1",
-                            "surfaces": [
-                                {
-                                    "ref": "surface:1",
-                                    "pane_ref": "pane:1",
-                                    "title": "editor",
-                                    "tty": "ttys001",
-                                    "type": "terminal"
-                                }
-                            ]
-                        }
-                    ]
-                },
-                {
-                    "id": "RUN-WS-2",
-                    "ref": "workspace:2",
-                    "title": "agentelegraph-e2e (cmux-shim)",
-                    "description": "agentelegraph-e2e run=cmux-shim scenario=live",
-                    "panes": [
-                        {
-                            "ref": "pane:20",
-                            "surfaces": [
-                                {
-                                    "ref": "surface:200",
-                                    "pane_ref": "pane:20",
-                                    "title": "agentelegraph-e2e (cmux-shim): broker",
-                                    "tty": "ttys010",
-                                    "type": "terminal"
-                                }
-                            ]
-                        }
-                    ]
-                }
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let cmux_shim_path = fake_bin.join("cmux");
-    std::fs::copy(fixtures_dir().join("mux/fake_cmux.py"), &cmux_shim_path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // u=rwx,go=rx
-        std::fs::set_permissions(&cmux_shim_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let test_path = format!("{}:{orig_path}", fake_bin.display());
-    let state_dir_str = state_dir.to_str().unwrap();
-
-    let run_with_fake_cmux = |args: &[&str]| {
-        let mut cmd = Command::new(driver_path());
-        scrub_mux_env(&mut cmd)
-            .args(args)
-            .env("PATH", &test_path)
-            .env("FAKE_CMUX_STATE", &state_file)
-            .output()
-            .expect("failed to execute agentelegraph-mux-e2e with fake cmux")
-    };
-
-    // Observe sees only the run-scoped workspace (even when scenario defaults to mock and no cmux-state.json exists).
-    let obs_before = parse_json_stdout(
-        &run_with_fake_cmux(&[
-            "observe",
-            "--backend",
-            "cmux",
-            "--run-id",
-            "cmux-shim",
-            "--state-dir",
-            state_dir_str,
-            "--json",
-        ]),
-        "cmux observe before teardown",
-    );
-    assert_eq!(obs_before["mux"]["session_exists"], true);
-    assert_eq!(obs_before["mux"]["target"], "RUN-WS-2");
-    assert_eq!(obs_before["mux"]["panes"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        obs_before["mux"]["panes"][0]["title"],
-        "agentelegraph-e2e (cmux-shim): broker"
-    );
-
-    // Teardown closes ONLY RUN-WS-2 and leaves USER-PREEXISTING-WS untouched.
-    let td = parse_json_stdout(
-        &run_with_fake_cmux(&[
-            "teardown",
-            "--backend",
-            "cmux",
-            "--run-id",
-            "cmux-shim",
-            "--state-dir",
-            state_dir_str,
-            "--json",
-        ]),
-        "cmux teardown",
-    );
-    assert_eq!(td["ok"], true);
-    assert_eq!(td["mux_torn_down"], true);
-
-    let obs_after = parse_json_stdout(
-        &run_with_fake_cmux(&[
-            "observe",
-            "--backend",
-            "cmux",
-            "--run-id",
-            "cmux-shim",
-            "--state-dir",
-            state_dir_str,
-            "--json",
-        ]),
-        "cmux observe after teardown",
-    );
-    assert_eq!(obs_after["mux"]["session_exists"], false);
-
-    let final_state: Value =
-        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
-    let remaining_workspaces = final_state["workspaces"].as_array().unwrap();
-    assert_eq!(remaining_workspaces.len(), 1);
-    assert_eq!(remaining_workspaces[0]["id"], "USER-PREEXISTING-WS");
-}
-
 struct MuxRunGuard {
     run_id: String,
     state_dir: String,
@@ -451,7 +304,7 @@ impl Drop for MuxRunGuard {
 fn tmux_mock_apply_idempotency_verify_and_teardown_succeed_offline() {
     assert!(
         required_tools_present(),
-        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+        "required test tools (tmux, git) must be on PATH"
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -668,7 +521,7 @@ fn tmux_mock_apply_idempotency_verify_and_teardown_succeed_offline() {
 fn tmux_mock_run_with_keep_temp_stops_mux_and_preserves_artifacts() {
     assert!(
         required_tools_present(),
-        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+        "required test tools (tmux, git) must be on PATH"
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -727,7 +580,7 @@ fn run_tmux_mock_soak_checkpoints(
 ) -> Vec<Value> {
     assert!(
         required_tools_present(),
-        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+        "required test tools (tmux, git) must be on PATH"
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -858,7 +711,7 @@ fn tmux_mock_soak_checkpoints_wall_clock_seconds() {
 fn tmux_mock_bounded_timeout_exits_with_code_3_and_cleans_up() {
     assert!(
         required_tools_present(),
-        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+        "required test tools (tmux, git) must be on PATH"
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -966,7 +819,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
 
     assert!(
         required_tools_present(),
-        "required test tools (tmux, jq, curl, python3, sqlite3, git) must be on PATH"
+        "required test tools (tmux, git) must be on PATH"
     );
 
     let temp = tempfile::tempdir().unwrap();

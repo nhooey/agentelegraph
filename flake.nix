@@ -223,7 +223,7 @@
             mux-integration-test = {
               type = "app";
               program = pkgs.lib.getExe muxE2eApp;
-              meta.description = "Run declarative multiplexer integration tests for agentelegraph across tmux or cmux";
+              meta.description = "Run declarative multiplexer integration tests for agentelegraph in tmux";
             };
           };
         };

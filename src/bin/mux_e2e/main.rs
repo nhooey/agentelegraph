@@ -3,7 +3,6 @@
 mod cli;
 mod live_verify;
 mod mock_peer;
-mod mux_cmux;
 mod mux_tmux;
 mod reconcile;
 mod state;

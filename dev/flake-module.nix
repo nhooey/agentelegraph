@@ -70,7 +70,7 @@
           {
             category = "test";
             name = "agentelegraph-mux-e2e";
-            help = "Run declarative mux integration tests across tmux or cmux";
+            help = "Run declarative mux integration tests in tmux";
             command = ''exec cargo run --quiet --bin agentelegraph-mux-e2e -- "$@"'';
           }
         ];
@@ -83,7 +83,6 @@
           pkgs.curl
           pkgs.git
           pkgs.jq
-          pkgs.python3
           pkgs.rust-analyzer
           pkgs.rustc
           pkgs.rustfmt

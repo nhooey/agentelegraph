@@ -16,7 +16,6 @@ use crate::live_verify::{
     matches_agy_thought_prompt, matches_ink_bypass_prompt, matches_ink_option,
     matches_ink_trust_prompt,
 };
-use crate::mux_cmux;
 use crate::mux_tmux;
 use crate::state::{
     DesiredPeerSpec, DesiredSpec, OpStatus, PeerStartupTiming, PlanSummary, build_plan,
@@ -188,10 +187,14 @@ pub(crate) fn rewrite_hooks_json(value: Value, prefix: &str) -> Value {
     }
 }
 
+fn shell_quote_one(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 fn rewrite_hooks_str(raw_json: &str, broker_bin: &str) -> Result<String, DriverError> {
     let parsed: Value = serde_json::from_str(raw_json)
         .map_err(|err| DriverError::Runtime(format!("parse hooks JSON template: {err}")))?;
-    let quoted_bin = mux_cmux::shell_quote_one(broker_bin);
+    let quoted_bin = shell_quote_one(broker_bin);
     let rewritten = rewrite_hooks_json(parsed, &format!("{quoted_bin} hook"));
     to_pretty_json(&rewritten)
 }
@@ -239,7 +242,6 @@ fn current_driver_exe() -> Result<std::path::PathBuf, DriverError> {
 async fn mux_ensure_session(cfg: &RunConfig) -> Result<(), DriverError> {
     match cfg.backend {
         Backend::Tmux => mux_tmux::ensure_session(&cfg.run_id, &cfg.run_dir),
-        Backend::Cmux => mux_cmux::ensure_session(&cfg.run_id, cfg.scenario, &cfg.run_dir).await,
     }
 }
 
@@ -251,16 +253,12 @@ pub(crate) async fn mux_ensure_pane(
 ) -> Result<(), DriverError> {
     match cfg.backend {
         Backend::Tmux => mux_tmux::ensure_pane(&cfg.run_id, role, work_dir, command),
-        Backend::Cmux => {
-            mux_cmux::ensure_pane(&cfg.run_id, &cfg.run_dir, role, work_dir, command).await
-        }
     }
 }
 
 pub(crate) fn mux_capture_screen(cfg: &RunConfig, role: &str) -> Result<String, DriverError> {
     match cfg.backend {
         Backend::Tmux => mux_tmux::capture_screen(&cfg.run_id, role),
-        Backend::Cmux => mux_cmux::capture_screen(&cfg.run_id, &cfg.run_dir, role),
     }
 }
 
@@ -277,21 +275,18 @@ pub(crate) async fn mux_send_line(
             };
             mux_tmux::send_line(&cfg.run_id, role, text, enter_delay).await
         }
-        Backend::Cmux => mux_cmux::send_line(&cfg.run_id, &cfg.run_dir, role, text),
     }
 }
 
 pub(crate) fn mux_send_key(cfg: &RunConfig, role: &str, key: &str) -> Result<(), DriverError> {
     match cfg.backend {
         Backend::Tmux => mux_tmux::send_key(&cfg.run_id, role, key),
-        Backend::Cmux => mux_cmux::send_key(&cfg.run_id, &cfg.run_dir, role, key),
     }
 }
 
 fn mux_require_bin(backend: Backend) -> Result<(), DriverError> {
     match backend {
         Backend::Tmux => mux_tmux::require_bin(),
-        Backend::Cmux => mux_cmux::require_bin(),
     }
 }
 
