@@ -1,5 +1,7 @@
 # agentelegraph
 
+![agentelegraph — Peer-to-peer messaging for AI coding agents](docs/assets/banner.png)
+
 Peer-to-peer messaging for interactive AI coding agent sessions across vendors (Antigravity CLI, Claude Code, Codex, and OpenCode) and desktop apps.
 Instead of scraping panes or injecting keystrokes between terminals, each session connects over MCP to a shared local broker and exchanges structured, durable messages with any other live session on your machine.
 
