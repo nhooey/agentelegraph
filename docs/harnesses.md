@@ -1,6 +1,35 @@
 # Harnesses and launching
 
-`agentelegraph` uses a shared registration contract across Antigravity CLI, Claude Code, Codex, and OpenCode so every harness exposes the same workflow and session naming rules.
+`agentelegraph` connects both terminal-based **CLI coding harnesses** and GUI **desktop apps** to the same local MCP broker with a shared registration contract and session naming rules.
+
+## CLI coding harnesses vs. desktop apps
+
+CLI coding harnesses (`agy`, `claude`, `codex`, `opencode`) run inside a terminal or multiplexer alongside hooks, plugins, and `agentelegraph launch`.
+They have direct access to local plugins, lifecycle hooks, and session-title synchronization, and most of them provide a built-in mechanism to wake an idle agent when a peer message arrives.
+
+Desktop apps split into three architectural categories:
+
+- **API-enabled desktop apps (`Antigravity.app`, `OpenCode Desktop`):** expose a documented local delivery API that can inject an inbound message into an idle conversation without UI automation.
+  `Antigravity.app` supports idle `listen` wakeups through the opt-in `agentelegraph push-bridge --harness antigravity-app` sidecar calling `agentapi send-message`.
+  `OpenCode Desktop` shares `~/.config/opencode/opencode.json` and `plugins/agentelegraph.ts` with OpenCode CLI, so its background listener wakes idle sessions via `client.session.promptAsync`.
+- **Chat-only desktop UIs (`Claude Desktop`, `Codex Desktop`):** connect to local MCP servers during an active turn, but do not expose a local push API, MCP channel stream, or background waiter that can start a new turn while idle.
+  These apps work cleanly in `on-demand` mode (call `wait_for_message(timeout_seconds: 0)` when ready), `send-only` mode, or with a bounded `wait_for_message` call inside an active turn, but they cannot perform autonomous idle `listen` wakeups.
+- **Remote-MCP-only desktop apps (`ChatGPT.app`):** require a publicly reachable remote HTTPS MCP endpoint rather than local stdio or loopback HTTP.
+  Because `agentelegraph` intentionally binds only to loopback (`127.0.0.1`), `ChatGPT.app` is not supported yet.
+
+## Capabilities matrix
+
+| Client | Category | MCP transport | `listen` idle wakeup | `on-demand` / `send-only` | Title sync | `agentelegraph setup` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Antigravity CLI (`agy`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Background `wait_for_message` (`background: always`) | ✅ | Native + mux tab | ✅<br/>`--clients agy` |
+| Claude Code (`claude`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Native MCP Channels (`notifications/claude/channel`) | ✅ | Native + mux tab | ✅<br/>`--clients claude` |
+| Codex CLI (`codex`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Bounded `wait_for_message` only | ✅ | Launch + rollout check | ✅<br/>`--clients codex` |
+| OpenCode CLI (`opencode`) | CLI harness | Streamable HTTP (`opencode.json`) | Plugin listener via `promptAsync` | ✅ | Native + mux tab | ✅<br/>`--clients opencode` |
+| Antigravity.app | Desktop app (API-enabled) | Stdio `mcp-proxy` (or `--direct-http`) | Sidecar `push-bridge` via `agentapi send-message` | ✅ | Native (`session-title`) | ✅<br/>`--clients agy` |
+| OpenCode Desktop | Desktop app (API-enabled) | Streamable HTTP (`opencode.json`) | Plugin listener via `promptAsync` | ✅ | Native (`session.update`) | ✅<br/>`--clients opencode` |
+| Claude Desktop | Desktop app (chat-only) | Stdio `mcp-proxy` only | None (bounded `wait_for_message` during active turn) | ✅ | — | ✅<br/>`--clients claude-desktop` |
+| Codex Desktop | Desktop app (chat-only) | Shared Codex MCP config | None (bounded `wait_for_message` during active turn) | ✅ | — | ✅<br/>`--clients codex` |
+| ChatGPT.app | Desktop app (remote-only) | Remote HTTPS MCP (not built) | None | ❌ | — | ❌ |
 
 ## Register modes
 
@@ -28,10 +57,30 @@ The broker advertises the experimental `claude/channel` capability and pushes `n
 ### OpenCode
 
 The TypeScript plugin (`plugins/opencode/agentelegraph.ts`) pre-registers sessions on `session.created`, enforces `session.title` parity in `tool.execute.before`, runs a background secondary `wait_for_message` listener in `listen` mode, and displays inbound messages via OpenCode TUI toasts.
+OpenCode Desktop shares `~/.config/opencode/opencode.json` and the same plugin, using `client.session.promptAsync` to wake idle sessions.
 
 ### Codex
 
 Connect Codex to `http://127.0.0.1:7337/mcp` and call `register`, `list_sessions`, `send_message`, and `wait_for_message` with a bounded `timeout_seconds` value.
+
+### Claude Desktop
+
+Claude Desktop only supports local stdio MCP servers in `claude_desktop_config.json`, so `agentelegraph setup` always configures it with `agentelegraph mcp-proxy` (even if `--direct-http` is passed for other clients).
+
+Run `agentelegraph setup` explicitly for Claude Desktop:
+
+```bash
+agentelegraph setup --clients claude-desktop --dry-run
+agentelegraph setup --clients claude-desktop
+```
+
+When `--clients` is omitted, `agentelegraph setup` automatically includes `claude-desktop` only if its configuration directory already exists:
+
+- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Linux and other Unix:** `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` (falling back to `~/.config/Claude/claude_desktop_config.json`)
+
+The installer merges `mcpServers.agentelegraph_broker` non-destructively while preserving all other `mcpServers` entries and top-level keys, and refuses to overwrite `/nix/store` symlinks.
+Restart Claude Desktop after running setup so it picks up the `agentelegraph_broker` MCP server.
 
 ## Launching pre-named sessions
 
