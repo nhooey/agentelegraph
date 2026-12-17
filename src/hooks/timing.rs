@@ -89,29 +89,59 @@ fn workspaces_match(a: &str, b: &str) -> bool {
 /// plus an optional explicit registration mode (`listen`, `on-demand`, or `send-only`).
 pub fn parse_register_prompt(prompt: &str) -> Option<RegisterPromptMatch> {
     let trimmed = prompt.trim();
-    if !trimmed.starts_with('/') {
+    let after_slash = trimmed.strip_prefix('/')?;
+    let cmd_end = after_slash
+        .find(char::is_whitespace)
+        .unwrap_or(after_slash.len());
+    let (slash_cmd, trailing) = (&after_slash[..cmd_end], &after_slash[cmd_end..]);
+
+    let rest = match_register_slash_command(slash_cmd, trailing)?;
+    let (session_id, mode) = extract_session_name_and_mode(rest.trim());
+    Some(RegisterPromptMatch { session_id, mode })
+}
+
+fn is_valid_plugin_namespace(ns: &str) -> bool {
+    !ns.is_empty()
+        && ns
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn match_register_slash_command<'a>(slash_cmd: &str, trailing: &'a str) -> Option<&'a str> {
+    let mut parts = slash_cmd.split(':');
+    let first = parts.next()?;
+    let second = parts.next();
+    let third = parts.next();
+    if parts.next().is_some() {
         return None;
     }
 
-    let after_slash = &trimmed[1..];
-    let after_cmd = strip_ascii_prefix_ci(after_slash, "agentelegraph")?;
-
-    let rest = if let Some(after_colon) = after_cmd.strip_prefix(':') {
-        // Support namespaced slash forms such as `/agentelegraph:register` or
-        // `/agentelegraph:agentelegraph register`.
-        if let Some(after_dup) = strip_ascii_prefix_ci(after_colon, "agentelegraph") {
-            let ws = after_dup.strip_prefix(char::is_whitespace)?;
-            strip_register_keyword(ws.trim_start())?
-        } else {
-            strip_register_keyword(after_colon)?
+    match (first, second, third) {
+        (cmd, None, None) if cmd.eq_ignore_ascii_case("agentelegraph") => {
+            let ws = trailing.strip_prefix(char::is_whitespace)?;
+            strip_register_keyword(ws.trim_start())
         }
-    } else {
-        let ws = after_cmd.strip_prefix(char::is_whitespace)?;
-        strip_register_keyword(ws.trim_start())?
-    };
-
-    let (session_id, mode) = extract_session_name_and_mode(rest.trim());
-    Some(RegisterPromptMatch { session_id, mode })
+        (cmd, Some(sub), None)
+            if cmd.eq_ignore_ascii_case("agentelegraph")
+                && sub.eq_ignore_ascii_case("register") =>
+        {
+            Some(trailing)
+        }
+        (ns, Some(cmd), None)
+            if is_valid_plugin_namespace(ns) && cmd.eq_ignore_ascii_case("agentelegraph") =>
+        {
+            let ws = trailing.strip_prefix(char::is_whitespace)?;
+            strip_register_keyword(ws.trim_start())
+        }
+        (ns, Some(cmd), Some(sub))
+            if is_valid_plugin_namespace(ns)
+                && cmd.eq_ignore_ascii_case("agentelegraph")
+                && sub.eq_ignore_ascii_case("register") =>
+        {
+            Some(trailing)
+        }
+        _ => None,
+    }
 }
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -443,6 +473,38 @@ mod tests {
                 mode: None,
             })
         );
+        assert_eq!(
+            parse_register_prompt("/agentelegraph:agentelegraph register as \"dup-ns\""),
+            Some(RegisterPromptMatch {
+                session_id: Some("dup-ns".to_owned()),
+                mode: None,
+            })
+        );
+        assert_eq!(
+            parse_register_prompt(
+                "/agentelegraph-e2e:agentelegraph register as \"opt-alpha\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)"
+            ),
+            Some(RegisterPromptMatch {
+                session_id: Some("opt-alpha".to_owned()),
+                mode: None,
+            })
+        );
+        assert_eq!(
+            parse_register_prompt(
+                "/agentelegraph-e2e:agentelegraph register\n> (preserving resumed session title; to change, /rename and re-run /agentelegraph register)"
+            ),
+            Some(RegisterPromptMatch {
+                session_id: None,
+                mode: None,
+            })
+        );
+        assert_eq!(
+            parse_register_prompt("/my_plugin.v1:agentelegraph:register as \"beta\" on-demand"),
+            Some(RegisterPromptMatch {
+                session_id: Some("beta".to_owned()),
+                mode: Some(RegisterMode::OnDemand),
+            })
+        );
         // Launch-generated prompts with name-source hints must match in both
         // single-line and two-line aligned (15-space indent under `register`) forms.
         let workspace_hint = "(defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run /agentelegraph register)";
@@ -511,6 +573,10 @@ mod tests {
         assert_eq!(parse_register_prompt("/agentelegraph list"), None);
         assert_eq!(parse_register_prompt("/agentelegraph send peer hi"), None);
         assert_eq!(parse_register_prompt("/agentelegraph registering"), None);
+        assert_eq!(parse_register_prompt("/agentelegraph-e2e register"), None);
+        assert_eq!(parse_register_prompt("/:agentelegraph register"), None);
+        assert_eq!(parse_register_prompt("/other:register"), None);
+        assert_eq!(parse_register_prompt("/a:b:agentelegraph:register"), None);
         assert_eq!(
             parse_register_prompt("please run /agentelegraph register later"),
             None

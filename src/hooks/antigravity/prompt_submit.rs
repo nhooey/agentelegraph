@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment};
-use crate::core::RegisterMode;
+use crate::core::{RegisterMode, SessionId};
 use crate::hooks::timing::{
-    RegisterTimingRecord, default_register_timing_dir, parse_register_prompt,
+    RegisterPromptMatch, RegisterTimingRecord, default_register_timing_dir, parse_register_prompt,
     record_register_timing,
 };
-use crate::launch::{ENV_LAUNCH_MODE, default_session_name};
+use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_RESUME_TOKEN, default_session_name};
 use crate::protocol::http::RegisterResponse;
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -20,20 +21,25 @@ use super::client::{
     ConversationServiceEnv, conversation_service_client, get_conversation_title,
     update_conversation_title,
 };
-use super::post_invocation::{format_user_markdown_inject_steps, format_user_markdown_step};
+use super::post_invocation::{
+    format_plain_display_inject_steps, format_plain_display_step,
+    format_user_markdown_inject_steps, format_user_markdown_step,
+};
 use super::session_start::{
-    attempt_http_pre_register, default_broker_base_url, format_pre_registered_inject_steps,
-    format_session_start_system_message, resolve_registration_markdown,
+    attempt_http_pre_register, default_broker_base_url,
+    format_pre_registered_inject_steps_with_options, format_session_start_system_message,
+    resolve_registration_markdown,
 };
 use super::state_cache::{
     default_state_dir, drain_display_cards, is_duplicate_pre_invocation_and_record,
     load_conversation_state, record_conversation_title, record_registration_credentials,
+    record_registration_credentials_clearing_stale_title, record_resume_token_handled,
     record_surface_conversation_state, resolve_surface_key_with,
 };
-
-/// Minimum `agy` CLI version known to handle `PreInvocation` `terminationBehavior: "terminate"`
-/// paired with `systemMessage.metadata.user_markdown` without protobuf scrubbing panics.
-pub const MIN_SAFE_TERMINATE_AGY_VERSION: (u64, u64, u64) = (1, 5, 29);
+pub use super::version::{
+    MIN_SAFE_TERMINATE_AGY_VERSION, detect_agy_version, detect_agy_version_with,
+    is_user_markdown_safe, parse_semver_triple,
+};
 
 /// Antigravity `PreInvocation` hook payload received on stdin.
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +62,7 @@ pub struct AntigravityPreInvocationPayload {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AntigravityPromptSubmitEnv {
     pub launch_mode: Option<RegisterMode>,
+    pub launch_resume_token: Option<String>,
     pub ls_address: Option<String>,
     pub csrf_token: Option<String>,
     pub conversation_id: Option<String>,
@@ -69,8 +76,8 @@ pub struct AntigravityPromptSubmitEnv {
 }
 
 impl AntigravityPromptSubmitEnv {
-    /// Reads `AGENTELEGRAPH_LAUNCH_MODE`, `ANTIGRAVITY_*`, and multiplexer surface variables
-    /// via an injectable lookup.
+    /// Reads `AGENTELEGRAPH_LAUNCH_MODE`, `AGENTELEGRAPH_LAUNCH_RESUME_TOKEN`, `ANTIGRAVITY_*`,
+    /// and multiplexer surface variables via an injectable lookup.
     pub fn from_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -81,8 +88,10 @@ impl AntigravityPromptSubmitEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
+        let agy_version = detect_agy_version_with(&lookup);
         Self {
             launch_mode,
+            launch_resume_token: clean(ENV_LAUNCH_RESUME_TOKEN),
             ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
             csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
             conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
@@ -92,14 +101,14 @@ impl AntigravityPromptSubmitEnv {
             cwd: None,
             broker_base_url: None,
             allow_terminate: false,
-            agy_version: None,
+            agy_version,
         }
     }
 
     /// Reads runtime environment variables, XDG directories, effective configuration, and
-    /// (only when `hooks.antigravity_pre_invocation_terminate` is enabled) the installed `agy`
-    /// CLI version.
+    /// the installed `agy` CLI version (zero-cost from `ANTIGRAVITY_LS_VERSION` when present).
     pub fn from_env() -> Self {
+        let base = Self::from_lookup(|key| std::env::var(key).ok());
         let effective = load_from_environment(None, &FlagOverrides::default()).ok();
         let allow_terminate = effective
             .as_ref()
@@ -109,11 +118,7 @@ impl AntigravityPromptSubmitEnv {
             .and_then(|e| e.config.bind_addr().ok())
             .map(|addr| format!("http://{addr}"))
             .or_else(default_broker_base_url);
-        let agy_version = if allow_terminate {
-            detect_installed_agy_version()
-        } else {
-            None
-        };
+        let agy_version = base.agy_version.clone().or_else(detect_agy_version);
         Self {
             state_dir: default_state_dir(),
             timing_dir: default_register_timing_dir(),
@@ -121,7 +126,7 @@ impl AntigravityPromptSubmitEnv {
             broker_base_url,
             allow_terminate,
             agy_version,
-            ..Self::from_lookup(|key| std::env::var(key).ok())
+            ..base
         }
     }
 
@@ -177,40 +182,11 @@ impl PromptSubmitOutcome {
     }
 }
 
-/// Parses a `MAJOR.MINOR.PATCH` semver triple from an `agy --version` output string.
-#[must_use]
-pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    for token in raw.split_whitespace() {
-        let candidate = token.trim_start_matches('v').trim_start_matches('V');
-        let core = candidate
-            .split(['-', '+'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(|c: char| !c.is_ascii_digit());
-        let mut parts = core.split('.');
-        let (Some(major), Some(minor), Some(patch), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if let (Ok(maj), Ok(min), Ok(pat)) = (
-            major.parse::<u64>(),
-            minor.parse::<u64>(),
-            patch.parse::<u64>(),
-        ) {
-            return Some((maj, min, pat));
-        }
-    }
-    None
-}
-
 /// Returns `true` when `agy_version` is parseable and `>= 1.5.29` (safe to combine
 /// `terminationBehavior: "terminate"` with `systemMessage.metadata.user_markdown`).
 #[must_use]
 pub fn is_pre_invocation_terminate_safe(agy_version: Option<&str>) -> bool {
-    agy_version
-        .and_then(parse_semver_triple)
-        .is_some_and(|version| version >= MIN_SAFE_TERMINATE_AGY_VERSION)
+    is_user_markdown_safe(agy_version)
 }
 
 /// Decides whether `PreInvocation` should emit `"terminationBehavior": "terminate"` for a
@@ -244,24 +220,6 @@ pub fn format_terminated_pre_invocation_output(resp: &RegisterResponse) -> Value
     })
 }
 
-fn detect_installed_agy_version() -> Option<String> {
-    let output = std::process::Command::new("agy")
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if !trimmed.is_empty() {
-        return Some(trimmed.to_owned());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let err_trimmed = stderr.trim();
-    (!err_trimmed.is_empty()).then(|| err_trimmed.to_owned())
-}
-
 fn resolve_prompt_workspace<'a>(
     payload: &'a AntigravityPreInvocationPayload,
     fallback_cwd: Option<&'a Path>,
@@ -277,11 +235,19 @@ fn resolve_prompt_workspace<'a>(
         .or(fallback_cwd)
 }
 
-fn prepend_pending_display_step(mut hook_output: Value, pending_cards: Option<&str>) -> Value {
+fn prepend_pending_display_step(
+    mut hook_output: Value,
+    pending_cards: Option<&str>,
+    user_markdown_safe: bool,
+) -> Value {
     let Some(cards) = pending_cards.filter(|s| !s.trim().is_empty()) else {
         return hook_output;
     };
-    let step = format_user_markdown_step(cards);
+    let step = if user_markdown_safe {
+        format_user_markdown_step(cards)
+    } else {
+        format_plain_display_step(cards)
+    };
     if let Some(steps) = hook_output
         .as_object_mut()
         .and_then(|obj| obj.get_mut("injectSteps"))
@@ -289,8 +255,16 @@ fn prepend_pending_display_step(mut hook_output: Value, pending_cards: Option<&s
     {
         steps.insert(0, step);
         hook_output
-    } else {
+    } else if user_markdown_safe {
         format_user_markdown_inject_steps(cards)
+    } else {
+        format_plain_display_inject_steps(cards)
+    }
+}
+
+async fn attempt_retire_previous_session(broker_base_url: &str, previous_session: &SessionId) {
+    if let Ok(client) = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT) {
+        let _ = client.cancel_waiters_on_exit(previous_session).await;
     }
 }
 
@@ -318,36 +292,73 @@ pub async fn handle_prompt_submit_at(
     }
 
     let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
+    let user_markdown_safe = is_user_markdown_safe(env.agy_version.as_deref());
     let pending_cards = env
         .state_dir
         .as_deref()
         .zip(conv_id)
         .and_then(|(dir, cid)| drain_display_cards(dir, cid));
 
-    let Some(prompt) = payload
+    let cached_state = env
+        .state_dir
+        .as_deref()
+        .zip(conv_id)
+        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
+
+    let prompt_text = payload
         .last_user_input
         .as_deref()
-        .or(payload.prompt.as_deref())
-    else {
+        .or(payload.prompt.as_deref());
+    let prompt_match = prompt_text.and_then(parse_register_prompt);
+    let resume_token = non_empty_trimmed(env.launch_resume_token.as_deref());
+    let resume_token_unused = resume_token.is_some_and(|tok| {
+        cached_state.as_ref().is_some_and(|state| {
+            state.last_resume_token.as_deref() != Some(tok)
+                && (non_empty_trimmed(state.title.as_deref()).is_some()
+                    || non_empty_trimmed(state.session_id.as_deref()).is_some())
+        })
+    });
+
+    let (matched, matched_via_prompt) = if let Some(m) = prompt_match {
+        (m, true)
+    } else if resume_token_unused {
+        (
+            RegisterPromptMatch {
+                session_id: None,
+                mode: env.launch_mode,
+            },
+            false,
+        )
+    } else {
         return PromptSubmitOutcome {
-            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
-            ..PromptSubmitOutcome::noop()
-        };
-    };
-    let Some(matched) = parse_register_prompt(prompt) else {
-        return PromptSubmitOutcome {
-            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
+            hook_output: prepend_pending_display_step(
+                json!({}),
+                pending_cards.as_deref(),
+                user_markdown_safe,
+            ),
             ..PromptSubmitOutcome::noop()
         };
     };
 
-    if let (Some(state_dir), Some(cid)) = (env.state_dir.as_deref(), conv_id)
+    if matched_via_prompt
+        && let (Some(state_dir), Some(cid), Some(prompt)) =
+            (env.state_dir.as_deref(), conv_id, prompt_text)
         && is_duplicate_pre_invocation_and_record(state_dir, cid, prompt, now_ms)
     {
         return PromptSubmitOutcome {
-            hook_output: prepend_pending_display_step(json!({}), pending_cards.as_deref()),
+            hook_output: prepend_pending_display_step(
+                json!({}),
+                pending_cards.as_deref(),
+                user_markdown_safe,
+            ),
             ..PromptSubmitOutcome::noop()
         };
+    }
+
+    if let (Some(state_dir), Some(cid), Some(tok)) =
+        (env.state_dir.as_deref(), conv_id, resume_token)
+    {
+        let _ = record_resume_token_handled(state_dir, cid, tok, now_ms);
     }
 
     let workspace = resolve_prompt_workspace(&payload, env.cwd.as_deref());
@@ -361,12 +372,6 @@ pub async fn handle_prompt_submit_at(
         };
         let _ = record_register_timing(timing_dir, &record, true);
     }
-
-    let cached_state = env
-        .state_dir
-        .as_deref()
-        .zip(conv_id)
-        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
 
     let fallback_basename = workspace
         .map(default_session_name)
@@ -414,6 +419,15 @@ pub async fn handle_prompt_submit_at(
             .or(fallback_basename);
     }
 
+    if !title_synced
+        && let Some(cached_title) = cached_state
+            .as_ref()
+            .and_then(|s| non_empty_trimmed(s.title.as_deref()))
+        && resolved_name.as_deref() == Some(cached_title)
+    {
+        title_synced = true;
+    }
+
     if title_synced
         && let (Some(state_dir), Some(cid), Some(title)) =
             (env.state_dir.as_deref(), conv_id, resolved_name.as_deref())
@@ -443,18 +457,39 @@ pub async fn handle_prompt_submit_at(
         non_empty_trimmed(env.broker_base_url.as_deref()),
         resolved_name.as_deref(),
         workspace,
-    ) && let Some(reg_resp) =
+    ) && let Some(mut reg_resp) =
         attempt_http_pre_register(broker_url, sid, ws, effective_mode, cached_state.as_ref()).await
     {
-        let confirmed_sid = reg_resp.session.session_id.as_str();
+        let confirmed_sid = reg_resp.session.session_id.as_str().to_owned();
+        if let Some(prev_sid_raw) = cached_state
+            .as_ref()
+            .and_then(|s| non_empty_trimmed(s.session_id.as_deref()))
+            && prev_sid_raw != confirmed_sid.as_str()
+            && let Ok(prev_sid) = SessionId::parse(prev_sid_raw)
+        {
+            attempt_retire_previous_session(broker_url, &prev_sid).await;
+            reg_resp
+                .active_peers
+                .retain(|peer| peer.session_id.as_str() != prev_sid.as_str());
+        }
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
-            let _ = record_registration_credentials(
-                dir,
-                cid,
-                confirmed_sid,
-                &reg_resp.session_secret,
-                now_ms,
-            );
+            let _ = if matched.session_id.is_some() && !title_synced {
+                record_registration_credentials_clearing_stale_title(
+                    dir,
+                    cid,
+                    &confirmed_sid,
+                    &reg_resp.session_secret,
+                    now_ms,
+                )
+            } else {
+                record_registration_credentials(
+                    dir,
+                    cid,
+                    &confirmed_sid,
+                    &reg_resp.session_secret,
+                    now_ms,
+                )
+            };
         }
         if let (Some(state_dir), Some(surface_key), Some(cid)) = (
             env.state_dir.as_deref(),
@@ -466,7 +501,7 @@ pub async fn handle_prompt_submit_at(
                 surface_key,
                 ws,
                 cid,
-                Some(confirmed_sid),
+                Some(&confirmed_sid),
                 now_ms,
             );
         }
@@ -479,11 +514,16 @@ pub async fn handle_prompt_submit_at(
         let base_output = if terminated {
             format_terminated_pre_invocation_output(&reg_resp)
         } else {
-            format_pre_registered_inject_steps(&reg_resp, title_synced)
+            format_pre_registered_inject_steps_with_options(
+                &reg_resp,
+                title_synced,
+                user_markdown_safe,
+            )
         };
-        let hook_output = prepend_pending_display_step(base_output, pending_cards.as_deref());
+        let hook_output =
+            prepend_pending_display_step(base_output, pending_cards.as_deref(), user_markdown_safe);
         return PromptSubmitOutcome {
-            mux_title: Some(confirmed_sid.to_owned()),
+            mux_title: Some(confirmed_sid),
             title_updated,
             pre_registered: true,
             terminated,
@@ -496,7 +536,8 @@ pub async fn handle_prompt_submit_at(
     } else {
         json!({})
     };
-    let hook_output = prepend_pending_display_step(base_output, pending_cards.as_deref());
+    let hook_output =
+        prepend_pending_display_step(base_output, pending_cards.as_deref(), user_markdown_safe);
 
     PromptSubmitOutcome {
         mux_title: resolved_name,
@@ -743,6 +784,7 @@ mod tests {
         let timing_dir = tempfile::tempdir().unwrap();
         let env = AntigravityPromptSubmitEnv {
             launch_mode: None,
+            launch_resume_token: None,
             ls_address: Some(conv_addr.to_string()),
             csrf_token: Some("csrf-pre".to_owned()),
             conversation_id: None,
@@ -940,8 +982,42 @@ mod tests {
         )
         .unwrap();
 
+        let legacy_env = AntigravityPromptSubmitEnv {
+            state_dir: Some(state_dir.path().to_path_buf()),
+            agy_version: Some("cli-1.5.26".to_owned()),
+            ..Default::default()
+        };
+
+        // Pre-1.5.29 drains queued cards into a plain model-facing systemMessage without metadata
+        // (avoids protobuf scrubbing panic while ensuring cards still render visibly).
+        let step_zero = json!({
+            "conversationId": "conv-wake",
+            "lastUserInput": "",
+            "invocationNum": 0
+        })
+        .to_string();
+        let legacy_outcome = handle_prompt_submit_at(&step_zero, &legacy_env, 5_050).await;
+        let legacy_step = &legacy_outcome.hook_output["injectSteps"][0]["systemMessage"];
+        assert!(legacy_step.get("metadata").is_none());
+        assert!(
+            legacy_step["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("Wake up!")
+        );
+
+        // Enqueue a fresh card to verify 1.5.29+ inline metadata.user_markdown draining.
+        enqueue_display_card(
+            state_dir.path(),
+            "conv-wake",
+            "> 📩 ❮❮❮ 🤖·`peer-1`  🔖·`13`\n> ┄┄┄┄┄┄\n> Wake up!",
+            5_080,
+        )
+        .unwrap();
+
         let env = AntigravityPromptSubmitEnv {
             state_dir: Some(state_dir.path().to_path_buf()),
+            agy_version: Some("cli-1.5.29".to_owned()),
             ..Default::default()
         };
 
@@ -957,13 +1033,7 @@ mod tests {
             PromptSubmitOutcome::noop()
         );
 
-        // invocationNum == 0 with non-register prompt drains queued cards inline with empty systemMessage.
-        let step_zero = json!({
-            "conversationId": "conv-wake",
-            "lastUserInput": "",
-            "invocationNum": 0
-        })
-        .to_string();
+        // invocationNum == 0 with non-register prompt on 1.5.29+ drains queued cards inline.
         let outcome = handle_prompt_submit_at(&step_zero, &env, 5_200).await;
         let step = &outcome.hook_output["injectSteps"][0]["systemMessage"];
         assert_eq!(step["systemMessage"], "");
@@ -977,5 +1047,161 @@ mod tests {
         // Second invocation sees empty queue -> no duplicate render.
         let again = handle_prompt_submit_at(&step_zero, &env, 5_300).await;
         assert_eq!(again, PromptSubmitOutcome::noop());
+    }
+
+    #[tokio::test]
+    async fn pre_invocation_handles_namespaced_continue_and_explicit_rename_on_legacy_agy() {
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let broker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = broker_listener.local_addr().unwrap();
+        let broker_app = build_router(broker.clone(), &config);
+        let broker_server = tokio::spawn(async move {
+            let _ = axum::serve(broker_listener, broker_app).await;
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+
+        // Seed cached title + secret from prior session (as agy --continue sees).
+        let initial_reg = broker
+            .register(
+                crate::protocol::http::RegisterParams {
+                    session_id: Some("opt-alpha".to_owned()),
+                    vendor: "antigravity".to_owned(),
+                    workspace: ws.path().to_string_lossy().into_owned(),
+                    description: None,
+                    supports_claude_channel: Some(false),
+                    session_secret: None,
+                    mode: Some(RegisterMode::Listen),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        record_conversation_title(state_dir.path(), "conv-cont", "opt-alpha", 1_000).unwrap();
+        record_registration_credentials(
+            state_dir.path(),
+            "conv-cont",
+            "opt-alpha",
+            &initial_reg.session_secret,
+            1_050,
+        )
+        .unwrap();
+
+        // No LS address/CSRF (matching live agy 1.5.26 hook env) + cli-1.5.26 version.
+        let env = AntigravityPromptSubmitEnv {
+            launch_mode: Some(RegisterMode::Listen),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            broker_base_url: Some(format!("http://{broker_addr}")),
+            agy_version: Some("cli-1.5.26".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. Plugin-namespaced --continue prompt skips session-title and register without metadata panic.
+        let continue_payload = json!({
+            "conversationId": "conv-cont",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "/agentelegraph-e2e:agentelegraph register\n> (preserving resumed session title; to change, /rename and re-run /agentelegraph register)",
+            "invocationNum": 0
+        })
+        .to_string();
+        let resumed = handle_prompt_submit_at(&continue_payload, &env, 2_000).await;
+        assert!(resumed.pre_registered);
+        assert_eq!(resumed.mux_title.as_deref(), Some("opt-alpha"));
+        let step = &resumed.hook_output["injectSteps"][0]["systemMessage"];
+        assert!(
+            step.get("metadata").is_none(),
+            "cli-1.5.26 must omit metadata: {step}"
+        );
+        let msg = step["systemMessage"].as_str().unwrap();
+        assert!(
+            msg.contains("skip running `agentelegraph session-title`"),
+            "cached matching title should skip session-title on --continue: {msg}"
+        );
+        assert!(
+            msg.contains("wait_for_message(timeout_seconds: -1)"),
+            "got: {msg}"
+        );
+
+        // 2. Explicit rename via plugin-namespaced slash command clears stale cached title
+        // so parallel session-title --set and wait_for_message do not conflict in PreToolUse.
+        let rename_payload = json!({
+            "conversationId": "conv-cont",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "/agentelegraph-e2e:agentelegraph register as \"opt-beta\"",
+            "invocationNum": 0
+        })
+        .to_string();
+        let renamed = handle_prompt_submit_at(&rename_payload, &env, 3_000).await;
+        assert!(renamed.pre_registered);
+        assert_eq!(renamed.mux_title.as_deref(), Some("opt-beta"));
+        let renamed_step = &renamed.hook_output["injectSteps"][0]["systemMessage"];
+        assert!(renamed_step.get("metadata").is_none());
+        let renamed_msg = renamed_step["systemMessage"].as_str().unwrap();
+        assert!(
+            renamed_msg.contains("session-title --set \"opt-beta\""),
+            "got: {renamed_msg}"
+        );
+        assert!(
+            !renamed_msg.contains("opt-alpha"),
+            "previous session must be retired and excluded from active_peers: {renamed_msg}"
+        );
+        let active_after_rename = broker
+            .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(active_after_rename.sessions.len(), 1);
+        assert_eq!(
+            active_after_rename.sessions[0].session_id.as_str(),
+            "opt-beta"
+        );
+        let cached_after_rename = load_conversation_state(state_dir.path(), "conv-cont").unwrap();
+        assert_eq!(cached_after_rename.title, None);
+        assert_eq!(cached_after_rename.session_id.as_deref(), Some("opt-beta"));
+
+        // 3. Stale prior-turn lastUserInput on `agy --continue` still pre-registers ONCE
+        // via AGENTELEGRAPH_LAUNCH_RESUME_TOKEN, and subsequent turns with the same token are no-ops.
+        record_conversation_title(state_dir.path(), "conv-cont", "opt-beta", 3_100).unwrap();
+        let resume_env = AntigravityPromptSubmitEnv {
+            launch_resume_token: Some("resume-17000-42".to_owned()),
+            ..env.clone()
+        };
+        let stale_continue_payload = json!({
+            "conversationId": "conv-cont",
+            "cwd": ws.path().to_string_lossy(),
+            "lastUserInput": "Send a message to peer from prior turn before /exit",
+            "invocationNum": 0
+        })
+        .to_string();
+        let resumed_stale =
+            handle_prompt_submit_at(&stale_continue_payload, &resume_env, 4_000).await;
+        assert!(resumed_stale.pre_registered);
+        assert_eq!(resumed_stale.mux_title.as_deref(), Some("opt-beta"));
+        let stale_step = &resumed_stale.hook_output["injectSteps"][0]["systemMessage"];
+        assert!(stale_step.get("metadata").is_none());
+        let stale_msg = stale_step["systemMessage"].as_str().unwrap();
+        assert!(
+            stale_msg.contains("skip running `agentelegraph session-title`"),
+            "got: {stale_msg}"
+        );
+        assert!(
+            stale_msg.contains("wait_for_message(timeout_seconds: -1)"),
+            "got: {stale_msg}"
+        );
+
+        // Turn 2 later in the same resumed session (even hours later) must NOT re-trigger.
+        let later_turn =
+            handle_prompt_submit_at(&stale_continue_payload, &resume_env, 9_999_000).await;
+        assert_eq!(later_turn, PromptSubmitOutcome::noop());
+
+        broker_server.abort();
     }
 }

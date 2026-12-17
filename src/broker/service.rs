@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
-    DisplayFormat, DomainError, ProgrammaticRenderPolicy, RecipientStatus, RenderTarget,
-    SessionFilter, SessionId, SessionRow, TimestampMs, format_sessions_with_style,
+    ClientVendor, DisplayFormat, DomainError, Harness, ProgrammaticRenderPolicy, RecipientStatus,
+    RenderTarget, SessionFilter, SessionId, SessionRow, TimestampMs, format_sessions_with_style,
 };
 use crate::hooks::timing::default_register_timing_dir;
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
@@ -88,6 +88,7 @@ pub struct BrokerService {
     pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
     pub(super) display: DisplayFormat,
+    pub(super) antigravity_user_markdown_safe: bool,
     pub(super) timing_dir: Option<PathBuf>,
     pub(super) mcp_tools_listed_count: Arc<AtomicU64>,
     pub(super) shutdown_token: CancellationToken,
@@ -105,6 +106,7 @@ impl BrokerService {
             channels: PushChannelRegistry::with_display_format(display_format.clone()),
             sessions_config,
             display: display_format,
+            antigravity_user_markdown_safe: true,
             timing_dir: default_register_timing_dir(),
             mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
             shutdown_token: CancellationToken::new(),
@@ -136,6 +138,18 @@ impl BrokerService {
     #[must_use]
     pub fn with_timing_dir(mut self, timing_dir: Option<PathBuf>) -> Self {
         self.timing_dir = timing_dir;
+        self
+    }
+
+    /// Configures whether the local Antigravity CLI supports inline `metadata.user_markdown`
+    /// without protobuf scrubbing panics (`agy >= 1.5.29`).
+    ///
+    /// When `false` and `display.programmatic_render` is `Auto`, Antigravity tool responses
+    /// fall back to `echo_rendered: true` with `rendered` populated so cards display reliably
+    /// across both `mcp-proxy` and direct HTTP transports.
+    #[must_use]
+    pub const fn with_antigravity_user_markdown_safe(mut self, safe: bool) -> Self {
+        self.antigravity_user_markdown_safe = safe;
         self
     }
 
@@ -175,6 +189,23 @@ impl BrokerService {
         self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
     }
 
+    pub(super) fn should_echo_rendered_for_vendor(&self, vendor: &ClientVendor) -> bool {
+        let policy = self.display.programmatic_render;
+        match policy {
+            ProgrammaticRenderPolicy::Always => false,
+            ProgrammaticRenderPolicy::Never => true,
+            ProgrammaticRenderPolicy::Auto => {
+                if *vendor == ClientVendor::Known(Harness::Antigravity)
+                    && !self.antigravity_user_markdown_safe
+                {
+                    true
+                } else {
+                    vendor.display_capability().should_echo_rendered(policy)
+                }
+            }
+        }
+    }
+
     pub(super) async fn echo_rendered_for(
         &self,
         session_id: &SessionId,
@@ -198,7 +229,7 @@ impl BrokerService {
         let store = self.store.lock().await;
         Ok(store
             .get_session(sid)?
-            .is_none_or(|s| s.vendor.display_capability().should_echo_rendered(policy)))
+            .is_none_or(|s| self.should_echo_rendered_for_vendor(&s.vendor)))
     }
 
     pub async fn list_sessions(

@@ -52,6 +52,10 @@ pub const ENV_LAUNCH_MODE: &str = "AGENTELEGRAPH_LAUNCH_MODE";
 /// Environment variable carrying the resolved session name from `agentelegraph launch`
 /// (set when an explicit `--session-title`/`--name` or non-resume workspace default applies).
 pub const ENV_LAUNCH_NAME: &str = "AGENTELEGRAPH_LAUNCH_NAME";
+/// Environment variable carrying a unique per-launch token when `agentelegraph launch agy`
+/// resumes an existing conversation (`--continue` / `--resume` / `--conversation`), allowing
+/// `PreInvocation` to pre-register once even if `agy` supplies a stale prior-turn `lastUserInput`.
+pub const ENV_LAUNCH_RESUME_TOKEN: &str = "AGENTELEGRAPH_LAUNCH_RESUME_TOKEN";
 
 /// Concrete command line and environment overrides computed for launching a harness
 /// (either from `PATH` or an explicit `--bin` path).

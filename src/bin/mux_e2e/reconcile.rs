@@ -38,7 +38,7 @@ const EMBEDDED_CODEX_MCP_JSON: &str = include_str!("../../../plugins/codex/.mcp.
 const EMBEDDED_OPENCODE_PLUGIN_TS: &str =
     include_str!("../../../plugins/opencode/agentelegraph.ts");
 
-const SCRUBBED_ROLE_ENV_VARS: [&str; 21] = [
+const SCRUBBED_ROLE_ENV_VARS: [&str; 24] = [
     "ANTIGRAVITY_CONVERSATION_ID",
     "ANTIGRAVITY_LS_ADDRESS",
     "ANTIGRAVITY_CSRF_TOKEN",
@@ -55,11 +55,14 @@ const SCRUBBED_ROLE_ENV_VARS: [&str; 21] = [
     "CMUX_SOCKET_PATH",
     "AGENTELEGRAPH_LAUNCH_MODE",
     "AGENTELEGRAPH_LAUNCH_NAME",
+    "AGENTELEGRAPH_LAUNCH_RESUME_TOKEN",
     "AGENTELEGRAPH_URL",
     "AGENTELEGRAPH_HOST",
     "AGENTELEGRAPH_PORT",
     "AGENTELEGRAPH_MCP_PATH",
     "AGENTELEGRAPH_DB_PATH",
+    "AGENTELEGRAPH_REGISTER_TIMING_DIR",
+    "AGENTELEGRAPH__SERVER__PORT",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +306,7 @@ fn op_ensure_workspace(
         cfg.run_dir.join("pids"),
         cfg.run_dir.join("logs"),
         cfg.run_dir.join("config"),
+        cfg.run_dir.join("register-timing"),
         std::path::PathBuf::from(&desired.broker.work_dir),
     ] {
         std::fs::create_dir_all(&dir)
@@ -317,6 +321,7 @@ fn op_ensure_workspace(
     }
 
     create_symlink_force(broker_bin_path, Path::new(&desired.broker.launcher_path))?;
+    create_symlink_force(broker_bin_path, &cfg.run_dir.join("bin/agentelegraph"))?;
 
     if read_broker_port(&cfg.run_dir).is_none() {
         let port = pick_free_loopback_port()?;
@@ -340,6 +345,7 @@ pub(crate) async fn op_ensure_pane_broker(
     let port = read_broker_port(&cfg.run_dir)
         .ok_or_else(|| DriverError::Runtime("broker.port missing".to_owned()))?;
     let driver_exe = current_driver_exe()?;
+    let timing_dir = cfg.run_dir.join("register-timing");
     let command = vec![
         driver_exe.display().to_string(),
         "_role-launch".to_owned(),
@@ -347,6 +353,8 @@ pub(crate) async fn op_ensure_pane_broker(
         desired.broker.pid_file.clone(),
         "--work-dir".to_owned(),
         desired.broker.work_dir.clone(),
+        "--env".to_owned(),
+        format!("AGENTELEGRAPH_REGISTER_TIMING_DIR={}", timing_dir.display()),
         "--".to_owned(),
         desired.broker.launcher_path.clone(),
         "serve".to_owned(),
@@ -508,12 +516,15 @@ fn op_ensure_config_peer(
         let skill_md = read_asset("skills/agentelegraph/SKILL.md", EMBEDDED_SKILL_MD);
         match peer.harness.as_str() {
             "agy" => {
-                let pdir = work_dir.join(".agents/plugins/agentelegraph-e2e");
+                // Stage under `.agents/plugins/agentelegraph` so workspace plugin precedence
+                // shadows any globally installed `agentelegraph` plugin (preventing duplicate
+                // MCP servers and stale global hook binaries during live runs).
+                let pdir = work_dir.join(".agents/plugins/agentelegraph");
                 std::fs::create_dir_all(pdir.join("skills/agentelegraph"))
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
                 std::fs::write(
                     pdir.join("plugin.json"),
-                    to_pretty_json(&json!({"name": "agentelegraph-e2e", "version": "0.1.0"}))?,
+                    to_pretty_json(&json!({"name": "agentelegraph", "version": "0.1.0"}))?,
                 )
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
@@ -698,10 +709,7 @@ pub(crate) async fn maybe_handle_live_startup_prompts(
     if !state.handled_trust && matches_ink_trust_prompt(&screen) {
         if matches_ink_option(&screen, "No, exit") {
             let _ = mux_send_key(cfg, &peer.role, "down");
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = mux_send_key(cfg, &peer.role, "enter");
-            state.handled_trust = true;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         } else if matches_ink_option(&screen, "Yes") || screen.contains("Yes, proceed") {
             let _ = mux_send_key(cfg, &peer.role, "enter");
             state.handled_trust = true;
@@ -710,16 +718,16 @@ pub(crate) async fn maybe_handle_live_startup_prompts(
     } else if !state.handled_bypass && matches_ink_bypass_prompt(&screen) {
         if matches_ink_option(&screen, "No, exit") {
             let _ = mux_send_key(cfg, &peer.role, "down");
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = mux_send_key(cfg, &peer.role, "enter");
-            state.handled_bypass = true;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         } else if matches_ink_option(&screen, "Yes") {
             let _ = mux_send_key(cfg, &peer.role, "enter");
             state.handled_bypass = true;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-    } else if peer.harness == "agy" && !state.agy_retry_sent && matches_agy_thought_prompt(&screen)
+    } else if peer.harness == "agy"
+        && !resume
+        && !state.agy_retry_sent
+        && matches_agy_thought_prompt(&screen)
     {
         cfg.log_info(&format!(
             "[apply] retrying agy registration in {} after startup MCP initialization",
@@ -808,6 +816,14 @@ pub(crate) fn build_peer_command_with_paths(
             };
             let xdg_state = peer_xdg_state_dir(&cfg.run_dir, &peer.role);
             let xdg_cache = peer_xdg_cache_dir(&cfg.run_dir, &peer.role);
+            let timing_dir = cfg.run_dir.join("register-timing");
+            let bin_dir = cfg.run_dir.join("bin");
+            let prepended_path = match std::env::var("PATH") {
+                Ok(existing) if !existing.is_empty() => {
+                    format!("{}:{existing}", bin_dir.display())
+                }
+                _ => bin_dir.display().to_string(),
+            };
             let mut base = vec![
                 driver_exe.display().to_string(),
                 "_role-launch".to_owned(),
@@ -816,9 +832,13 @@ pub(crate) fn build_peer_command_with_paths(
                 "--work-dir".to_owned(),
                 peer.work_dir.clone(),
                 "--env".to_owned(),
+                format!("PATH={prepended_path}"),
+                "--env".to_owned(),
                 format!("XDG_STATE_HOME={}", xdg_state.display()),
                 "--env".to_owned(),
                 format!("XDG_CACHE_HOME={}", xdg_cache.display()),
+                "--env".to_owned(),
+                format!("AGENTELEGRAPH_REGISTER_TIMING_DIR={}", timing_dir.display()),
                 "--env".to_owned(),
                 format!("AGENTELEGRAPH_URL={mcp_url}"),
                 "--env".to_owned(),
@@ -851,13 +871,16 @@ pub(crate) fn build_peer_command_with_paths(
                     if resume {
                         base.push("--continue".to_owned());
                     }
+                    let log_file = if resume {
+                        cfg.run_dir
+                            .join(format!("logs/agy-{}-resume.log", peer.role))
+                    } else {
+                        cfg.run_dir.join(format!("logs/agy-{}.log", peer.role))
+                    };
                     base.extend([
                         "--dangerously-skip-permissions".to_owned(),
                         "--log-file".to_owned(),
-                        cfg.run_dir
-                            .join(format!("logs/agy-{}.log", peer.role))
-                            .display()
-                            .to_string(),
+                        log_file.display().to_string(),
                     ]);
                 }
                 "claude" => {
@@ -1521,6 +1544,21 @@ mod tests {
         assert!(agy_resume.iter().any(|a| a == "AGY_WRAPPED=1"));
         assert!(!agy_resume.iter().any(|a| a == "--name"));
         assert!(agy_resume.iter().any(|a| a == "--continue"));
+        assert!(
+            agy_resume
+                .iter()
+                .any(|a| a.ends_with("logs/agy-peer-alpha-resume.log"))
+        );
+        assert!(
+            agy_init
+                .iter()
+                .any(|a| a.starts_with("AGENTELEGRAPH_REGISTER_TIMING_DIR="))
+        );
+        assert!(
+            agy_init
+                .iter()
+                .any(|a| a.starts_with(&format!("PATH={}", run_dir.join("bin").display())))
+        );
 
         // claude & opencode --continue resume: isolate XDG, omit --name, pass --continue.
         for (idx, bin) in [(1, "/opt/bin/claude"), (3, "/opt/bin/opencode")] {

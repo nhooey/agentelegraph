@@ -137,6 +137,7 @@ fn tool_definitions_json(mode: ProbeKind) -> Value {
             }
         }]),
         ProbeKind::HookConversationServiceEnv
+        | ProbeKind::HookUserMarkdown
         | ProbeKind::PreInvocationTerminateUserMarkdown
         | ProbeKind::SidecarAgentapiAvailability => json!([]),
     }

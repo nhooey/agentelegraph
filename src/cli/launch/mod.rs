@@ -19,8 +19,8 @@ use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
 use agentelegraph::launch::{
-    ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, LaunchPromptOptions, LaunchSpec,
-    MuxTitleOptions, TtyPromptOutcome, build_direct_launch_spec,
+    ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, ENV_LAUNCH_RESUME_TOKEN, LaunchPromptOptions,
+    LaunchSpec, MuxTitleOptions, TtyPromptOutcome, build_direct_launch_spec,
     build_launch_spec_from_inputs_with_options, exec_direct_launch, exec_launch,
     extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
     prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
@@ -337,7 +337,8 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         false
     };
 
-    let spec = build_launch_spec_from_inputs_with_options(
+    let is_resuming_agy = inputs.harness == Harness::Antigravity && inputs.is_resuming;
+    let mut spec = build_launch_spec_from_inputs_with_options(
         inputs,
         final_name,
         effective_mode,
@@ -354,6 +355,13 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
         );
         return ExitCode::SUCCESS;
+    }
+
+    if is_resuming_agy {
+        spec.env.push((
+            ENV_LAUNCH_RESUME_TOKEN.to_owned(),
+            format!("{}-{}", now_unix_ms(), std::process::id()),
+        ));
     }
 
     let launch_session_name = spec

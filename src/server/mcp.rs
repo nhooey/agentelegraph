@@ -378,21 +378,22 @@ impl ServerHandler for BrokerMcpHandler {
                         .await
                     {
                         Ok(resp) => {
-                            if bound.is_none() {
-                                if let Some(ref msg) = resp.message {
+                            if let Some(ref msg) = resp.message {
+                                if bound.as_ref() != Some(&msg.from_session) {
                                     handler
                                         .persist_bound_session(
                                             mcp_session_id.as_deref(),
                                             msg.from_session.clone(),
                                         )
                                         .await;
-                                } else if let Some(ref raw) = requested_from
-                                    && let Ok(parsed) = SessionId::parse(raw)
-                                {
-                                    handler
-                                        .persist_bound_session(mcp_session_id.as_deref(), parsed)
-                                        .await;
                                 }
+                            } else if let Some(ref raw) = requested_from
+                                && let Ok(parsed) = SessionId::parse(raw)
+                                && bound.as_ref() != Some(&parsed)
+                            {
+                                handler
+                                    .persist_bound_session(mcp_session_id.as_deref(), parsed)
+                                    .await;
                             }
                             ok_json_result(&resp)
                         }
@@ -411,7 +412,7 @@ impl ServerHandler for BrokerMcpHandler {
                         .await;
                     match broker.revoke_message(params, bound.as_ref()).await {
                         Ok(resp) => {
-                            if bound.is_none() {
+                            if bound.as_ref() != Some(&resp.message.from_session) {
                                 handler
                                     .persist_bound_session(
                                         mcp_session_id.as_deref(),
@@ -468,13 +469,14 @@ impl ServerHandler for BrokerMcpHandler {
 
                     let handler_for_bind = handler.clone();
                     let mcp_id_for_bind = mcp_session_id.clone();
+                    let bound_for_bind = bound.clone();
                     let wait_fut = broker.wait_for_message_with_on_bind(
                         params,
                         bound.as_ref(),
                         Some(context.peer),
                         context.ct,
                         move |session_id| async move {
-                            if was_unbound {
+                            if bound_for_bind.as_ref() != Some(&session_id) {
                                 handler_for_bind
                                     .persist_bound_session(mcp_id_for_bind.as_deref(), session_id)
                                     .await;

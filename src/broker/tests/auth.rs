@@ -76,6 +76,45 @@ async fn spoofing_another_session_is_rejected() {
         drain_err,
         BrokerError::Domain(DomainError::UnauthorizedSession { .. })
     ));
+
+    // Wrong secret while bound to another session is still rejected.
+    let wrong_secret_err = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agy".to_owned()),
+                session_secret: Some("wrong-secret".to_owned()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&codex.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_secret_err,
+        BrokerError::Domain(DomainError::UnauthorizedSession { .. })
+    ));
+
+    // Valid target session_secret allows re-binding a bound connection (e.g., after
+    // HTTP pre-registration during `/agentelegraph register as "<new-name>"`).
+    let (switched, resp) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agy".to_owned()),
+                session_secret: Some(agy.session_secret.clone()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&codex.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.as_str(), "agy");
+    assert!(resp.timed_out);
 }
 
 #[tokio::test]

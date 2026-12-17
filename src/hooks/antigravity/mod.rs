@@ -8,6 +8,7 @@ mod prompt_submit;
 mod session_start;
 mod state_cache;
 mod stop;
+mod version;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,7 +21,7 @@ pub use client::{
 };
 pub use post_invocation::{
     AntigravityPostInvocationPayload, format_user_markdown_inject_steps, format_user_markdown_step,
-    handle_post_invocation,
+    handle_post_invocation, handle_post_invocation_with_version,
 };
 pub use post_register::{
     AntigravityPostRegisterOutcome, evaluate_post_register, evaluate_post_register_with_state,
@@ -40,8 +41,9 @@ pub use prompt_submit::{
 pub use session_start::{
     AntigravitySessionStartEnv, AntigravitySessionStartPayload, SessionStartOutcome,
     SessionStartTitleAction, decide_session_start_title_action, format_active_peers_summary,
-    format_pre_registered_inject_steps, format_resumed_session_start_system_message,
-    format_session_start_system_message, handle_session_start, handle_session_start_at,
+    format_pre_registered_inject_steps, format_pre_registered_inject_steps_with_options,
+    format_resumed_session_start_system_message, format_session_start_system_message,
+    handle_session_start, handle_session_start_at,
 };
 pub use state_cache::{
     AntigravityConversationState, AntigravitySurfaceState, ConversationStateUpdate,
@@ -49,14 +51,19 @@ pub use state_cache::{
     default_state_dir, display_queue_dir, drain_display_cards, enqueue_display_card,
     find_conversation_state_by_session_id, is_duplicate_pre_invocation_and_record,
     load_conversation_state, load_surface_conversation_state, merge_conversation_state,
-    record_conversation_title, record_registration_credentials, record_surface_conversation_state,
-    resolve_surface_key_from_env, resolve_surface_key_with, surface_state_path,
-    update_conversation_state,
+    record_conversation_title, record_registration_credentials,
+    record_registration_credentials_clearing_stale_title, record_resume_token_handled,
+    record_surface_conversation_state, resolve_surface_key_from_env, resolve_surface_key_with,
+    surface_state_path, update_conversation_state,
 };
 pub use stop::{
     AntigravityStopContext, AntigravityStopPayload, REPARK_CONTINUE_REASON,
     STOP_HOOK_BROKER_TIMEOUT, StopHookDecision, decide_stop_action, handle_stop,
     payload_eligible_for_repark,
+};
+pub use version::{
+    ENV_ANTIGRAVITY_LS_VERSION, MIN_SAFE_USER_MARKDOWN_AGY_VERSION, detect_agy_version,
+    detect_agy_version_from_env, detect_agy_version_with, is_user_markdown_safe,
 };
 
 #[derive(Debug, Deserialize)]

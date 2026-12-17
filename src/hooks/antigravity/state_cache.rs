@@ -36,6 +36,8 @@ pub struct AntigravityConversationState {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_resume_token: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -71,11 +73,14 @@ pub fn merge_conversation_state(
         .map(ToOwned::to_owned)
         .or_else(|| existing.as_ref().and_then(|s| s.session_secret.clone()));
 
+    let last_resume_token = existing.as_ref().and_then(|s| s.last_resume_token.clone());
+
     Some(AntigravityConversationState {
         conversation_id: conv_id.to_owned(),
         title,
         session_id,
         session_secret,
+        last_resume_token,
         updated_at_ms: now_ms,
     })
 }
@@ -196,6 +201,86 @@ pub fn record_registration_credentials(
         },
         now_ms,
     )
+}
+
+/// Persists `session_id` and `session_secret` from an explicit rename pre-registration,
+/// clearing any cached `title` that differs from `session_id` so parallel `wait_for_message`
+/// `PreToolUse` hooks do not enforce a stale previous title before `session-title --set` runs.
+pub fn record_registration_credentials_clearing_stale_title(
+    state_dir: &Path,
+    conversation_id: &str,
+    session_id: &str,
+    session_secret: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let (Some(clean_sid), Some(clean_secret)) = (
+        non_empty_trimmed(Some(session_id)),
+        non_empty_trimmed(Some(session_secret)),
+    ) else {
+        return Ok(None);
+    };
+    let Some(path) = conversation_state_path(state_dir, conversation_id) else {
+        return Ok(None);
+    };
+    let mut existing = load_conversation_state(state_dir, conversation_id);
+    if let Some(ref mut prev) = existing
+        && non_empty_trimmed(prev.title.as_deref()) != Some(clean_sid)
+    {
+        prev.title = None;
+    }
+    let Some(merged) = merge_conversation_state(
+        existing,
+        conversation_id,
+        ConversationStateUpdate {
+            title: None,
+            session_id: Some(clean_sid),
+            session_secret: Some(clean_secret),
+        },
+        now_ms,
+    ) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(state_dir)?;
+    restrict_dir_permissions(state_dir)?;
+    let payload = serde_json::to_string_pretty(&merged)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    Ok(Some(merged))
+}
+
+/// Records `resume_token` on the per-conversation state so a resumed launch only
+/// triggers `PreInvocation` auto-pre-registration once per `agentelegraph launch --continue`.
+pub fn record_resume_token_handled(
+    state_dir: &Path,
+    conversation_id: &str,
+    resume_token: &str,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let (Some(clean_conv_id), Some(clean_token)) = (
+        non_empty_trimmed(Some(conversation_id)),
+        non_empty_trimmed(Some(resume_token)),
+    ) else {
+        return Ok(None);
+    };
+    let Some(path) = conversation_state_path(state_dir, clean_conv_id) else {
+        return Ok(None);
+    };
+    let mut merged = merge_conversation_state(
+        load_conversation_state(state_dir, clean_conv_id),
+        clean_conv_id,
+        ConversationStateUpdate::default(),
+        now_ms,
+    )
+    .ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty conversation id")
+    })?;
+    merged.last_resume_token = Some(clean_token.to_owned());
+    std::fs::create_dir_all(state_dir)?;
+    restrict_dir_permissions(state_dir)?;
+    let payload = serde_json::to_string_pretty(&merged)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    Ok(Some(merged))
 }
 
 /// Per-surface, per-workspace last Antigravity conversation mapping persisted under
@@ -593,6 +678,7 @@ mod tests {
                 title: Some("agy-main".to_owned()),
                 session_id: None,
                 session_secret: None,
+                last_resume_token: None,
                 updated_at_ms: 1_000,
             }
         );
@@ -806,5 +892,43 @@ mod tests {
         let drained = drain_display_cards(&state_dir, "conv-q").unwrap();
         assert_eq!(drained, "card-1\n\ncard-2");
         assert_eq!(drain_display_cards(&state_dir, "conv-q"), None);
+    }
+
+    #[test]
+    fn record_registration_credentials_clearing_stale_title_drops_mismatched_title_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+
+        record_conversation_title(&state_dir, "conv-rename", "old-name", 1_000).unwrap();
+        record_registration_credentials(&state_dir, "conv-rename", "old-name", "sec-old", 1_050)
+            .unwrap();
+
+        // Matching name keeps cached title intact.
+        let same = record_registration_credentials_clearing_stale_title(
+            &state_dir,
+            "conv-rename",
+            "old-name",
+            "sec-old-2",
+            1_100,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(same.title.as_deref(), Some("old-name"));
+        assert_eq!(same.session_id.as_deref(), Some("old-name"));
+        assert_eq!(same.session_secret.as_deref(), Some("sec-old-2"));
+
+        // Explicit rename clears stale title while saving new credentials.
+        let renamed = record_registration_credentials_clearing_stale_title(
+            &state_dir,
+            "conv-rename",
+            "new-name",
+            "sec-new",
+            1_200,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(renamed.title, None);
+        assert_eq!(renamed.session_id.as_deref(), Some("new-name"));
+        assert_eq!(renamed.session_secret.as_deref(), Some("sec-new"));
     }
 }
