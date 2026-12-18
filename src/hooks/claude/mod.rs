@@ -76,8 +76,12 @@ impl ClaudeHookEnv {
         }
     }
 
+    fn parsed_launch_mode(&self) -> Option<RegisterMode> {
+        RegisterMode::parse(self.launch_mode.as_deref()?).ok()
+    }
+
     fn normalized_launch_mode(&self) -> Option<&'static str> {
-        normalize_register_mode(self.launch_mode.as_deref()?)
+        self.parsed_launch_mode().map(RegisterMode::as_str)
     }
 
     fn normalized_launch_name(&self) -> Option<&str> {
@@ -94,15 +98,6 @@ fn resolve_broker_base_url_from_config() -> Option<String> {
         .ok()?;
     let addr = effective.config.bind_addr().ok()?;
     Some(format!("http://{addr}"))
-}
-
-pub(super) fn normalize_register_mode(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "listen" => Some("listen"),
-        "on-demand" => Some("on-demand"),
-        "send-only" => Some("send-only"),
-        _ => None,
-    }
 }
 
 /// Outcome of handling a Claude Code `SessionStart` hook invocation asynchronously.
@@ -242,9 +237,7 @@ pub async fn handle_session_start_with_env(
 
     let session_id =
         transcript_title.or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
-    let mode = env
-        .normalized_launch_mode()
-        .and_then(|m| RegisterMode::parse(m).ok());
+    let mode = env.parsed_launch_mode();
     let workspace = non_empty_trimmed(payload.cwd.as_deref());
 
     if let (Some(sid), Some(ws)) = (session_id.as_deref(), workspace)
@@ -326,49 +319,6 @@ pub(super) struct ClaudePostToolUsePayload {
     pub(super) tool_response: Value,
     #[serde(default)]
     pub(super) transcript_path: Option<String>,
-}
-
-pub(super) fn unwrap_tool_response_json_matching<F>(value: &Value, matches: F) -> Option<Value>
-where
-    F: Fn(&Map<String, Value>) -> bool + Copy,
-{
-    match value {
-        Value::Object(map) => {
-            if matches(map) {
-                return Some(value.clone());
-            }
-            if let Some(Value::Array(blocks)) = map.get("content") {
-                return extract_from_content_blocks(blocks, matches);
-            }
-            None
-        }
-        Value::Array(blocks) => extract_from_content_blocks(blocks, matches),
-        Value::String(raw) => {
-            let parsed = serde_json::from_str::<Value>(raw).ok()?;
-            match parsed {
-                Value::Object(ref map) if matches(map) => Some(parsed),
-                Value::Object(ref map) => map
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .and_then(|blocks| extract_from_content_blocks(blocks, matches)),
-                Value::Array(ref blocks) => extract_from_content_blocks(blocks, matches),
-                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => None,
-    }
-}
-
-fn extract_from_content_blocks<F>(blocks: &[Value], matches: F) -> Option<Value>
-where
-    F: Fn(&Map<String, Value>) -> bool + Copy,
-{
-    blocks.iter().find_map(|block| {
-        let text = block.get("text").and_then(Value::as_str)?;
-        let parsed = serde_json::from_str::<Value>(text).ok()?;
-        let ok = parsed.as_object().is_some_and(matches);
-        ok.then_some(parsed)
-    })
 }
 
 #[cfg(test)]

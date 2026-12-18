@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::RegisterMode;
 use crate::util::fs::write_atomic;
-use crate::util::xdg::{app_cache_dir, read_non_empty_env};
+use crate::util::xdg::{app_cache_dir, non_empty_trimmed, read_non_empty_env};
 
 /// Maximum age in milliseconds for a recorded registration start timestamp (5 minutes).
 pub const MAX_REGISTER_TIMING_AGE_MS: i64 = 5 * 60 * 1_000;
@@ -272,6 +272,37 @@ pub fn record_register_timing(
 
     write_atomic(&final_path, &payload)?;
     Ok(true)
+}
+
+/// Records a registration start timestamp in `timing_dir` when `prompt` is a
+/// `/agentelegraph register` invocation and `workspace` is non-empty.
+///
+/// Never blocks or returns an error: missing inputs, non-matching prompts, or
+/// unwritable directories return `false` silently.
+pub fn record_prompt_submit_timing(
+    timing_dir: Option<&Path>,
+    prompt: Option<&str>,
+    workspace: Option<&str>,
+    conversation_id: Option<String>,
+    now_ms: i64,
+    dedupe_conversation: bool,
+) -> bool {
+    let Some(dir) = timing_dir else {
+        return false;
+    };
+    let Some(matched) = prompt.and_then(parse_register_prompt) else {
+        return false;
+    };
+    let Some(workspace) = non_empty_trimmed(workspace) else {
+        return false;
+    };
+    let record = RegisterTimingRecord {
+        started_at_ms: now_ms,
+        workspace: workspace.to_owned(),
+        session_id: matched.session_id,
+        conversation_id,
+    };
+    record_register_timing(dir, &record, dedupe_conversation).unwrap_or(false)
 }
 
 fn has_unexpired_conversation_record(
@@ -716,6 +747,90 @@ mod tests {
         );
         assert_eq!(
             consume_register_timing(dir.path(), "/repo/app", "peer-a", 21_500),
+            Some(1_500)
+        );
+    }
+
+    #[test]
+    fn record_prompt_submit_timing_validates_inputs_and_respects_dedupe() {
+        let dir = tempdir().unwrap();
+
+        // Missing directory, prompt, non-matching prompt, or blank workspace returns false.
+        assert!(!record_prompt_submit_timing(
+            None,
+            Some("/agentelegraph register"),
+            Some("/repo/app"),
+            None,
+            10_000,
+            false,
+        ));
+        assert!(!record_prompt_submit_timing(
+            Some(dir.path()),
+            None,
+            Some("/repo/app"),
+            None,
+            10_000,
+            false,
+        ));
+        assert!(!record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("hello world"),
+            Some("/repo/app"),
+            None,
+            10_000,
+            false,
+        ));
+        assert!(!record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("/agentelegraph register"),
+            Some("   "),
+            None,
+            10_000,
+            false,
+        ));
+
+        // Deduplicated recording preserves the first timestamp for the same conversation.
+        assert!(record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("/agentelegraph register as \"peer-dedupe\""),
+            Some("  /repo/app/  "),
+            Some("conv-1".to_owned()),
+            10_000,
+            true,
+        ));
+        assert!(!record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("/agentelegraph register as \"peer-dedupe\""),
+            Some("/repo/app"),
+            Some("conv-1".to_owned()),
+            12_000,
+            true,
+        ));
+        assert_eq!(
+            consume_register_timing(dir.path(), "/repo/app", "peer-dedupe", 14_500),
+            Some(4_500)
+        );
+
+        // Non-deduplicated recording writes distinct entries even for the same conversation.
+        assert!(record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("/agentelegraph register as \"peer-multi\""),
+            Some("/repo/app"),
+            Some("conv-2".to_owned()),
+            20_000,
+            false,
+        ));
+        assert!(record_prompt_submit_timing(
+            Some(dir.path()),
+            Some("/agentelegraph register as \"peer-multi\""),
+            Some("/repo/app"),
+            Some("conv-2".to_owned()),
+            21_000,
+            false,
+        ));
+        // Consumes most recent timestamp first (22_500 - 21_000 = 1_500ms).
+        assert_eq!(
+            consume_register_timing(dir.path(), "/repo/app", "peer-multi", 22_500),
             Some(1_500)
         );
     }

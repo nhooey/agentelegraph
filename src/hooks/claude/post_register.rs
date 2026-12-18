@@ -5,16 +5,15 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config::load_shipped_defaults;
-use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
-use crate::hooks::{is_register_tool_name, is_wait_for_message_tool_name};
+use crate::core::{DisplayFormat, RegisterMode, RenderTarget, format_tool_result_card};
+use crate::hooks::{
+    is_register_tool_name, is_wait_for_message_tool_name, unwrap_tool_response_json_matching,
+};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::pre_register::read_transcript_title;
 use super::secrets::{CachedSessionState, load_cached_secret, save_cached_secret};
-use super::{
-    ClaudeHookEnv, ClaudePostToolUsePayload, normalize_register_mode,
-    unwrap_tool_response_json_matching,
-};
+use super::{ClaudeHookEnv, ClaudePostToolUsePayload};
 
 /// Outcome of evaluating a Claude Code `PostToolUse` payload for `register` or `wait_for_message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,20 +71,16 @@ pub fn evaluate_post_register_outcome_with_style(
     let registered_id =
         resolve_registered_session_id(&envelope, &payload, env, existing_cached.as_ref())?;
 
-    let mode = envelope
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(normalize_register_mode)
-        .or_else(|| {
-            payload
-                .tool_input
-                .get("mode")
-                .and_then(Value::as_str)
-                .and_then(normalize_register_mode)
-        })
-        .or_else(|| env.launch_mode.as_deref().and_then(normalize_register_mode))
-        .map(ToOwned::to_owned)
-        .or_else(|| existing_cached.and_then(|c| c.mode));
+    let mode = [
+        envelope.get("mode").and_then(Value::as_str),
+        payload.tool_input.get("mode").and_then(Value::as_str),
+        env.launch_mode.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|raw| RegisterMode::parse(raw).ok())
+    .map(|m| m.as_str().to_owned())
+    .or_else(|| existing_cached.and_then(|c| c.mode));
 
     if let (Some(secrets_dir), Some(claude_sid)) =
         (env.secrets_dir.as_deref(), payload.session_id.as_deref())

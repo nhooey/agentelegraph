@@ -4,8 +4,12 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod timing;
+mod unwrap;
 
 use serde_json::{Value, json};
+
+pub use timing::record_prompt_submit_timing;
+pub use unwrap::{MAX_TOOL_RESPONSE_UNWRAP_DEPTH, unwrap_tool_response_json_matching};
 
 /// Outcome of a `PreToolUse` session-name parity check.
 #[derive(Debug, Clone, PartialEq, Eq)]

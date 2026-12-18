@@ -4,10 +4,12 @@
 use serde_json::{Value, json};
 
 use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
-use crate::hooks::{is_wait_for_message_tool_name, matches_mcp_tool_name};
+use crate::hooks::{
+    is_wait_for_message_tool_name, matches_mcp_tool_name, unwrap_tool_response_json_matching,
+};
 use crate::util::now_unix_ms;
 
-use super::{ClaudePostToolUsePayload, unwrap_tool_response_json_matching};
+use super::ClaudePostToolUsePayload;
 
 /// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message`, `send_message`,
 /// `revoke_message`, or `list_sessions` using `fmt`.

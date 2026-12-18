@@ -1,16 +1,18 @@
 ---
-state: proposed
+state: implemented
 needs:
   - atomic-fs-and-path-helpers
 touches:
   - src/hooks/mod.rs
+  - src/hooks/timing.rs
+  - src/hooks/unwrap.rs
   - src/hooks/claude/mod.rs
+  - src/hooks/claude/pre_register.rs
   - src/hooks/claude/post_register.rs
   - src/hooks/claude/post_wait.rs
   - src/hooks/claude/prompt_submit.rs
   - src/hooks/antigravity/post_register.rs
   - src/hooks/antigravity/prompt_submit.rs
-observed-commit: 9c9f6b6
 ---
 
 # Shared hook unwrapping and prompt timing

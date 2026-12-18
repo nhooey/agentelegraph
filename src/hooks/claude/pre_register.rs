@@ -6,14 +6,15 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::core::RegisterMode;
 use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
 };
 use crate::util::xdg::non_empty_trimmed;
 
+use super::ClaudeHookEnv;
 use super::secrets::load_cached_secret;
-use super::{ClaudeHookEnv, normalize_register_mode};
 
 #[derive(Debug, Deserialize)]
 struct ClaudePreToolUsePayload {
@@ -178,7 +179,10 @@ pub fn compute_register_patch(
         ("workspace", non_empty_trimmed(context.cwd)),
         (
             "mode",
-            context.launch_mode.and_then(normalize_register_mode),
+            context
+                .launch_mode
+                .and_then(|raw| RegisterMode::parse(raw).ok())
+                .map(RegisterMode::as_str),
         ),
         ("session_secret", non_empty_trimmed(context.cached_secret)),
     ];
