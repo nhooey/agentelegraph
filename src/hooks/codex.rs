@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::core::Harness;
 use crate::hooks::{HookDecision, validate_session_name_parity};
 
 /// Extracts the latest session title from a Codex rollout JSONL file.
@@ -46,7 +47,7 @@ pub fn check_rollout_file(rollout_path: &Path, requested_session_id: &str) -> Ho
     validate_session_name_parity(
         Some(requested_session_id),
         native_title.as_deref(),
-        "name the Codex session first",
+        Harness::Codex.adapter().rename_hint(),
     )
 }
 

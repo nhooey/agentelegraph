@@ -133,11 +133,7 @@ pub fn extract_session_title_from_extra_args(
     harness: Harness,
     extra_args: &[String],
 ) -> (Option<String>, Vec<String>) {
-    let flags: &[&str] = if harness == Harness::ClaudeCode {
-        &["--session-title", "--name"]
-    } else {
-        &["--session-title"]
-    };
+    let flags = harness.adapter().session_title_flags();
     extract_value_flags_from_extra_args(flags, extra_args)
 }
 
@@ -199,7 +195,7 @@ pub fn rewrite_agy_continue_arg(
     extra_args: &[String],
     conversation_id: Option<&str>,
 ) -> Vec<String> {
-    if harness != Harness::Antigravity {
+    if !harness.adapter().supports_surface_continue_rewrite() {
         return extra_args.to_vec();
     }
     let Some(conv_id) = conversation_id.and_then(trim_non_empty) else {
@@ -243,25 +239,21 @@ pub fn rewrite_agy_continue_arg(
 /// Scanning stops at a literal `--` separator.
 #[must_use]
 pub fn has_existing_prompt_arg(harness: Harness, extra_args: &[String]) -> bool {
+    let prefixes = harness.adapter().prompt_flag_prefixes();
+    if prefixes.is_empty() {
+        return false;
+    }
     for arg in extra_args {
         if arg == "--" {
             break;
         }
-        match harness {
-            Harness::Antigravity => {
-                if matches!(arg.as_str(), "--prompt-interactive" | "-i")
-                    || arg.starts_with("--prompt-interactive=")
-                    || arg.starts_with("-i=")
-                {
-                    return true;
-                }
-            }
-            Harness::OpenCode => {
-                if arg == "--prompt" || arg.starts_with("--prompt=") {
-                    return true;
-                }
-            }
-            Harness::ClaudeCode | Harness::Codex => {}
+        if prefixes.iter().any(|prefix| {
+            arg == prefix
+                || arg
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            return true;
         }
     }
     false

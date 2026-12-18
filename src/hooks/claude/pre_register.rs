@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::core::RegisterMode;
+use crate::core::{Harness, RegisterMode};
 use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
@@ -81,6 +81,7 @@ pub fn evaluate_pre_register_with_env(
         .zip(payload.session_id.as_deref())
         .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid));
 
+    let claude = Harness::ClaudeCode.adapter();
     let effective_title: String = if let Some(title) = native_title
         .as_deref()
         .map(str::trim)
@@ -92,7 +93,7 @@ pub fn evaluate_pre_register_with_env(
             return Ok(validate_session_name_parity(
                 Some(req),
                 Some(title),
-                "run `/rename <name>`",
+                claude.rename_hint(),
             ));
         }
         title.to_owned()
@@ -100,7 +101,7 @@ pub fn evaluate_pre_register_with_env(
         return Ok(validate_session_name_parity(
             requested,
             None,
-            "run `/rename <name>`",
+            claude.rename_hint(),
         ));
     } else {
         let Some(cached) = cached_state.as_ref() else {
@@ -175,7 +176,10 @@ pub fn compute_register_patch(
 ) -> BTreeMap<&'static str, Value> {
     let candidates: [(&'static str, Option<&str>); 5] = [
         ("session_id", non_empty_trimmed(Some(context.title))),
-        ("vendor", Some("claude-code")),
+        (
+            "vendor",
+            Some(Harness::ClaudeCode.adapter().canonical_vendor_label()),
+        ),
         ("workspace", non_empty_trimmed(context.cwd)),
         (
             "mode",

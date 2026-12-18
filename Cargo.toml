@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "agentelegraph-live-test"
-path = "src/bin/live_agents_test.rs"
+path = "src/bin/live_agents_test/main.rs"
 
 [[bin]]
 name = "agentelegraph-mux-e2e"

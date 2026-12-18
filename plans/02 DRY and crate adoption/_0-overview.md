@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - atomic-fs-and-path-helpers
   - chrono-utc-timestamps
@@ -14,7 +14,6 @@ needs:
   - dedup-bin-utilities
   - explicit-state-machines-and-typing
   - harness-adapter-and-nested-modules
-observed-commit: 9c9f6b6
 ---
 
 # DRY and crate adoption

@@ -8,6 +8,8 @@ mod unwrap;
 
 use serde_json::{Value, json};
 
+use crate::core::{Harness, PreToolUseHookSchema};
+
 pub use timing::record_prompt_submit_timing;
 pub use unwrap::{MAX_TOOL_RESPONSE_UNWRAP_DEPTH, unwrap_tool_response_json_matching};
 
@@ -20,6 +22,17 @@ pub enum HookDecision {
 }
 
 impl HookDecision {
+    /// Serializes this decision according to `harness`'s `PreToolUse` JSON stdout schema
+    /// via [`crate::core::HarnessAdapter::pre_tool_use_hook_schema`].
+    #[must_use]
+    pub fn to_hook_json(&self, harness: Harness) -> Option<Value> {
+        match harness.adapter().pre_tool_use_hook_schema() {
+            PreToolUseHookSchema::ClaudeCode => self.to_pre_tool_use_json(),
+            PreToolUseHookSchema::Antigravity => Some(self.to_antigravity_pre_tool_use_json()),
+            PreToolUseHookSchema::None => None,
+        }
+    }
+
     /// Serializes a deny or updated-input allow decision as the standard Claude Code
     /// `PreToolUse` JSON envelope.
     pub fn to_pre_tool_use_json(&self) -> Option<Value> {

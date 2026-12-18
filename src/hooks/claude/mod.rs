@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
-use crate::core::RegisterMode;
+use crate::core::{Harness, RegisterMode};
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
@@ -142,7 +142,10 @@ pub(super) async fn pre_register_claude_session(
     let client = BrokerClient::from_base_url(base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let params = RegisterParams {
         session_id: Some(session_id.to_owned()),
-        vendor: "claude-code".to_owned(),
+        vendor: Harness::ClaudeCode
+            .adapter()
+            .canonical_vendor_label()
+            .to_owned(),
         workspace: workspace.to_owned(),
         description: None,
         supports_claude_channel: None,
@@ -192,7 +195,7 @@ pub(super) fn build_pre_registered_hook_output(
         .collect();
 
     let ctx = json!({
-        "vendor": "claude-code",
+        "vendor": Harness::ClaudeCode.adapter().canonical_vendor_label(),
         "session_id": reg.session.session_id.as_str(),
         "mode": reg.mode.as_str(),
         "workspace": workspace,
@@ -288,7 +291,15 @@ pub fn evaluate_session_start_with_env(raw_json: &str, env: &ClaudeHookEnv) -> O
     }
 
     let mut ctx = Map::new();
-    ctx.insert("vendor".to_owned(), Value::String("claude-code".to_owned()));
+    ctx.insert(
+        "vendor".to_owned(),
+        Value::String(
+            Harness::ClaudeCode
+                .adapter()
+                .canonical_vendor_label()
+                .to_owned(),
+        ),
+    );
     if let Some(id) = session_id {
         ctx.insert("session_id".to_owned(), Value::String(id));
     }
