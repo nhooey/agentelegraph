@@ -32,9 +32,14 @@ enum BannerState {
 /// 2. Immediately followed by a standalone line `agy --conversation=<conversation_id>`.
 #[derive(Debug, Clone)]
 pub struct ExitBannerWatcher {
+    ansi: AnsiStripper,
+    scanner: BannerLineScanner,
+}
+
+#[derive(Debug, Clone)]
+struct BannerLineScanner {
     banner_line: &'static str,
     command_prefix: &'static str,
-    ansi: AnsiStripper,
     line_buf: Vec<u8>,
     line_overflowed: bool,
     pending_cr: bool,
@@ -53,14 +58,16 @@ impl ExitBannerWatcher {
     #[must_use]
     pub fn new(banner_line: &'static str) -> Self {
         Self {
-            banner_line,
-            command_prefix: AGY_CONVERSATION_CMD_PREFIX,
             ansi: AnsiStripper::default(),
-            line_buf: Vec::with_capacity(128),
-            line_overflowed: false,
-            pending_cr: false,
-            state: BannerState::Watching {
-                saw_banner_line: false,
+            scanner: BannerLineScanner {
+                banner_line,
+                command_prefix: AGY_CONVERSATION_CMD_PREFIX,
+                line_buf: Vec::with_capacity(128),
+                line_overflowed: false,
+                pending_cr: false,
+                state: BannerState::Watching {
+                    saw_banner_line: false,
+                },
             },
         }
     }
@@ -68,16 +75,13 @@ impl ExitBannerWatcher {
     /// Returns `true` if the two-line exit footer has already been observed.
     #[must_use]
     pub const fn is_triggered(&self) -> bool {
-        matches!(self.state, BannerState::Triggered { .. })
+        self.scanner.is_triggered()
     }
 
     /// Returns the extracted `conversation_id` once the exit footer has matched.
     #[must_use]
     pub fn conversation_id(&self) -> Option<&str> {
-        match &self.state {
-            BannerState::Watching { .. } => None,
-            BannerState::Triggered { conversation_id } => Some(conversation_id.as_str()),
-        }
+        self.scanner.conversation_id()
     }
 
     /// Feeds the next raw PTY output chunk into the watcher.
@@ -85,15 +89,44 @@ impl ExitBannerWatcher {
     /// Returns `Some(conversation_id)` on the exact chunk where the two-line footer
     /// is first completed, and `None` on all other chunks (single-shot).
     pub fn feed(&mut self, chunk: &[u8]) -> Option<String> {
-        if self.banner_line.is_empty() || self.command_prefix.is_empty() || self.is_triggered() {
+        if !self.scanner.can_match() {
             return None;
         }
 
-        for &byte in chunk {
-            let Some(plain) = self.ansi.step(byte) else {
-                continue;
-            };
-            match plain {
+        let mut matched = None;
+        self.ansi.feed(chunk, |plain_bytes| {
+            if matched.is_none() {
+                matched = self.scanner.feed_plain_bytes(plain_bytes);
+            }
+        });
+        matched
+    }
+
+    #[cfg(test)]
+    pub(crate) fn line_buf_len(&self) -> usize {
+        self.scanner.line_buf.len()
+    }
+}
+
+impl BannerLineScanner {
+    const fn is_triggered(&self) -> bool {
+        matches!(self.state, BannerState::Triggered { .. })
+    }
+
+    const fn can_match(&self) -> bool {
+        !self.banner_line.is_empty() && !self.command_prefix.is_empty() && !self.is_triggered()
+    }
+
+    fn conversation_id(&self) -> Option<&str> {
+        match &self.state {
+            BannerState::Watching { .. } => None,
+            BannerState::Triggered { conversation_id } => Some(conversation_id.as_str()),
+        }
+    }
+
+    fn feed_plain_bytes(&mut self, bytes: &[u8]) -> Option<String> {
+        for &byte in bytes {
+            match byte {
                 b'\n' => {
                     if let Some(conversation_id) = self.process_completed_line() {
                         return Some(conversation_id);
@@ -167,11 +200,6 @@ impl ExitBannerWatcher {
 
         self.line_buf.clear();
         matched
-    }
-
-    #[cfg(test)]
-    pub(crate) fn line_buf_len(&self) -> usize {
-        self.line_buf.len()
     }
 }
 
@@ -415,5 +443,23 @@ mod tests {
         let mut multi = PromptReadyWatcher::new(&[]);
         assert!(!multi.feed(b"anything"));
         assert!(!multi.is_triggered());
+    }
+
+    #[test]
+    fn matches_two_line_footer_after_split_multibyte_utf8_output() {
+        let mut watcher = ExitBannerWatcher::default();
+        let stream = concat!(
+            "\x1b[33m⏳ 保存中…\x1b[0m\r\n",
+            "\x1b[2KResume with -c (or command below):\r\n",
+            "\x1b[36magy --conversation=utf8-conv-99\x1b[0m\r\n",
+        );
+        let mut matches = Vec::new();
+        for chunk in stream.as_bytes().chunks(2) {
+            if let Some(conv_id) = watcher.feed(chunk) {
+                matches.push(conv_id);
+            }
+        }
+        assert_eq!(matches, vec!["utf8-conv-99".to_owned()]);
+        assert!(watcher.is_triggered());
     }
 }

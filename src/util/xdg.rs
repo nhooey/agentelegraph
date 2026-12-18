@@ -1,10 +1,13 @@
-//! Pure-`std` XDG Base Directory resolution and non-empty environment lookup helpers.
+//! XDG Base Directory resolution and non-empty environment lookup helpers.
 //!
-//! Intentionally avoids the `dirs` crate so macOS preserves the `$XDG_CONFIG_HOME`,
-//! `$XDG_CACHE_HOME`, `$XDG_STATE_HOME`, and `~/.config` / `~/.cache` / `~/.local/state`
-//! contract rather than resolving to `~/Library/Application Support`.
+//! Process-environment resolution uses [`etcetera::base_strategy::Xdg`] explicitly
+//! so macOS and Linux share the identical `$XDG_CACHE_HOME` / `$XDG_STATE_HOME`
+//! and `~/.cache` / `~/.local/state` contract rather than resolving to macOS
+//! `~/Library/...` paths.
 
 use std::path::{Path, PathBuf};
+
+use etcetera::base_strategy::{BaseStrategy, Xdg};
 
 /// Application subdirectory name under XDG base directories.
 pub const APP_DIR_NAME: &str = "agentelegraph";
@@ -98,19 +101,20 @@ pub fn resolve_app_state_dir(
 }
 
 /// Resolves `$XDG_CACHE_HOME/agentelegraph` from the process environment
-/// (falling back to `$HOME/.cache/agentelegraph`).
+/// (falling back to `$HOME/.cache/agentelegraph`) via [`etcetera::base_strategy::Xdg`].
 pub fn app_cache_dir() -> Option<PathBuf> {
-    let xdg = read_non_empty_env("XDG_CACHE_HOME");
-    let home = read_non_empty_env("HOME").map(PathBuf::from);
-    resolve_app_cache_dir(xdg.as_deref(), home.as_deref())
+    Xdg::new()
+        .ok()
+        .map(|strategy| strategy.cache_dir().join(APP_DIR_NAME))
 }
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph` from the process environment
-/// (falling back to `$HOME/.local/state/agentelegraph`).
+/// (falling back to `$HOME/.local/state/agentelegraph`) via [`etcetera::base_strategy::Xdg`].
 pub fn app_state_dir() -> Option<PathBuf> {
-    let xdg = read_non_empty_env("XDG_STATE_HOME");
-    let home = read_non_empty_env("HOME").map(PathBuf::from);
-    resolve_app_state_dir(xdg.as_deref(), home.as_deref())
+    Xdg::new()
+        .ok()
+        .and_then(|strategy| strategy.state_dir())
+        .map(|dir| dir.join(APP_DIR_NAME))
 }
 
 #[cfg(test)]
@@ -197,6 +201,22 @@ mod tests {
         assert_eq!(
             sanitize_filename_component("../conv/123:test").as_deref(),
             Some("___conv_123_test")
+        );
+    }
+
+    #[test]
+    fn app_cache_and_state_dirs_delegate_to_xdg_strategy() {
+        let Ok(strategy) = Xdg::new() else {
+            return;
+        };
+
+        assert_eq!(
+            app_cache_dir(),
+            Some(strategy.cache_dir().join(APP_DIR_NAME))
+        );
+        assert_eq!(
+            app_state_dir(),
+            strategy.state_dir().map(|dir| dir.join(APP_DIR_NAME))
         );
     }
 }

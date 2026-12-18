@@ -1,122 +1,68 @@
-//! Shared streaming and slice-based ANSI escape sequence stripper.
+//! Shared streaming and slice-based ANSI escape sequence stripper backed by
+//! [`anstyle_parse::Parser`].
 //!
-//! Strips CSI (`\x1b[...`), OSC (`\x1b]...\x07` and `\x1b]...\x1b\\`),
-//! ST-terminated control strings (DCS `\x1bP`, APC `\x1b_`, PM `\x1b^`,
-//! SOS `\x1bX` ending in `\x1b\\`), charset designation (`\x1b(`, `\x1b)`,
-//! `\x1b*`, `\x1b+`), and two-byte escape sequences without allocating or
-//! assuming chunk alignment.
+//! Strips VT100/ANSI escape sequences — CSI (`\x1b[...`), OSC (`\x1b]...\x07`
+//! and `\x1b]...\x1b\\`), DCS (`\x1bP...\x1b\\`), APC (`\x1b_...\x1b\\`),
+//! PM (`\x1b^...\x1b\\`), SOS (`\x1bX...\x1b\\`), charset designation
+//! (`\x1b(`, `\x1b)`, `\x1b*`, `\x1b+`), and two-byte escapes — while
+//! forwarding printable UTF-8 text and control bytes across arbitrary PTY read
+//! chunk boundaries.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnsiState {
-    Normal,
-    Escape,
-    Csi,
-    Osc,
-    OscEscape,
-    StringSeq,
-    StringEscape,
-    Charset,
+use anstyle_parse::{Parser, Perform};
+
+struct ByteSink<F> {
+    emit: F,
 }
 
-/// Incremental, byte-by-byte ANSI escape sequence stripper safe across
-/// arbitrary PTY read chunk boundaries.
-#[derive(Debug, Clone, Copy)]
-pub struct AnsiStripper {
-    state: AnsiState,
-}
-
-impl Default for AnsiStripper {
-    fn default() -> Self {
-        Self::new()
+impl<F: FnMut(&[u8])> Perform for ByteSink<F> {
+    fn print(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        (self.emit)(c.encode_utf8(&mut buf).as_bytes());
     }
+
+    fn execute(&mut self, byte: u8) {
+        (self.emit)(&[byte]);
+    }
+}
+
+/// Incremental ANSI escape sequence stripper safe across arbitrary PTY read
+/// and multi-byte UTF-8 chunk boundaries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AnsiStripper {
+    parser: Parser,
 }
 
 impl AnsiStripper {
-    /// Creates a new stripper in the initial plain-text state.
+    /// Creates a new stripper in the initial ground state.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            state: AnsiState::Normal,
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds raw bytes into the parser and invokes `on_bytes` for each slice
+    /// of stripped output (printable UTF-8 text and control bytes).
+    pub fn feed<F>(&mut self, input: &[u8], on_bytes: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        let mut sink = ByteSink { emit: on_bytes };
+        for &byte in input {
+            self.parser.advance(&mut sink, byte);
         }
     }
 
-    /// Feeds a single raw byte and returns `Some(byte)` when it belongs to
-    /// visible output, or `None` when it is part of an ANSI escape sequence.
-    pub fn step(&mut self, byte: u8) -> Option<u8> {
-        match self.state {
-            AnsiState::Normal => {
-                if byte == 0x1b {
-                    self.state = AnsiState::Escape;
-                    None
-                } else {
-                    Some(byte)
-                }
-            }
-            AnsiState::Escape => {
-                self.state = match byte {
-                    b'[' => AnsiState::Csi,
-                    b']' => AnsiState::Osc,
-                    b'P' | b'_' | b'^' | b'X' => AnsiState::StringSeq,
-                    b'(' | b')' | b'*' | b'+' => AnsiState::Charset,
-                    _ => AnsiState::Normal,
-                };
-                None
-            }
-            AnsiState::Csi => {
-                match byte {
-                    0x20..=0x3f => {}
-                    0x40..=0x7e => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::Escape,
-                    _ => self.state = AnsiState::Normal,
-                }
-                None
-            }
-            AnsiState::Osc => {
-                match byte {
-                    0x07 => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::OscEscape,
-                    _ => {}
-                }
-                None
-            }
-            AnsiState::OscEscape => {
-                match byte {
-                    b'\\' => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::OscEscape,
-                    _ => self.state = AnsiState::Osc,
-                }
-                None
-            }
-            AnsiState::StringSeq => {
-                if byte == 0x1b {
-                    self.state = AnsiState::StringEscape;
-                }
-                None
-            }
-            AnsiState::StringEscape => {
-                match byte {
-                    b'\\' => self.state = AnsiState::Normal,
-                    0x1b => self.state = AnsiState::StringEscape,
-                    _ => self.state = AnsiState::StringSeq,
-                }
-                None
-            }
-            AnsiState::Charset => {
-                self.state = AnsiState::Normal;
-                None
-            }
-        }
+    /// Feeds raw bytes into the parser and appends stripped output bytes to `out`.
+    pub fn strip_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.feed(input, |bytes| out.extend_from_slice(bytes));
     }
 }
 
 /// Strips ANSI escape sequences from a raw byte slice.
 #[must_use]
 pub fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
-    let mut stripper = AnsiStripper::new();
-    input
-        .iter()
-        .filter_map(|&byte| stripper.step(byte))
-        .collect()
+    let mut out = Vec::with_capacity(input.len());
+    AnsiStripper::new().strip_into(input, &mut out);
+    out
 }
 
 /// Strips ANSI escape sequences from a UTF-8 string slice.
@@ -156,19 +102,38 @@ mod tests {
         let raw = concat!(
             "\x1b[36m中文\x1b[0m ",
             "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ ",
-            "\x1b[1;33m⚠️ warning\x1b[0m\r\n",
+            "\x1b[1;33m⚠️ warning\x1b[0m\tcol\r\n",
         );
         let mut stripper = AnsiStripper::new();
-        let streamed: Vec<u8> = raw
-            .as_bytes()
-            .iter()
-            .filter_map(|&b| stripper.step(b))
-            .collect();
+        let mut streamed = Vec::new();
+        for byte in raw.as_bytes() {
+            stripper.strip_into(std::slice::from_ref(byte), &mut streamed);
+        }
         assert_eq!(streamed, strip_ansi_bytes(raw.as_bytes()));
         assert_eq!(
             String::from_utf8(streamed).ok().as_deref(),
-            Some("中文 link ⚠️ warning\r\n")
+            Some("中文 link ⚠️ warning\tcol\r\n")
         );
+    }
+
+    #[test]
+    fn streaming_stripper_preserves_multibyte_utf8_across_arbitrary_chunk_sizes() {
+        let raw = "\x1b[1m🚀日本語\x1b[0m\tcafe\u{0301}\x1b7\x1b8\r\n";
+        let expected = "🚀日本語\tcafe\u{0301}\r\n";
+        assert_eq!(strip_ansi(raw), expected);
+
+        for chunk_size in [1usize, 2, 3, 5] {
+            let mut stripper = AnsiStripper::new();
+            let mut streamed = Vec::new();
+            for chunk in raw.as_bytes().chunks(chunk_size) {
+                stripper.strip_into(chunk, &mut streamed);
+            }
+            assert_eq!(
+                String::from_utf8(streamed).ok().as_deref(),
+                Some(expected),
+                "chunk_size={chunk_size}"
+            );
+        }
     }
 
     #[test]
@@ -184,11 +149,10 @@ mod tests {
         assert_eq!(strip_ansi(raw), "beforeafter");
 
         let mut stripper = AnsiStripper::new();
-        let streamed: Vec<u8> = raw
-            .as_bytes()
-            .iter()
-            .filter_map(|&b| stripper.step(b))
-            .collect();
+        let mut streamed = Vec::new();
+        for byte in raw.as_bytes() {
+            stripper.strip_into(std::slice::from_ref(byte), &mut streamed);
+        }
         assert_eq!(streamed, b"beforeafter");
     }
 }
