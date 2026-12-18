@@ -62,3 +62,12 @@ Support two explicit network-layer topologies and write `docs/networking.md` as 
 
 - **Passing `session_secret` in URL query parameters (`?session_secret=...`):** Leaks credentials into HTTP proxy logs, terminal scrollback, and shell histories.
 - **Returning message body previews in `GET /activity`:** Breaks session-level message privacy on an unauthenticated operator overview endpoint.
+
+## 7. Additive-only messaging grants and identity roles vs. mixed allow/deny rules
+
+**Decision:** Model `policy` after Tailscale Grants (*RBAC like it was meant to be*) using strictly additive, order-independent `policy.grants` (`from`, `to`, optional `broadcast: bool`) paired with `roles` on `sessions.identities.<id>` (`role:<name>` selectors alongside session IDs and `*`/`?` globs), staying open when `policy.grants` is empty and `policy.enforce` is `false` and switching to strict default-deny whenever `policy.grants` is non-empty or `policy.enforce` is `true`.
+
+**Alternatives considered:**
+
+- **Mixed `allow_to` / `deny_to` rules with `default_allow` and `allow_broadcast_by_default` toggles:** Introduces shadow-rule hazards, multi-rule precedence conflicts, and config bloat where operators must mentally trace interacting allow and deny rules across overlapping globs.
+- **Session-name globs only without identity `roles`:** Forces naming conventions to encode authorization boundaries and requires editing every policy rule whenever a bot joins or leaves a functional group.

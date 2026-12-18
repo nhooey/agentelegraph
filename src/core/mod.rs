@@ -7,6 +7,7 @@ pub mod env;
 pub mod filter;
 pub mod harness;
 pub mod model;
+pub mod policy;
 pub mod state;
 
 pub use display::{
@@ -36,6 +37,10 @@ pub use model::{
     SessionRecord, SessionSecret, StaticIdentityPolicy, TimestampMs, Workspace,
     authorize_registration, decide_registration, is_session_reclaimable, normalize_optional_text,
     resolve_registration,
+};
+pub use policy::{
+    PolicyConfig, PolicyGrant, ROLE_SELECTOR_PREFIX, RoleBindings, evaluate_broadcast_send,
+    evaluate_direct_send, validate_policy_selector, validate_role_name,
 };
 pub use state::{
     BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome,

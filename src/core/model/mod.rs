@@ -101,6 +101,10 @@ pub enum DomainError {
     WaitReplyUnsupported {
         reason: &'static str,
     },
+    PolicyDenied {
+        from_session: SessionId,
+        reason: String,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -203,6 +207,10 @@ impl fmt::Display for DomainError {
                 "MCP connection is not bound to a session; call `register` first or supply a valid `session_secret`",
             ),
             Self::WaitReplyUnsupported { reason } => f.write_str(reason),
+            Self::PolicyDenied {
+                from_session,
+                reason,
+            } => write!(f, "policy denied for session \"{from_session}\": {reason}"),
         }
     }
 }

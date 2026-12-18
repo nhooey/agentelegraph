@@ -53,7 +53,8 @@ async fn run_server(
         Box::new(store),
         BrokerOptions::new(config.sessions.clone(), config.display.clone())
             .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
-            .with_static_identities(static_identities),
+            .with_static_identities(static_identities)
+            .with_policy(config.policy.clone()),
     );
 
     let bind_addr = config.bind_addr()?;
@@ -75,6 +76,8 @@ async fn run_server(
         mcp_path = %config.server.mcp_path,
         db_path = %db_path.display(),
         static_identities = static_identity_count,
+        policy_enforce = config.policy.enforce,
+        policy_grants = config.policy.grants.len(),
         agy_version = agy_version.as_deref().unwrap_or("unknown"),
         antigravity_user_markdown_safe,
         "agentelegraph broker listening"

@@ -2,11 +2,11 @@
 
 use std::net::IpAddr;
 
-use crate::core::SessionId;
+use crate::core::{SessionId, validate_policy_selector, validate_role_name};
 
 use super::model::{
     AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MultiplexerPluginConfig,
-    StaticIdentityConfig, StorageBackendConfig,
+    PolicyConfig, StaticIdentityConfig, StorageBackendConfig,
 };
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
@@ -127,6 +127,7 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
         });
     }
     validate_plugins_config(config)?;
+    validate_policy_config(&config.policy)?;
     Ok(())
 }
 
@@ -295,6 +296,16 @@ fn validate_static_identities(
                 }
             }
         }
+
+        for (role_idx, role_name) in identity.roles.iter().enumerate() {
+            if let Err(reason) = validate_role_name(role_name) {
+                return Err(invalid_value(
+                    format!("{prefix}.roles[{role_idx}]"),
+                    role_name.clone(),
+                    reason,
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -318,6 +329,45 @@ fn validate_external_plugin_values(
             reason: "must be >= 1".to_owned(),
             source: None,
         });
+    }
+    Ok(())
+}
+
+fn validate_policy_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
+    for (idx, grant) in policy.grants.iter().enumerate() {
+        let prefix = format!("policy.grants[{idx}]");
+        if grant.from.is_empty() {
+            return Err(invalid_value(
+                format!("{prefix}.from"),
+                "[]",
+                "must contain at least one sender selector",
+            ));
+        }
+        if grant.to.is_empty() {
+            return Err(invalid_value(
+                format!("{prefix}.to"),
+                "[]",
+                "must contain at least one recipient selector",
+            ));
+        }
+        for (from_idx, selector) in grant.from.iter().enumerate() {
+            if let Err(reason) = validate_policy_selector(selector) {
+                return Err(invalid_value(
+                    format!("{prefix}.from[{from_idx}]"),
+                    selector.clone(),
+                    reason,
+                ));
+            }
+        }
+        for (to_idx, selector) in grant.to.iter().enumerate() {
+            if let Err(reason) = validate_policy_selector(selector) {
+                return Err(invalid_value(
+                    format!("{prefix}.to[{to_idx}]"),
+                    selector.clone(),
+                    reason,
+                ));
+            }
+        }
     }
     Ok(())
 }

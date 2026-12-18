@@ -9,10 +9,10 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushChannelRegistry;
-use crate::config::SessionsConfig;
+use crate::config::{PolicyConfig, SessionsConfig};
 use crate::core::{
     ClientVendor, DisplayFormat, DomainError, Harness, ProgrammaticRenderPolicy, RecipientStatus,
-    RenderTarget, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
+    RenderTarget, RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
 };
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
 use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
@@ -90,6 +90,8 @@ pub struct BrokerService {
     pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
     pub(super) static_identities: Arc<BTreeMap<SessionId, ResolvedStaticIdentity>>,
+    pub(super) identity_roles: Arc<RoleBindings>,
+    pub(super) policy: Arc<PolicyConfig>,
     pub(super) display: DisplayFormat,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) antigravity_user_markdown_safe: bool,
@@ -108,13 +110,21 @@ impl BrokerService {
             timing_dir,
             antigravity_user_markdown_safe,
             static_identities,
+            policy,
         } = options;
+        let identity_roles: RoleBindings = static_identities
+            .iter()
+            .filter(|(_, identity)| !identity.roles.is_empty())
+            .map(|(session_id, identity)| (session_id.clone(), identity.roles.clone()))
+            .collect();
         Self {
             store: Arc::new(Mutex::new(store)),
             hub: WakeupHub::new(),
             channels: PushChannelRegistry::with_display_format(display.clone()),
             sessions_config,
             static_identities: Arc::new(static_identities),
+            identity_roles: Arc::new(identity_roles),
+            policy: Arc::new(policy),
             display,
             clock,
             antigravity_user_markdown_safe,
@@ -170,6 +180,11 @@ impl BrokerService {
     pub const fn with_antigravity_user_markdown_safe(mut self, safe: bool) -> Self {
         self.antigravity_user_markdown_safe = safe;
         self
+    }
+
+    /// Returns the effective [`PolicyConfig`] enforced on outbound sends.
+    pub fn policy(&self) -> &PolicyConfig {
+        &self.policy
     }
 
     /// Returns the effective [`DisplayFormat`] configured on this broker.

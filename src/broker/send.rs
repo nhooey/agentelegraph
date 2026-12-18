@@ -8,10 +8,10 @@ use crate::channels::PushOutcome;
 use crate::core::{
     DomainError, IdempotencyKey, MessageBody, MessageId, MessageRecord, MultiRecipientItem,
     RecipientStatus, RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId,
-    TimestampMs, check_recipient_count_guard, format_inbound_message_with_style,
-    format_multi_message_with_style, format_outbound_confirmation_with_style,
-    format_recipient_warning, format_revoke_with_style, resolve_send_target,
-    validate_idempotency_key, validate_wait_reply_seconds,
+    TimestampMs, check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
+    format_inbound_message_with_style, format_multi_message_with_style,
+    format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
+    resolve_send_target, validate_idempotency_key, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -163,6 +163,15 @@ impl BrokerService {
             wait_reply_duration,
             now,
         } = request;
+
+        // Enforce peer ACL before touching storage so denied sends neither write rows
+        // nor disclose target existence / active peers via `UnknownTargetSession`.
+        evaluate_direct_send(
+            &self.policy,
+            &self.identity_roles,
+            &from_session,
+            &to_session,
+        )?;
 
         let (stored, recipient_last_seen_at, recipient_exited) = {
             let mut store = self.store.lock().await;
@@ -430,6 +439,14 @@ impl BrokerService {
                 .collect();
 
             let matched_ids: Vec<SessionId> = matched.iter().map(|(id, _)| id.clone()).collect();
+            // Atomic broadcast & per-recipient ACL check BEFORE count guard, `dry_run`,
+            // or any SQLite writes so unauthorized peers are never written or disclosed.
+            evaluate_broadcast_send(
+                &self.policy,
+                &self.identity_roles,
+                &from_session,
+                &matched_ids,
+            )?;
             // Atomic guard check BEFORE enqueueing any messages.
             check_recipient_count_guard(&matched_ids, min_recipients, max_recipients)?;
 

@@ -158,3 +158,9 @@ plugins:
         restart_policy: never
         # Opaque plugin-specific options forwarded verbatim to `tmux` during `initialize`.
         options: {}
+
+policy:
+  # Enables strict default-deny enforcement even when `policy.grants` is empty (`false` preserves open zero-config interactive sessions; `true` locks down all sends until explicitly granted).
+  enforce: false
+  # Purely additive messaging grants connecting `from` selectors (`role:<name>` or session globs) to `to` selectors with optional `broadcast: true` capability.
+  grants: []

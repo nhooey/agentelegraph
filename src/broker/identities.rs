@@ -1,11 +1,12 @@
 //! Pre-provisioned permanent bot identity resolution from environment variables or secret files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::StaticIdentityConfig;
 use crate::core::{
     DomainError, SessionId, SessionSecret, StaticIdentityPolicy, normalize_optional_text,
+    validate_role_name,
 };
 
 /// Startup-resolved permanent bot identity held in memory by [`super::BrokerService`].
@@ -16,6 +17,7 @@ pub struct ResolvedStaticIdentity {
     pub secret: SessionSecret,
     pub allow_takeover: bool,
     pub description: Option<String>,
+    pub roles: BTreeSet<String>,
 }
 
 impl ResolvedStaticIdentity {
@@ -58,6 +60,12 @@ pub enum StaticIdentityResolutionError {
         #[source]
         source: DomainError,
     },
+    #[error("static identity {session_id:?} has invalid role {role:?}: {reason}")]
+    InvalidRole {
+        session_id: String,
+        role: String,
+        reason: &'static str,
+    },
 }
 
 /// Pure secret-resolution helper for `sessions.identities` using injectable environment
@@ -78,12 +86,26 @@ where
             let session_id = parse_identity_key(raw_id)?;
             let secret = resolve_entry_secret(raw_id, entry, home_dir, &read_env, &read_file)?;
             let description = normalize_optional_text(entry.description.as_deref());
+            let roles = entry
+                .roles
+                .iter()
+                .map(|role| {
+                    validate_role_name(role)
+                        .map(|()| role.clone())
+                        .map_err(|reason| StaticIdentityResolutionError::InvalidRole {
+                            session_id: raw_id.clone(),
+                            role: role.clone(),
+                            reason,
+                        })
+                })
+                .collect::<Result<BTreeSet<String>, _>>()?;
             Ok((
                 session_id,
                 ResolvedStaticIdentity {
                     secret,
                     allow_takeover: entry.allow_takeover,
                     description,
+                    roles,
                 },
             ))
         })

@@ -30,10 +30,10 @@ pub use model::{
     AppConfig, ConfigError, ConfigParseError, ConfigWarning, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
     DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
     FlagOverrides, HooksConfig, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
-    MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig,
-    ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig, RestartPolicy, ServerConfig,
-    SessionsConfig, SqliteBackendOptions, SqliteSynchronous, StartupMode, StaticIdentityConfig,
-    StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
+    MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PolicyConfig,
+    PolicyGrant, ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig, RestartPolicy,
+    ServerConfig, SessionsConfig, SqliteBackendOptions, SqliteSynchronous, StartupMode,
+    StaticIdentityConfig, StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
 

@@ -1,12 +1,15 @@
 ---
-state: proposed
+state: implemented
 needs:
   - permanent-bot-identities
 touches:
   - config/defaults.yaml
   - config/schema.yaml
+  - src/broker/identities.rs
+  - src/broker/options.rs
   - src/broker/send.rs
   - src/broker/service.rs
+  - src/broker/tests/
   - src/cli/daemon/serve.rs
   - src/config/
   - src/core/mod.rs
@@ -15,7 +18,6 @@ touches:
   - src/server/http.rs
   - tests/config_cli.rs
   - tests/e2e_broker/
-observed-commit: 9c9f6b6
 ---
 
 # Messaging ACLs and broadcast policy
@@ -27,19 +29,21 @@ Multi-bot deployments have no declarative way to restrict which bots may message
 
 ## Desired state
 
-- `config/defaults.yaml`, `config/schema.yaml`, and `PolicyConfig` (`src/config/model.rs`, threaded through `BrokerOptions`) define a `policy` section:
-  - `policy.default_allow: bool` (default `true`, preserving open zero-config behavior).
-  - `policy.allow_broadcast_by_default: bool` (default `true`, settable to `false` to require explicit broadcast grants).
-  - `policy.rules: Vec<MessagingPolicyRule>` where each `#[serde(deny_unknown_fields)]` rule matches a non-empty `from` session glob (`*` / `?`) and declares optional `allow_to: Vec<String>`, `deny_to: Vec<String>`, and `allow_broadcast: Option<bool>`.
-- A pure functional evaluator in `src/core/policy.rs` (`evaluate_direct_send`, `evaluate_broadcast_send`, reusing `crate::core::filter::glob_match`) evaluates direct and broadcast sends deterministically ahead of storage writes:
-  - Explicit `deny_to` rules always take precedence over `allow_to` and `default_allow`.
-  - When `to_filter` is used (including `dry_run: true`), the sender must be permitted to broadcast (`allow_broadcast`) AND permitted to message every matched target; if broadcast is disallowed or any matched target is denied, the entire fan-out fails atomically before any row is written.
+- `sessions.identities.<session_id>` (`StaticIdentityConfig` in `src/config/model.rs`, resolved into `ResolvedStaticIdentity` in `src/broker/identities.rs`) supports an optional `roles: Vec<String>` list (default `[]`, validated as non-empty role names without a leading `role:` prefix, whitespace, control characters, or `*`/`?` wildcards).
+- `config/defaults.yaml`, `config/schema.yaml`, and `PolicyConfig` (`src/core/policy.rs`, re-exported by `src/config/model.rs` and threaded through `BrokerOptions`) define a purely additive, order-independent `policy` section modeled after Tailscale Grants:
+  - `policy.enforce: bool` (default `false`; when `policy.grants` is empty and `policy.enforce` is `false`, policy enforcement is inactive so zero-config interactive sessions stay open; setting `enforce: true` with empty `grants` locks down all sends as deny-all).
+  - `policy.grants: Vec<PolicyGrant>` (default `[]`) where each `#[serde(deny_unknown_fields)]` grant declares non-empty `from: Vec<String>`, non-empty `to: Vec<String>`, and optional `broadcast: bool` (default `false`), with zero `deny` rules.
+  - Each selector in `from` and `to` matches either a permanent identity role (`role:<name>`) or a case-sensitive session ID / `*` / `?` glob pattern.
+- A pure functional evaluator in `src/core/policy.rs` (`evaluate_direct_send`, `evaluate_broadcast_send`, reusing `crate::core::filter::glob_match`) evaluates direct and broadcast sends deterministically and order-independently ahead of storage writes:
+  - When `policy.grants` is non-empty or `policy.enforce` is `true`, evaluation is strictly default-deny with purely additive grants.
+  - A direct send `(from, to)` succeeds iff at least one grant matches both `from` and `to`.
+  - A `to_filter` broadcast (including `dry_run: true`) succeeds iff at least one `broadcast: true` grant matches `from` AND for every matched recipient `to`, at least one `broadcast: true` grant matches both `from` and `to`; otherwise the entire fan-out fails atomically before any count guard, `dry_run` preview, or SQLite write.
 - Denied sends return a typed `DomainError::PolicyDenied` mapped to HTTP `403 Forbidden` in `message_domain_error_status` (`src/server/http.rs`) with a clear reason naming the caller and violated policy without disclosing unauthorized peer session IDs.
-- End-to-end integration tests under `tests/e2e_broker/` (over real HTTP `POST /messages/send` + MCP `send_message` + WAL SQLite) verify allowed peer sends succeed, `deny_to` and `default_allow: false` sends fail with HTTP `403 Forbidden` / MCP error (`PolicyDenied`) and zero rows written, and unauthorized `to_filter` broadcasts fail atomically with zero rows written to any matched recipient.
+- End-to-end integration tests under `tests/e2e_broker/` (over real HTTP `POST /messages/send` + MCP `send_message` + WAL SQLite) verify zero-config open mode, explicit `enforce: true` deny-all lock-down, role-to-role / role-to-glob / session-to-role additive grants, `403 Forbidden` / MCP error (`PolicyDenied`) with zero SQLite rows on unauthorized direct sends, and atomic zero-row rejection (including `dry_run: true`) on unauthorized or partially-covered `to_filter` broadcasts.
 
 ## Transition
 
-1. Add `PolicyConfig` and `MessagingPolicyRule` to `src/config/model.rs`, `config/defaults.yaml`, and `src/config/validate.rs`, regenerate `config/schema.yaml`, and thread `PolicyConfig` through `BrokerOptions` in `src/broker/service.rs` and `src/cli/daemon/serve.rs`.
-2. Implement the pure policy evaluator (`evaluate_direct_send`, `evaluate_broadcast_send`) in `src/core/policy.rs` reusing `crate::core::filter::glob_match` (`src/core/filter.rs`) and add `DomainError::PolicyDenied` in `src/core/model/mod.rs`.
-3. Wire policy evaluation into `BrokerService::send_single_message` and `BrokerService::send_filtered_message` (`src/broker/send.rs`) before any SQLite writes, and map `DomainError::PolicyDenied` to HTTP `403 Forbidden` in `message_domain_error_status` (`src/server/http.rs`).
-4. Add config validation tests in `tests/config_cli.rs`, exhaustive unit tests in `src/core/policy.rs` (default-open, default-deny, `deny_to` precedence, glob rules, broadcast gating, atomic fan-out rejection), and end-to-end multi-bot ACL tests in `tests/e2e_broker/` verifying allowed sends, `403 PolicyDenied` on `deny_to` and `default_allow: false`, and zero-row atomic rejection on unauthorized `to_filter` broadcasts.
+1. Add `roles: Vec<String>` to `StaticIdentityConfig` (`src/config/model.rs`) and `ResolvedStaticIdentity` (`src/broker/identities.rs`), add additive `PolicyConfig` and `PolicyGrant` (`src/core/policy.rs`, re-exported from `src/config/model.rs`), update `config/defaults.yaml` and `src/config/validate.rs`, regenerate `config/schema.yaml`, and thread `PolicyConfig` and identity roles through `BrokerOptions` and `BrokerService` (`src/broker/options.rs`, `src/broker/service.rs`, `src/cli/daemon/serve.rs`).
+2. Implement the pure additive grant evaluator (`evaluate_direct_send`, `evaluate_broadcast_send`, `validate_role_name`, `validate_policy_selector`) in `src/core/policy.rs` reusing `crate::core::filter::glob_match` (`src/core/filter.rs`) and add `DomainError::PolicyDenied` in `src/core/model/mod.rs`.
+3. Wire policy evaluation into `BrokerService::send_single_message` and `BrokerService::send_filtered_message` (`src/broker/send.rs`) ahead of storage writes, count guards, and `dry_run` previews, and map `DomainError::PolicyDenied` to HTTP `403 Forbidden` in `message_domain_error_status` (`src/server/http.rs`).
+4. Add config validation unit and CLI tests (`src/config/tests/`, `tests/config_cli.rs`), exhaustive pure policy unit tests (`src/core/policy.rs`), broker unit tests (`src/broker/tests/policy.rs`), and end-to-end multi-bot grant and role tests (`tests/e2e_broker/policy.rs`) verifying open mode, deny-all lock-down, role and glob grants, order-independence, `403 PolicyDenied`, and zero-row atomic broadcast rejection without peer ID disclosure.

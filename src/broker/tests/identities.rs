@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +41,7 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
                 secret_file: None,
                 description: Some("  Permanent Hank  ".to_owned()),
                 allow_takeover: true,
+                roles: vec!["coordinator".to_owned(), "ops".to_owned()],
             },
         ),
         (
@@ -50,6 +51,7 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
                 secret_file: Some(PathBuf::from("~/.config/agentelegraph/agnes.secret")),
                 description: Some("   ".to_owned()),
                 allow_takeover: false,
+                roles: Vec::new(),
             },
         ),
     ]);
@@ -72,11 +74,16 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
     assert_eq!(hank.secret.as_str(), "hank-super-secret");
     assert!(hank.allow_takeover);
     assert_eq!(hank.description.as_deref(), Some("Permanent Hank"));
+    assert_eq!(
+        hank.roles,
+        BTreeSet::from(["coordinator".to_owned(), "ops".to_owned()])
+    );
 
     let agnes = resolved.get(&SessionId::parse("agnes").unwrap()).unwrap();
     assert_eq!(agnes.secret.as_str(), "agnes-file-secret");
     assert!(!agnes.allow_takeover);
     assert_eq!(agnes.description, None);
+    assert!(agnes.roles.is_empty());
 
     // Debug output must never leak secret values.
     let debug_dump = format!("{resolved:?}");
@@ -98,6 +105,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 secret_file: None,
                 description: None,
                 allow_takeover: true,
+                roles: Vec::new(),
             },
         )]),
         None,
@@ -120,6 +128,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 secret_file: Some(PathBuf::from("/nonexistent/hank.secret")),
                 description: None,
                 allow_takeover: true,
+                roles: Vec::new(),
             },
         )]),
         None,
@@ -142,6 +151,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 secret_file: None,
                 description: None,
                 allow_takeover: true,
+                roles: Vec::new(),
             },
         )]),
         None,
@@ -171,6 +181,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 secret_file: Some(PathBuf::from("/secrets/hank")),
                 description: None,
                 allow_takeover: true,
+                roles: Vec::new(),
             },
         )]),
         None,
@@ -196,12 +207,14 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
             secret_file: None,
             description: None,
             allow_takeover: true,
+            roles: Vec::new(),
         },
         StaticIdentityConfig {
             secret_env: Some("A".to_owned()),
             secret_file: Some(PathBuf::from("/tmp/a")),
             description: None,
             allow_takeover: true,
+            roles: Vec::new(),
         },
     ] {
         let err = resolve_static_identities_with(
@@ -234,6 +247,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 secret: hank_secret.clone(),
                 allow_takeover: true,
                 description: Some("Default Hank Description".to_owned()),
+                roles: BTreeSet::new(),
             },
         ),
         (
@@ -242,6 +256,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 secret: locked_secret.clone(),
                 allow_takeover: false,
                 description: Some("Locked Bot".to_owned()),
+                roles: BTreeSet::new(),
             },
         ),
     ]);
