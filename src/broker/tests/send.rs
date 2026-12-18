@@ -32,6 +32,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         SessionsConfig {
             ttl_seconds: 60,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         },
         custom_display,
     );

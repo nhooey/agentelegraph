@@ -31,8 +31,8 @@ pub use model::{
     ClientVendor, DeliveryState, DeliveryStatus, DomainError, ExistingSession, MessageBody,
     MessageId, MessageRecord, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
     RegistrationDecision, RegistrationResolution, SendMessageInput, SessionId, SessionRecord,
-    SessionSecret, TimestampMs, Workspace, authorize_registration, decide_registration,
-    is_session_reclaimable, normalize_optional_text, resolve_registration,
+    SessionSecret, StaticIdentityPolicy, TimestampMs, Workspace, authorize_registration,
+    decide_registration, is_session_reclaimable, normalize_optional_text, resolve_registration,
 };
 pub use state::{
     BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome,

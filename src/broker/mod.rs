@@ -4,6 +4,7 @@ mod auth;
 mod cancel;
 mod clock;
 pub mod hub;
+mod identities;
 mod options;
 mod register;
 mod send;
@@ -16,6 +17,10 @@ mod tests;
 pub use auth::WaitAuthPlan;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use hub::{WaiterGuard, WakeupHub};
+pub use identities::{
+    ResolvedStaticIdentity, StaticIdentityResolutionError, resolve_static_identities,
+    resolve_static_identities_with,
+};
 pub use options::BrokerOptions;
 pub use service::{BrokerError, BrokerService, HealthMetrics};
 pub use wait::WaitOutcome;

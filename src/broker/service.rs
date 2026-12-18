@@ -1,5 +1,6 @@
 //! `BrokerService` struct definition, constructors, health metrics, session listing, and shared helpers.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
 
 use super::clock::Clock;
 use super::hub::WakeupHub;
+use super::identities::ResolvedStaticIdentity;
 use super::options::BrokerOptions;
 
 /// Typed errors produced by broker operations.
@@ -87,6 +89,7 @@ pub struct BrokerService {
     pub(super) hub: WakeupHub,
     pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
+    pub(super) static_identities: Arc<BTreeMap<SessionId, ResolvedStaticIdentity>>,
     pub(super) display: DisplayFormat,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) antigravity_user_markdown_safe: bool,
@@ -104,12 +107,14 @@ impl BrokerService {
             clock,
             timing_dir,
             antigravity_user_markdown_safe,
+            static_identities,
         } = options;
         Self {
             store: Arc::new(Mutex::new(store)),
             hub: WakeupHub::new(),
             channels: PushChannelRegistry::with_display_format(display.clone()),
             sessions_config,
+            static_identities: Arc::new(static_identities),
             display,
             clock,
             antigravity_user_markdown_safe,

@@ -19,8 +19,8 @@ pub use ids::{MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Wor
 pub use message::{MessageRecord, SendMessageInput};
 pub use session::{
     ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
-    RegistrationDecision, RegistrationResolution, SessionRecord, authorize_registration,
-    decide_registration, is_session_reclaimable, resolve_registration,
+    RegistrationDecision, RegistrationResolution, SessionRecord, StaticIdentityPolicy,
+    authorize_registration, decide_registration, is_session_reclaimable, resolve_registration,
 };
 
 /// Trims an optional text field, collapsing blank strings to `None`.

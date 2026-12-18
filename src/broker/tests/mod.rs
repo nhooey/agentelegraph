@@ -4,9 +4,12 @@
 
 mod auth;
 mod clock;
+mod identities;
 mod register;
 mod send;
 mod wait;
+
+use std::collections::BTreeMap;
 
 use crate::config::{SessionsConfig, load_shipped_defaults};
 use crate::core::DisplayFormat;
@@ -24,6 +27,7 @@ pub(super) fn test_broker() -> BrokerService {
         SessionsConfig {
             ttl_seconds: 3600,
             max_wait_seconds: 0,
+            identities: BTreeMap::new(),
         },
         shipped_display_format(),
     )

@@ -415,6 +415,7 @@ mod prop_tests {
                     generated_secret: generated_secret.clone(),
                     has_active_listener: op.has_active_listener,
                     session_ttl_seconds: op.ttl_seconds,
+                    static_identity: None,
                     now,
                 };
 
@@ -517,5 +518,152 @@ mod prop_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decide_registration_enforces_static_identity_secret_and_takeover_rules() {
+        let configured_secret = SessionSecret::parse("configured-hank-secret").unwrap();
+        let wrong_secret = SessionSecret::parse("wrong-secret").unwrap();
+        let generated_secret = SessionSecret::parse("generated-ignored").unwrap();
+        let session_id = SessionId::parse("hank").unwrap();
+        let make_input = |provided_secret: Option<SessionSecret>,
+                          caller_already_bound: bool,
+                          has_active_listener: bool,
+                          allow_takeover: bool,
+                          now_ms: i64| RegisterInput {
+            session_id: session_id.clone(),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/codex".to_owned(),
+            description: None,
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound,
+            provided_secret,
+            generated_secret: generated_secret.clone(),
+            has_active_listener,
+            session_ttl_seconds: 60,
+            static_identity: Some(StaticIdentityPolicy {
+                secret: configured_secret.clone(),
+                allow_takeover,
+            }),
+            now: TimestampMs::new(now_ms).unwrap(),
+        };
+
+        let unauth = Err(DomainError::UnauthorizedSession {
+            session_id: session_id.clone(),
+        });
+
+        // 1. First registration without secret or with wrong secret fails.
+        assert_eq!(
+            decide_registration(
+                ExistingSession::Absent,
+                &make_input(None, false, false, true, 1_000),
+            ),
+            unauth
+        );
+        assert_eq!(
+            decide_registration(
+                ExistingSession::Absent,
+                &make_input(Some(wrong_secret.clone()), false, false, true, 1_000),
+            ),
+            unauth
+        );
+
+        // 2. First registration with matching secret creates with configured secret (ignoring generated).
+        let created_input = make_input(Some(configured_secret.clone()), false, false, true, 1_000);
+        assert_eq!(
+            decide_registration(ExistingSession::Absent, &created_input),
+            Ok(RegistrationDecision::CreateNew)
+        );
+        let created_res = resolve_registration(ExistingSession::Absent, &created_input).unwrap();
+        assert!(created_res.created);
+        assert!(!created_res.superseded_existing);
+        assert_eq!(created_res.registered_at, TimestampMs::new(1_000).unwrap());
+        assert_eq!(created_res.session_secret, configured_secret);
+
+        let present_live = ExistingSession::Present {
+            registered_at: TimestampMs::new(1_000).unwrap(),
+            last_seen_at: TimestampMs::new(5_000).unwrap(),
+            exited_at: None,
+            secret: Some(&configured_secret),
+        };
+
+        // 3. Active session with matching secret and allow_takeover=true produces TakeoverExisting.
+        let takeover_input = make_input(Some(configured_secret.clone()), false, true, true, 6_000);
+        assert_eq!(
+            decide_registration(present_live, &takeover_input),
+            Ok(RegistrationDecision::TakeoverExisting {
+                registered_at: TimestampMs::new(1_000).unwrap(),
+                secret: configured_secret.clone(),
+            })
+        );
+        let takeover_res = resolve_registration(present_live, &takeover_input).unwrap();
+        assert!(!takeover_res.created);
+        assert!(takeover_res.superseded_existing);
+        assert_eq!(takeover_res.session_secret, configured_secret);
+
+        // 4. Active session with allow_takeover=false rejects unbound challenger, allows bound refresh.
+        assert_eq!(
+            decide_registration(
+                present_live,
+                &make_input(Some(configured_secret.clone()), false, false, false, 6_000),
+            ),
+            unauth
+        );
+        assert_eq!(
+            decide_registration(
+                present_live,
+                &make_input(Some(configured_secret.clone()), true, true, false, 6_000),
+            ),
+            Ok(RegistrationDecision::RefreshExisting {
+                registered_at: TimestampMs::new(1_000).unwrap(),
+                secret: configured_secret.clone(),
+            })
+        );
+
+        // 5. Missing or wrong secret STILL fails after TTL expiry or clean exit (never reclaimable).
+        let present_exited = ExistingSession::Present {
+            registered_at: TimestampMs::new(1_000).unwrap(),
+            last_seen_at: TimestampMs::new(5_000).unwrap(),
+            exited_at: Some(TimestampMs::new(5_500).unwrap()),
+            secret: Some(&configured_secret),
+        };
+        assert_eq!(
+            decide_registration(
+                present_live,
+                &make_input(None, false, false, true, 1_000_000),
+            ),
+            unauth
+        );
+        assert_eq!(
+            decide_registration(present_exited, &make_input(None, false, false, true, 6_000),),
+            unauth
+        );
+        assert_eq!(
+            decide_registration(
+                present_exited,
+                &make_input(Some(wrong_secret), false, false, true, 6_000),
+            ),
+            unauth
+        );
+
+        // 6. After TTL expiry or clean exit with matching secret, even allow_takeover=false refreshes.
+        let expired_res = resolve_registration(
+            present_live,
+            &make_input(Some(configured_secret.clone()), false, false, false, 70_000),
+        )
+        .unwrap();
+        assert!(!expired_res.created);
+        assert!(!expired_res.superseded_existing);
+        assert_eq!(expired_res.session_secret, configured_secret);
+
+        let exited_res = resolve_registration(
+            present_exited,
+            &make_input(Some(configured_secret.clone()), false, false, false, 6_000),
+        )
+        .unwrap();
+        assert!(!exited_res.created);
+        assert!(!exited_res.superseded_existing);
+        assert_eq!(exited_res.session_secret, configured_secret);
     }
 }

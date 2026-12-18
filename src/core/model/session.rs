@@ -49,11 +49,24 @@ pub enum ExistingSession<'a> {
     },
 }
 
+/// Pre-provisioned permanent identity policy enforced during `register`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticIdentityPolicy {
+    /// Pre-provisioned secret required for every registration of this session ID.
+    pub secret: SessionSecret,
+    /// When `true`, presenting `secret` immediately supersedes an active session or listener.
+    pub allow_takeover: bool,
+}
+
 /// Pure decision produced when validating a `register` request against existing state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationDecision {
     CreateNew,
     RefreshExisting {
+        registered_at: TimestampMs,
+        secret: SessionSecret,
+    },
+    TakeoverExisting {
         registered_at: TimestampMs,
         secret: SessionSecret,
     },
@@ -66,12 +79,73 @@ pub struct RegistrationResolution {
     pub created: bool,
     pub registered_at: TimestampMs,
     pub session_secret: SessionSecret,
+    pub superseded_existing: bool,
 }
 
 /// Decides whether a `register` call creates a new session, refreshes an existing one,
-/// reclaims an expired session with no active listener, or fails with
-/// `DomainError::UnauthorizedSession`.
+/// takes over an active permanent identity, reclaims an expired session with no active
+/// listener, or fails with `DomainError::UnauthorizedSession`.
 pub fn decide_registration(
+    existing: ExistingSession<'_>,
+    input: &RegisterInput,
+) -> Result<RegistrationDecision, DomainError> {
+    match input.static_identity.as_ref() {
+        Some(policy) => decide_static_registration(existing, input, policy),
+        None => decide_dynamic_registration(existing, input),
+    }
+}
+
+fn decide_static_registration(
+    existing: ExistingSession<'_>,
+    input: &RegisterInput,
+    policy: &StaticIdentityPolicy,
+) -> Result<RegistrationDecision, DomainError> {
+    let secret_matches = input
+        .provided_secret
+        .as_ref()
+        .is_some_and(|provided| policy.secret.constant_time_eq(provided));
+    if !secret_matches {
+        return Err(DomainError::UnauthorizedSession {
+            session_id: input.session_id.clone(),
+        });
+    }
+
+    match existing {
+        ExistingSession::Absent => Ok(RegistrationDecision::CreateNew),
+        ExistingSession::Present {
+            registered_at,
+            last_seen_at,
+            exited_at,
+            secret: _,
+        } => {
+            if input.caller_already_bound
+                || is_session_reclaimable(
+                    input.has_active_listener,
+                    last_seen_at,
+                    exited_at,
+                    input.now,
+                    input.session_ttl_seconds,
+                )
+            {
+                Ok(RegistrationDecision::RefreshExisting {
+                    registered_at,
+                    secret: policy.secret.clone(),
+                })
+            } else if policy.allow_takeover {
+                Ok(RegistrationDecision::TakeoverExisting {
+                    registered_at,
+                    secret: policy.secret.clone(),
+                })
+            } else {
+                Err(DomainError::UnauthorizedSession {
+                    session_id: input.session_id.clone(),
+                })
+            }
+        }
+    }
+}
+
+fn decide_dynamic_registration(
     existing: ExistingSession<'_>,
     input: &RegisterInput,
 ) -> Result<RegistrationDecision, DomainError> {
@@ -131,18 +205,23 @@ pub fn decide_registration(
 }
 
 /// Resolves whether a `register` call creates a new session, refreshes an existing one,
-/// reclaims an expired session with no active listener, or fails with
-/// `DomainError::UnauthorizedSession`.
+/// takes over an active permanent identity, reclaims an expired session with no active
+/// listener, or fails with `DomainError::UnauthorizedSession`.
 pub fn resolve_registration(
     existing: ExistingSession<'_>,
     input: &RegisterInput,
 ) -> Result<RegistrationResolution, DomainError> {
+    let initial_secret = input.static_identity.as_ref().map_or_else(
+        || input.generated_secret.clone(),
+        |policy| policy.secret.clone(),
+    );
     match decide_registration(existing, input)? {
         RegistrationDecision::CreateNew | RegistrationDecision::ReclaimExpired => {
             Ok(RegistrationResolution {
                 created: true,
                 registered_at: input.now,
-                session_secret: input.generated_secret.clone(),
+                session_secret: initial_secret,
+                superseded_existing: false,
             })
         }
         RegistrationDecision::RefreshExisting {
@@ -152,6 +231,16 @@ pub fn resolve_registration(
             created: false,
             registered_at,
             session_secret: secret,
+            superseded_existing: false,
+        }),
+        RegistrationDecision::TakeoverExisting {
+            registered_at,
+            secret,
+        } => Ok(RegistrationResolution {
+            created: false,
+            registered_at,
+            session_secret: secret,
+            superseded_existing: true,
         }),
     }
 }
@@ -361,5 +450,7 @@ pub struct RegisterInput {
     pub has_active_listener: bool,
     /// Configured session liveness TTL in seconds used to decide whether an expired session may be reclaimed.
     pub session_ttl_seconds: u64,
+    /// Optional pre-provisioned permanent identity policy configured under `sessions.identities`.
+    pub static_identity: Option<StaticIdentityPolicy>,
     pub now: TimestampMs,
 }

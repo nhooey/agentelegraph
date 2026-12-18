@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use std::path::Path;
 #[allow(unused_imports)]
+use std::sync::Arc;
+#[allow(unused_imports)]
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -19,7 +21,9 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 #[allow(unused_imports)]
-use agentelegraph::broker::BrokerService;
+use agentelegraph::broker::{
+    BrokerOptions, BrokerService, ManualClock, resolve_static_identities_with,
+};
 #[allow(unused_imports)]
 use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp_envelope};
 #[allow(unused_imports)]
@@ -552,6 +556,331 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
         )
         .await;
     assert_eq!(old_from_raw["isError"], true);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_permanent_bot_identity_switches_vendors_without_ttl_wait_and_blocks_hijack_past_ttl() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("permanent-identities.sqlite3");
+    let agnes_secret_path = dir.path().join("agnes.secret");
+    std::fs::write(&agnes_secret_path, "agnes-test-token\n").unwrap();
+
+    let hank_secret = "hank-test-token";
+    let agnes_secret = "agnes-test-token";
+    let config_yaml = format!(
+        r#"
+sessions:
+  ttl_seconds: 30
+  identities:
+    hank:
+      secret_env: HANK_BROKER_SECRET
+      description: "Permanent Hank"
+    agnes:
+      secret_file: {:?}
+      description: "Permanent Agnes"
+"#,
+        agnes_secret_path.display().to_string()
+    );
+    let effective = load_config(
+        Some((Path::new("identities.yaml"), &config_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    let env_map = BTreeMap::from([("HANK_BROKER_SECRET".to_owned(), hank_secret.to_owned())]);
+    let resolved_identities = resolve_static_identities_with(
+        &effective.config.sessions.identities,
+        None,
+        |var| env_map.get(var).cloned(),
+        |path| std::fs::read_to_string(path),
+    )
+    .unwrap();
+
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+    let broker_options = BrokerOptions::new(effective.config.sessions, effective.config.display)
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None)
+        .with_static_identities(resolved_identities);
+    let server = TestServer::start_with_broker_options(
+        &db_path,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        broker_options,
+    )
+    .await;
+
+    let http = Client::new();
+
+    // 1. Even before first registration, missing secret -> 409 Conflict and wrong secret -> 403 Forbidden.
+    let missing_first = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "claude-code",
+            "workspace": "/repo/claude"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_first.status(), reqwest::StatusCode::CONFLICT);
+
+    let wrong_first = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "claude-code",
+            "workspace": "/repo/claude",
+            "session_secret": "wrong-initial-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_first.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Register "hank" on claude-code and "agnes" on antigravity using pre-provisioned secrets.
+    let mut hank_claude = McpHttpClient::connect(&server.base_url, "claude-code").await;
+    let hank_reg = hank_claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/claude",
+                "supports_claude_channel": false,
+                "session_secret": hank_secret,
+                "mode": "listen"
+            }),
+        )
+        .await;
+    assert_eq!(hank_reg["created"], true);
+    assert_eq!(hank_reg["session_secret"], hank_secret);
+    assert_eq!(hank_reg["session"]["vendor"], "claude-code");
+    assert_eq!(hank_reg["session"]["description"], "Permanent Hank");
+
+    let mut agnes = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let agnes_reg = agnes
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agnes",
+                "vendor": "antigravity",
+                "workspace": "/repo/agnes",
+                "supports_claude_channel": false,
+                "session_secret": agnes_secret,
+                "mode": "listen"
+            }),
+        )
+        .await;
+    assert_eq!(agnes_reg["created"], true);
+    assert_eq!(agnes_reg["session_secret"], agnes_secret);
+    assert_eq!(agnes_reg["session"]["description"], "Permanent Agnes");
+
+    // 3. Exchange messages between hank (claude-code) and agnes.
+    hank_claude
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "agnes",
+                "thread_id": "status",
+                "body": "Hello Agnes from Claude"
+            }),
+        )
+        .await;
+    let agnes_inbox = agnes
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(agnes_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(agnes_inbox["messages"][0]["from_session"], "hank");
+    assert_eq!(
+        agnes_inbox["messages"][0]["body"],
+        "Hello Agnes from Claude"
+    );
+
+    // 4. Park a blocking waiter on hank (claude-code), then verify unauthorized attempts fail
+    //    without disturbing the parked waiter.
+    let wait_req_id = hank_claude.next_request_id();
+    let hank_wait_client = hank_claude.clone();
+    let parked_claude_wait = tokio::spawn(async move {
+        let resp = hank_wait_client
+            .post_tool_call_stream(
+                wait_req_id,
+                "wait_for_message",
+                json!({ "timeout_seconds": -1 }),
+            )
+            .await;
+        let body = resp.text().await.unwrap();
+        parse_mcp_envelope(&body).unwrap()
+    });
+    agnes
+        .wait_for_session_status("hank", "listening", true)
+        .await;
+
+    let live_unauth_missing = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "codex",
+            "workspace": "/repo/hijack"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_unauth_missing.status(), reqwest::StatusCode::CONFLICT);
+
+    let live_unauth_wrong = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "codex",
+            "workspace": "/repo/hijack",
+            "session_secret": "wrong-live-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_unauth_wrong.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        !parked_claude_wait.is_finished(),
+        "unauthorized takeover attempts must not cancel Claude's parked waiter"
+    );
+
+    // 5. Switch hank to codex with zero TTL wait: supersedes Claude's parked waiter immediately.
+    let mut hank_codex = McpHttpClient::connect(&server.base_url, "codex").await;
+    let codex_reg = hank_codex
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "codex",
+                "workspace": "/repo/codex",
+                "supports_claude_channel": false,
+                "session_secret": hank_secret,
+                "mode": "on-demand"
+            }),
+        )
+        .await;
+    assert_eq!(codex_reg["created"], false);
+    assert_eq!(codex_reg["session_secret"], hank_secret);
+    assert_eq!(codex_reg["session"]["vendor"], "codex");
+    assert_eq!(codex_reg["session"]["workspace"], "/repo/codex");
+    assert_eq!(codex_reg["mode"], "on-demand");
+
+    let claude_wait_envelope = tokio::time::timeout(Duration::from_secs(3), parked_claude_wait)
+        .await
+        .expect("Claude's parked waiter must be cancelled immediately on Codex takeover")
+        .unwrap();
+    let claude_wait_payload: Value = serde_json::from_str(
+        claude_wait_envelope["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claude_wait_payload["cancelled"], true);
+
+    // 6. Agnes queues a message for hank; hank switches vendors again with zero TTL wait
+    //    and inherits the pending message intact.
+    agnes
+        .call_tool(
+            "send_message",
+            json!({
+                "to_session": "hank",
+                "thread_id": "handoff",
+                "body": "Queued across vendor switch"
+            }),
+        )
+        .await;
+
+    let mut hank_opencode = McpHttpClient::connect(&server.base_url, "opencode").await;
+    let opencode_reg = hank_opencode
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "opencode",
+                "workspace": "/repo/opencode",
+                "supports_claude_channel": false,
+                "session_secret": hank_secret,
+                "mode": "listen"
+            }),
+        )
+        .await;
+    assert_eq!(opencode_reg["created"], false);
+    assert_eq!(opencode_reg["session"]["vendor"], "opencode");
+    assert_eq!(opencode_reg["unread_count"], 1);
+
+    let inherited = hank_opencode
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(inherited["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inherited["messages"][0]["from_session"], "agnes");
+    assert_eq!(inherited["messages"][0]["thread_id"], "handoff");
+    assert_eq!(
+        inherited["messages"][0]["body"],
+        "Queued across vendor switch"
+    );
+
+    // 7. Advance ManualClock past TTL expiry AND trigger clean exit: unauthorized takeover
+    //    MUST STILL fail (409 Conflict when omitted, 403 Forbidden when wrong), while
+    //    authorized re-registration succeeds.
+    assert!(hank_opencode.delete_session().await.is_success());
+    clock.advance_ms(30_001);
+
+    let past_ttl_missing = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "codex",
+            "workspace": "/repo/hijack"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(past_ttl_missing.status(), reqwest::StatusCode::CONFLICT);
+
+    let past_ttl_wrong = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "hank",
+            "vendor": "codex",
+            "workspace": "/repo/hijack",
+            "session_secret": "wrong-past-ttl-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(past_ttl_wrong.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let mut hank_returned = McpHttpClient::connect(&server.base_url, "claude-code").await;
+    let unauth_mcp = hank_returned
+        .call_tool_raw(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/hijack"
+            }),
+        )
+        .await;
+    assert_eq!(unauth_mcp["isError"], true);
+
+    let returned_reg = hank_returned
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/claude-return",
+                "supports_claude_channel": false,
+                "session_secret": hank_secret,
+                "mode": "listen"
+            }),
+        )
+        .await;
+    assert_eq!(returned_reg["created"], false);
+    assert_eq!(returned_reg["session_secret"], hank_secret);
+    assert_eq!(returned_reg["session"]["vendor"], "claude-code");
+    assert_eq!(returned_reg["session"]["workspace"], "/repo/claude-return");
 
     server.stop().await;
 }

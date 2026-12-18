@@ -370,9 +370,15 @@ $defs:
     - port
     - mcp_path
   SessionsConfig:
-    description: Session liveness and `wait_for_message` configuration.
+    description: Session liveness, `wait_for_message`, and permanent bot identity configuration.
     type: object
     properties:
+      identities:
+        description: Permanent named bot identities keyed by `session_id` with pre-provisioned secret sources.
+        type: object
+        additionalProperties:
+          $ref: '#/$defs/StaticIdentityConfig'
+        default: {}
       max_wait_seconds:
         description: Upper bound in seconds on `wait_for_message` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
         type: integer
@@ -426,6 +432,31 @@ $defs:
     - description: Defer spawning and `initialize` until the first RPC call targeting the plugin.
       type: string
       const: lazy
+  StaticIdentityConfig:
+    description: Pre-provisioned permanent bot identity configuration under `sessions.identities.<session_id>`.
+    type: object
+    properties:
+      allow_takeover:
+        description: Allows presenting the configured secret to immediately supersede an active harness or listener under this `session_id`.
+        type: boolean
+        default: true
+      description:
+        description: Optional default session description applied when a caller omits `description` during `register`.
+        type:
+        - string
+        - 'null'
+      secret_env:
+        description: Environment variable name holding the pre-provisioned session secret (mutually exclusive with `secret_file`).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      secret_file:
+        description: Filesystem path to a file containing the pre-provisioned session secret (mutually exclusive with `secret_env`).
+        type:
+        - string
+        - 'null'
+    additionalProperties: false
   StorageBackendConfig:
     description: Named storage backend definition under `plugins.storage.backends.<alias>`.
     oneOf:

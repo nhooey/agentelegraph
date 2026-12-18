@@ -32,8 +32,8 @@ pub use model::{
     FlagOverrides, HooksConfig, LaunchConfig, LogLevel, LoggingConfig, MultiplexerFallback,
     MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig,
     ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig, RestartPolicy, ServerConfig,
-    SessionsConfig, SqliteBackendOptions, SqliteSynchronous, StartupMode, StorageBackendConfig,
-    StorageConfig, StoragePluginDomainConfig,
+    SessionsConfig, SqliteBackendOptions, SqliteSynchronous, StartupMode, StaticIdentityConfig,
+    StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
 

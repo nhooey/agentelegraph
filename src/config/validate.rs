@@ -2,9 +2,11 @@
 
 use std::net::IpAddr;
 
+use crate::core::SessionId;
+
 use super::model::{
     AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MultiplexerPluginConfig,
-    StorageBackendConfig,
+    StaticIdentityConfig, StorageBackendConfig,
 };
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
@@ -56,6 +58,7 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             source: None,
         });
     }
+    validate_static_identities(&config.sessions.identities)?;
     for (key, value) in [
         ("display.register_prefix", &config.display.register_prefix),
         ("display.inbound_prefix", &config.display.inbound_prefix),
@@ -228,6 +231,71 @@ fn validate_plugins_config(config: &AppConfig) -> Result<(), ConfigError> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_static_identities(
+    identities: &std::collections::BTreeMap<String, StaticIdentityConfig>,
+) -> Result<(), ConfigError> {
+    for (raw_id, identity) in identities {
+        let prefix = format!("sessions.identities.{raw_id}");
+        let parsed = SessionId::parse(raw_id)
+            .map_err(|err| invalid_value(&prefix, raw_id.clone(), err.to_string()))?;
+        if parsed.as_str() != raw_id {
+            return Err(invalid_value(
+                &prefix,
+                raw_id.clone(),
+                "session_id key must not have leading or trailing whitespace",
+            ));
+        }
+
+        match (&identity.secret_env, &identity.secret_file) {
+            (None, None) => {
+                return Err(invalid_value(
+                    &prefix,
+                    raw_id.clone(),
+                    "must specify exactly one of `secret_env` or `secret_file`",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid_value(
+                    &prefix,
+                    raw_id.clone(),
+                    "must specify only one of `secret_env` or `secret_file`, not both",
+                ));
+            }
+            (Some(env_var), None) => {
+                if env_var.trim().is_empty() {
+                    return Err(invalid_value(
+                        format!("{prefix}.secret_env"),
+                        env_var.clone(),
+                        "must not be empty",
+                    ));
+                }
+                if env_var
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '=')
+                {
+                    return Err(invalid_value(
+                        format!("{prefix}.secret_env"),
+                        env_var.clone(),
+                        "must be a valid environment variable name",
+                    ));
+                }
+            }
+            (None, Some(path)) => {
+                if path.as_os_str().is_empty()
+                    || path.to_str().is_some_and(|raw| raw.trim().is_empty())
+                {
+                    return Err(invalid_value(
+                        format!("{prefix}.secret_file"),
+                        path.display().to_string(),
+                        "must not be empty",
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 

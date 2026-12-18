@@ -100,7 +100,30 @@ pub struct StorageConfig {
     pub synchronous: SqliteSynchronous,
 }
 
-/// Session liveness and `wait_for_message` configuration.
+const fn default_allow_takeover() -> bool {
+    true
+}
+
+/// Pre-provisioned permanent bot identity configuration under `sessions.identities.<session_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StaticIdentityConfig {
+    /// Environment variable name holding the pre-provisioned session secret (mutually exclusive with `secret_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub secret_env: Option<String>,
+    /// Filesystem path to a file containing the pre-provisioned session secret (mutually exclusive with `secret_env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
+    /// Optional default session description applied when a caller omits `description` during `register`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Allows presenting the configured secret to immediately supersede an active harness or listener under this `session_id`.
+    #[serde(default = "default_allow_takeover")]
+    pub allow_takeover: bool,
+}
+
+/// Session liveness, `wait_for_message`, and permanent bot identity configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionsConfig {
@@ -109,6 +132,9 @@ pub struct SessionsConfig {
     pub ttl_seconds: u64,
     /// Upper bound in seconds on `wait_for_message` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
     pub max_wait_seconds: u64,
+    /// Permanent named bot identities keyed by `session_id` with pre-provisioned secret sources.
+    #[serde(default)]
+    pub identities: BTreeMap<String, StaticIdentityConfig>,
 }
 
 /// Tracing filter level for broker logs written to stderr.

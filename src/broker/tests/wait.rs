@@ -462,6 +462,7 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
         SessionsConfig {
             ttl_seconds: 1,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         },
         shipped_display_format(),
     );

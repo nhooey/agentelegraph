@@ -1,13 +1,15 @@
 //! Consolidated configuration options for constructing a [`super::BrokerService`].
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::SessionsConfig;
-use crate::core::DisplayFormat;
+use crate::core::{DisplayFormat, SessionId};
 use crate::hooks::timing::default_register_timing_dir;
 
 use super::clock::{Clock, SystemClock};
+use super::identities::ResolvedStaticIdentity;
 
 /// Configuration options controlling [`super::BrokerService`] behavior.
 #[derive(Clone, Debug)]
@@ -17,11 +19,12 @@ pub struct BrokerOptions {
     pub clock: Arc<dyn Clock>,
     pub timing_dir: Option<PathBuf>,
     pub antigravity_user_markdown_safe: bool,
+    pub static_identities: BTreeMap<SessionId, ResolvedStaticIdentity>,
 }
 
 impl BrokerOptions {
     /// Builds broker options with production defaults (`SystemClock`, default timing directory,
-    /// and `antigravity_user_markdown_safe = true`).
+    /// `antigravity_user_markdown_safe = true`, and no pre-provisioned static identities).
     #[must_use]
     pub fn new(sessions_config: SessionsConfig, display: DisplayFormat) -> Self {
         Self {
@@ -30,6 +33,7 @@ impl BrokerOptions {
             clock: Arc::new(SystemClock),
             timing_dir: default_register_timing_dir(),
             antigravity_user_markdown_safe: true,
+            static_identities: BTreeMap::new(),
         }
     }
 
@@ -56,7 +60,7 @@ impl BrokerOptions {
 
     /// Overrides the [`SessionsConfig`] liveness and wait limits.
     #[must_use]
-    pub const fn with_sessions_config(mut self, sessions_config: SessionsConfig) -> Self {
+    pub fn with_sessions_config(mut self, sessions_config: SessionsConfig) -> Self {
         self.sessions_config = sessions_config;
         self
     }
@@ -65,6 +69,16 @@ impl BrokerOptions {
     #[must_use]
     pub fn with_display(mut self, display: DisplayFormat) -> Self {
         self.display = display;
+        self
+    }
+
+    /// Configures resolved permanent bot identities enforced during `register`.
+    #[must_use]
+    pub fn with_static_identities(
+        mut self,
+        static_identities: BTreeMap<SessionId, ResolvedStaticIdentity>,
+    ) -> Self {
+        self.static_identities = static_identities;
         self
     }
 }

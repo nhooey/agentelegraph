@@ -22,6 +22,7 @@ pub struct RegisterOutcome {
     pub session: SessionRecord,
     pub session_secret: SessionSecret,
     pub created: bool,
+    pub superseded_existing: bool,
 }
 
 /// Result of enqueueing a peer-to-peer message.
@@ -124,6 +125,7 @@ impl BrokerState {
             session: record,
             session_secret: resolution.session_secret,
             created: resolution.created,
+            superseded_existing: resolution.superseded_existing,
         })
     }
 
@@ -481,6 +483,7 @@ mod tests {
                 generated_secret: sec("secret-alpha"),
                 has_active_listener: false,
                 session_ttl_seconds: 60,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap();
@@ -500,6 +503,7 @@ mod tests {
             generated_secret: sec("new-secret"),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(2_000),
         });
         assert!(matches!(
@@ -522,6 +526,7 @@ mod tests {
                 generated_secret: sec("ignored-secret"),
                 has_active_listener: false,
                 session_ttl_seconds: 60,
+                static_identity: None,
                 now: ts(5_000),
             })
             .unwrap();
@@ -547,6 +552,7 @@ mod tests {
                 generated_secret: sec("secret-old"),
                 has_active_listener: false,
                 session_ttl_seconds: 60,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap();
@@ -564,6 +570,7 @@ mod tests {
             generated_secret: sec("secret-new"),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(61_000),
         });
         assert!(matches!(
@@ -584,6 +591,7 @@ mod tests {
             generated_secret: sec("secret-new"),
             has_active_listener: true,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(100_000),
         });
         assert!(matches!(
@@ -606,6 +614,7 @@ mod tests {
                 generated_secret: sec("secret-new"),
                 has_active_listener: false,
                 session_ttl_seconds: 60,
+                static_identity: None,
                 now: ts(61_001),
             })
             .unwrap();
@@ -645,6 +654,7 @@ mod tests {
             generated_secret: sec("secret-ignored"),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(62_000),
         });
         assert!(matches!(
@@ -668,6 +678,7 @@ mod tests {
                 generated_secret: sec("s1"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(100),
             })
             .unwrap()
@@ -684,6 +695,7 @@ mod tests {
                 generated_secret: sec("s2"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(100),
             })
             .unwrap()
@@ -747,6 +759,7 @@ mod tests {
                 generated_secret: sec("s3"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap()
@@ -763,6 +776,7 @@ mod tests {
                 generated_secret: sec("s4"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(50_000),
             })
             .unwrap()
@@ -814,6 +828,7 @@ mod tests {
                 generated_secret: sec("s1"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(100),
             })
             .unwrap()
@@ -830,6 +845,7 @@ mod tests {
                 generated_secret: sec("s2"),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(100),
             })
             .unwrap()
@@ -940,6 +956,7 @@ mod tests {
                     generated_secret: sec("pa"),
                     has_active_listener: false,
                     session_ttl_seconds: 3600,
+                    static_identity: None,
                     now: ts(1),
                 })
                 .unwrap()
@@ -956,6 +973,7 @@ mod tests {
                     generated_secret: sec("pb"),
                     has_active_listener: false,
                     session_ttl_seconds: 3600,
+                    static_identity: None,
                     now: ts(1),
                 })
                 .unwrap()
@@ -1007,6 +1025,7 @@ mod tests {
                     generated_secret: sec("secret-nix"),
                     has_active_listener: false,
                     session_ttl_seconds: 60,
+                    static_identity: None,
                     now: ts(1_000),
                 })
                 .unwrap_err();
@@ -1031,6 +1050,7 @@ mod tests {
                 generated_secret: sec("secret-ok"),
                 has_active_listener: false,
                 session_ttl_seconds: 60,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap();
@@ -1052,6 +1072,7 @@ mod tests {
                 generated_secret: sec("secret-sender"),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap()
@@ -1068,6 +1089,7 @@ mod tests {
                 generated_secret: sec("secret-old"),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap()
@@ -1125,6 +1147,7 @@ mod tests {
             generated_secret: sec("secret-hijack"),
             has_active_listener: true,
             session_ttl_seconds: 3_600,
+            static_identity: None,
             now: ts(1_800),
         });
         assert!(matches!(
@@ -1146,6 +1169,7 @@ mod tests {
                 generated_secret: sec("secret-new"),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: ts(1_900),
             })
             .unwrap();

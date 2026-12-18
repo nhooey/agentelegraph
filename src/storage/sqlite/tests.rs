@@ -44,6 +44,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 generated_secret: SessionSecret::parse("sec-agy-1").unwrap(),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap();
@@ -60,6 +61,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 generated_secret: SessionSecret::parse("sec-claude-1").unwrap(),
                 has_active_listener: false,
                 session_ttl_seconds: 3600,
+                static_identity: None,
                 now: ts(1_000),
             })
             .unwrap();
@@ -137,6 +139,7 @@ fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
             generated_secret: SessionSecret::parse("sec-sender").unwrap(),
             has_active_listener: false,
             session_ttl_seconds: 3600,
+            static_identity: None,
             now: ts(1_000),
         })
         .unwrap();
@@ -153,6 +156,7 @@ fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
             generated_secret: SessionSecret::parse("sec-receiver").unwrap(),
             has_active_listener: false,
             session_ttl_seconds: 3600,
+            static_identity: None,
             now: ts(1_000),
         })
         .unwrap();
@@ -249,6 +253,7 @@ fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplic
             generated_secret: SessionSecret::parse("sec-old").unwrap(),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(1_000),
         })
         .unwrap();
@@ -280,6 +285,7 @@ fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplic
             generated_secret: SessionSecret::parse("sec-new").unwrap(),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(61_000),
         })
         .unwrap_err();
@@ -302,6 +308,7 @@ fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplic
             generated_secret: SessionSecret::parse("sec-new").unwrap(),
             has_active_listener: true,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(120_000),
         })
         .unwrap_err();
@@ -324,6 +331,7 @@ fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplic
             generated_secret: SessionSecret::parse("sec-new").unwrap(),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: ts(61_001),
         })
         .unwrap();
@@ -536,6 +544,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
                 generated_secret: SessionSecret::parse("secret-sender").unwrap(),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: TimestampMs::new(1_000).unwrap(),
             })
             .unwrap();
@@ -552,6 +561,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
                 generated_secret: old_secret.clone(),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: TimestampMs::new(1_000).unwrap(),
             })
             .unwrap();
@@ -595,6 +605,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
             generated_secret: SessionSecret::parse("secret-hijack").unwrap(),
             has_active_listener: true,
             session_ttl_seconds: 3_600,
+            static_identity: None,
             now: TimestampMs::new(1_350).unwrap(),
         });
         assert!(matches!(
@@ -618,6 +629,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
                 generated_secret: new_secret.clone(),
                 has_active_listener: false,
                 session_ttl_seconds: 3_600,
+                static_identity: None,
                 now: TimestampMs::new(1_400).unwrap(),
             })
             .unwrap();
@@ -681,6 +693,7 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
                     generated_secret: SessionSecret::parse(secret).unwrap(),
                     has_active_listener: false,
                     session_ttl_seconds: 3_600,
+                    static_identity: None,
                     now: ts(1_000),
                 })
                 .unwrap();

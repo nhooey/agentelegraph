@@ -90,6 +90,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
         SessionsConfig {
             ttl_seconds: 60,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         },
         display,
     )
