@@ -3,8 +3,14 @@
 use crate::util::ansi::AnsiStripper;
 
 #[derive(Debug, Clone)]
+struct WatchingState {
+    tail: Vec<u8>,
+    ansi: AnsiStripper,
+}
+
+#[derive(Debug, Clone)]
 enum MatcherState {
-    Watching { tail: Vec<u8>, ansi: AnsiStripper },
+    Watching(Box<WatchingState>),
     Triggered,
 }
 
@@ -90,10 +96,10 @@ impl<P: StreamPredicate> StreamMatcher<P> {
         let capacity = predicate.max_needle_len().saturating_mul(2);
         Self {
             predicate,
-            state: MatcherState::Watching {
+            state: MatcherState::Watching(Box::new(WatchingState {
                 tail: Vec::with_capacity(capacity),
                 ansi: AnsiStripper::default(),
-            },
+            })),
         }
     }
 
@@ -115,22 +121,18 @@ impl<P: StreamPredicate> StreamMatcher<P> {
 
         match &mut self.state {
             MatcherState::Triggered => false,
-            MatcherState::Watching { tail, ansi } => {
-                for &byte in chunk {
-                    if let Some(plain) = ansi.step(byte) {
-                        tail.push(plain);
-                    }
-                }
+            MatcherState::Watching(watching) => {
+                watching.ansi.strip_into(chunk, &mut watching.tail);
 
-                if self.predicate.matches(tail) {
+                if self.predicate.matches(&watching.tail) {
                     self.state = MatcherState::Triggered;
                     return true;
                 }
 
                 let keep = max_needle_len.saturating_sub(1);
-                if tail.len() > keep {
-                    let drain_len = tail.len() - keep;
-                    tail.drain(..drain_len);
+                if watching.tail.len() > keep {
+                    let drain_len = watching.tail.len() - keep;
+                    watching.tail.drain(..drain_len);
                 }
                 false
             }
@@ -140,7 +142,7 @@ impl<P: StreamPredicate> StreamMatcher<P> {
     #[cfg(test)]
     pub(crate) fn tail_len(&self) -> usize {
         match &self.state {
-            MatcherState::Watching { tail, .. } => tail.len(),
+            MatcherState::Watching(watching) => watching.tail.len(),
             MatcherState::Triggered => 0,
         }
     }
@@ -170,5 +172,19 @@ mod tests {
         let mut multi = StreamMatcher::new(AnyNeedle::new(&[]));
         assert!(!multi.feed(b"anything"));
         assert!(!multi.is_triggered());
+    }
+
+    #[test]
+    fn stream_matcher_handles_split_multibyte_utf8_and_ansi() {
+        let mut matcher = StreamMatcher::new(SingleNeedle::new("🚀準備完了"));
+        let stream = "\x1b[32mstatus: \x1b[1m🚀準備\x1b[0m完了\r\n";
+        let mut triggers = 0usize;
+        for byte in stream.as_bytes() {
+            if matcher.feed(std::slice::from_ref(byte)) {
+                triggers += 1;
+            }
+        }
+        assert_eq!(triggers, 1);
+        assert!(matcher.is_triggered());
     }
 }
