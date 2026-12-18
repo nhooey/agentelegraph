@@ -38,6 +38,7 @@ axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+comfy-table = "7"
 etcetera = "0.8"
 futures-util = "0.3"
 humantime = "2"
@@ -52,6 +53,7 @@ serde_yaml_ng = "0.10"
 shlex = "2"
 tempfile = "3"
 terminal_size = "0.4"
+textwrap = { version = "0.16", features = ["unicode-width"] }
 thiserror = "2"
 tokio = { version = "1", features = [
     "fs",

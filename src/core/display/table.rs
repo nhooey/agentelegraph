@@ -1,5 +1,8 @@
 //! Active-sessions table formatting and full example exchange preview rendering.
 
+use comfy_table::presets::UTF8_FULL;
+use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
+
 use crate::core::model::{PeerSummary, RegisterMode};
 
 use super::card::{CardRenderContext, MessageCard, format_message_card};
@@ -65,66 +68,50 @@ pub fn format_sessions_with_style(
         }
         RenderTarget::Plain | RenderTarget::Terminal { .. } => {
             let color = matches!(target, RenderTarget::Terminal { color: true });
-            let w0 = rows
-                .iter()
-                .map(|r| r.session_id.len())
-                .max()
-                .unwrap_or(0)
-                .max("Session".len());
-            let w1 = rows
-                .iter()
-                .map(|r| r.vendor.len())
-                .max()
-                .unwrap_or(0)
-                .max("Vendor".len());
-            let w2 = rows
-                .iter()
-                .map(|r| r.unread_count.to_string().len())
-                .max()
-                .unwrap_or(0)
-                .max("Unread".len());
-            let w3 = rows
-                .iter()
-                .map(|r| r.workspace.len())
-                .max()
-                .unwrap_or(0)
-                .max("Workspace".len());
-
-            let h = |n: usize| "─".repeat(n + 2);
-            let top = format!("┌{}┬{}┬{}┬{}┐", h(w0), h(w1), h(w2), h(w3));
-            let mid = format!("├{}┼{}┼{}┼{}┤", h(w0), h(w1), h(w2), h(w3));
-            let bot = format!("└{}┴{}┴{}┴{}┘", h(w0), h(w1), h(w2), h(w3));
-            let head_row = if color {
-                format!(
-                    "│ \x1b[1m{:<w0$}\x1b[0m │ \x1b[1m{:<w1$}\x1b[0m │ \x1b[1m{:>w2$}\x1b[0m │ \x1b[1m{:<w3$}\x1b[0m │",
-                    "Session", "Vendor", "Unread", "Workspace"
-                )
-            } else {
-                format!(
-                    "│ {:<w0$} │ {:<w1$} │ {:>w2$} │ {:<w3$} │",
-                    "Session", "Vendor", "Unread", "Workspace"
-                )
-            };
-            let body_rows = rows
-                .iter()
-                .map(|row| {
-                    let session = row.session_id;
-                    let vendor = row.vendor;
-                    let unread = row.unread_count;
-                    let workspace = row.workspace;
-                    if color {
-                        format!(
-                            "│ \x1b[36m{session:<w0$}\x1b[0m │ {vendor:<w1$} │ {unread:>w2$} │ {workspace:<w3$} │"
-                        )
-                    } else {
-                        format!("│ {session:<w0$} │ {vendor:<w1$} │ {unread:>w2$} │ {workspace:<w3$} │")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("{header}\n\n{top}\n{head_row}\n{mid}\n{body_rows}\n{bot}")
+            let table = build_sessions_table(rows, color);
+            format!("{header}\n\n{table}")
         }
     }
+}
+
+fn header_cell(label: &str, alignment: Option<CellAlignment>, color: bool) -> Cell {
+    let cell = match alignment {
+        Some(align) => Cell::new(label).set_alignment(align),
+        None => Cell::new(label),
+    };
+    if color {
+        cell.add_attribute(Attribute::Bold)
+    } else {
+        cell
+    }
+}
+
+fn build_sessions_table(rows: &[SessionRow<'_>], color: bool) -> Table {
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL).force_no_tty();
+    if color {
+        table.enforce_styling();
+    }
+    table.set_header([
+        header_cell("Session", None, color),
+        header_cell("Vendor", None, color),
+        header_cell("Unread", Some(CellAlignment::Right), color),
+        header_cell("Workspace", None, color),
+    ]);
+    for row in rows {
+        let session_cell = if color {
+            Cell::new(row.session_id).fg(Color::Cyan)
+        } else {
+            Cell::new(row.session_id)
+        };
+        table.add_row([
+            session_cell,
+            Cell::new(row.vendor),
+            Cell::new(row.unread_count).set_alignment(CellAlignment::Right),
+            Cell::new(row.workspace),
+        ]);
+    }
+    table
 }
 
 /// Renders a complete, realistic multi-turn example exchange using `fmt` and `target`
