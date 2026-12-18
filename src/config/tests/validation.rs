@@ -526,3 +526,168 @@ fn rejects_invalid_static_identity_keys_sources_and_inline_secret_fields() {
         ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
     ));
 }
+
+#[test]
+fn accepts_valid_additive_policy_grants_and_identity_roles_and_rejects_invalid_or_legacy_fields() {
+    let valid_yaml = r#"
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SECRET
+      roles: [coordinator, ops]
+    agnes:
+      secret_env: AGNES_SECRET
+      roles: [worker]
+policy:
+  enforce: true
+  grants:
+    - from: ["role:coordinator"]
+      to: ["role:worker", "ephemeral-?"]
+      broadcast: true
+    - from: ["role:worker", "audit-*"]
+      to: ["role:coordinator"]
+"#;
+    let effective = load_config(
+        Some((Path::new("user.yaml"), valid_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        effective
+            .config
+            .sessions
+            .identities
+            .get("hank")
+            .unwrap()
+            .roles,
+        vec!["coordinator".to_owned(), "ops".to_owned()]
+    );
+    assert!(effective.config.policy.enforce);
+    assert_eq!(effective.config.policy.grants.len(), 2);
+    assert_eq!(
+        effective.config.policy.grants[0].from,
+        vec!["role:coordinator".to_owned()]
+    );
+    assert_eq!(
+        effective.config.policy.grants[0].to,
+        vec!["role:worker".to_owned(), "ephemeral-?".to_owned()]
+    );
+    assert!(effective.config.policy.grants[0].broadcast);
+    assert!(!effective.config.policy.grants[1].broadcast);
+
+    // Reject invalid identity roles (empty, leading `role:`, whitespace, wildcards).
+    for bad_role in ["", "  ", "role:worker", "my role", "worker-*", "worker-?"] {
+        let yaml = format!(
+            "sessions:\n  identities:\n    hank:\n      secret_env: HANK_SECRET\n      roles: [{bad_role:?}]\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank.roles[0]"
+            ),
+            "expected InvalidValue for bad role {bad_role:?}, got {err:?}"
+        );
+    }
+
+    // Reject empty `from` or `to` lists in `policy.grants`.
+    let empty_from = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "policy:\n  grants:\n    - from: []\n      to: [\"*\"]\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        empty_from,
+        ConfigError::InvalidValue { ref key, .. } if key == "policy.grants[0].from"
+    ));
+
+    let empty_to = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "policy:\n  grants:\n    - from: [\"hank\"]\n      to: []\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        empty_to,
+        ConfigError::InvalidValue { ref key, .. } if key == "policy.grants[0].to"
+    ));
+
+    // Reject blank or malformed `role:` selectors in `from` and `to`.
+    for bad_sel in [
+        "",
+        "   ",
+        "role:",
+        "role: ",
+        "role:role:ops",
+        "role:worker-*",
+        " role:coordinator",
+    ] {
+        let yaml_from =
+            format!("policy:\n  grants:\n    - from: [{bad_sel:?}]\n      to: [\"agnes\"]\n");
+        let err_from = load_config(
+            Some((Path::new("user.yaml"), &yaml_from)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_from,
+                ConfigError::InvalidValue { ref key, .. } if key == "policy.grants[0].from[0]"
+            ),
+            "expected InvalidValue for bad from selector {bad_sel:?}, got {err_from:?}"
+        );
+
+        let yaml_to = format!(
+            "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"agnes\", {bad_sel:?}]\n"
+        );
+        let err_to = load_config(
+            Some((Path::new("user.yaml"), &yaml_to)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_to,
+                ConfigError::InvalidValue { ref key, .. } if key == "policy.grants[0].to[1]"
+            ),
+            "expected InvalidValue for bad to selector {bad_sel:?}, got {err_to:?}"
+        );
+    }
+
+    // Reject legacy / unknown fields via `deny_unknown_fields` (no deny rules, no default_allow).
+    for unknown_yaml in [
+        "policy:\n  default_allow: false\n",
+        "policy:\n  allow_broadcast_by_default: false\n",
+        "policy:\n  rules: []\n",
+        "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"agnes\"]\n      deny_to: [\"vault\"]\n",
+    ] {
+        let err = load_config(
+            Some((Path::new("user.yaml"), unknown_yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+            ),
+            "expected unknown-field extract error for {unknown_yaml:?}, got {err:?}"
+        );
+    }
+}

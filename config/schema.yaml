@@ -18,6 +18,9 @@ properties:
   plugins:
     description: Unified plugin configuration for storage backends and multiplexer integrations.
     $ref: '#/$defs/PluginsConfig'
+  policy:
+    description: Messaging ACL and `to_filter` broadcast policy settings.
+    $ref: '#/$defs/PolicyConfig'
   proxy:
     description: Stdio-to-Streamable-HTTP MCP reconnect proxy settings.
     $ref: '#/$defs/ProxyConfig'
@@ -41,6 +44,7 @@ required:
 - hooks
 - proxy
 - plugins
+- policy
 $defs:
   DisplayFormat:
     description: Message and session list display formatting configuration.
@@ -288,6 +292,55 @@ $defs:
     required:
     - storage
     - multiplexer
+  PolicyConfig:
+    description: |-
+      Declarative additive-only messaging policy configuration under `policy`.
+
+      When `grants` is empty and `enforce` is `false` (the shipped default), policy enforcement
+      is inactive so zero-config interactive sessions stay open. When `grants` is non-empty or
+      `enforce` is `true`, evaluation is strictly default-deny with purely additive grants.
+    type: object
+    properties:
+      enforce:
+        description: Enables strict default-deny enforcement even when `grants` is empty (deny-all lock-down).
+        type: boolean
+        default: false
+      grants:
+        description: Purely additive messaging grants connecting `from` selectors to `to` selectors.
+        type: array
+        default: []
+        items:
+          $ref: '#/$defs/PolicyGrant'
+    additionalProperties: false
+  PolicyGrant:
+    description: |-
+      Single purely additive messaging grant under `policy.grants`.
+
+      Each selector in `from` and `to` is either `role:<name>` (matching any permanent identity
+      declaring `<name>` in `sessions.identities.<id>.roles`) or a case-sensitive session ID /
+      `*` / `?` glob pattern.
+    type: object
+    properties:
+      broadcast:
+        description: 'Grants `to_filter` broadcast capability (including `dry_run: true`) for matched pairs (defaults to `false`).'
+        type: boolean
+        default: false
+      from:
+        description: Non-empty list of sender selectors (`role:<name>` or session ID / glob pattern).
+        type: array
+        items:
+          type: string
+        minItems: 1
+      to:
+        description: Non-empty list of recipient selectors (`role:<name>` or session ID / glob pattern).
+        type: array
+        items:
+          type: string
+        minItems: 1
+    additionalProperties: false
+    required:
+    - from
+    - to
   ProgrammaticRenderPolicy:
     description: |-
       Policy controlling whether the broker suppresses verbatim `rendered` Markdown
@@ -445,6 +498,12 @@ $defs:
         type:
         - string
         - 'null'
+      roles:
+        description: Optional role names attached to this permanent identity for `role:<name>` selectors in `policy.grants`.
+        type: array
+        default: []
+        items:
+          type: string
       secret_env:
         description: Environment variable name holding the pre-provisioned session secret (mutually exclusive with `secret_file`).
         type:

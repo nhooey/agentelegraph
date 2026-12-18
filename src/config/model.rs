@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// Message and session list display formatting configuration.
 pub use crate::core::DisplayFormat as DisplayConfig;
-pub use crate::core::ProgrammaticRenderPolicy;
+pub use crate::core::{PolicyConfig, PolicyGrant, ProgrammaticRenderPolicy};
 
 /// Validated runtime configuration for `agentelegraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub proxy: ProxyConfig,
     /// Unified plugin configuration for storage backends and multiplexer integrations.
     pub plugins: PluginsConfig,
+    /// Messaging ACL and `to_filter` broadcast policy settings.
+    pub policy: PolicyConfig,
 }
 
 /// Streamable HTTP MCP server listener configuration.
@@ -121,6 +123,9 @@ pub struct StaticIdentityConfig {
     /// Allows presenting the configured secret to immediately supersede an active harness or listener under this `session_id`.
     #[serde(default = "default_allow_takeover")]
     pub allow_takeover: bool,
+    /// Optional role names attached to this permanent identity for `role:<name>` selectors in `policy.grants`.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// Session liveness, `wait_for_message`, and permanent bot identity configuration.

@@ -480,3 +480,139 @@ sessions:
         String::from_utf8_lossy(&inline_out.stderr)
     );
 }
+
+#[test]
+fn config_check_and_show_validate_additive_policy_grants_and_roles() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let valid_path = dir.path().join("policy-valid.yaml");
+    std::fs::write(
+        &valid_path,
+        r#"
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SECRET
+      roles: [coordinator]
+    agnes:
+      secret_env: AGNES_SECRET
+      roles: [worker, reviewer]
+policy:
+  enforce: true
+  grants:
+    - from: ["role:coordinator"]
+      to: ["role:worker", "ephemeral-?"]
+      broadcast: true
+    - from: ["role:worker"]
+      to: ["role:coordinator"]
+"#,
+    )
+    .unwrap();
+
+    let ok_check = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(
+        ok_check.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    let ok_show = isolated_cmd(dir.path())
+        .args(["config", "show", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(ok_show.status.success());
+    let parsed: AppConfig = serde_yaml_ng::from_slice(&ok_show.stdout).unwrap();
+    assert!(parsed.policy.enforce);
+    assert_eq!(parsed.policy.grants.len(), 2);
+    assert_eq!(
+        parsed.policy.grants[0].from,
+        vec!["role:coordinator".to_owned()]
+    );
+    assert!(parsed.policy.grants[0].broadcast);
+    assert!(!parsed.policy.grants[1].broadcast);
+    assert_eq!(
+        parsed.sessions.identities.get("agnes").unwrap().roles,
+        vec!["worker".to_owned(), "reviewer".to_owned()]
+    );
+
+    // Reject invalid role name on `sessions.identities.<id>.roles` (leading `role:` prefix).
+    let bad_role_path = dir.path().join("policy-bad-role.yaml");
+    std::fs::write(
+        &bad_role_path,
+        "sessions:\n  identities:\n    hank:\n      secret_env: HANK_SECRET\n      roles: [\"role:coordinator\"]\n",
+    )
+    .unwrap();
+    let bad_role = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&bad_role_path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_role.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_role.stderr).contains("sessions.identities.hank.roles[0]"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_role.stderr)
+    );
+
+    // Reject empty `from` list in a grant.
+    let empty_from_path = dir.path().join("policy-empty-from.yaml");
+    std::fs::write(
+        &empty_from_path,
+        "policy:\n  grants:\n    - from: []\n      to: [\"*\"]\n",
+    )
+    .unwrap();
+    let empty_from = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&empty_from_path)
+        .output()
+        .unwrap();
+    assert_eq!(empty_from.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&empty_from.stderr).contains("policy.grants[0].from"),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_from.stderr)
+    );
+
+    // Reject malformed `role:` selector in `to`.
+    let bad_role_sel_path = dir.path().join("policy-bad-role-sel.yaml");
+    std::fs::write(
+        &bad_role_sel_path,
+        "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"role:\"]\n",
+    )
+    .unwrap();
+    let bad_role_sel = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&bad_role_sel_path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_role_sel.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_role_sel.stderr).contains("policy.grants[0].to[0]"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_role_sel.stderr)
+    );
+
+    // Reject legacy/unknown `deny_to` field via `deny_unknown_fields`.
+    let deny_to_path = dir.path().join("policy-deny-to.yaml");
+    std::fs::write(
+        &deny_to_path,
+        "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"*\"]\n      deny_to: [\"vault\"]\n",
+    )
+    .unwrap();
+    let deny_to = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&deny_to_path)
+        .output()
+        .unwrap();
+    assert_eq!(deny_to.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&deny_to.stderr).contains("deny_to"),
+        "stderr: {}",
+        String::from_utf8_lossy(&deny_to.stderr)
+    );
+}

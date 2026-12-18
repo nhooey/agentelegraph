@@ -394,6 +394,7 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
                 StatusCode::UNAUTHORIZED
             }
         }
+        DomainError::PolicyDenied { .. } => StatusCode::FORBIDDEN,
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
         DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
             StatusCode::NOT_FOUND
@@ -703,5 +704,18 @@ mod tests {
             message_error_status(&invalid_key, false),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn message_error_status_maps_policy_denied_to_forbidden() {
+        use crate::core::SessionId;
+
+        let denied = BrokerError::Domain(DomainError::PolicyDenied {
+            from_session: SessionId::parse("hank").unwrap(),
+            reason: "direct send denied by messaging policy (no matching grant)".to_owned(),
+        });
+        assert_eq!(message_error_status(&denied, false), StatusCode::FORBIDDEN);
+        assert_eq!(message_error_status(&denied, true), StatusCode::FORBIDDEN);
     }
 }

@@ -5,6 +5,7 @@
 mod auth;
 mod clock;
 mod identities;
+mod policy;
 mod register;
 mod send;
 mod wait;

@@ -6,5 +6,6 @@ mod delivery;
 mod display;
 mod idempotency;
 mod lifecycle;
+mod policy;
 mod sessions;
 mod support;

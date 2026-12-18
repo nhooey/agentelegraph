@@ -38,6 +38,8 @@ fn shipped_defaults_parse_cleanly() {
         effective.config.plugins.multiplexer.order,
         vec!["cmux".to_owned(), "tmux".to_owned()]
     );
+    assert!(!effective.config.policy.enforce);
+    assert!(effective.config.policy.grants.is_empty());
 }
 
 #[test]
