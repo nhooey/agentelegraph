@@ -332,6 +332,7 @@ mod tests {
             from_session: SessionId::parse("agy-1").unwrap(),
             to_session: SessionId::parse(to_session).unwrap(),
             thread_id: Some("review-1".to_owned()),
+            idempotency_key: None,
             body: "Ready for review".to_owned(),
             metadata: BTreeMap::from([("repo".to_owned(), "agentelegraph".to_owned())]),
             status: DeliveryStatus::Pending,

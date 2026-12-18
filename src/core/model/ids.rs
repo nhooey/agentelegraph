@@ -153,6 +153,45 @@ impl fmt::Display for MessageId {
     }
 }
 
+/// Validated non-empty sender-scoped idempotency key for deduplicating `send_message` retries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    pub const MAX_LEN: usize = 128;
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidIdempotencyKey {
+                reason: "idempotency_key must not be empty".to_owned(),
+            });
+        }
+        if trimmed.len() > Self::MAX_LEN {
+            return Err(DomainError::InvalidIdempotencyKey {
+                reason: format!("idempotency_key exceeds {} bytes", Self::MAX_LEN),
+            });
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(DomainError::InvalidIdempotencyKey {
+                reason: "idempotency_key must not contain control characters".to_owned(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Validated non-empty workspace path or repository label.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

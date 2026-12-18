@@ -25,11 +25,12 @@ pub struct RegisterOutcome {
     pub superseded_existing: bool,
 }
 
-/// Result of enqueueing a peer-to-peer message.
+/// Result of enqueueing (or deduplicating) a peer-to-peer message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueOutcome {
     pub state: BrokerState,
     pub message: MessageRecord,
+    pub deduplicated: bool,
 }
 
 /// Result of atomically delivering pending messages for a session.
@@ -193,9 +194,30 @@ impl BrokerState {
             .collect()
     }
 
-    /// Enqueues a durable message to a registered target session.
+    /// Enqueues a durable message to a registered target session, or returns the original
+    /// message when `(from_session, idempotency_key)` was already stored with a matching payload.
     pub fn send_message(&self, input: SendMessageInput) -> Result<EnqueueOutcome, DomainError> {
         let body = MessageBody::parse(&input.body)?;
+        let thread_id = normalize_optional_text(input.thread_id.as_deref());
+
+        if let Some(ref key) = input.idempotency_key
+            && let Some(existing) = self.messages.values().find(|msg| {
+                msg.from_session == input.from_session && msg.idempotency_key.as_ref() == Some(key)
+            })
+        {
+            if existing.matches_idempotent_send(&input.to_session, &body, thread_id.as_deref()) {
+                return Ok(EnqueueOutcome {
+                    state: self.clone(),
+                    message: existing.clone(),
+                    deduplicated: true,
+                });
+            }
+            return Err(DomainError::IdempotencyConflict {
+                idempotency_key: key.clone(),
+                existing_message_id: existing.id,
+            });
+        }
+
         if !self.sessions.contains_key(&input.to_session) {
             return Err(DomainError::UnknownTargetSession {
                 target: input.to_session,
@@ -203,13 +225,13 @@ impl BrokerState {
         }
 
         let id = MessageId::new(self.next_message_id.max(1))?;
-        let thread_id = normalize_optional_text(input.thread_id.as_deref());
 
         let message = MessageRecord {
             id,
             from_session: input.from_session,
             to_session: input.to_session,
             thread_id,
+            idempotency_key: input.idempotency_key,
             body: body.into_inner(),
             metadata: input.metadata,
             status: DeliveryStatus::Pending,
@@ -231,6 +253,7 @@ impl BrokerState {
                 next_message_id: id.as_i64().saturating_add(1),
             },
             message,
+            deduplicated: false,
         })
     }
 
@@ -706,6 +729,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("receiver"),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "first".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(200),
@@ -716,6 +740,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("receiver"),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "second".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(201),
@@ -785,6 +810,7 @@ mod tests {
                 from_session: sid("stale"),
                 to_session: sid("active"),
                 thread_id: None,
+                idempotency_key: None,
                 body: "still needed".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(50_100),
@@ -856,6 +882,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("receiver"),
                 thread_id: None,
+                idempotency_key: None,
                 body: "to be revoked".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(200),
@@ -867,6 +894,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("receiver"),
                 thread_id: None,
+                idempotency_key: None,
                 body: "to be delivered".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(201),
@@ -990,6 +1018,7 @@ mod tests {
                         from_session: sid("a"),
                         to_session: sid("b"),
                         thread_id: None,
+                        idempotency_key: None,
                         body: body.clone(),
                         metadata: BTreeMap::new(),
                         now: ts(10 + i64::try_from(idx).unwrap()),
@@ -1098,6 +1127,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("worker"),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "queued before exit".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_200),
@@ -1127,6 +1157,7 @@ mod tests {
                 from_session: sid("sender"),
                 to_session: sid("worker"),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "queued during relaunch".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_700),
@@ -1202,5 +1233,161 @@ mod tests {
         let drained = reclaimed.state.drain_unread(&sid("worker"), ts(2_100));
         let bodies: Vec<&str> = drained.delivered.iter().map(|m| m.body.as_str()).collect();
         assert_eq!(bodies, vec!["queued before exit", "queued during relaunch"]);
+    }
+
+    #[test]
+    fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
+        use crate::core::model::IdempotencyKey;
+
+        let key = IdempotencyKey::parse("req-001").unwrap();
+        let state = BrokerState::new()
+            .register(RegisterInput {
+                session_id: sid("sender-a"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sa"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(100),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("sender-b"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sb"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(100),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("peer-1"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("p1"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(100),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("peer-2"),
+                vendor: ClientVendor::Known(Harness::OpenCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("p2"),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(100),
+            })
+            .unwrap()
+            .state;
+
+        // First insert succeeds with deduplicated = false.
+        let first = state
+            .send_message(SendMessageInput {
+                from_session: sid("sender-a"),
+                to_session: sid("peer-1"),
+                thread_id: Some("  thread-1  ".to_owned()),
+                idempotency_key: Some(key.clone()),
+                body: "hello once".to_owned(),
+                metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+                now: ts(200),
+            })
+            .unwrap();
+        assert!(!first.deduplicated);
+        assert_eq!(first.message.idempotency_key.as_ref(), Some(&key));
+        assert_eq!(first.state.messages.len(), 1);
+        let next_id_after_first = first.state.next_message_id;
+
+        // Exact retry (with untrimmed equivalent thread_id) returns original record with deduplicated = true.
+        let retry = first
+            .state
+            .send_message(SendMessageInput {
+                from_session: sid("sender-a"),
+                to_session: sid("peer-1"),
+                thread_id: Some("thread-1".to_owned()),
+                idempotency_key: Some(key.clone()),
+                body: "hello once".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(300),
+            })
+            .unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.message, first.message);
+        assert_eq!(retry.state.messages.len(), 1);
+        assert_eq!(retry.state.next_message_id, next_id_after_first);
+
+        // Differing body, recipient, or thread returns IdempotencyConflict.
+        for (to, thread, body) in [
+            ("peer-2", Some("thread-1"), "hello once"),
+            ("peer-1", Some("thread-2"), "hello once"),
+            ("peer-1", None, "hello once"),
+            ("peer-1", Some("thread-1"), "different body"),
+        ] {
+            let err = retry
+                .state
+                .send_message(SendMessageInput {
+                    from_session: sid("sender-a"),
+                    to_session: sid(to),
+                    thread_id: thread.map(ToOwned::to_owned),
+                    idempotency_key: Some(key.clone()),
+                    body: body.to_owned(),
+                    metadata: BTreeMap::new(),
+                    now: ts(400),
+                })
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DomainError::IdempotencyConflict {
+                    idempotency_key: key.clone(),
+                    existing_message_id: first.message.id,
+                }
+            );
+        }
+
+        // Different sender is isolated and can reuse the same key for a different payload.
+        let other_sender = retry
+            .state
+            .send_message(SendMessageInput {
+                from_session: sid("sender-b"),
+                to_session: sid("peer-2"),
+                thread_id: None,
+                idempotency_key: Some(key.clone()),
+                body: "other sender payload".to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(500),
+            })
+            .unwrap();
+        assert!(!other_sender.deduplicated);
+        assert_ne!(other_sender.message.id, first.message.id);
+        assert_eq!(other_sender.state.messages.len(), 2);
     }
 }

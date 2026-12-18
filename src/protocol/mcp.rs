@@ -8,8 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::core::{
-    DeliveryState, DeliveryStatus, DisplayFormat, MessageId, MessageRecord, PeerSummary,
-    RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord, TimestampMs,
+    DeliveryState, DeliveryStatus, DisplayFormat, IdempotencyKey, MessageId, MessageRecord,
+    PeerSummary, RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord,
+    TimestampMs,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -101,6 +102,8 @@ pub struct SendMessageParams {
     /// Subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +121,7 @@ pub struct SentMessageSummary {
     pub from_session: SessionId,
     pub to_session: SessionId,
     pub thread_id: Option<String>,
+    pub idempotency_key: Option<IdempotencyKey>,
     pub metadata: BTreeMap<String, String>,
     pub status: DeliveryStatus,
     pub created_at: TimestampMs,
@@ -130,6 +134,7 @@ impl From<MessageRecord> for SentMessageSummary {
             from_session: msg.from_session,
             to_session: msg.to_session,
             thread_id: msg.thread_id,
+            idempotency_key: msg.idempotency_key,
             metadata: msg.metadata,
             status: msg.status,
             created_at: msg.created_at,
@@ -144,6 +149,8 @@ struct SentMessageSummaryWireRef<'a> {
     to_session: &'a SessionId,
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: &'a Option<IdempotencyKey>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     metadata: &'a BTreeMap<String, String>,
     state: DeliveryState,
@@ -162,6 +169,7 @@ impl Serialize for SentMessageSummary {
             from_session: &self.from_session,
             to_session: &self.to_session,
             thread_id: &self.thread_id,
+            idempotency_key: &self.idempotency_key,
             metadata: &self.metadata,
             state,
             created_at: self.created_at,
@@ -179,6 +187,8 @@ struct SentMessageSummaryWire {
     to_session: SessionId,
     #[serde(default)]
     thread_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<IdempotencyKey>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
     state: DeliveryState,
@@ -199,6 +209,7 @@ impl<'de> Deserialize<'de> for SentMessageSummary {
             from_session: wire.from_session,
             to_session: wire.to_session,
             thread_id: wire.thread_id,
+            idempotency_key: wire.idempotency_key,
             metadata: wire.metadata,
             status,
             created_at: wire.created_at,
@@ -237,6 +248,8 @@ pub struct SendMessageResponse {
     pub recipients_count: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deduplicated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<WaitMessageItem>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -670,6 +683,10 @@ mod tests {
             send.input_schema["properties"]["wait_reply_seconds"],
             json!({ "type": ["integer", "null"] })
         );
+        assert_eq!(
+            send.input_schema["properties"]["idempotency_key"],
+            json!({ "type": ["string", "null"] })
+        );
         assert!(
             list.input_schema["properties"]["filter"]
                 .get("required")
@@ -809,9 +826,11 @@ mod tests {
             "to_session": "peer",
             "body": "question?",
             "wait_reply_seconds": 15,
+            "idempotency_key": "req-42",
         }))
         .unwrap();
         assert_eq!(send_wait_reply.wait_reply_seconds, Some(15));
+        assert_eq!(send_wait_reply.idempotency_key.as_deref(), Some("req-42"));
 
         let revoke_min: RevokeMessageParams = serde_json::from_value(json!({
             "message_id": 42,
@@ -849,7 +868,7 @@ mod tests {
             sizes["revoke_message"]
         );
         assert!(
-            sizes["send_message"] <= 1_260,
+            sizes["send_message"] <= 1_320,
             "send_message={} all={sizes:?} total={total}",
             sizes["send_message"]
         );
@@ -863,7 +882,8 @@ mod tests {
             "wait_for_message={} all={sizes:?} total={total}",
             sizes["wait_for_message"]
         );
-        assert!(total <= 3_700, "total={total} all={sizes:?}");
+        assert!(total <= 3_800, "total={total} all={sizes:?}");
+        assert!(total <= 4_500, "catalog must stay <= 4500B: total={total}");
     }
 
     #[test]

@@ -154,27 +154,80 @@ fn workspace_parse_rejects_nix_store_paths_and_allows_normal_paths() {
 }
 
 #[test]
+fn idempotency_key_parse_trims_and_enforces_length_and_control_char_bounds() {
+    let parsed = IdempotencyKey::parse("  send-123:abc  ").unwrap();
+    assert_eq!(parsed.as_str(), "send-123:abc");
+    assert_eq!(parsed.to_string(), "send-123:abc");
+
+    // Exact 128 UTF-8 byte boundary succeeds (including multi-byte UTF-8 characters).
+    let exact_ascii = "k".repeat(IdempotencyKey::MAX_LEN);
+    assert_eq!(
+        IdempotencyKey::parse(&exact_ascii).unwrap().as_str(),
+        exact_ascii
+    );
+    let exact_utf8 = "é".repeat(IdempotencyKey::MAX_LEN / 2);
+    assert_eq!(exact_utf8.len(), IdempotencyKey::MAX_LEN);
+    assert_eq!(
+        IdempotencyKey::parse(&exact_utf8).unwrap().as_str(),
+        exact_utf8
+    );
+
+    // Empty / whitespace-only, > 128 UTF-8 bytes, and control chars fail.
+    for bad in [
+        "",
+        "   \t\n ",
+        &"k".repeat(IdempotencyKey::MAX_LEN + 1),
+        &format!("{exact_utf8}a"),
+        "bad\nkey",
+        "bad\x00key",
+        "bad\tkey",
+    ] {
+        assert!(
+            matches!(
+                IdempotencyKey::parse(bad),
+                Err(DomainError::InvalidIdempotencyKey { .. })
+            ),
+            "expected InvalidIdempotencyKey for {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states() {
     let base = |status: DeliveryStatus| MessageRecord {
         id: MessageId::new(42).unwrap(),
         from_session: SessionId::parse("sender").unwrap(),
         to_session: SessionId::parse("receiver").unwrap(),
         thread_id: Some("topic".to_owned()),
+        idempotency_key: None,
         body: "hello".to_owned(),
         metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
         status,
         created_at: TimestampMs::new(1_000).unwrap(),
     };
 
-    // Pending omits revoked_at and serializes delivered_at as null.
+    // Pending omits revoked_at and idempotency_key (when None) and serializes delivered_at as null.
     let pending = base(DeliveryStatus::Pending);
     let pending_val = serde_json::to_value(&pending).unwrap();
     assert_eq!(pending_val["state"], "pending");
     assert!(pending_val.get("delivered_at").unwrap().is_null());
     assert!(pending_val.get("revoked_at").is_none());
+    assert!(pending_val.get("idempotency_key").is_none());
     assert_eq!(
         serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
         pending
+    );
+
+    // Keyed message serializes idempotency_key and round-trips cleanly.
+    let keyed = MessageRecord {
+        idempotency_key: Some(IdempotencyKey::parse("req-abc").unwrap()),
+        ..base(DeliveryStatus::Pending)
+    };
+    let keyed_val = serde_json::to_value(&keyed).unwrap();
+    assert_eq!(keyed_val["idempotency_key"], "req-abc");
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(keyed_val).unwrap(),
+        keyed
     );
 
     // Delivered sets delivered_at and omits revoked_at.

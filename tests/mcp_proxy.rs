@@ -924,3 +924,261 @@ async fn proxy_forwards_downstream_cancellation_to_upstream_wait_for_message() {
     proxy_task.await.unwrap().unwrap();
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn proxy_retries_keyed_send_message_after_mid_flight_disconnect_to_single_row() {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("broker.sqlite3");
+    let broker = RestartableBroker::start_on("127.0.0.1:0".parse().unwrap(), &db_path).await;
+    let real_base = format!("http://{}", broker.addr);
+
+    // Pre-register the recipient peer directly on the real broker.
+    let (mut receiver, _) = McpHttpClient::connect(format!("{real_base}/mcp"), "receiver-client")
+        .await
+        .unwrap();
+    receiver
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-receiver",
+                "vendor": "codex",
+                "workspace": "/repo",
+                "mode": "listen"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Fault-injecting reverse proxy in front of the real broker: forwards the first keyed
+    // send_message to the real broker (so it commits to SQLite), then drops the HTTP response
+    // mid-flight with a truncated SSE stream so mcp-proxy must reconnect and retry.
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let forward_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let healthz_base = real_base.clone();
+    let healthz_client = forward_client.clone();
+    let mcp_base = real_base.clone();
+    let mcp_client = forward_client.clone();
+    let send_calls_handler = Arc::clone(&send_calls);
+    let cancel_base = real_base.clone();
+    let cancel_client = forward_client.clone();
+
+    let fault_app = Router::new()
+        .route(
+            "/healthz",
+            get(move || {
+                let base = healthz_base.clone();
+                let client = healthz_client.clone();
+                async move {
+                    let resp = client.get(format!("{base}/healthz")).send().await.unwrap();
+                    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+                    let body = resp.bytes().await.unwrap();
+                    (status, [("content-type", "application/json")], body).into_response()
+                }
+            }),
+        )
+        .route(
+            "/waiters/cancel",
+            post(move |body: Bytes| {
+                let base = cancel_base.clone();
+                let client = cancel_client.clone();
+                async move {
+                    let resp = client
+                        .post(format!("{base}/waiters/cancel"))
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+                    let bytes = resp.bytes().await.unwrap();
+                    (status, [("content-type", "application/json")], bytes).into_response()
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let base = mcp_base.clone();
+                let client = mcp_client.clone();
+                let send_calls = Arc::clone(&send_calls_handler);
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let is_send = parsed.get("method").and_then(Value::as_str)
+                        == Some("tools/call")
+                        && parsed["params"]["name"].as_str() == Some("send_message");
+
+                    let mut req = client
+                        .post(format!("{base}/mcp"))
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(body);
+                    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                        req = req.header("mcp-session-id", sid);
+                    }
+                    let upstream = req.send().await.unwrap();
+                    let upstream_status = StatusCode::from_u16(upstream.status().as_u16()).unwrap();
+                    let upstream_sid = upstream
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let upstream_ct = upstream
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_owned();
+                    let upstream_body = upstream.bytes().await.unwrap();
+
+                    if is_send && send_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Upstream committed the message; now simulate a mid-flight SSE EOF.
+                        return (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            ": keep-alive\n\n",
+                        )
+                            .into_response();
+                    }
+
+                    let mut resp = (upstream_status, upstream_body).into_response();
+                    resp.headers_mut().insert(
+                        "content-type",
+                        axum::http::HeaderValue::from_str(&upstream_ct).unwrap(),
+                    );
+                    if let Some(sid) = upstream_sid {
+                        resp.headers_mut().insert(
+                            "mcp-session-id",
+                            axum::http::HeaderValue::from_str(&sid).unwrap(),
+                        );
+                    }
+                    resp
+                }
+            }),
+        );
+
+    let fault_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fault_addr = fault_listener.local_addr().unwrap();
+    let fault_server = tokio::spawn(async move {
+        let _ = axum::serve(fault_listener, fault_app).await;
+    });
+
+    let (mut client_to_proxy, proxy_stdin) = tokio::io::duplex(16 * 1024);
+    let (proxy_stdout, proxy_to_client) = tokio::io::duplex(16 * 1024);
+    let mut client_reader = BufReader::new(proxy_to_client);
+
+    let proxy_task = tokio::spawn(run_proxy_io(
+        proxy_stdin,
+        proxy_stdout,
+        ProxyEndpoint::from_socket_addr(fault_addr, "/mcp"),
+        fast_retry_policy(5),
+        CancellationToken::new(),
+    ));
+
+    // 1. Initialize + register sender through mcp-proxy.
+    write_ndjson(
+        &mut client_to_proxy,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "idem-proxy-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = read_ndjson(&mut client_reader, Duration::from_secs(3)).await;
+
+    write_ndjson(
+        &mut client_to_proxy,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    write_ndjson(
+        &mut client_to_proxy,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "register",
+                "arguments": {
+                    "session_id": "sender-proxy",
+                    "vendor": "antigravity",
+                    "workspace": "/repo",
+                    "mode": "send-only"
+                }
+            }
+        }),
+    )
+    .await;
+    let reg_resp = read_ndjson(&mut client_reader, Duration::from_secs(3)).await;
+    assert_eq!(reg_resp["id"], 2);
+
+    // 2. Call send_message WITH an idempotency_key; first upstream call commits then drops mid-flight.
+    write_ndjson(
+        &mut client_to_proxy,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "send_message",
+                "arguments": {
+                    "to_session": "peer-receiver",
+                    "thread_id": "Retry check",
+                    "idempotency_key": "proxy-retry-key-1",
+                    "body": "deliver exactly once across disconnect"
+                }
+            }
+        }),
+    )
+    .await;
+
+    let send_resp = read_ndjson(&mut client_reader, Duration::from_secs(5)).await;
+    assert_eq!(send_resp["id"], 11);
+    assert!(
+        send_resp.get("error").is_none(),
+        "keyed send_message must retry transparently across mid-flight disconnect: {send_resp}"
+    );
+    let send_payload = unwrap_tool_call_result(&send_resp["result"]).unwrap();
+    assert_eq!(send_payload["deduplicated"], true);
+    assert_eq!(
+        send_payload["message"]["idempotency_key"],
+        "proxy-retry-key-1"
+    );
+    assert_eq!(
+        send_calls.load(Ordering::SeqCst),
+        2,
+        "proxy must have retried keyed send_message exactly once after mid-flight EOF"
+    );
+
+    // 3. Verify SQLite has exactly 1 persisted message row and receiver drains exactly 1 message.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let row_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(row_count, 1, "SQLite must contain exactly one message row");
+
+    let drained = receiver
+        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .await
+        .unwrap();
+    assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(drained["messages"][0]["id"], send_payload["message"]["id"]);
+
+    drop(client_to_proxy);
+    proxy_task.await.unwrap().unwrap();
+    fault_server.abort();
+    broker.stop().await;
+}

@@ -398,9 +398,13 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
             StatusCode::NOT_FOUND
         }
-        DomainError::MessageNotRevocable { .. } => StatusCode::CONFLICT,
+        DomainError::MessageNotRevocable { .. } | DomainError::IdempotencyConflict { .. } => {
+            StatusCode::CONFLICT
+        }
         DomainError::InvalidSessionId { .. }
         | DomainError::InvalidSessionSecret { .. }
+        | DomainError::InvalidIdempotencyKey { .. }
+        | DomainError::IdempotencyKeyUnsupported { .. }
         | DomainError::InvalidMessageId { .. }
         | DomainError::InvalidTimestamp { .. }
         | DomainError::InvalidVendor { .. }
@@ -668,6 +672,36 @@ mod tests {
         assert_eq!(
             register_error_status(&storage, false),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn message_error_status_maps_idempotency_conflict_and_validation_errors() {
+        use crate::core::{IdempotencyKey, MessageId};
+        use crate::storage::StorageError;
+
+        let conflict =
+            BrokerError::Storage(StorageError::Domain(DomainError::IdempotencyConflict {
+                idempotency_key: IdempotencyKey::parse("req-1").unwrap(),
+                existing_message_id: MessageId::new(7).unwrap(),
+            }));
+        assert_eq!(message_error_status(&conflict, false), StatusCode::CONFLICT);
+
+        let unsupported = BrokerError::Domain(DomainError::IdempotencyKeyUnsupported {
+            reason: "to_filter unsupported",
+        });
+        assert_eq!(
+            message_error_status(&unsupported, false),
+            StatusCode::BAD_REQUEST
+        );
+
+        let invalid_key = BrokerError::Domain(DomainError::InvalidIdempotencyKey {
+            reason: "empty".to_owned(),
+        });
+        assert_eq!(
+            message_error_status(&invalid_key, false),
+            StatusCode::BAD_REQUEST
         );
     }
 }

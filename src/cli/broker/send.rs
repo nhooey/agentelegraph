@@ -36,6 +36,7 @@ pub struct SendCliArgs {
     pub max_recipients: Option<usize>,
     pub min_recipients: Option<usize>,
     pub thread: Option<String>,
+    pub idempotency_key: Option<String>,
     pub wait_reply: Option<u64>,
     pub from: Option<String>,
     pub secret: Option<String>,
@@ -109,6 +110,7 @@ pub fn build_send_params(
         dry_run: args.dry_run,
         body,
         thread_id: args.thread.clone(),
+        idempotency_key: args.idempotency_key.clone(),
         metadata: BTreeMap::new(),
         session_secret,
         wait_reply_seconds: args.wait_reply,
@@ -170,14 +172,18 @@ pub fn format_send_response(
     let mut sections: Vec<String> = Vec::new();
 
     if let Some(ref msg) = resp.message {
-        sections.push(format_outbound_confirmation_with_style(
+        let mut confirmation = format_outbound_confirmation_with_style(
             &display.outbound_prefix,
             msg.to_session.as_str(),
             msg.thread_id.as_deref(),
             msg.id.as_i64(),
             display,
             target,
-        ));
+        );
+        if resp.deduplicated {
+            confirmation.push_str(" (deduplicated)");
+        }
+        sections.push(confirmation);
         if let Some(ref warning) = resp.recipient_warning {
             sections.push(warning.clone());
         }
@@ -384,6 +390,7 @@ mod tests {
             to_session: Some("peer-1".to_owned()),
             body_positional: Some("hello peer".to_owned()),
             thread: Some("Greeting".to_owned()),
+            idempotency_key: Some("req-001".to_owned()),
             wait_reply: Some(10),
             ..SendCliArgs::default()
         };
@@ -393,6 +400,7 @@ mod tests {
         assert_eq!(params.to_session.as_deref(), Some("peer-1"));
         assert_eq!(params.body, "hello peer");
         assert_eq!(params.thread_id.as_deref(), Some("Greeting"));
+        assert_eq!(params.idempotency_key.as_deref(), Some("req-001"));
         assert_eq!(params.wait_reply_seconds, Some(10));
         assert_eq!(params.from_session.as_deref(), Some("me"));
         assert_eq!(params.session_secret.as_deref(), Some("sec"));
@@ -442,6 +450,7 @@ mod tests {
             from_session: SessionId::parse("me").unwrap(),
             to_session: SessionId::parse("peer").unwrap(),
             thread_id: Some("Ping".to_owned()),
+            idempotency_key: None,
             metadata: BTreeMap::new(),
             status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
@@ -466,6 +475,7 @@ mod tests {
             matched_sessions: None,
             recipients_count: None,
             dry_run: false,
+            deduplicated: false,
             reply: Some(reply),
             reply_timed_out: false,
             echo_rendered: false,

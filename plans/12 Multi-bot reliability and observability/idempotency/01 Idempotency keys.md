@@ -1,17 +1,20 @@
 ---
-state: proposed
+state: implemented
 needs:
   - broker-prefactoring
 touches:
   - migrations/0007_idempotency_keys.sql
   - src/broker/send.rs
+  - src/broker/tests/
+  - src/channels/mod.rs
   - src/cli/broker/send.rs
   - src/cli/mod.rs
-  - src/client/mod.rs
+  - src/core/display/tests.rs
   - src/core/filter.rs
+  - src/core/mod.rs
   - src/core/model/
   - src/core/state.rs
-  - src/protocol/http.rs
+  - src/hooks/claude/post_wait.rs
   - src/protocol/mcp.rs
   - src/proxy/state.rs
   - src/server/http.rs
@@ -20,9 +23,9 @@ touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs
   - src/storage/sqlite/mod.rs
+  - src/storage/sqlite/tests.rs
   - tests/e2e_broker/
   - tests/mcp_proxy.rs
-observed-commit: 9c9f6b6
 ---
 
 # Idempotency keys on `send_message`
