@@ -23,94 +23,13 @@ use crate::hooks::antigravity::{
 };
 use crate::hooks::claude::default_secrets_dir as default_claude_secrets_dir;
 use crate::util::now_unix_ms;
+use crate::util::sse::{decode_sse_json, sse_stream_from_response};
 use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
 
 use super::state::{ProxyRetryPolicy, UpstreamFailure};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Incremental Server-Sent Events (SSE) parser that yields parsed JSON values
-/// from `data:` lines across arbitrary chunk boundaries.
-#[derive(Debug, Default)]
-pub struct SseFrameParser {
-    line_buf: Vec<u8>,
-    data_lines: Vec<String>,
-}
-
-impl SseFrameParser {
-    /// Creates a new empty SSE parser.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Feeds raw bytes from an SSE stream and returns all complete JSON events decoded so far.
-    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Value> {
-        let mut out = Vec::new();
-        for &byte in chunk {
-            if byte == b'\n' {
-                if self.line_buf.last() == Some(&b'\r') {
-                    self.line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&self.line_buf).into_owned();
-                self.line_buf.clear();
-                if let Some(event) = self.process_line(&line) {
-                    out.push(event);
-                }
-            } else {
-                self.line_buf.push(byte);
-            }
-        }
-        out
-    }
-
-    /// Flushes any trailing buffered event at EOF.
-    pub fn finish(&mut self) -> Vec<Value> {
-        let mut out = Vec::new();
-        if !self.line_buf.is_empty() {
-            if self.line_buf.last() == Some(&b'\r') {
-                self.line_buf.pop();
-            }
-            let line = String::from_utf8_lossy(&self.line_buf).into_owned();
-            self.line_buf.clear();
-            if let Some(event) = self.process_line(&line) {
-                out.push(event);
-            }
-        }
-        if let Some(event) = self.flush_event() {
-            out.push(event);
-        }
-        out
-    }
-
-    fn process_line(&mut self, line: &str) -> Option<Value> {
-        if line.is_empty() {
-            return self.flush_event();
-        }
-        if line.starts_with(':') {
-            return None;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            let payload = rest.strip_prefix(' ').unwrap_or(rest);
-            self.data_lines.push(payload.to_owned());
-        }
-        None
-    }
-
-    fn flush_event(&mut self) -> Option<Value> {
-        if self.data_lines.is_empty() {
-            return None;
-        }
-        let joined = self.data_lines.join("\n");
-        self.data_lines.clear();
-        let trimmed = joined.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        serde_json::from_str::<Value>(trimmed).ok()
-    }
-}
 
 /// Result of an upstream Streamable HTTP JSON-RPC `POST /mcp` call.
 #[derive(Debug, Clone)]
@@ -419,47 +338,55 @@ async fn read_text_cancellable(
     }
 }
 
+fn classify_sse_stream_error(err: sse_stream::Error) -> UpstreamFailure {
+    match err {
+        sse_stream::Error::Body(inner) => inner.downcast_ref::<reqwest::Error>().map_or_else(
+            || UpstreamFailure::MidFlightDisconnect {
+                message: inner.to_string(),
+            },
+            classify_reqwest_error,
+        ),
+        sse_stream::Error::InvalidLine
+        | sse_stream::Error::DuplicatedEventLine
+        | sse_stream::Error::DuplicatedIdLine
+        | sse_stream::Error::DuplicatedRetry
+        | sse_stream::Error::Utf8Parse(_)
+        | sse_stream::Error::IntParse(_) => UpstreamFailure::Protocol {
+            message: format!("malformed SSE frame: {err}"),
+        },
+    }
+}
+
 async fn read_sse_response_cancellable(
     resp: reqwest::Response,
     cancel: &CancellationToken,
 ) -> Result<Map<String, Value>, UpstreamFailure> {
-    let mut stream = resp.bytes_stream();
-    let mut parser = SseFrameParser::new();
-    let mut last_response: Option<Map<String, Value>> = None;
+    let mut stream = std::pin::pin!(sse_stream_from_response(resp));
 
     loop {
-        let next_chunk = tokio::select! {
+        let next_event = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(UpstreamFailure::MidFlightDisconnect {
                     message: "request cancelled".to_owned(),
                 });
             }
-            chunk = stream.next() => chunk,
+            event = stream.next() => event,
         };
 
-        match next_chunk {
-            Some(Ok(bytes)) => {
-                for event in parser.push_chunk(&bytes) {
-                    if let Value::Object(map) = event
-                        && (map.contains_key("result") || map.contains_key("error"))
-                    {
-                        return Ok(map);
-                    }
+        match next_event {
+            Some(Ok(sse)) => {
+                if let Some(Value::Object(map)) = decode_sse_json(&sse)
+                    && (map.contains_key("result") || map.contains_key("error"))
+                {
+                    return Ok(map);
                 }
             }
             Some(Err(err)) => {
-                return Err(classify_reqwest_error(&err));
+                return Err(classify_sse_stream_error(err));
             }
             None => {
-                for event in parser.finish() {
-                    if let Value::Object(map) = event
-                        && (map.contains_key("result") || map.contains_key("error"))
-                    {
-                        last_response = Some(map);
-                    }
-                }
-                return last_response.ok_or_else(|| UpstreamFailure::MidFlightDisconnect {
+                return Err(UpstreamFailure::MidFlightDisconnect {
                     message: "upstream SSE stream closed before JSON-RPC response".to_owned(),
                 });
             }
@@ -805,29 +732,128 @@ pub fn maybe_enqueue_antigravity_display_card(
 mod tests {
     use super::*;
 
-    #[test]
-    fn sse_frame_parser_handles_chunk_splits_comments_and_multiline_data() {
-        let mut parser = SseFrameParser::new();
-        assert!(parser.push_chunk(b": keep-alive\r\n\r\n").is_empty());
+    #[tokio::test]
+    async fn post_jsonrpc_streams_chunked_sse_with_multiline_data_and_eof_flush() {
+        use std::convert::Infallible;
 
-        let part1 = b"event: message\ndata: {\"jsonrpc\":\"2.0\",";
-        let part2 =
-            b"\"method\":\"notifications/claude/channel\",\"params\":{\"content\":\"hi\"}}\n\n";
-        assert!(parser.push_chunk(part1).is_empty());
-        let events = parser.push_chunk(part2);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["method"], "notifications/claude/channel");
-        assert_eq!(events[0]["params"]["content"], "hi");
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use tokio::net::TcpListener;
 
-        // Trailing frame without final blank line is flushed on finish().
+        let app = Router::new()
+            .route(
+                "/mcp/chunked",
+                post(|| async {
+                    let chunks: Vec<Result<Vec<u8>, Infallible>> = vec![
+                        Ok(b": keep-alive\r".to_vec()),
+                        Ok(b"\n\r\nevent: message\r\nid: 7\r\nretry: 1000\r\n".to_vec()),
+                        Ok(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n"
+                            .to_vec()),
+                        Ok(b"data: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,".to_vec()),
+                        // Split a 4-byte UTF-8 emoji across chunks mid-payload.
+                        Ok(b"\"result\":{\"msg\":\"hi \xF0\x9F".to_vec()),
+                        Ok(b"\x9A\x80\"}}\r\n\r\n".to_vec()),
+                    ];
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(futures_util::stream::iter(chunks)),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/mcp/eof",
+                post(|| async {
+                    // Trailing event without final blank line is flushed cleanly on EOF.
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"eof\":true}}",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/mcp/malformed",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        "not-a-valid-sse-line\n\n",
+                    )
+                        .into_response()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let policy = ProxyRetryPolicy {
+            reconnect_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(200),
+        };
+        let cancel = CancellationToken::new();
+
+        let chunked = UpstreamTransport::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/mcp/chunked"),
+            policy,
+        )
+        .unwrap();
+        let res = chunked
+            .post_jsonrpc(None, &json!({"jsonrpc": "2.0", "id": 1}), &cancel)
+            .await
+            .unwrap();
+        let envelope = res.envelope.unwrap();
+        assert_eq!(envelope["result"]["msg"], "hi 🚀");
+
+        let eof = UpstreamTransport::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/mcp/eof"),
+            policy,
+        )
+        .unwrap();
+        let eof_res = eof
+            .post_jsonrpc(None, &json!({"jsonrpc": "2.0", "id": 2}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(eof_res.envelope.unwrap()["result"]["eof"], true);
+
+        let malformed = UpstreamTransport::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/mcp/malformed"),
+            policy,
+        )
+        .unwrap();
+        let err = malformed
+            .post_jsonrpc(None, &json!({"jsonrpc": "2.0", "id": 3}), &cancel)
+            .await
+            .unwrap_err();
         assert!(
-            parser
-                .push_chunk(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")
-                .is_empty()
+            matches!(err, UpstreamFailure::Protocol { .. }),
+            "got: {err:?}"
         );
-        let trailing = parser.finish();
-        assert_eq!(trailing.len(), 1);
-        assert_eq!(trailing[0]["result"]["ok"], true);
+
+        server.abort();
+    }
+
+    #[test]
+    fn classify_sse_stream_error_distinguishes_body_and_protocol_errors() {
+        let protocol = classify_sse_stream_error(sse_stream::Error::InvalidLine);
+        assert!(matches!(protocol, UpstreamFailure::Protocol { .. }));
+
+        let body = classify_sse_stream_error(sse_stream::Error::Body(Box::new(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+        )));
+        assert!(matches!(body, UpstreamFailure::MidFlightDisconnect { .. }));
     }
 
     #[test]
