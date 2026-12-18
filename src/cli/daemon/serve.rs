@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use agentelegraph::broker::BrokerService;
+use agentelegraph::broker::{BrokerOptions, BrokerService};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
 use agentelegraph::server::serve;
@@ -46,12 +46,11 @@ async fn run_server(
     )?;
     let agy_version = detect_agy_version();
     let antigravity_user_markdown_safe = is_user_markdown_safe(agy_version.as_deref());
-    let broker = BrokerService::with_display_format(
+    let broker = BrokerService::with_options(
         Box::new(store),
-        config.sessions.clone(),
-        config.display.clone(),
-    )
-    .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe);
+        BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe),
+    );
 
     let bind_addr = config.bind_addr()?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {

@@ -15,7 +15,7 @@ use crate::protocol::mcp::{
 };
 
 use super::auth::WaitAuthPlan;
-use super::service::{BrokerError, BrokerService, now_ms};
+use super::service::{BrokerError, BrokerService};
 
 /// Mutually exclusive outcome of a `wait_for_message` call.
 ///
@@ -259,7 +259,7 @@ impl BrokerService {
                     &self.display,
                     echo_rendered,
                     auto_secret,
-                    now_ms()?,
+                    self.clock.now_ms()?,
                 ),
             ));
         }
@@ -271,7 +271,7 @@ impl BrokerService {
                     &self.display,
                     echo_rendered,
                     auto_secret,
-                    now_ms()?,
+                    self.clock.now_ms()?,
                 ),
             ));
         }
@@ -295,7 +295,7 @@ impl BrokerService {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let now = now_ms()?;
+            let now = self.clock.now_ms()?;
             let drained = {
                 let mut store = self.store.lock().await;
                 if self.shutdown_token.is_cancelled() {
@@ -353,7 +353,12 @@ impl BrokerService {
         drop(waiter);
         Ok((
             session_id,
-            outcome.into_response(&self.display, echo_rendered, auto_secret, now_ms()?),
+            outcome.into_response(
+                &self.display,
+                echo_rendered,
+                auto_secret,
+                self.clock.now_ms()?,
+            ),
         ))
     }
 }

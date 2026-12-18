@@ -2,7 +2,7 @@
 
 use crate::core::SessionId;
 
-use super::service::{BrokerError, BrokerService, now_ms};
+use super::service::{BrokerError, BrokerService};
 
 impl BrokerService {
     /// Signals graceful broker shutdown/restart, immediately unblocking all parked
@@ -31,7 +31,7 @@ impl BrokerService {
         &self,
         session_id: &SessionId,
     ) -> Result<bool, BrokerError> {
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
         self.channels.unregister_peer(session_id);
         let cancelled = self.hub.cancel_waiter(session_id);

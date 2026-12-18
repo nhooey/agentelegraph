@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -9,9 +10,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use agentelegraph::broker::BrokerService;
+use agentelegraph::broker::{BrokerOptions, BrokerService, Clock};
 use agentelegraph::client::mcp::McpHttpClient as SharedMcpHttpClient;
-use agentelegraph::config::{FlagOverrides, load_config};
+use agentelegraph::config::{FlagOverrides, load_config, load_shipped_defaults};
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 use agentelegraph::storage::sqlite::SqliteStore;
 
@@ -22,6 +23,11 @@ pub(crate) struct TestServer {
 }
 
 impl TestServer {
+    pub(crate) fn default_broker_options() -> BrokerOptions {
+        let config = load_shipped_defaults().unwrap().config;
+        BrokerOptions::new(config.sessions, config.display).with_timing_dir(None)
+    }
+
     pub(crate) async fn start(db_path: &Path) -> Self {
         Self::start_with_sse_keep_alive(db_path, Some(DEFAULT_SSE_KEEP_ALIVE)).await
     }
@@ -45,7 +51,21 @@ impl TestServer {
     pub(crate) async fn start_with_options(
         db_path: &Path,
         sse_keep_alive: Option<Duration>,
-        timing_dir: Option<std::path::PathBuf>,
+        timing_dir: Option<PathBuf>,
+    ) -> Self {
+        let broker_options = Self::default_broker_options().with_timing_dir(timing_dir);
+        Self::start_with_broker_options(db_path, sse_keep_alive, broker_options).await
+    }
+
+    pub(crate) async fn start_with_clock(db_path: &Path, clock: Arc<dyn Clock>) -> Self {
+        let broker_options = Self::default_broker_options().with_clock(clock);
+        Self::start_with_broker_options(db_path, Some(DEFAULT_SSE_KEEP_ALIVE), broker_options).await
+    }
+
+    pub(crate) async fn start_with_broker_options(
+        db_path: &Path,
+        sse_keep_alive: Option<Duration>,
+        broker_options: BrokerOptions,
     ) -> Self {
         let flags = FlagOverrides {
             host: Some("127.0.0.1".to_owned()),
@@ -61,12 +81,7 @@ impl TestServer {
             config.storage.synchronous,
         )
         .unwrap();
-        let broker = BrokerService::with_display_format(
-            Box::new(store),
-            config.sessions.clone(),
-            config.display.clone(),
-        )
-        .with_timing_dir(timing_dir);
+        let broker = BrokerService::with_options(Box::new(store), broker_options);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

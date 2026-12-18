@@ -1,15 +1,22 @@
 ---
 id: broker-prefactoring
-state: proposed
+state: implemented
 touches:
+  - src/broker/cancel.rs
+  - src/broker/clock.rs
   - src/broker/mod.rs
+  - src/broker/options.rs
   - src/broker/register.rs
   - src/broker/send.rs
   - src/broker/service.rs
+  - src/broker/tests/clock.rs
+  - src/broker/tests/mod.rs
   - src/broker/wait.rs
   - src/cli/daemon/serve.rs
   - src/storage/contract_tests.rs
   - src/storage/mod.rs
+  - tests/e2e_broker/clock.rs
+  - tests/e2e_broker/main.rs
   - tests/e2e_broker/support.rs
 observed-commit: 9c9f6b6
 ---
