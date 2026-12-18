@@ -7,7 +7,7 @@ touches:
   - src/core/display/wrap.rs
   - src/core/display/table.rs
   - src/core/display/tests.rs
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Adopt textwrap and comfy-table for display rendering

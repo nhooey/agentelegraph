@@ -6,7 +6,7 @@ touches:
   - Cargo.lock
   - src/util/mod.rs
   - src/core/filter.rs
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Adopt shlex and wildmatch

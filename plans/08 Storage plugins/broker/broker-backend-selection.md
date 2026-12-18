@@ -5,19 +5,19 @@ needs:
   - external-storage-store
 touches:
   - src/cli/mod.rs
-  - src/cli/serve.rs
-  - src/cli/config.rs
+  - src/cli/daemon/serve.rs
+  - src/cli/config/manage.rs
   - src/server/http.rs
   - src/broker/
-  - tests/e2e_broker.rs
-observed-commit: d98b8ae
+  - tests/e2e_broker/
+observed-commit: 9c9f6b6
 ---
 
 # Broker storage backend instantiation and lifecycle
 
 ## Observed state
 
-`run_server` in `src/cli/serve.rs` hardcodes `SqliteStore::open(&db_path, config.storage.busy_timeout_ms)` and ignores any backend selection.
+`run_server` in `src/cli/daemon/serve.rs` hardcodes `SqliteStore::open(&db_path, config.storage.busy_timeout_ms, config.storage.synchronous)` and ignores any backend selection.
 `agentelegraph serve` logs `db_path` assuming SQLite and has no post-server shutdown hook to cleanly terminate an external storage plugin child process.
 
 ## Desired state
@@ -30,7 +30,7 @@ observed-commit: d98b8ae
 
 ## Transition
 
-- Add a backend factory helper constructing the active `StorageBackend` from `&EffectiveConfig` (and optional `HOME` directory) in `src/storage/mod.rs` or `src/cli/serve.rs`.
-- Update `ServeOverrides` (`src/cli/mod.rs`), `src/cli/config.rs`, and `run_server` (`src/cli/serve.rs`) to wire `--storage-backend`, construct the configured backend, pass it to `BrokerService`, and await graceful storage shutdown after `serve(...)` finishes.
+- Add a backend factory helper constructing the active `StorageBackend` from `&EffectiveConfig` (and optional `HOME` directory) in `src/storage/mod.rs` or `src/cli/daemon/serve.rs`.
+- Update `ServeOverrides` (`src/cli/mod.rs`), `src/cli/config/manage.rs`, and `run_server` (`src/cli/daemon/serve.rs`) to wire `--storage-backend`, construct the configured backend, pass it to `BrokerService`, and await graceful storage shutdown after `serve(...)` finishes.
 - Update `/healthz` handler in `src/server/http.rs` and `BrokerService` in `src/broker/` to use `health_metrics` through the async storage boundary cleanly.
-- Extend `tests/e2e_broker.rs` with an end-to-end Streamable HTTP MCP test running `agentelegraph` backed by a test external storage plugin subprocess and verifying graceful shutdown terminates the child.
+- Extend `tests/e2e_broker/` with an end-to-end Streamable HTTP MCP test running `agentelegraph` backed by a test external storage plugin subprocess and verifying graceful shutdown terminates the child.

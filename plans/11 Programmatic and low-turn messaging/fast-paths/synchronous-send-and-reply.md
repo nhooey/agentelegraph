@@ -9,7 +9,6 @@ touches:
   - src/storage/sqlite/messages.rs
   - src/core/model/mod.rs
   - src/core/display/mod.rs
-observed-commit: dfa6202
 ---
 
 # One-call synchronous request and reply on send_message

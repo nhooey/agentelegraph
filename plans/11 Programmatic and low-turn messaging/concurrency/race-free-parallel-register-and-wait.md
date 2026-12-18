@@ -5,7 +5,6 @@ touches:
   - src/broker/wait.rs
   - src/broker/auth.rs
   - src/broker/tests/wait.rs
-observed-commit: dfa6202
 ---
 
 # Race-free parallel register and wait_for_message binding

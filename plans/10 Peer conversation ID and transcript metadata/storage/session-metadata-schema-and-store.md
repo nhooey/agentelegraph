@@ -7,8 +7,8 @@ touches:
   - src/storage/mod.rs
   - src/storage/sqlite/sessions.rs
   - src/storage/sqlite/migrations.rs
-  - migrations/
-observed-commit: 43aa540
+  - migrations/0013_session_metadata.sql
+observed-commit: 9c9f6b6
 ---
 
 # Session metadata schema and storage parity
@@ -28,14 +28,14 @@ The SQLite `sessions` table (last migrated in `migrations/0006_session_exited_at
   - `metadata` rejects more than `16` entries, blank or control-character keys, keys exceeding `64` bytes, or values exceeding `512` bytes, preventing payload bloat in `list_sessions` and `register` responses.
 - **Reconnect preservation:** refreshing an existing session (`RegistrationDecision::RefreshExisting`) updates `conversation_id` and merges or replaces `metadata` when explicitly supplied, and preserves previously stored `conversation_id` and `metadata` when omitted so reconnects from environments without hook injection do not wipe peer identity.
   Reclaiming an expired or exited session (`RegistrationDecision::ReclaimExpired`) resets `conversation_id` and `metadata` to the new registration's values.
-- **SQLite migration and parity:** a new additive SQLite migration (next sequential `migrations/000N_session_metadata.sql`) adds nullable `conversation_id TEXT` and `metadata_json TEXT NOT NULL DEFAULT '{}'` columns to `sessions` plus `CREATE INDEX IF NOT EXISTS idx_sessions_conversation_id ON sessions(conversation_id) WHERE conversation_id IS NOT NULL`.
-  `SqliteStore` and `InMemoryStore` persist, preserve, reclaim, and return `conversation_id` and `metadata` identically.
+- **SQLite migration and parity:** additive SQLite migration `migrations/0013_session_metadata.sql` (version `13`, strictly after Plan `12`'s `0007`–`0010`, Plan `04`'s `0011`, and Plan `05`'s `0012`) adds nullable `conversation_id TEXT` and `metadata_json TEXT NOT NULL DEFAULT '{}'` columns to `sessions` plus `CREATE INDEX IF NOT EXISTS idx_sessions_conversation_id ON sessions(conversation_id) WHERE conversation_id IS NOT NULL`.
+  `SqliteStore` and `InMemoryStore` persist, preserve, reclaim, and return `conversation_id` and `metadata` identically (verified by Plan `12`'s shared `src/storage/contract_tests.rs` harness when landed).
 - **Filter predicate:** `SessionFilter` in `src/core/filter.rs` adds optional `conversation_id: Option<String>` (supporting exact or glob matching via `glob_match`) so callers can look up a peer directly by harness conversation ID.
 
 ## Transition
 
 - Add `conversation_id` and `metadata` fields plus pure normalization and size/character validation helpers to `SessionRecord`, `PeerSummary`, and `RegisterInput` in `src/core/model/session.rs`, with typed `DomainError` variants in `src/core/model/mod.rs`.
 - Add `conversation_id: Option<String>` to `SessionFilter` and its matcher in `src/core/filter.rs`.
-- Add the additive SQLite migration in `migrations/` and register it in `src/storage/sqlite/migrations.rs`.
+- Add `migrations/0013_session_metadata.sql` and register it in `src/storage/sqlite/migrations.rs`.
 - Update `RawSessionRow`, `decode_session_record`, `register_session_sql`, `get_session_sql`, and `list_sessions_sql` in `src/storage/sqlite/sessions.rs` plus `InMemoryStore` in `src/storage/mod.rs` to persist, preserve on refresh, reset on reclaim, and return `conversation_id` and `metadata`.
 - Add unit and storage-parity tests covering migration upgrade on existing databases, validation bounds, refresh preservation versus reclaim reset, and `SessionFilter::conversation_id` matching across `InMemoryStore` and `SqliteStore`.

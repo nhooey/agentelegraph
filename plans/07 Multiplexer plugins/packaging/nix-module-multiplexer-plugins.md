@@ -4,9 +4,9 @@ needs:
   - bundled-cmux-and-tmux-plugins
 touches:
   - nix/modules/common-options.nix
-  - nix/checks/modules.nix
+  - dev/checks/modules.nix
   - README.md
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Nix module multiplexer plugin wiring and guide
@@ -23,11 +23,11 @@ observed-commit: b784864
   - `plugins.multiplexer.syncTitle`: `types.nullOr types.bool`.
   - `plugins.multiplexer.plugins`: `types.attrsOf` using `mkExternalPluginSubmodule` so bundled `cmux`/`tmux` packages or external multiplexer flake packages (such as Zellij, WezTerm, or Kitty) resolve via `lib.getExe` and wire identically.
 - Module assertions validate that every alias in `plugins.multiplexer.order` names a known multiplexer plugin.
-- `nix/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with an external multiplexer plugin package configured, confirming `--system-config` and the generated YAML payload.
+- `dev/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with an external multiplexer plugin package configured, confirming `--system-config` and the generated YAML payload.
 - `README.md` documents `plugins.multiplexer` YAML configuration, Nix module wiring (including using `nix-flake-bump-cascade` for multi-repo or recurring external plugin flake-input bumps), and a concise custom multiplexer plugin walkthrough (`detect` + `set_title` in one-shot mode, verified with `agentelegraph plugin verify --domain multiplexer`).
 
 ## Transition
 
 - Add `services.agentelegraph.plugins.multiplexer` options, alias assertions, and system-config YAML serialization to `nix/modules/common-options.nix`.
-- Extend `nix/checks/modules.nix` with dummy `pkgs.writeShellScriptBin` multiplexer plugin tests across both Darwin and Home Manager module evaluations in `nix flake check`.
+- Extend `dev/checks/modules.nix` with dummy `pkgs.writeShellScriptBin` multiplexer plugin tests across both Darwin and Home Manager module evaluations in `nix flake check`.
 - Update `README.md` with the `plugins.multiplexer` configuration guide, Nix snippet, and custom multiplexer plugin walkthrough.

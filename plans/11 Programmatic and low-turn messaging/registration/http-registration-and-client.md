@@ -6,7 +6,6 @@ touches:
   - src/client/mod.rs
   - src/hooks/mod.rs
   - src/hooks/antigravity/pre_register.rs
-observed-commit: dfa6202
 ---
 
 # Loopback HTTP registration endpoint and Antigravity overwrite fix

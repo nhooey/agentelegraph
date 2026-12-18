@@ -12,7 +12,6 @@ touches:
   - src/config/model.rs
   - config/defaults.yaml
   - config/schema.yaml
-observed-commit: dfa6202
 ---
 
 # Antigravity SessionStart and PreInvocation programmatic registration

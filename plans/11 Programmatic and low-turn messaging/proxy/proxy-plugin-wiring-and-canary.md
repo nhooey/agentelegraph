@@ -13,7 +13,6 @@ touches:
   - src/bin/check_agy_workarounds/runtime.rs
   - src/bin/check_agy_workarounds/report.rs
   - skills/agentelegraph/SKILL.md
-observed-commit: dfa6202
 ---
 
 # Harness plugin wiring and Antigravity stdio background canary

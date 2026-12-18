@@ -4,11 +4,11 @@ needs:
   - storage-conformance-and-verify
 touches:
   - nix/modules/common-options.nix
-  - nix/checks/modules.nix
+  - dev/checks/modules.nix
   - README.md
   - docs/plugin-protocol.md
   - docs/host-architecture.md
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Nix module storage plugin wiring and external plugin guide
@@ -34,7 +34,7 @@ Choosing among candidate external storage backends (such as Datalevin, Datahike,
 - `services.agentelegraph.plugins.storage` in `nix/modules/common-options.nix` builds on the shared foundation from [Plugin runtime and config](../../06%20Plugin%20runtime%20and%20config/_0-overview.md) for both `darwinModules` and `homeManagerModules`:
   - `plugins.storage.backend`: `types.nullOr types.str` selecting the active storage alias.
   - `plugins.storage.backends`: `types.attrsOf` submodule extending `mkExternalPluginSubmodule` with `kind` (`"sqlite"` or `"external"`) so external storage flake packages (such as `inputs.agentelegraph-datalevin.packages.${system}.default`) resolve via `lib.getExe` without manual `/nix/store` paths.
-- Module assertions validate that `plugins.storage.backend` (if non-null) names a known alias (`"sqlite"` or a key in `plugins.storage.backends`), and `nix/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with an external storage plugin package configured.
+- Module assertions validate that `plugins.storage.backend` (if non-null) names a known alias (`"sqlite"` or a key in `plugins.storage.backends`), and `dev/checks/modules.nix` verifies both `home-manager-module-eval` and `darwin-module-eval` with an external storage plugin package configured.
 - `README.md` includes a dedicated storage plugins section explaining:
   - How `plugins.storage` configures built-in SQLite and external storage plugins via sparse `$XDG_CONFIG_HOME/agentelegraph/config.yaml`.
   - A complete end-to-end GraalVM `native-image` Datalevin external repository example showing the `initialize` options map (`options: { db_path: "~/.local/share/agentelegraph/datalevin" }`), declarative Nix flake wiring into `services.agentelegraph.plugins.storage`, keeping external plugin `devShells.default` free of their own compiled package, using `nix-flake-bump-cascade` for recurring or multi-repo flake-input bumps, and running `agentelegraph plugin verify --domain storage` in `nix flake check`.
@@ -45,7 +45,7 @@ Choosing among candidate external storage backends (such as Datalevin, Datahike,
 
 ## Transition
 
-- Add `services.agentelegraph.plugins.storage` options, alias assertions, and system-config YAML serialization to `nix/modules/common-options.nix` and extend `nix/checks/modules.nix` with dummy `pkgs.writeShellScriptBin` storage plugin tests across both Darwin and Home Manager evaluations.
+- Add `services.agentelegraph.plugins.storage` options, alias assertions, and system-config YAML serialization to `nix/modules/common-options.nix` and extend `dev/checks/modules.nix` with dummy `pkgs.writeShellScriptBin` storage plugin tests across both Darwin and Home Manager evaluations.
 - Create `docs/host-architecture.md` capturing the host comparison matrix and dual-path recommendations, and link it from `docs/plugin-protocol.md` and `README.md`.
 - Update `README.md` with the `plugins.storage` configuration guide, GraalVM `native-image` Datalevin walkthrough (YAML config, Nix module snippet, and `agentelegraph plugin verify` flake check snippet), and storage backend comparison summary.
 - Add the external plugin author checklist and minimal JSON-RPC session transcript examples to `docs/plugin-protocol.md`.

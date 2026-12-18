@@ -8,7 +8,6 @@ touches:
   - tests/e2e_broker.rs
   - tests/mux_e2e_driver.rs
   - tests/upstream_workaround_canaries.rs
-observed-commit: d98b8ae
 ---
 
 # Shared Streamable HTTP MCP client

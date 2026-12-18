@@ -8,7 +8,7 @@ touches:
   - src/core/display/format.rs
   - src/core/display/tests.rs
   - src/bin/mux_e2e/cli.rs
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Adopt humantime for duration parsing and formatting
