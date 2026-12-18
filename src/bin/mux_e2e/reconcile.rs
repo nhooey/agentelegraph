@@ -4,13 +4,19 @@ use std::process::Command;
 use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
+use agentelegraph::core::Harness;
+use agentelegraph::core::env::{
+    ENV_AGY_WRAPPED, ENV_LAUNCH_SYNC_MUX_TITLE, ENV_REGISTER_TIMING_DIR, ENV_SERVER_PORT_OVERRIDE,
+    ENV_URL, SCRUBBED_ROLE_ENV_VARS,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::cli::{
-    Backend, DriverError, EXIT_FAIL, EXIT_USAGE, RoleLaunchArgs, RunConfig, Scenario, TransportArg,
+    Backend, DriverError, EXIT_FAIL, EXIT_USAGE, PeerHarness, RoleLaunchArgs, RunConfig, Scenario,
+    TransportArg,
 };
 use crate::live_verify::{
     matches_agy_thought_prompt, matches_ink_bypass_prompt, matches_ink_option,
@@ -36,33 +42,6 @@ const EMBEDDED_CODEX_PLUGIN_JSON: &str =
 const EMBEDDED_CODEX_MCP_JSON: &str = include_str!("../../../plugins/codex/.mcp.json");
 const EMBEDDED_OPENCODE_PLUGIN_TS: &str =
     include_str!("../../../plugins/opencode/agentelegraph.ts");
-
-const SCRUBBED_ROLE_ENV_VARS: [&str; 24] = [
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "ANTIGRAVITY_LS_ADDRESS",
-    "ANTIGRAVITY_CSRF_TOKEN",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SSE_PORT",
-    "CODEX_CI",
-    "OPENCODE",
-    "TMUX",
-    "TMUX_PANE",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_SURFACE_ID",
-    "CMUX_TAB_ID",
-    "CMUX_SOCKET_PATH",
-    "AGENTELEGRAPH_LAUNCH_MODE",
-    "AGENTELEGRAPH_LAUNCH_NAME",
-    "AGENTELEGRAPH_LAUNCH_RESUME_TOKEN",
-    "AGENTELEGRAPH_URL",
-    "AGENTELEGRAPH_HOST",
-    "AGENTELEGRAPH_PORT",
-    "AGENTELEGRAPH_MCP_PATH",
-    "AGENTELEGRAPH_DB_PATH",
-    "AGENTELEGRAPH_REGISTER_TIMING_DIR",
-    "AGENTELEGRAPH__SERVER__PORT",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,7 +281,7 @@ fn op_ensure_workspace(
         cfg.run_dir.join("logs"),
         cfg.run_dir.join("config"),
         cfg.run_dir.join("register-timing"),
-        std::path::PathBuf::from(&desired.broker.work_dir),
+        desired.broker.work_dir.clone(),
     ] {
         std::fs::create_dir_all(&dir)
             .map_err(|err| DriverError::Runtime(format!("create dir {}: {err}", dir.display())))?;
@@ -315,7 +294,7 @@ fn op_ensure_workspace(
         )?;
     }
 
-    create_symlink_force(broker_bin_path, Path::new(&desired.broker.launcher_path))?;
+    create_symlink_force(broker_bin_path, &desired.broker.launcher_path)?;
     create_symlink_force(broker_bin_path, &cfg.run_dir.join("bin/agentelegraph"))?;
 
     if read_broker_port(&cfg.run_dir).is_none() {
@@ -345,28 +324,28 @@ pub(crate) async fn op_ensure_pane_broker(
         driver_exe.display().to_string(),
         "_role-launch".to_owned(),
         "--pid-file".to_owned(),
-        desired.broker.pid_file.clone(),
+        desired.broker.pid_file.display().to_string(),
         "--work-dir".to_owned(),
-        desired.broker.work_dir.clone(),
+        desired.broker.work_dir.display().to_string(),
         "--env".to_owned(),
-        format!("AGENTELEGRAPH_REGISTER_TIMING_DIR={}", timing_dir.display()),
+        format!("{ENV_REGISTER_TIMING_DIR}={}", timing_dir.display()),
         "--".to_owned(),
-        desired.broker.launcher_path.clone(),
+        desired.broker.launcher_path.display().to_string(),
         "serve".to_owned(),
         "--host".to_owned(),
         "127.0.0.1".to_owned(),
         "--port".to_owned(),
         port.to_string(),
         "--db-path".to_owned(),
-        desired.db_path.clone(),
+        desired.db_path.display().to_string(),
         "--log-level".to_owned(),
         "info".to_owned(),
     ];
 
-    mux_ensure_pane(cfg, "broker", Path::new(&desired.broker.work_dir), &command).await?;
+    mux_ensure_pane(cfg, "broker", &desired.broker.work_dir, &command).await?;
 
     let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds);
-    let pid_file = Path::new(&desired.broker.pid_file);
+    let pid_file = desired.broker.pid_file.as_path();
     loop {
         if let Some(pid) = read_pid_file(pid_file)
             && pid_is_alive(pid)
@@ -389,7 +368,7 @@ pub(crate) async fn op_ensure_broker_ready(
 ) -> Result<(), DriverError> {
     let port = read_broker_port(&cfg.run_dir)
         .ok_or_else(|| DriverError::Runtime("broker.port missing".to_owned()))?;
-    let db_path = Path::new(&desired.db_path);
+    let db_path = desired.db_path.as_path();
     let base_url = format!("http://127.0.0.1:{port}");
     let client = BrokerClient::from_base_url(base_url, Duration::from_secs(2))
         .map_err(|err| DriverError::Runtime(err.to_string()))?;
@@ -404,7 +383,11 @@ pub(crate) async fn op_ensure_broker_ready(
             return Ok(());
         }
         let mux_obs = mux_observe_for(cfg);
-        if mux_obs.panes.iter().any(|p| p.role == "broker" && !p.alive) {
+        if mux_obs
+            .panes
+            .iter()
+            .any(|p| p.role == "broker" && !p.liveness.is_alive())
+        {
             if let Ok(screen) = mux_capture_screen(cfg, "broker") {
                 eprintln!("{screen}");
             }
@@ -481,7 +464,8 @@ fn op_ensure_config_peer(
     let port = read_broker_port(&cfg.run_dir)
         .ok_or_else(|| DriverError::Runtime("broker.port missing".to_owned()))?;
     let mcp_url = format!("http://127.0.0.1:{port}/mcp");
-    let work_dir = Path::new(&peer.work_dir);
+    let work_dir = peer.work_dir.as_path();
+    let work_dir_str = work_dir.display().to_string();
     let setup_transport = cfg.transport.to_setup_mode();
 
     std::fs::create_dir_all(work_dir).map_err(|err| {
@@ -491,15 +475,12 @@ fn op_ensure_config_peer(
     if cfg.scenario == Scenario::Live {
         if !work_dir.join(".git").is_dir() {
             let out = Command::new("git")
-                .args(["-C", &peer.work_dir, "init", "--quiet"])
+                .args(["-C", &work_dir_str, "init", "--quiet"])
                 .output()
-                .map_err(|err| {
-                    DriverError::Runtime(format!("git init {}: {err}", peer.work_dir))
-                })?;
+                .map_err(|err| DriverError::Runtime(format!("git init {work_dir_str}: {err}")))?;
             if !out.status.success() {
                 return Err(DriverError::Runtime(format!(
-                    "git init failed in {}: {}",
-                    peer.work_dir,
+                    "git init failed in {work_dir_str}: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 )));
             }
@@ -509,8 +490,8 @@ fn op_ensure_config_peer(
         create_private_dir(&peer_xdg_cache_dir(&cfg.run_dir, &peer.role))?;
 
         let skill_md = read_asset("skills/agentelegraph/SKILL.md", EMBEDDED_SKILL_MD);
-        match peer.harness.as_str() {
-            "agy" => {
+        match peer.harness {
+            PeerHarness::Live(Harness::Antigravity) => {
                 // Stage under `.agents/plugins/agentelegraph` so workspace plugin precedence
                 // shadows any globally installed `agentelegraph` plugin (preventing duplicate
                 // MCP servers and stale global hook binaries during live runs).
@@ -546,7 +527,7 @@ fn op_ensure_config_peer(
                 std::fs::write(pdir.join("skills/agentelegraph/SKILL.md"), &skill_md)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
             }
-            "claude" => {
+            PeerHarness::Live(Harness::ClaudeCode) => {
                 let cdir = cfg.run_dir.join(format!("plugins/claude-{}", peer.role));
                 for d in [
                     cdir.join(".claude-plugin"),
@@ -588,7 +569,7 @@ fn op_ensure_config_peer(
                 std::fs::write(cdir.join("skills/agentelegraph/SKILL.md"), &skill_md)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
             }
-            "codex" => {
+            PeerHarness::Live(Harness::Codex) => {
                 let xdir = work_dir.join(".codex/plugins/agentelegraph-e2e");
                 std::fs::create_dir_all(xdir.join(".codex-plugin"))
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
@@ -615,7 +596,7 @@ fn op_ensure_config_peer(
                 std::fs::write(xdir.join("skills/agentelegraph/SKILL.md"), &skill_md)
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
             }
-            "opencode" => {
+            PeerHarness::Live(Harness::OpenCode) => {
                 let odir = work_dir.join(".opencode");
                 std::fs::create_dir_all(odir.join("plugins"))
                     .map_err(|err| DriverError::Runtime(err.to_string()))?;
@@ -645,10 +626,10 @@ fn op_ensure_config_peer(
                 )
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
             }
-            other => {
-                return Err(DriverError::Runtime(format!(
-                    "unsupported live harness: {other}"
-                )));
+            PeerHarness::Mock => {
+                return Err(DriverError::Runtime(
+                    "unsupported live harness: mock".to_owned(),
+                ));
             }
         }
     }
@@ -665,7 +646,9 @@ fn op_ensure_config_peer(
         &peer.config_marker,
         format!("{}\n", to_pretty_json(&marker)?),
     )
-    .map_err(|err| DriverError::Runtime(format!("write {}: {err}", peer.config_marker)))?;
+    .map_err(|err| {
+        DriverError::Runtime(format!("write {}: {err}", peer.config_marker.display()))
+    })?;
     Ok(())
 }
 
@@ -719,7 +702,7 @@ pub(crate) async fn maybe_handle_live_startup_prompts(
             state.handled_bypass = true;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-    } else if peer.harness == "agy"
+    } else if peer.harness == PeerHarness::Live(Harness::Antigravity)
         && !resume
         && !state.agy_retry_sent
         && matches_agy_thought_prompt(&screen)
@@ -757,17 +740,19 @@ pub(crate) fn build_peer_command_with_paths(
 
     match cfg.scenario {
         Scenario::Mock => {
+            let pid_file_str = peer.pid_file.display().to_string();
+            let work_dir_str = peer.work_dir.display().to_string();
             let mut cmd = vec![
                 driver_exe.display().to_string(),
                 "_role-launch".to_owned(),
                 "--pid-file".to_owned(),
-                peer.pid_file.clone(),
+                pid_file_str.clone(),
                 "--work-dir".to_owned(),
-                peer.work_dir.clone(),
+                work_dir_str.clone(),
                 "--env".to_owned(),
-                format!("AGENTELEGRAPH_E2E_PID_FILE={}", peer.pid_file),
+                format!("AGENTELEGRAPH_E2E_PID_FILE={pid_file_str}"),
                 "--".to_owned(),
-                peer.launcher_path.clone(),
+                peer.launcher_path.display().to_string(),
                 "_mock-peer".to_owned(),
                 "--run-id".to_owned(),
                 cfg.run_id.clone(),
@@ -776,7 +761,7 @@ pub(crate) fn build_peer_command_with_paths(
                 "--vendor".to_owned(),
                 peer.vendor.clone(),
                 "--workspace".to_owned(),
-                peer.work_dir.clone(),
+                work_dir_str,
                 "--mcp-url".to_owned(),
                 mcp_url,
                 "--transport".to_owned(),
@@ -799,7 +784,7 @@ pub(crate) fn build_peer_command_with_paths(
             let harness_bin = match harness_bin_str {
                 Some(path) => path,
                 None => {
-                    let found = find_on_path(&peer.harness).ok_or_else(|| {
+                    let found = find_on_path(peer.harness.as_str()).ok_or_else(|| {
                         DriverError::Runtime(format!(
                             "live harness CLI '{}' not found on PATH",
                             peer.harness
@@ -823,9 +808,9 @@ pub(crate) fn build_peer_command_with_paths(
                 driver_exe.display().to_string(),
                 "_role-launch".to_owned(),
                 "--pid-file".to_owned(),
-                peer.pid_file.clone(),
+                peer.pid_file.display().to_string(),
                 "--work-dir".to_owned(),
-                peer.work_dir.clone(),
+                peer.work_dir.display().to_string(),
                 "--env".to_owned(),
                 format!("PATH={prepended_path}"),
                 "--env".to_owned(),
@@ -833,17 +818,17 @@ pub(crate) fn build_peer_command_with_paths(
                 "--env".to_owned(),
                 format!("XDG_CACHE_HOME={}", xdg_cache.display()),
                 "--env".to_owned(),
-                format!("AGENTELEGRAPH_REGISTER_TIMING_DIR={}", timing_dir.display()),
+                format!("{ENV_REGISTER_TIMING_DIR}={}", timing_dir.display()),
                 "--env".to_owned(),
-                format!("AGENTELEGRAPH_URL={mcp_url}"),
+                format!("{ENV_URL}={mcp_url}"),
                 "--env".to_owned(),
-                format!("AGENTELEGRAPH__SERVER__PORT={port}"),
+                format!("{ENV_SERVER_PORT_OVERRIDE}={port}"),
                 "--env".to_owned(),
-                "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE=false".to_owned(),
+                format!("{ENV_LAUNCH_SYNC_MUX_TITLE}=false"),
             ];
-            match peer.harness.as_str() {
-                "agy" => {
-                    base.extend(["--env".to_owned(), "AGY_WRAPPED=1".to_owned()]);
+            match peer.harness {
+                PeerHarness::Live(Harness::Antigravity) => {
+                    base.extend(["--env".to_owned(), format!("{ENV_AGY_WRAPPED}=1")]);
                     base.extend([
                         "--".to_owned(),
                         broker_bin.to_owned(),
@@ -878,7 +863,7 @@ pub(crate) fn build_peer_command_with_paths(
                         log_file.display().to_string(),
                     ]);
                 }
-                "claude" => {
+                PeerHarness::Live(Harness::ClaudeCode) => {
                     base.extend([
                         "--".to_owned(),
                         broker_bin.to_owned(),
@@ -918,7 +903,7 @@ pub(crate) fn build_peer_command_with_paths(
                         "--dangerously-skip-permissions".to_owned(),
                     ]);
                 }
-                "codex" => {
+                PeerHarness::Live(Harness::Codex) => {
                     if resume {
                         return Err(DriverError::Runtime(
                             "codex CLI does not support --continue resume".to_owned(),
@@ -943,12 +928,12 @@ pub(crate) fn build_peer_command_with_paths(
                         "--no-alt-screen".to_owned(),
                         "--dangerously-bypass-approvals-and-sandbox".to_owned(),
                         "-C".to_owned(),
-                        peer.work_dir.clone(),
+                        peer.work_dir.display().to_string(),
                         "-c".to_owned(),
                         codex_mcp,
                     ]);
                 }
-                "opencode" => {
+                PeerHarness::Live(Harness::OpenCode) => {
                     let oc_path = cfg
                         .run_dir
                         .join(format!("config/opencode-{}.json", peer.role));
@@ -985,10 +970,10 @@ pub(crate) fn build_peer_command_with_paths(
                     }
                     base.extend(["--standalone".to_owned(), "--auto".to_owned()]);
                 }
-                other => {
-                    return Err(DriverError::Runtime(format!(
-                        "unsupported live harness: {other}"
-                    )));
+                PeerHarness::Mock => {
+                    return Err(DriverError::Runtime(
+                        "unsupported live harness: mock".to_owned(),
+                    ));
                 }
             }
             Ok(base)
@@ -999,19 +984,24 @@ pub(crate) fn build_peer_command_with_paths(
 pub(crate) fn build_peer_command(
     cfg: &RunConfig,
     peer: &DesiredPeerSpec,
-    broker_bin: &str,
+    broker_bin: &Path,
     port: u16,
     resume: bool,
 ) -> Result<Vec<String>, DriverError> {
     let driver_exe = current_driver_exe()?;
     if cfg.scenario == Scenario::Mock {
-        create_symlink_force(&driver_exe, Path::new(&peer.launcher_path))?;
+        create_symlink_force(&driver_exe, &peer.launcher_path)?;
     }
-    build_peer_command_with_paths(cfg, peer, &driver_exe, broker_bin, port, None, resume)
+    let broker_bin_str = broker_bin.display().to_string();
+    build_peer_command_with_paths(cfg, peer, &driver_exe, &broker_bin_str, port, None, resume)
 }
 
-fn live_listener_grace_window(harness: &str, timeout_seconds: u64) -> Duration {
-    let max_secs = if harness == "codex" { 15 } else { 45 };
+fn live_listener_grace_window(harness: PeerHarness, timeout_seconds: u64) -> Duration {
+    let max_secs = match harness {
+        PeerHarness::Live(Harness::Codex) => 15,
+        PeerHarness::Mock
+        | PeerHarness::Live(Harness::Antigravity | Harness::ClaudeCode | Harness::OpenCode) => 45,
+    };
     Duration::from_secs(timeout_seconds.min(max_secs))
 }
 
@@ -1019,19 +1009,19 @@ async fn op_ensure_pane_peer(
     cfg: &RunConfig,
     desired: &DesiredSpec,
     peer: &DesiredPeerSpec,
-    broker_bin: &str,
+    broker_bin: &Path,
 ) -> Result<PeerStartupTiming, DriverError> {
     let port = read_broker_port(&cfg.run_dir)
         .ok_or_else(|| DriverError::Runtime("broker.port missing".to_owned()))?;
     let command = build_peer_command(cfg, peer, broker_bin, port, false)?;
 
     let peer_started = Instant::now();
-    mux_ensure_pane(cfg, &peer.role, Path::new(&peer.work_dir), &command).await?;
+    mux_ensure_pane(cfg, &peer.role, &peer.work_dir, &command).await?;
     let pane_spawn_ms = elapsed_ms(peer_started);
 
     let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds);
-    let db_path = Path::new(&desired.db_path);
-    let pid_file = Path::new(&peer.pid_file);
+    let db_path = desired.db_path.as_path();
+    let pid_file = peer.pid_file.as_path();
     let client =
         BrokerClient::from_base_url(format!("http://127.0.0.1:{port}"), Duration::from_secs(2))
             .map_err(|err| DriverError::Runtime(err.to_string()))?;
@@ -1046,7 +1036,7 @@ async fn op_ensure_pane_peer(
         if mux_obs
             .panes
             .iter()
-            .any(|p| p.role == peer.role && !p.alive)
+            .any(|p| p.role == peer.role && !p.liveness.is_alive())
         {
             if let Ok(screen) = mux_capture_screen(cfg, &peer.role) {
                 eprintln!("{screen}");
@@ -1080,7 +1070,7 @@ async fn op_ensure_pane_peer(
                 if is_listening {
                     return Ok(PeerStartupTiming {
                         role: peer.role.clone(),
-                        harness: peer.harness.clone(),
+                        harness: peer.harness,
                         session_id: peer.session_id.clone(),
                         pane_spawn_ms,
                         registered_ms: reg_ms,
@@ -1092,7 +1082,7 @@ async fn op_ensure_pane_peer(
                     Scenario::Mock => {
                         return Ok(PeerStartupTiming {
                             role: peer.role.clone(),
-                            harness: peer.harness.clone(),
+                            harness: peer.harness,
                             session_id: peer.session_id.clone(),
                             pane_spawn_ms,
                             registered_ms: reg_ms,
@@ -1102,7 +1092,7 @@ async fn op_ensure_pane_peer(
                     Scenario::Live => {
                         let wait_until = *listener_deadline.get_or_insert_with(|| {
                             (Instant::now()
-                                + live_listener_grace_window(&peer.harness, cfg.timeout_seconds))
+                                + live_listener_grace_window(peer.harness, cfg.timeout_seconds))
                             .min(deadline)
                         });
                         if Instant::now() >= wait_until {
@@ -1112,7 +1102,7 @@ async fn op_ensure_pane_peer(
                             ));
                             return Ok(PeerStartupTiming {
                                 role: peer.role.clone(),
-                                harness: peer.harness.clone(),
+                                harness: peer.harness,
                                 session_id: peer.session_id.clone(),
                                 pane_spawn_ms,
                                 registered_ms: reg_ms,
@@ -1128,7 +1118,7 @@ async fn op_ensure_pane_peer(
             if let Some(reg_ms) = registered_ms {
                 return Ok(PeerStartupTiming {
                     role: peer.role.clone(),
-                    harness: peer.harness.clone(),
+                    harness: peer.harness,
                     session_id: peer.session_id.clone(),
                     pane_spawn_ms,
                     registered_ms: reg_ms,
@@ -1161,17 +1151,17 @@ pub(crate) fn load_apply_timings(run_dir: &Path) -> Option<PersistedApplyTimings
 
 pub(crate) async fn execute_apply(
     cfg: &RunConfig,
-    resolved_broker_bin: &str,
+    resolved_broker_bin: &Path,
 ) -> Result<(ApplyReport, u8), DriverError> {
     let apply_started = Instant::now();
     let broker_bin_path = require_broker_bin_ready(resolved_broker_bin)?;
     let broker_bin_str = broker_bin_path.display().to_string();
     mux_require_bin(cfg.backend)?;
 
-    let desired = compute_desired_spec(cfg, &broker_bin_str);
+    let desired = compute_desired_spec(cfg, &broker_bin_path);
     if cfg.scenario == Scenario::Live {
         for peer in &desired.peers {
-            if find_on_path(&peer.harness).is_none() {
+            if find_on_path(peer.harness.as_str()).is_none() {
                 return Err(DriverError::Runtime(format!(
                     "live harness CLI '{}' not found on PATH",
                     peer.harness
@@ -1249,14 +1239,15 @@ pub(crate) async fn execute_apply(
             }
         } else if let Some(role) = op_id.strip_prefix("ensure-pane-") {
             match desired.peers.iter().find(|p| p.role == role) {
-                Some(peer) => match op_ensure_pane_peer(cfg, &desired, peer, &broker_bin_str).await
-                {
-                    Ok(timing) => {
-                        recorded_startup = Some(timing);
-                        Ok(())
+                Some(peer) => {
+                    match op_ensure_pane_peer(cfg, &desired, peer, &broker_bin_path).await {
+                        Ok(timing) => {
+                            recorded_startup = Some(timing);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err),
-                },
+                }
                 None => Err(DriverError::Runtime(format!("unknown peer role: {role}"))),
             }
         } else {
@@ -1360,7 +1351,7 @@ pub(crate) async fn execute_apply(
 
 pub(crate) async fn cmd_apply(
     cfg: &RunConfig,
-    resolved_broker_bin: &str,
+    resolved_broker_bin: &Path,
 ) -> Result<u8, DriverError> {
     let _ = require_broker_bin_ready(resolved_broker_bin)?;
     if cfg.dry_run {
@@ -1410,22 +1401,22 @@ mod tests {
             peers: vec![
                 PeerInput {
                     role: "peer-alpha".to_owned(),
-                    harness: "agy".to_owned(),
+                    harness: PeerHarness::Live(Harness::Antigravity),
                     vendor: "antigravity".to_owned(),
                 },
                 PeerInput {
                     role: "peer-beta".to_owned(),
-                    harness: "claude".to_owned(),
+                    harness: PeerHarness::Live(Harness::ClaudeCode),
                     vendor: "claude-code".to_owned(),
                 },
                 PeerInput {
                     role: "peer-gamma".to_owned(),
-                    harness: "codex".to_owned(),
+                    harness: PeerHarness::Live(Harness::Codex),
                     vendor: "codex".to_owned(),
                 },
                 PeerInput {
                     role: "peer-delta".to_owned(),
-                    harness: "opencode".to_owned(),
+                    harness: PeerHarness::Live(Harness::OpenCode),
                     vendor: "opencode".to_owned(),
                 },
             ],
@@ -1497,7 +1488,7 @@ mod tests {
         .unwrap();
 
         let cfg = sample_live_cfg(&run_dir, TransportArg::StdioProxy);
-        let desired = compute_desired_spec(&cfg, "/opt/bin/agentelegraph");
+        let desired = compute_desired_spec(&cfg, Path::new("/opt/bin/agentelegraph"));
         let driver_exe = Path::new("/opt/bin/agentelegraph-mux-e2e");
 
         // agy initial launch: isolates XDG_STATE_HOME & XDG_CACHE_HOME, sets AGY_WRAPPED=1, passes --name.

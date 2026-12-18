@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::setup::{
-    McpTransportMode, SetupClient, apply_plan, detect_installed_clients, is_temporary_build_path,
-    launchd_plist_path, plan_setup,
+    McpTransportMode, SetupClient, SetupPlanInput, apply_plan, detect_installed_clients,
+    is_temporary_build_path, launchd_plist_path, plan_setup_from_disk,
 };
 use agentelegraph::util::shell_quote;
 
@@ -76,15 +76,15 @@ pub fn run(
     } else {
         McpTransportMode::StdioProxy
     };
-    let files = match plan_setup(
-        &selected,
-        service,
-        &home,
-        xdg_config_home.as_deref(),
-        &bin_path,
-        &broker_url,
+    let files = match plan_setup_from_disk(&SetupPlanInput {
+        clients: &selected,
+        install_service: service,
+        home_dir: &home,
+        xdg_config_home: xdg_config_home.as_deref(),
+        bin_path: &bin_path,
+        broker_url: &broker_url,
         transport,
-    ) {
+    }) {
         Ok(files) => files,
         Err(err) => {
             if let Some(source) = std::error::Error::source(&err) {

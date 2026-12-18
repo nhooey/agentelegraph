@@ -407,22 +407,10 @@ pub fn load_antigravity_session_mappings(
         let Ok(state) = serde_json::from_str::<AntigravityConversationState>(&contents) else {
             continue;
         };
-        let conv_id = state.conversation_id.trim();
-        if conv_id.is_empty() {
-            continue;
-        }
-        let Some(raw_session_id) = state.session_id.as_deref().map(str::trim) else {
+        let Some(session_id) = state.session_id else {
             continue;
         };
-        let Ok(session_id) = SessionId::parse(raw_session_id) else {
-            continue;
-        };
-        let Some(secret) = state
-            .session_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(secret) = state.session_secret else {
             continue;
         };
 
@@ -433,8 +421,8 @@ pub fn load_antigravity_session_mappings(
             mappings.insert(
                 session_id,
                 ConversationTarget {
-                    conversation_id: conv_id.to_owned(),
-                    session_secret: secret.to_owned(),
+                    conversation_id: state.conversation_id.as_str().to_owned(),
+                    session_secret: secret.as_str().to_owned(),
                     host_runtime: state.host_runtime,
                     app_data_dir: state.app_data_dir,
                     updated_at_ms: state.updated_at_ms,

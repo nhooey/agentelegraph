@@ -1,23 +1,25 @@
 //! Local per-conversation state cache persistence for Antigravity hooks.
 
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::launch::{ENV_CMUX_SURFACE_ID, ENV_LAUNCH_MODE, ENV_TMUX_PANE};
+use crate::core::env::{
+    ENV_AGY_WRAPPED, ENV_ANTIGRAVITY_APP_DATA_DIR as CORE_ENV_ANTIGRAVITY_APP_DATA_DIR,
+    ENV_ANTIGRAVITY_LS_VERSION, ENV_CMUX_SURFACE_ID, ENV_LAUNCH_MODE, ENV_TMUX_PANE,
+};
+use crate::core::{SessionId, SessionSecret};
 use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
 use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_component};
-
-use super::version::ENV_ANTIGRAVITY_LS_VERSION;
 
 const SURFACE_STATE_SUBDIR: &str = "surfaces";
 const PRE_INVOCATION_DEDUPE_SUBDIR: &str = "pre-invocation";
 const DISPLAY_QUEUE_SUBDIR: &str = "display";
 /// Environment variable naming the Antigravity product app-data directory
 /// (for example `~/.gemini/antigravity-cli` vs `~/.gemini/antigravity`).
-pub const ENV_ANTIGRAVITY_APP_DATA_DIR: &str = "ANTIGRAVITY_APP_DATA_DIR";
-const ENV_AGY_WRAPPED: &str = "AGY_WRAPPED";
+pub const ENV_ANTIGRAVITY_APP_DATA_DIR: &str = CORE_ENV_ANTIGRAVITY_APP_DATA_DIR;
 /// Per-turn deduplication window in milliseconds for identical `(conversationId, prompt)` pairs
 /// when transcript step indices are unavailable.
 pub const PRE_INVOCATION_DEDUPE_WINDOW_MS: i64 = 60_000;
@@ -125,17 +127,112 @@ pub fn default_state_dir() -> Option<PathBuf> {
     app_state_dir().map(|dir| dir.join("antigravity"))
 }
 
+/// Validated non-empty Antigravity conversation identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ConversationId(String);
+
+impl ConversationId {
+    /// Parses a non-empty trimmed Antigravity conversation identifier.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = non_empty_trimmed(Some(raw))?;
+        if trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the canonical string slice for this conversation ID.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ConversationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ConversationId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for ConversationId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for ConversationId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<'de> Deserialize<'de> for ConversationId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom("conversation_id must be non-empty without control characters")
+        })
+    }
+}
+
+fn deserialize_optional_session_id<'de, D>(deserializer: D) -> Result<Option<SessionId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().and_then(|s| non_empty_trimmed(Some(s))) {
+        Some(clean) => SessionId::parse(clean)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        None => Ok(None),
+    }
+}
+
+fn deserialize_optional_session_secret<'de, D>(
+    deserializer: D,
+) -> Result<Option<SessionSecret>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().and_then(|s| non_empty_trimmed(Some(s))) {
+        Some(clean) => SessionSecret::parse(clean)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        None => Ok(None),
+    }
+}
+
 /// Per-conversation local state persisted under
 /// `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityConversationState {
-    pub conversation_id: String,
+    pub conversation_id: ConversationId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_secret: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_session_id"
+    )]
+    pub session_id: Option<SessionId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_session_secret"
+    )]
+    pub session_secret: Option<SessionSecret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_resume_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,15 +265,17 @@ pub fn merge_conversation_state(
     update: ConversationStateUpdate<'_>,
     now_ms: i64,
 ) -> Option<AntigravityConversationState> {
-    let conv_id = non_empty_trimmed(Some(conversation_id))?;
+    let conv_id = ConversationId::parse(conversation_id)?;
     let title = non_empty_trimmed(update.title)
         .map(ToOwned::to_owned)
         .or_else(|| existing.as_ref().and_then(|s| s.title.clone()));
-    let session_id = non_empty_trimmed(update.session_id)
-        .map(ToOwned::to_owned)
+    let session_id = update
+        .session_id
+        .and_then(|raw| SessionId::parse(raw).ok())
         .or_else(|| existing.as_ref().and_then(|s| s.session_id.clone()));
-    let session_secret = non_empty_trimmed(update.session_secret)
-        .map(ToOwned::to_owned)
+    let session_secret = update
+        .session_secret
+        .and_then(|raw| SessionSecret::parse(raw).ok())
         .or_else(|| existing.as_ref().and_then(|s| s.session_secret.clone()));
 
     let last_resume_token = existing.as_ref().and_then(|s| s.last_resume_token.clone());
@@ -188,7 +287,7 @@ pub fn merge_conversation_state(
         .or_else(|| existing.as_ref().and_then(|s| s.app_data_dir.clone()));
 
     Some(AntigravityConversationState {
-        conversation_id: conv_id.to_owned(),
+        conversation_id: conv_id,
         title,
         session_id,
         session_secret,
@@ -229,8 +328,8 @@ pub fn find_conversation_state_by_session_id(
         let Ok(state) = serde_json::from_str::<AntigravityConversationState>(&contents) else {
             continue;
         };
-        let matches_id = state.session_id.as_deref().map(str::trim) == Some(target);
-        let has_secret = non_empty_trimmed(state.session_secret.as_deref()).is_some();
+        let matches_id = state.session_id.as_ref().map(SessionId::as_str) == Some(target);
+        let has_secret = state.session_secret.is_some();
         if !matches_id || !has_secret {
             continue;
         }
@@ -432,24 +531,97 @@ pub fn record_resume_token_handled(
     Ok(Some(merged))
 }
 
+/// Typed multiplexer surface identifier persisted as `"cmux:<id>"` or `"tmux:<pane>"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SurfaceKey {
+    Cmux(String),
+    Tmux(String),
+}
+
+impl SurfaceKey {
+    /// Parses a canonical `"cmux:<id>"` or `"tmux:<pane>"` surface key.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = non_empty_trimmed(Some(raw))?;
+        if let Some(id) = trimmed
+            .strip_prefix("cmux:")
+            .and_then(|v| non_empty_trimmed(Some(v)))
+        {
+            return Some(Self::Cmux(id.to_owned()));
+        }
+        if let Some(pane) = trimmed
+            .strip_prefix("tmux:")
+            .and_then(|v| non_empty_trimmed(Some(v)))
+        {
+            return Some(Self::Tmux(pane.to_owned()));
+        }
+        None
+    }
+
+    /// Formats this surface key in its canonical wire string representation.
+    #[must_use]
+    pub fn to_wire_string(&self) -> String {
+        match self {
+            Self::Cmux(id) => format!("cmux:{id}"),
+            Self::Tmux(pane) => format!("tmux:{pane}"),
+        }
+    }
+}
+
+impl fmt::Display for SurfaceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cmux(id) => write!(f, "cmux:{id}"),
+            Self::Tmux(pane) => write!(f, "tmux:{pane}"),
+        }
+    }
+}
+
+impl Serialize for SurfaceKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_wire_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SurfaceKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid surface_key {raw:?}: expected `cmux:<id>` or `tmux:<pane>`"
+            ))
+        })
+    }
+}
+
 /// Per-surface, per-workspace last Antigravity conversation mapping persisted under
 /// `$XDG_STATE_HOME/agentelegraph/antigravity/surfaces/<sanitized-key>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravitySurfaceState {
-    pub conversation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
+    pub conversation_id: ConversationId,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_session_id"
+    )]
+    pub session_id: Option<SessionId>,
     pub cwd: String,
-    pub surface_key: String,
+    pub surface_key: SurfaceKey,
     pub updated_at_ms: i64,
 }
 
-/// Resolves a namespaced multiplexer surface key via an injectable env lookup:
-/// - `cmux:<CMUX_SURFACE_ID>` when `CMUX_SURFACE_ID` is non-empty
-/// - else `tmux:<TMUX_PANE>` when `TMUX_PANE` is non-empty
+/// Resolves a typed multiplexer surface key via an injectable env lookup:
+/// - `SurfaceKey::Cmux(<CMUX_SURFACE_ID>)` when `CMUX_SURFACE_ID` is non-empty
+/// - else `SurfaceKey::Tmux(<TMUX_PANE>)` when `TMUX_PANE` is non-empty
 /// - else `None`
 #[must_use]
-pub fn resolve_surface_key_with<F>(lookup: F) -> Option<String>
+pub fn resolve_surface_key_with<F>(lookup: F) -> Option<SurfaceKey>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -457,20 +629,20 @@ where
         .as_deref()
         .and_then(|v| non_empty_trimmed(Some(v)))
     {
-        return Some(format!("cmux:{surface_id}"));
+        return Some(SurfaceKey::Cmux(surface_id.to_owned()));
     }
     if let Some(pane) = lookup(ENV_TMUX_PANE)
         .as_deref()
         .and_then(|v| non_empty_trimmed(Some(v)))
     {
-        return Some(format!("tmux:{pane}"));
+        return Some(SurfaceKey::Tmux(pane.to_owned()));
     }
     None
 }
 
 /// Resolves the active multiplexer surface key from the process environment.
 #[must_use]
-pub fn resolve_surface_key_from_env() -> Option<String> {
+pub fn resolve_surface_key_from_env() -> Option<SurfaceKey> {
     resolve_surface_key_with(|key| std::env::var(key).ok())
 }
 
@@ -508,16 +680,20 @@ fn fnv1a_128(parts: &[&[u8]]) -> u128 {
 /// Resolves the deterministic, sanitized per-surface state file path under
 /// `<state_dir>/surfaces/<sanitized-surface>-<hash>.json`.
 #[must_use]
-pub fn surface_state_path(state_dir: &Path, surface_key: &str, cwd: &Path) -> Option<PathBuf> {
-    let clean_surface = non_empty_trimmed(Some(surface_key))?;
+pub fn surface_state_path(
+    state_dir: &Path,
+    surface_key: &SurfaceKey,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let wire_surface = surface_key.to_wire_string();
     let canonical_cwd = canonicalize_workspace_path(cwd)?;
-    let prefix_full = sanitize_filename_component(clean_surface)?;
+    let prefix_full = sanitize_filename_component(&wire_surface)?;
     let prefix = if prefix_full.len() > MAX_SURFACE_PREFIX_LEN {
         &prefix_full[..MAX_SURFACE_PREFIX_LEN]
     } else {
         prefix_full.as_str()
     };
-    let digest = fnv1a_128(&[clean_surface.as_bytes(), canonical_cwd.as_bytes()]);
+    let digest = fnv1a_128(&[wire_surface.as_bytes(), canonical_cwd.as_bytes()]);
     Some(
         state_dir
             .join(SURFACE_STATE_SUBDIR)
@@ -530,18 +706,16 @@ pub fn surface_state_path(state_dir: &Path, surface_key: &str, cwd: &Path) -> Op
 #[must_use]
 pub fn load_surface_conversation_state(
     state_dir: &Path,
-    surface_key: &str,
+    surface_key: &SurfaceKey,
     cwd: &Path,
 ) -> Option<AntigravitySurfaceState> {
-    let clean_surface = non_empty_trimmed(Some(surface_key))?;
     let canonical_cwd = canonicalize_workspace_path(cwd)?;
-    let path = surface_state_path(state_dir, clean_surface, cwd)?;
+    let path = surface_state_path(state_dir, surface_key, cwd)?;
     let contents = std::fs::read_to_string(path).ok()?;
     let state = serde_json::from_str::<AntigravitySurfaceState>(&contents).ok()?;
-    if state.surface_key != clean_surface || state.cwd != canonical_cwd {
+    if &state.surface_key != surface_key || state.cwd != canonical_cwd {
         return None;
     }
-    non_empty_trimmed(Some(state.conversation_id.as_str()))?;
     Some(state)
 }
 
@@ -554,25 +728,24 @@ pub fn load_surface_conversation_state(
 /// `session_id` is replaced with the new value.
 pub fn record_surface_conversation_state(
     state_dir: &Path,
-    surface_key: &str,
+    surface_key: &SurfaceKey,
     cwd: &Path,
     conversation_id: &str,
     session_id: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<AntigravitySurfaceState>, std::io::Error> {
-    let (Some(clean_surface), Some(canonical_cwd), Some(clean_conv_id)) = (
-        non_empty_trimmed(Some(surface_key)),
+    let (Some(canonical_cwd), Some(clean_conv_id)) = (
         canonicalize_workspace_path(cwd),
-        non_empty_trimmed(Some(conversation_id)),
+        ConversationId::parse(conversation_id),
     ) else {
         return Ok(None);
     };
-    let Some(path) = surface_state_path(state_dir, clean_surface, cwd) else {
+    let Some(path) = surface_state_path(state_dir, surface_key, cwd) else {
         return Ok(None);
     };
-    let existing = load_surface_conversation_state(state_dir, clean_surface, cwd);
-    let merged_session_id = non_empty_trimmed(session_id)
-        .map(ToOwned::to_owned)
+    let existing = load_surface_conversation_state(state_dir, surface_key, cwd);
+    let merged_session_id = session_id
+        .and_then(|raw| SessionId::parse(raw).ok())
         .or_else(|| {
             existing
                 .filter(|prev| prev.conversation_id == clean_conv_id)
@@ -580,10 +753,10 @@ pub fn record_surface_conversation_state(
         });
 
     let record = AntigravitySurfaceState {
-        conversation_id: clean_conv_id.to_owned(),
+        conversation_id: clean_conv_id,
         session_id: merged_session_id,
         cwd: canonical_cwd,
-        surface_key: clean_surface.to_owned(),
+        surface_key: surface_key.clone(),
         updated_at_ms: now_ms,
     };
 
@@ -914,7 +1087,7 @@ mod tests {
         assert_eq!(
             first,
             AntigravityConversationState {
-                conversation_id: "conv-abc-123".to_owned(),
+                conversation_id: ConversationId::parse("conv-abc-123").unwrap(),
                 title: Some("agy-main".to_owned()),
                 session_id: None,
                 session_secret: None,
@@ -936,8 +1109,14 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(second.title.as_deref(), Some("agy-main"));
-        assert_eq!(second.session_id.as_deref(), Some("agy-main"));
-        assert_eq!(second.session_secret.as_deref(), Some("sec-top-secret"));
+        assert_eq!(
+            second.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-main")
+        );
+        assert_eq!(
+            second.session_secret.as_ref().map(SessionSecret::as_str),
+            Some("sec-top-secret")
+        );
         assert_eq!(second.updated_at_ms, 2_000);
 
         // 3. Subsequent title rename preserves cached session_id and session_secret.
@@ -945,8 +1124,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(third.title.as_deref(), Some("agy-renamed"));
-        assert_eq!(third.session_id.as_deref(), Some("agy-main"));
-        assert_eq!(third.session_secret.as_deref(), Some("sec-top-secret"));
+        assert_eq!(
+            third.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-main")
+        );
+        assert_eq!(
+            third.session_secret.as_ref().map(SessionSecret::as_str),
+            Some("sec-top-secret")
+        );
         assert_eq!(third.updated_at_ms, 3_000);
 
         // No temporary files remain after atomic rename.
@@ -988,8 +1173,8 @@ mod tests {
             (ENV_TMUX_PANE, "%42".to_owned()),
         ]);
         assert_eq!(
-            resolve_surface_key_with(|k| both.get(k).cloned()).as_deref(),
-            Some("cmux:surface:7")
+            resolve_surface_key_with(|k| both.get(k).cloned()),
+            Some(SurfaceKey::Cmux("surface:7".to_owned()))
         );
 
         let tmux_only = BTreeMap::from([
@@ -997,8 +1182,8 @@ mod tests {
             (ENV_TMUX_PANE, " %42 ".to_owned()),
         ]);
         assert_eq!(
-            resolve_surface_key_with(|k| tmux_only.get(k).cloned()).as_deref(),
-            Some("tmux:%42")
+            resolve_surface_key_with(|k| tmux_only.get(k).cloned()),
+            Some(SurfaceKey::Tmux("%42".to_owned()))
         );
 
         let none: BTreeMap<&str, String> = BTreeMap::new();
@@ -1011,10 +1196,12 @@ mod tests {
         let state_dir = dir.path().join("antigravity");
         let ws_a = tempfile::tempdir().unwrap();
         let ws_b = tempfile::tempdir().unwrap();
+        let cmux_1 = SurfaceKey::Cmux("surface:1".to_owned());
+        let tmux_1 = SurfaceKey::Tmux("%1".to_owned());
 
         let rec_a = record_surface_conversation_state(
             &state_dir,
-            "cmux:surface:1",
+            &cmux_1,
             ws_a.path(),
             "conv-a-1",
             Some("sess-a"),
@@ -1023,8 +1210,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(rec_a.conversation_id, "conv-a-1");
-        assert_eq!(rec_a.session_id.as_deref(), Some("sess-a"));
-        assert_eq!(rec_a.surface_key, "cmux:surface:1");
+        assert_eq!(
+            rec_a.session_id.as_ref().map(SessionId::as_str),
+            Some("sess-a")
+        );
+        assert_eq!(rec_a.surface_key, cmux_1);
         assert_eq!(
             rec_a.cwd,
             std::fs::canonicalize(ws_a.path())
@@ -1036,22 +1226,22 @@ mod tests {
         // Same surface + same cwd loads back; different cwd in same surface does NOT match;
         // different surface in same cwd does NOT match.
         assert_eq!(
-            load_surface_conversation_state(&state_dir, "cmux:surface:1", ws_a.path()),
+            load_surface_conversation_state(&state_dir, &cmux_1, ws_a.path()),
             Some(rec_a.clone())
         );
         assert_eq!(
-            load_surface_conversation_state(&state_dir, "cmux:surface:1", ws_b.path()),
+            load_surface_conversation_state(&state_dir, &cmux_1, ws_b.path()),
             None
         );
         assert_eq!(
-            load_surface_conversation_state(&state_dir, "tmux:%1", ws_a.path()),
+            load_surface_conversation_state(&state_dir, &tmux_1, ws_a.path()),
             None
         );
 
         // Updating the same conversation without a session_id preserves the previous session_id.
         let updated_same = record_surface_conversation_state(
             &state_dir,
-            "cmux:surface:1",
+            &cmux_1,
             ws_a.path(),
             "conv-a-1",
             None,
@@ -1059,13 +1249,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(updated_same.session_id.as_deref(), Some("sess-a"));
+        assert_eq!(
+            updated_same.session_id.as_ref().map(SessionId::as_str),
+            Some("sess-a")
+        );
         assert_eq!(updated_same.updated_at_ms, 2_000);
 
         // Switching to a new conversation clears stale session_id when none is provided.
         let switched = record_surface_conversation_state(
             &state_dir,
-            "cmux:surface:1",
+            &cmux_1,
             ws_a.path(),
             "conv-a-2",
             None,
@@ -1156,8 +1349,14 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(same.title.as_deref(), Some("old-name"));
-        assert_eq!(same.session_id.as_deref(), Some("old-name"));
-        assert_eq!(same.session_secret.as_deref(), Some("sec-old-2"));
+        assert_eq!(
+            same.session_id.as_ref().map(SessionId::as_str),
+            Some("old-name")
+        );
+        assert_eq!(
+            same.session_secret.as_ref().map(SessionSecret::as_str),
+            Some("sec-old-2")
+        );
 
         // Explicit rename clears stale title while saving new credentials.
         let renamed = record_registration_credentials_clearing_stale_title(
@@ -1170,8 +1369,82 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(renamed.title, None);
-        assert_eq!(renamed.session_id.as_deref(), Some("new-name"));
-        assert_eq!(renamed.session_secret.as_deref(), Some("sec-new"));
+        assert_eq!(
+            renamed.session_id.as_ref().map(SessionId::as_str),
+            Some("new-name")
+        );
+        assert_eq!(
+            renamed.session_secret.as_ref().map(SessionSecret::as_str),
+            Some("sec-new")
+        );
+    }
+
+    #[test]
+    fn conversation_and_surface_state_preserve_legacy_json_compatibility() {
+        let legacy_conv_json = r#"{
+            "conversation_id": "conv-legacy-1",
+            "title": "agy-legacy",
+            "session_id": "agy-legacy",
+            "session_secret": "sec-legacy",
+            "host_runtime": "cli",
+            "updated_at_ms": 4200
+        }"#;
+        let parsed_conv: AntigravityConversationState =
+            serde_json::from_str(legacy_conv_json).unwrap();
+        assert_eq!(parsed_conv.conversation_id, "conv-legacy-1");
+        assert_eq!(
+            parsed_conv.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-legacy")
+        );
+        assert_eq!(
+            parsed_conv
+                .session_secret
+                .as_ref()
+                .map(SessionSecret::as_str),
+            Some("sec-legacy")
+        );
+        let round_tripped_conv: serde_json::Value = serde_json::to_value(&parsed_conv).unwrap();
+        assert_eq!(round_tripped_conv["conversation_id"], "conv-legacy-1");
+        assert_eq!(round_tripped_conv["session_id"], "agy-legacy");
+        assert_eq!(round_tripped_conv["session_secret"], "sec-legacy");
+
+        // Blank optional session_id/session_secret in legacy JSON normalize cleanly to None.
+        let blank_optional_json = r#"{
+            "conversation_id": "conv-blank-opt",
+            "session_id": "   ",
+            "session_secret": "",
+            "updated_at_ms": 4300
+        }"#;
+        let parsed_blank: AntigravityConversationState =
+            serde_json::from_str(blank_optional_json).unwrap();
+        assert_eq!(parsed_blank.session_id, None);
+        assert_eq!(parsed_blank.session_secret, None);
+
+        // SurfaceKey preserves exact "cmux:..." / "tmux:..." wire representation.
+        let legacy_surface_json = r#"{
+            "conversation_id": "conv-surf-1",
+            "session_id": "agy-surf",
+            "cwd": "/repo",
+            "surface_key": "cmux:surface:42",
+            "updated_at_ms": 5000
+        }"#;
+        let parsed_surface: AntigravitySurfaceState =
+            serde_json::from_str(legacy_surface_json).unwrap();
+        assert_eq!(
+            parsed_surface.surface_key,
+            SurfaceKey::Cmux("surface:42".to_owned())
+        );
+        let serialized_surface: serde_json::Value = serde_json::to_value(&parsed_surface).unwrap();
+        assert_eq!(serialized_surface["surface_key"], "cmux:surface:42");
+
+        let tmux_key = SurfaceKey::Tmux("%7".to_owned());
+        assert_eq!(serde_json::to_string(&tmux_key).unwrap(), "\"tmux:%7\"");
+        assert_eq!(
+            serde_json::from_str::<SurfaceKey>("\"tmux:%7\"").unwrap(),
+            tmux_key
+        );
+        assert!(serde_json::from_str::<SurfaceKey>("\"unknown:1\"").is_err());
+        assert!(serde_json::from_str::<SurfaceKey>("\"cmux:   \"").is_err());
     }
 
     #[test]

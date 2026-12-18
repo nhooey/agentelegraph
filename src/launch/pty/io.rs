@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use crate::client::BrokerClient;
 use crate::core::SessionId;
 use crate::hooks::antigravity::{
-    default_state_dir, load_conversation_state, record_surface_conversation_state,
+    SurfaceKey, default_state_dir, load_conversation_state, record_surface_conversation_state,
     resolve_surface_key_from_env,
 };
 use crate::launch::LaunchSpec;
@@ -129,11 +129,7 @@ fn resolve_cancel_session_id(
         && let Some(dir) = state_dir
         && let Some(state) = load_conversation_state(dir, conv_id)
     {
-        if let Some(session_id) = state
-            .session_id
-            .as_deref()
-            .and_then(|raw| SessionId::parse(raw).ok())
-        {
+        if let Some(session_id) = state.session_id {
             return Some(session_id);
         }
         if let Some(session_id) = state
@@ -194,7 +190,7 @@ pub async fn cancel_agy_session_waiters_with_state_dir(
 pub fn record_pty_exit_surface_mapping_with_state_dir(
     ctx: &PtyCancelContext,
     conversation_id: &str,
-    surface_key: Option<&str>,
+    surface_key: Option<&SurfaceKey>,
     state_dir: Option<&Path>,
     now_ms: i64,
 ) -> bool {
@@ -202,7 +198,12 @@ pub fn record_pty_exit_surface_mapping_with_state_dir(
         return false;
     };
     let resolved_session_id = load_conversation_state(dir, conversation_id)
-        .and_then(|state| state.session_id.or(state.title))
+        .and_then(|state| {
+            state
+                .session_id
+                .map(|sid| sid.as_str().to_owned())
+                .or(state.title)
+        })
         .or_else(|| ctx.session_name.clone());
     record_surface_conversation_state(
         dir,
@@ -244,11 +245,10 @@ fn exit_status_to_code(status: &portable_pty::ExitStatus) -> ExitCode {
 
 fn inject_prompt_into_pty(
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    injected: &AtomicBool,
     user_input_seen: Arc<AtomicBool>,
     prompt: String,
 ) -> Option<tokio::task::JoinHandle<bool>> {
-    if user_input_seen.load(Ordering::Acquire) || injected.swap(true, Ordering::AcqRel) {
+    if user_input_seen.load(Ordering::Acquire) {
         return None;
     }
     Some(tokio::spawn(async move {
@@ -281,32 +281,35 @@ fn inject_prompt_into_pty(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PostExitDrainCtx<'a> {
+    cancel_phase: CancelPhase,
+    cancel_ctx: &'a PtyCancelContext,
+    surface_key: Option<&'a SurfaceKey>,
+    state_dir: Option<&'a Path>,
+    now_ms: i64,
+}
+
 async fn drain_post_exit_banner(
     reader_done_rx: oneshot::Receiver<()>,
     banner_rx: &mut oneshot::Receiver<String>,
-    recorded_exit_banner_conv: bool,
-    cancel_phase: CancelPhase,
-    cancel_ctx: &PtyCancelContext,
-    surface_key: Option<&str>,
-    state_dir: Option<&Path>,
-    now_ms: i64,
+    ctx: PostExitDrainCtx<'_>,
 ) -> usize {
     let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, reader_done_rx).await;
     let Ok(conv_id) = banner_rx.try_recv() else {
         return 0;
     };
-    if !recorded_exit_banner_conv {
+    if !ctx.cancel_phase.has_recorded_surface() {
         record_pty_exit_surface_mapping_with_state_dir(
-            cancel_ctx,
+            ctx.cancel_ctx,
             &conv_id,
-            surface_key,
-            state_dir,
-            now_ms,
+            ctx.surface_key,
+            ctx.state_dir,
+            ctx.now_ms,
         );
     }
-    if cancel_phase.is_armed() {
-        cancel_agy_session_waiters_with_state_dir(cancel_ctx, Some(&conv_id), state_dir).await
+    if ctx.cancel_phase.is_armed() {
+        cancel_agy_session_waiters_with_state_dir(ctx.cancel_ctx, Some(&conv_id), ctx.state_dir)
+            .await
     } else {
         0
     }
@@ -490,8 +493,6 @@ pub async fn run_pty_launch(
     };
     let surface_key = resolve_surface_key_from_env();
     let state_dir = default_state_dir();
-    let mut recorded_exit_banner_conv = false;
-    let prompt_injected = AtomicBool::new(false);
 
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut banner_open = true;
@@ -542,7 +543,6 @@ pub async fn run_pty_launch(
                 PtyEffect::InjectPrompt(prompt) => {
                     let _ = inject_prompt_into_pty(
                         Arc::clone(&writer),
-                        &prompt_injected,
                         Arc::clone(&user_input_seen),
                         prompt,
                     );
@@ -552,11 +552,10 @@ pub async fn run_pty_launch(
                         record_pty_exit_surface_mapping_with_state_dir(
                             &cancel_ctx,
                             conv_id,
-                            surface_key.as_deref(),
+                            surface_key.as_ref(),
                             state_dir.as_deref(),
                             now_unix_ms(),
                         );
-                        recorded_exit_banner_conv = true;
                     }
                     spawn_cancel_waiters(&cancel_ctx, conversation_id);
                 }
@@ -580,12 +579,13 @@ pub async fn run_pty_launch(
     let _ = drain_post_exit_banner(
         reader_done_rx,
         &mut banner_rx,
-        recorded_exit_banner_conv,
-        cancel_phase,
-        &cancel_ctx,
-        surface_key.as_deref(),
-        state_dir.as_deref(),
-        now_unix_ms(),
+        PostExitDrainCtx {
+            cancel_phase,
+            cancel_ctx: &cancel_ctx,
+            surface_key: surface_key.as_ref(),
+            state_dir: state_dir.as_deref(),
+            now_ms: now_unix_ms(),
+        },
     )
     .await;
     drop(pair.master);
@@ -860,18 +860,22 @@ mod tests {
             1_000,
         ));
 
+        let cmux_77 = SurfaceKey::Cmux("surface:77".to_owned());
+
         // 2. With surface_key and no conversation cache, falls back to ctx.session_name.
         assert!(record_pty_exit_surface_mapping_with_state_dir(
             &ctx_named,
             "conv-exit-1",
-            Some("cmux:surface:77"),
+            Some(&cmux_77),
             Some(state_dir.path()),
             2_000,
         ));
-        let rec = load_surface_conversation_state(state_dir.path(), "cmux:surface:77", ws.path())
-            .unwrap();
+        let rec = load_surface_conversation_state(state_dir.path(), &cmux_77, ws.path()).unwrap();
         assert_eq!(rec.conversation_id, "conv-exit-1");
-        assert_eq!(rec.session_id.as_deref(), Some("agy-initial"));
+        assert_eq!(
+            rec.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-initial")
+        );
 
         // 3. When conversation cache has a registered session_id (e.g. after /rename), it wins.
         record_registration_credentials(
@@ -885,18 +889,20 @@ mod tests {
         assert!(record_pty_exit_surface_mapping_with_state_dir(
             &ctx_named,
             "conv-exit-2",
-            Some("cmux:surface:77"),
+            Some(&cmux_77),
             Some(state_dir.path()),
             3_000,
         ));
-        let rec2 = load_surface_conversation_state(state_dir.path(), "cmux:surface:77", ws.path())
-            .unwrap();
+        let rec2 = load_surface_conversation_state(state_dir.path(), &cmux_77, ws.path()).unwrap();
         assert_eq!(rec2.conversation_id, "conv-exit-2");
-        assert_eq!(rec2.session_id.as_deref(), Some("agy-renamed"));
+        assert_eq!(
+            rec2.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-renamed")
+        );
     }
 
     #[tokio::test]
-    async fn inject_prompt_into_pty_enforces_strict_single_shot_latch() {
+    async fn inject_prompt_into_pty_writes_bracketed_multiline_prompt_and_cr() {
         struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 
         impl Write for SharedBuf {
@@ -913,32 +919,12 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(SharedBuf(Arc::clone(&captured)))));
-        let injected = AtomicBool::new(false);
         let user_input_seen = Arc::new(AtomicBool::new(false));
         let prompt = "/agentelegraph register as \"peer\"\n> (hint)";
 
-        let first = inject_prompt_into_pty(
-            Arc::clone(&writer),
-            &injected,
-            Arc::clone(&user_input_seen),
-            prompt.to_owned(),
-        )
-        .expect("first injection must spawn");
-        // Second call while first is in flight must be rejected synchronously by AtomicBool.
-        assert!(
-            inject_prompt_into_pty(
-                Arc::clone(&writer),
-                &injected,
-                Arc::clone(&user_input_seen),
-                prompt.to_owned(),
-            )
-            .is_none()
-        );
-        assert!(first.await.unwrap());
-        // Third call after completion must also be rejected.
-        assert!(
-            inject_prompt_into_pty(writer, &injected, user_input_seen, prompt.to_owned()).is_none()
-        );
+        let handle = inject_prompt_into_pty(writer, user_input_seen, prompt.to_owned())
+            .expect("injection must spawn when no user input was observed");
+        assert!(handle.await.unwrap());
 
         let mut expected = format_pty_prompt_payload(prompt);
         expected.push(b'\r');
@@ -1066,15 +1052,17 @@ mod tests {
         banner_tx.send("conv-resumed-title".to_owned()).unwrap();
         reader_done_tx.send(()).unwrap();
 
+        let drain_surface = SurfaceKey::Cmux("surface:drain-1".to_owned());
         let cancelled = drain_post_exit_banner(
             reader_done_rx,
             &mut banner_rx,
-            false,
-            CancelPhase::Armed,
-            &ctx,
-            Some("cmux:surface:drain-1"),
-            Some(state_dir.path()),
-            5_000,
+            PostExitDrainCtx {
+                cancel_phase: CancelPhase::Armed,
+                cancel_ctx: &ctx,
+                surface_key: Some(&drain_surface),
+                state_dir: Some(state_dir.path()),
+                now_ms: 5_000,
+            },
         )
         .await;
         assert_eq!(cancelled, 1);
@@ -1087,16 +1075,19 @@ mod tests {
 
         // Surface mapping was also recorded with the title-derived session_id.
         let surface =
-            load_surface_conversation_state(state_dir.path(), "cmux:surface:drain-1", ws.path())
-                .unwrap();
+            load_surface_conversation_state(state_dir.path(), &drain_surface, ws.path()).unwrap();
         assert_eq!(surface.conversation_id, "conv-resumed-title");
-        assert_eq!(surface.session_id.as_deref(), Some("resumed-title-peer"));
+        assert_eq!(
+            surface.session_id.as_ref().map(SessionId::as_str),
+            Some("resumed-title-peer")
+        );
 
         // Sibling waiter in the same workspace remains untouched.
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!sibling_waiter.is_finished());
 
-        // When `CancelPhase::Fired` is already reached, post-exit drain must NOT cancel again.
+        // When `CancelPhase::Triggered { recorded_surface: true }` is already reached,
+        // post-exit drain must NOT cancel again.
         let (banner_tx2, mut banner_rx2) = oneshot::channel::<String>();
         let (reader_done_tx2, reader_done_rx2) = oneshot::channel::<()>();
         banner_tx2.send("conv-resumed-title".to_owned()).unwrap();
@@ -1104,15 +1095,44 @@ mod tests {
         let fired_cancelled = drain_post_exit_banner(
             reader_done_rx2,
             &mut banner_rx2,
-            true,
-            CancelPhase::Fired,
-            &ctx,
-            Some("cmux:surface:drain-1"),
-            Some(state_dir.path()),
-            6_000,
+            PostExitDrainCtx {
+                cancel_phase: CancelPhase::Triggered {
+                    recorded_surface: true,
+                },
+                cancel_ctx: &ctx,
+                surface_key: Some(&drain_surface),
+                state_dir: Some(state_dir.path()),
+                now_ms: 6_000,
+            },
         )
         .await;
         assert_eq!(fired_cancelled, 0);
+
+        // When `CancelPhase::Triggered { recorded_surface: false }` (e.g. SIGTERM before banner),
+        // post-exit drain still records the surface mapping without re-cancelling waiters.
+        let drain_surface_2 = SurfaceKey::Cmux("surface:drain-2".to_owned());
+        let (banner_tx3, mut banner_rx3) = oneshot::channel::<String>();
+        let (reader_done_tx3, reader_done_rx3) = oneshot::channel::<()>();
+        banner_tx3.send("conv-resumed-title".to_owned()).unwrap();
+        reader_done_tx3.send(()).unwrap();
+        let sigterm_cancelled = drain_post_exit_banner(
+            reader_done_rx3,
+            &mut banner_rx3,
+            PostExitDrainCtx {
+                cancel_phase: CancelPhase::Triggered {
+                    recorded_surface: false,
+                },
+                cancel_ctx: &ctx,
+                surface_key: Some(&drain_surface_2),
+                state_dir: Some(state_dir.path()),
+                now_ms: 7_000,
+            },
+        )
+        .await;
+        assert_eq!(sigterm_cancelled, 0);
+        let surface_after_sigterm =
+            load_surface_conversation_state(state_dir.path(), &drain_surface_2, ws.path()).unwrap();
+        assert_eq!(surface_after_sigterm.conversation_id, "conv-resumed-title");
 
         broker.cancel_all_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), sibling_waiter).await;
@@ -1135,12 +1155,10 @@ mod tests {
 
         let buf = SharedBuf::default();
         let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(buf.clone())));
-        let injected = AtomicBool::new(false);
         let user_input_seen = Arc::new(AtomicBool::new(true));
 
         let handle = inject_prompt_into_pty(
             Arc::clone(&writer),
-            &injected,
             Arc::clone(&user_input_seen),
             "/agentelegraph register".to_owned(),
         );
@@ -1151,7 +1169,6 @@ mod tests {
         user_input_seen.store(false, Ordering::Release);
         let handle = inject_prompt_into_pty(
             writer,
-            &injected,
             user_input_seen,
             "/agentelegraph register".to_owned(),
         )

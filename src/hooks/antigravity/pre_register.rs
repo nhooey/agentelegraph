@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::core::RegisterMode;
+use crate::core::{RegisterMode, SessionId, SessionSecret};
 use crate::hooks::{
     HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
     validate_session_name_parity,
@@ -105,6 +105,237 @@ pub struct PreRegisterOutcome {
     pub resolved_title: Option<String>,
 }
 
+/// Result of querying live `ConversationService` for the current conversation title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTitleLookup<'a> {
+    /// `ConversationService` was not configured or not queried for this invocation.
+    Unavailable,
+    /// `ConversationService::GetConversation` returned the optional live title.
+    Fetched(Option<&'a str>),
+}
+
+/// Side effect on conversation title persistence requested by [`decide_pre_register`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreRegisterTitleEffect {
+    /// No title update or local cache write required.
+    None,
+    /// Update the live title via `UpdateConversation` and persist it in the local cache.
+    UpdateLiveAndCache(String),
+    /// Persist the confirmed live title in the local cache without calling `UpdateConversation`.
+    CacheOnly(String),
+}
+
+/// Pure decision produced by [`decide_pre_register`] separating policy from async I/O effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreRegisterDecision {
+    pub outcome: PreRegisterOutcome,
+    pub title_effect: PreRegisterTitleEffect,
+}
+
+enum ParityEvaluation<'a> {
+    Deny(HookDecision),
+    Allow {
+        effective_session_id: Option<&'a str>,
+        resolved_title: Option<String>,
+        title_effect: PreRegisterTitleEffect,
+    },
+}
+
+fn needs_live_title_lookup(
+    tool: &BrokerPreToolInput<'_>,
+    cached: Option<&AntigravityConversationState>,
+) -> bool {
+    match tool {
+        BrokerPreToolInput::NotBrokerTool => false,
+        BrokerPreToolInput::Register { .. } => true,
+        BrokerPreToolInput::WaitForMessage {
+            has_registration_metadata,
+            ..
+        } => {
+            *has_registration_metadata
+                || cached
+                    .and_then(|state| non_empty_trimmed(state.title.as_deref()))
+                    .is_some()
+        }
+    }
+}
+
+fn evaluate_parity<'a>(
+    requested: Option<&'a str>,
+    live_title: LiveTitleLookup<'a>,
+    cached: Option<&'a AntigravityConversationState>,
+) -> ParityEvaluation<'a> {
+    match live_title {
+        LiveTitleLookup::Fetched(current_title) => {
+            match decide_title_sync_action(current_title, requested) {
+                TitleSyncAction::SetInitialTitle(title) => ParityEvaluation::Allow {
+                    effective_session_id: requested,
+                    resolved_title: Some(title.clone()),
+                    title_effect: PreRegisterTitleEffect::UpdateLiveAndCache(title),
+                },
+                TitleSyncAction::ValidateParity => {
+                    let Some(title) = non_empty_trimmed(current_title) else {
+                        return ParityEvaluation::Deny(validate_session_name_parity(
+                            requested,
+                            None,
+                            ANTIGRAVITY_RENAME_HINT,
+                        ));
+                    };
+                    if let Some(req) = requested
+                        && req != title
+                    {
+                        return ParityEvaluation::Deny(validate_session_name_parity(
+                            Some(req),
+                            Some(title),
+                            ANTIGRAVITY_RENAME_HINT,
+                        ));
+                    }
+                    ParityEvaluation::Allow {
+                        effective_session_id: Some(title),
+                        resolved_title: Some(title.to_owned()),
+                        title_effect: PreRegisterTitleEffect::CacheOnly(title.to_owned()),
+                    }
+                }
+            }
+        }
+        LiveTitleLookup::Unavailable => {
+            let cached_title = cached.and_then(|state| non_empty_trimmed(state.title.as_deref()));
+            if let Some(expected_title) = cached_title {
+                if let Some(req) = requested
+                    && req != expected_title
+                {
+                    return ParityEvaluation::Deny(validate_session_name_parity(
+                        Some(req),
+                        Some(expected_title),
+                        ANTIGRAVITY_RENAME_HINT,
+                    ));
+                }
+                ParityEvaluation::Allow {
+                    effective_session_id: Some(expected_title),
+                    resolved_title: Some(expected_title.to_owned()),
+                    title_effect: PreRegisterTitleEffect::None,
+                }
+            } else {
+                let effective_sid = requested.or_else(|| {
+                    cached.and_then(|state| state.session_id.as_ref().map(SessionId::as_str))
+                });
+                ParityEvaluation::Allow {
+                    effective_session_id: effective_sid,
+                    resolved_title: effective_sid.map(ToOwned::to_owned),
+                    title_effect: PreRegisterTitleEffect::None,
+                }
+            }
+        }
+    }
+}
+
+fn decide_parsed_pre_register<'a>(
+    tool: BrokerPreToolInput<'a>,
+    live_title: LiveTitleLookup<'a>,
+    cached: Option<&'a AntigravityConversationState>,
+    resolved_workspace: Option<&'a str>,
+    launch_mode: Option<&'a str>,
+) -> PreRegisterDecision {
+    let (shape, effective_session_id, resolved_title, title_effect) = match tool {
+        BrokerPreToolInput::NotBrokerTool => {
+            return PreRegisterDecision {
+                outcome: PreRegisterOutcome {
+                    decision: HookDecision::Allow,
+                    resolved_title: None,
+                },
+                title_effect: PreRegisterTitleEffect::None,
+            };
+        }
+        BrokerPreToolInput::WaitForMessage {
+            session_id: requested,
+            has_registration_metadata,
+            shape,
+        } if !has_registration_metadata
+            && cached
+                .and_then(|state| non_empty_trimmed(state.title.as_deref()))
+                .is_none() =>
+        {
+            let cached_sid =
+                cached.and_then(|state| state.session_id.as_ref().map(SessionId::as_str));
+            if let (Some(req), Some(csid)) = (non_empty_trimmed(requested), cached_sid)
+                && req != csid
+            {
+                return PreRegisterDecision {
+                    outcome: PreRegisterOutcome {
+                        decision: HookDecision::Allow,
+                        resolved_title: None,
+                    },
+                    title_effect: PreRegisterTitleEffect::None,
+                };
+            }
+            let effective_sid = non_empty_trimmed(requested).or(cached_sid);
+            (shape, effective_sid, None, PreRegisterTitleEffect::None)
+        }
+        BrokerPreToolInput::Register {
+            session_id: requested,
+            shape,
+        }
+        | BrokerPreToolInput::WaitForMessage {
+            session_id: requested,
+            shape,
+            ..
+        } => match evaluate_parity(requested, live_title, cached) {
+            ParityEvaluation::Deny(decision) => {
+                return PreRegisterDecision {
+                    outcome: PreRegisterOutcome {
+                        decision,
+                        resolved_title: None,
+                    },
+                    title_effect: PreRegisterTitleEffect::None,
+                };
+            }
+            ParityEvaluation::Allow {
+                effective_session_id,
+                resolved_title,
+                title_effect,
+            } => (shape, effective_session_id, resolved_title, title_effect),
+        },
+    };
+
+    let fields = AntigravityPatchFields {
+        session_id: effective_session_id,
+        vendor: Some("antigravity"),
+        workspace: resolved_workspace,
+        mode: launch_mode,
+        session_secret: matching_cached_secret(effective_session_id, cached),
+    };
+    let decision = apply_missing_fields_patch(shape, &fields);
+    PreRegisterDecision {
+        outcome: PreRegisterOutcome {
+            decision,
+            resolved_title,
+        },
+        title_effect,
+    }
+}
+
+/// Pure decision core for Antigravity `PreToolUse` `register` and `wait_for_message` hooks.
+///
+/// Performs zero I/O: callers supply the parsed or fetched [`LiveTitleLookup`] and optional
+/// cached [`AntigravityConversationState`], then execute the returned [`PreRegisterTitleEffect`].
+pub fn decide_pre_register(
+    raw_json: &str,
+    live_title: LiveTitleLookup<'_>,
+    cached: Option<&AntigravityConversationState>,
+    context: &AntigravityPreRegisterContext<'_>,
+) -> Result<PreRegisterDecision, HookError> {
+    let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
+    let resolved_workspace = resolve_workspace(&payload, context.workspace);
+    let tool = extract_broker_pre_tool_input(&payload);
+    Ok(decide_parsed_pre_register(
+        tool,
+        live_title,
+        cached,
+        resolved_workspace,
+        context.launch_mode,
+    ))
+}
+
 /// Extracts `conversationId` (or `conversation_id`) from a raw Antigravity hook JSON payload.
 pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(raw_json).ok()?;
@@ -154,8 +385,8 @@ pub async fn evaluate_pre_register_with_state(
     .await
 }
 
-/// Evaluates an Antigravity `PreToolUse` payload with explicit hook environment defaults
-/// (`workspace` and `launch_mode`).
+/// Thin async effect shell around [`decide_pre_register`] that loads local state cache,
+/// queries/updates `ConversationService` when configured, and persists confirmed titles.
 pub async fn evaluate_pre_register_with_context(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
@@ -172,180 +403,50 @@ pub async fn evaluate_pre_register_with_context(
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
     let resolved_workspace = resolve_workspace(&payload, context.workspace);
+    let tool = extract_broker_pre_tool_input(&payload);
 
-    match extract_broker_pre_tool_input(&payload) {
-        BrokerPreToolInput::NotBrokerTool => Ok(PreRegisterOutcome {
-            decision: HookDecision::Allow,
-            resolved_title: None,
-        }),
-        BrokerPreToolInput::WaitForMessage {
-            session_id: requested,
-            has_registration_metadata,
-            shape,
-        } => {
-            let has_cached_title = cached
-                .as_ref()
-                .and_then(|state| non_empty_trimmed(state.title.as_deref()))
-                .is_some();
-            if has_registration_metadata || has_cached_title {
-                evaluate_parity_and_inject(
-                    requested,
-                    env,
-                    state_dir,
-                    cached.as_ref(),
-                    resolved_workspace,
-                    context.launch_mode,
-                    shape,
-                    now_ms,
-                )
-                .await
-            } else {
-                Ok(PreRegisterOutcome {
-                    decision: maybe_inject_wait_fields(
-                        requested,
-                        cached.as_ref(),
-                        resolved_workspace,
-                        context.launch_mode,
-                        shape,
-                    ),
-                    resolved_title: None,
-                })
-            }
-        }
-        BrokerPreToolInput::Register {
-            session_id: requested,
-            shape,
-        } => {
-            evaluate_parity_and_inject(
-                requested,
-                env,
-                state_dir,
-                cached.as_ref(),
-                resolved_workspace,
-                context.launch_mode,
-                shape,
-                now_ms,
-            )
-            .await
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_parity_and_inject(
-    requested: Option<&str>,
-    env: Option<&ConversationServiceEnv>,
-    state_dir: Option<&Path>,
-    cached: Option<&AntigravityConversationState>,
-    resolved_workspace: Option<&str>,
-    launch_mode: Option<&str>,
-    shape: ToolInputShape,
-    now_ms: i64,
-) -> Result<PreRegisterOutcome, HookError> {
-    if let Some(env) = env {
+    let (client, live_title_owned) = if let Some(conv_env) = env
+        && needs_live_title_lookup(&tool, cached.as_ref())
+    {
         let client = conversation_service_client()?;
-        let current_title = get_conversation_title(&client, env).await?;
+        let current_title = get_conversation_title(&client, conv_env).await?;
+        (Some(client), Some(current_title))
+    } else {
+        (None, None)
+    };
 
-        match decide_title_sync_action(current_title.as_deref(), requested) {
-            TitleSyncAction::SetInitialTitle(title) => {
-                update_conversation_title(&client, env, &title).await?;
+    let live_title = match &live_title_owned {
+        Some(opt) => LiveTitleLookup::Fetched(opt.as_deref()),
+        None => LiveTitleLookup::Unavailable,
+    };
+
+    let decided = decide_parsed_pre_register(
+        tool,
+        live_title,
+        cached.as_ref(),
+        resolved_workspace,
+        context.launch_mode,
+    );
+
+    match decided.title_effect {
+        PreRegisterTitleEffect::None => {}
+        PreRegisterTitleEffect::UpdateLiveAndCache(ref title) => {
+            if let (Some(client), Some(conv_env)) = (client.as_ref(), env) {
+                update_conversation_title(client, conv_env, title).await?;
                 if let Some(dir) = state_dir {
-                    let _ = record_conversation_title(dir, &env.conversation_id, &title, now_ms);
+                    let _ =
+                        record_conversation_title(dir, &conv_env.conversation_id, title, now_ms);
                 }
-                let decision = maybe_inject_register_fields(
-                    Some(title.as_str()),
-                    cached,
-                    resolved_workspace,
-                    launch_mode,
-                    shape,
-                );
-                Ok(PreRegisterOutcome {
-                    decision,
-                    resolved_title: Some(title),
-                })
-            }
-            TitleSyncAction::ValidateParity => {
-                let Some(title) = non_empty_trimmed(current_title.as_deref()) else {
-                    return Ok(PreRegisterOutcome {
-                        decision: validate_session_name_parity(
-                            requested,
-                            None,
-                            ANTIGRAVITY_RENAME_HINT,
-                        ),
-                        resolved_title: None,
-                    });
-                };
-                if let Some(req) = requested
-                    && req != title
-                {
-                    return Ok(PreRegisterOutcome {
-                        decision: validate_session_name_parity(
-                            Some(req),
-                            Some(title),
-                            ANTIGRAVITY_RENAME_HINT,
-                        ),
-                        resolved_title: None,
-                    });
-                }
-                if let Some(dir) = state_dir {
-                    let _ = record_conversation_title(dir, &env.conversation_id, title, now_ms);
-                }
-                let decision = maybe_inject_register_fields(
-                    Some(title),
-                    cached,
-                    resolved_workspace,
-                    launch_mode,
-                    shape,
-                );
-                Ok(PreRegisterOutcome {
-                    decision,
-                    resolved_title: Some(title.to_owned()),
-                })
             }
         }
-    } else {
-        let cached_title = cached.and_then(|state| non_empty_trimmed(state.title.as_deref()));
-        if let Some(expected_title) = cached_title {
-            if let Some(req) = requested
-                && req != expected_title
-            {
-                return Ok(PreRegisterOutcome {
-                    decision: validate_session_name_parity(
-                        Some(req),
-                        Some(expected_title),
-                        ANTIGRAVITY_RENAME_HINT,
-                    ),
-                    resolved_title: None,
-                });
+        PreRegisterTitleEffect::CacheOnly(ref title) => {
+            if let (Some(dir), Some(conv_env)) = (state_dir, env) {
+                let _ = record_conversation_title(dir, &conv_env.conversation_id, title, now_ms);
             }
-            let decision = maybe_inject_register_fields(
-                Some(expected_title),
-                cached,
-                resolved_workspace,
-                launch_mode,
-                shape,
-            );
-            Ok(PreRegisterOutcome {
-                decision,
-                resolved_title: Some(expected_title.to_owned()),
-            })
-        } else {
-            let effective_sid = requested.or_else(|| {
-                cached.and_then(|state| non_empty_trimmed(state.session_id.as_deref()))
-            });
-            let decision = maybe_inject_register_fields(
-                effective_sid,
-                cached,
-                resolved_workspace,
-                launch_mode,
-                shape,
-            );
-            Ok(PreRegisterOutcome {
-                decision,
-                resolved_title: effective_sid.map(ToOwned::to_owned),
-            })
         }
     }
+
+    Ok(decided.outcome)
 }
 
 /// Evaluates an Antigravity `PreToolUse` payload against `ConversationService` without
@@ -398,55 +499,10 @@ fn matching_cached_secret<'a>(
 ) -> Option<&'a str> {
     let sid = non_empty_trimmed(effective_session_id)?;
     let state = cached?;
-    if non_empty_trimmed(state.session_id.as_deref()) != Some(sid) {
+    if state.session_id.as_ref().map(SessionId::as_str) != Some(sid) {
         return None;
     }
-    non_empty_trimmed(state.session_secret.as_deref())
-}
-
-fn maybe_inject_register_fields(
-    effective_session_id: Option<&str>,
-    cached: Option<&AntigravityConversationState>,
-    workspace: Option<&str>,
-    launch_mode: Option<&str>,
-    shape: ToolInputShape,
-) -> HookDecision {
-    let fields = AntigravityPatchFields {
-        session_id: effective_session_id,
-        vendor: Some("antigravity"),
-        workspace,
-        mode: launch_mode,
-        session_secret: matching_cached_secret(effective_session_id, cached),
-    };
-    apply_missing_fields_patch(shape, &fields)
-}
-
-fn maybe_inject_wait_fields(
-    requested_session_id: Option<&str>,
-    cached: Option<&AntigravityConversationState>,
-    workspace: Option<&str>,
-    launch_mode: Option<&str>,
-    shape: ToolInputShape,
-) -> HookDecision {
-    let cached_sid = cached.and_then(|state| non_empty_trimmed(state.session_id.as_deref()));
-    let cached_title = cached.and_then(|state| non_empty_trimmed(state.title.as_deref()));
-    if let (Some(req), Some(csid)) = (non_empty_trimmed(requested_session_id), cached_sid)
-        && req != csid
-    {
-        return HookDecision::Allow;
-    }
-
-    let effective_sid = non_empty_trimmed(requested_session_id)
-        .or(cached_sid)
-        .or(cached_title);
-    let fields = AntigravityPatchFields {
-        session_id: effective_sid,
-        vendor: Some("antigravity"),
-        workspace,
-        mode: launch_mode,
-        session_secret: matching_cached_secret(effective_sid, cached),
-    };
-    apply_missing_fields_patch(shape, &fields)
+    state.session_secret.as_ref().map(SessionSecret::as_str)
 }
 
 fn compute_missing_fields_patch(
@@ -1583,5 +1639,88 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn decide_pre_register_pure_core_handles_live_cached_and_wait_paths() {
+        use super::super::state_cache::ConversationId;
+
+        let cached = AntigravityConversationState {
+            conversation_id: ConversationId::parse("conv-pure").unwrap(),
+            title: Some("agy-pure".to_owned()),
+            session_id: Some(SessionId::parse("agy-pure").unwrap()),
+            session_secret: Some(SessionSecret::parse("sec-pure-1").unwrap()),
+            last_resume_token: None,
+            host_runtime: None,
+            app_data_dir: None,
+            updated_at_ms: 1_000,
+        };
+        let ctx = AntigravityPreRegisterContext {
+            workspace: Some("/repo"),
+            launch_mode: Some("listen"),
+        };
+
+        // 1. Live title unset with requested session_id emits UpdateLiveAndCache and injects secret.
+        let payload = json!({
+            "tool_name": "mcp_agentelegraph_broker_register",
+            "tool_input": { "session_id": "agy-pure" }
+        })
+        .to_string();
+        let set_initial = decide_pre_register(
+            &payload,
+            LiveTitleLookup::Fetched(None),
+            Some(&cached),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            set_initial.title_effect,
+            PreRegisterTitleEffect::UpdateLiveAndCache("agy-pure".to_owned())
+        );
+        assert_eq!(
+            set_initial.outcome.resolved_title.as_deref(),
+            Some("agy-pure")
+        );
+        assert_eq!(
+            set_initial
+                .outcome
+                .decision
+                .to_antigravity_pre_tool_use_json()["overwrite"]["session_secret"],
+            "sec-pure-1"
+        );
+
+        // 2. Live title mismatch denies with no title effect.
+        let mismatch = decide_pre_register(
+            &payload,
+            LiveTitleLookup::Fetched(Some("other-title")),
+            Some(&cached),
+            &ctx,
+        )
+        .unwrap();
+        assert!(matches!(
+            mismatch.outcome.decision,
+            HookDecision::Deny { .. }
+        ));
+        assert_eq!(mismatch.title_effect, PreRegisterTitleEffect::None);
+
+        // 3. Untitled wait_for_message targeting a different session_id does not inject cached secret.
+        let untitled_cached = AntigravityConversationState {
+            title: None,
+            ..cached
+        };
+        let wait_other = json!({
+            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_input": { "session_id": "different-peer" }
+        })
+        .to_string();
+        let wait_decision = decide_pre_register(
+            &wait_other,
+            LiveTitleLookup::Unavailable,
+            Some(&untitled_cached),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(wait_decision.outcome.decision, HookDecision::Allow);
+        assert_eq!(wait_decision.title_effect, PreRegisterTitleEffect::None);
     }
 }

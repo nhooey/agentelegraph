@@ -330,11 +330,17 @@ mod tests {
                 .unwrap();
         assert_eq!(cached_after_set.title.as_deref(), Some("renamed-agy"));
         assert_eq!(
-            cached_after_set.session_id.as_deref(),
+            cached_after_set
+                .session_id
+                .as_ref()
+                .map(agentelegraph::core::SessionId::as_str),
             Some("agentelegraph")
         );
         assert_eq!(
-            cached_after_set.session_secret.as_deref(),
+            cached_after_set
+                .session_secret
+                .as_ref()
+                .map(agentelegraph::core::SessionSecret::as_str),
             Some("sec-keep-me")
         );
         assert_eq!(cached_after_set.updated_at_ms, 4_000);
