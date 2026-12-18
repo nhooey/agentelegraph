@@ -1,11 +1,12 @@
 //! Shared low-level utilities (ANSI stripping, atomic filesystem writes, ephemeral
 //! loopback port allocation, `PATH` executable lookup, wall-clock timestamps,
-//! `shlex`-backed POSIX shell quoting, and XDG paths).
+//! `shlex`-backed POSIX shell quoting, `sse-stream`-backed SSE decoding, and XDG paths).
 
 pub mod ansi;
 pub mod fs;
 pub mod path;
 pub mod shell;
+pub mod sse;
 pub mod xdg;
 
 pub use shell::{format_shell_command, format_shell_command_with_env, shell_quote};

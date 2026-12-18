@@ -20,14 +20,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::SessionId;
+use crate::util::sse::{decode_sse_json, sse_stream_from_response};
 
 use self::state::{
     DownstreamInitState, ProxyRetryPolicy, ProxyState, ToolRetryPolicy, UpstreamFailure,
     WaitResponseDisposition, classify_method_retry_policy, classify_wait_tool_result, is_wait_tool,
 };
 use self::transport::{
-    SseFrameParser, UpstreamTransport, lookup_cached_session_secret,
-    maybe_handle_antigravity_display_card,
+    UpstreamTransport, lookup_cached_session_secret, maybe_handle_antigravity_display_card,
 };
 
 const JSONRPC_SERVER_ERROR: i64 = -32000;
@@ -681,30 +681,22 @@ impl ProxyRuntime {
 
             match self.transport.open_sse_stream(&sid, &self.shutdown).await {
                 Ok(resp) => {
-                    let mut stream = resp.bytes_stream();
-                    let mut parser = SseFrameParser::new();
+                    let mut stream = std::pin::pin!(sse_stream_from_response(resp));
                     loop {
-                        let chunk = tokio::select! {
+                        let next_event = tokio::select! {
                             biased;
                             () = self.shutdown.cancelled() => return,
                             next = stream.next() => next,
                         };
-                        match chunk {
-                            Some(Ok(bytes)) => {
-                                for event in parser.push_chunk(&bytes) {
-                                    if is_server_notification(&event) {
-                                        let _ = self.stdout_tx.send(event);
-                                    }
+                        match next_event {
+                            Some(Ok(sse)) => {
+                                if let Some(event) = decode_sse_json(&sse)
+                                    && is_server_notification(&event)
+                                {
+                                    let _ = self.stdout_tx.send(event);
                                 }
                             }
-                            Some(Err(_)) | None => {
-                                for event in parser.finish() {
-                                    if is_server_notification(&event) {
-                                        let _ = self.stdout_tx.send(event);
-                                    }
-                                }
-                                break;
-                            }
+                            Some(Err(_)) | None => break,
                         }
                     }
                 }

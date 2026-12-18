@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::util::sse::parse_sse_json_events;
+
 /// Default MCP protocol version advertised during `initialize`.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -37,15 +39,11 @@ pub enum McpClientError {
     ToolError { tool: String, message: String },
 }
 
-/// Parses all JSON values carried by `data:` lines in an SSE response body.
+/// Parses all JSON values carried by SSE `data:` events in `raw_text`, joining
+/// multi-line `data:` fields per the WHATWG SSE specification.
+#[must_use]
 pub fn parse_sse_data_lines(raw_text: &str) -> Vec<Value> {
-    raw_text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .filter_map(|item| serde_json::from_str::<Value>(item).ok())
-        .collect()
+    parse_sse_json_events(raw_text)
 }
 
 /// Parses an MCP Streamable HTTP response body (either SSE or direct JSON) into
@@ -55,7 +53,7 @@ pub fn parse_mcp_response_body(
     raw_text: &str,
     content_type: &str,
 ) -> Result<Option<Map<String, Value>>, String> {
-    let stripped = raw_text.trim();
+    let stripped = raw_text.trim().trim_start_matches('\u{FEFF}').trim();
     if stripped.is_empty() {
         return Ok(None);
     }
@@ -65,7 +63,8 @@ pub fn parse_mcp_response_body(
             && (stripped.starts_with("data:")
                 || stripped.starts_with(':')
                 || stripped.starts_with("event:")
-                || stripped.starts_with("id:")));
+                || stripped.starts_with("id:")
+                || stripped.starts_with("retry:")));
 
     if is_sse {
         let events = parse_sse_data_lines(stripped);
@@ -622,16 +621,46 @@ mod tests {
 : keep-alive\n\
 \n\
 event: message\n\
+id: 1\n\
+retry: 500\n\
 data: \n\
 data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"step\":1}}\n\
 \n\
 data: not-valid-json\n\
+\n\
 data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"step\":2}}\n";
 
         let events = parse_sse_data_lines(raw);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["result"]["step"], 1);
         assert_eq!(events[1]["result"]["step"], 2);
+    }
+
+    #[test]
+    fn parse_sse_data_lines_joins_multiline_data_and_handles_crlf_and_cr() {
+        let raw = concat!(
+            ": keep-alive\r\n",
+            "\r\n",
+            "event: message\r\n",
+            "id: m-1\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\r\n",
+            "data: \"id\":1,\r\n",
+            "data: \"result\":{\"multiline\":true}}\r\n",
+            "\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\r",
+            "data: \"id\":2,\"result\":{\"cr\":true}}\r\r",
+        );
+
+        let events = parse_sse_data_lines(raw);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["result"]["multiline"], true);
+        assert_eq!(events[1]["result"]["cr"], true);
+
+        let envelope = parse_mcp_response_body(raw, "text/event-stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(envelope["id"], 2);
+        assert_eq!(envelope["result"]["cr"], true);
     }
 
     #[test]

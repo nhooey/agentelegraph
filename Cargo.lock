@@ -27,6 +27,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "shlex",
+ "sse-stream",
  "tempfile",
  "terminal_size",
  "textwrap",
