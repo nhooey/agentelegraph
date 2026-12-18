@@ -6,11 +6,12 @@ use uuid::Uuid;
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
     ClientVendor, RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
-    format_registration_with_style,
+    format_registration_with_style, normalize_optional_text,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
 
+use super::identities::ResolvedStaticIdentity;
 use super::service::{BrokerError, BrokerService};
 
 impl BrokerService {
@@ -38,6 +39,11 @@ impl BrokerService {
         let generated_secret = SessionSecret::parse(&Uuid::new_v4().to_string())?;
         let caller_already_bound = bound_session.is_some_and(|bound| *bound == session_id);
 
+        let resolved_identity = self.static_identities.get(&session_id);
+        let static_identity = resolved_identity.map(ResolvedStaticIdentity::policy);
+        let description = normalize_optional_text(params.description.as_deref())
+            .or_else(|| resolved_identity.and_then(|identity| identity.description.clone()));
+
         let mode = params.mode.unwrap_or_default();
         let now = self.clock.now_ms()?;
         let (stored, active_peers) = {
@@ -47,7 +53,7 @@ impl BrokerService {
                 session_id: session_id.clone(),
                 vendor,
                 workspace: workspace.into_inner(),
-                description: params.description,
+                description,
                 supports_claude_channel,
                 mode,
                 caller_already_bound,
@@ -55,8 +61,13 @@ impl BrokerService {
                 generated_secret,
                 has_active_listener,
                 session_ttl_seconds: self.sessions_config.ttl_seconds,
+                static_identity,
                 now,
             })?;
+            if stored.superseded_existing {
+                self.hub.cancel_waiter(&session_id);
+                self.channels.unregister(&session_id);
+            }
             let active_peers = store.list_sessions(now, self.sessions_config.ttl_seconds)?;
             (stored, active_peers)
         };

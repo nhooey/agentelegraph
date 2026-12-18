@@ -259,6 +259,7 @@ impl SqliteStore {
             },
             session_secret: resolution.session_secret,
             created: resolution.created,
+            superseded_existing: resolution.superseded_existing,
         })
     }
 

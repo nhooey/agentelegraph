@@ -380,3 +380,149 @@ plugins:
         "expected storage.db_path InvalidValue, got {err:?}"
     );
 }
+
+#[test]
+fn accepts_valid_static_identities_and_defaults_allow_takeover_true() {
+    let yaml = r#"
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_BROKER_SECRET
+      description: "Permanent Hank"
+    agnes:
+      secret_file: "~/.config/agentelegraph/agnes.secret"
+      allow_takeover: false
+"#;
+    let effective = load_config(
+        Some((Path::new("user.yaml"), yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    let identities = &effective.config.sessions.identities;
+    assert_eq!(identities.len(), 2);
+
+    let hank = identities.get("hank").unwrap();
+    assert_eq!(hank.secret_env.as_deref(), Some("HANK_BROKER_SECRET"));
+    assert_eq!(hank.secret_file, None);
+    assert_eq!(hank.description.as_deref(), Some("Permanent Hank"));
+    assert!(hank.allow_takeover);
+
+    let agnes = identities.get("agnes").unwrap();
+    assert_eq!(agnes.secret_env, None);
+    assert_eq!(
+        agnes.secret_file.as_deref(),
+        Some(Path::new("~/.config/agentelegraph/agnes.secret"))
+    );
+    assert_eq!(agnes.description, None);
+    assert!(!agnes.allow_takeover);
+}
+
+#[test]
+fn rejects_invalid_static_identity_keys_sources_and_inline_secret_fields() {
+    // 1. Invalid session_id key (control character).
+    let ctrl_id = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    \"bad\\tid\":\n      secret_env: BAD_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        ctrl_id,
+        ConfigError::InvalidValue { ref key, .. } if key.starts_with("sessions.identities.")
+    ));
+
+    // 2. Leading/trailing whitespace in session_id key.
+    let padded_id = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    \" hank \":\n      secret_env: HANK_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        padded_id,
+        ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities. hank "
+    ));
+
+    // 3. Neither secret_env nor secret_file set.
+    let missing_source = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    hank:\n      description: \"missing secret\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_source,
+        ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank"
+    ));
+
+    // 4. Both secret_env and secret_file set.
+    let both_sources = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    hank:\n      secret_env: HANK_SECRET\n      secret_file: /etc/hank.secret\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        both_sources,
+        ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank"
+    ));
+
+    // 5. Blank or invalid secret_env name.
+    for bad_env in ["", "   ", "HANK=BAD", "HANK SECRET"] {
+        let yaml = format!("sessions:\n  identities:\n    hank:\n      secret_env: {bad_env:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank.secret_env"
+        ));
+    }
+
+    // 6. Empty or whitespace-only secret_file path.
+    for bad_file in ["", "   "] {
+        let yaml =
+            format!("sessions:\n  identities:\n    hank:\n      secret_file: {bad_file:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank.secret_file"
+        ));
+    }
+
+    // 7. Plaintext inline `secret` field is forbidden by `deny_unknown_fields`.
+    let inline_secret = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    hank:\n      secret: \"inline-not-allowed\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        inline_secret,
+        ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+    ));
+}

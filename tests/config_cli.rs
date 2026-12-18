@@ -374,3 +374,109 @@ launch:
         "stderr: {check_stderr}"
     );
 }
+
+#[test]
+fn config_check_and_show_validate_permanent_bot_identities() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let valid_path = dir.path().join("identities-valid.yaml");
+    std::fs::write(
+        &valid_path,
+        r#"
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SECRET
+      description: "Hank bot"
+    agnes:
+      secret_file: "/run/secrets/agnes"
+      allow_takeover: false
+"#,
+    )
+    .unwrap();
+
+    let ok_check = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(
+        ok_check.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    let ok_show = isolated_cmd(dir.path())
+        .args(["config", "show", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(ok_show.status.success());
+    let parsed: AppConfig = serde_yaml_ng::from_slice(&ok_show.stdout).unwrap();
+    assert_eq!(parsed.sessions.identities.len(), 2);
+    assert!(
+        parsed
+            .sessions
+            .identities
+            .get("hank")
+            .unwrap()
+            .allow_takeover
+    );
+    assert!(
+        !parsed
+            .sessions
+            .identities
+            .get("agnes")
+            .unwrap()
+            .allow_takeover
+    );
+
+    // Reject ambiguous secret source (both secret_env and secret_file).
+    let both_path = dir.path().join("identities-both.yaml");
+    std::fs::write(
+        &both_path,
+        r#"
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SECRET
+      secret_file: "/run/secrets/hank"
+"#,
+    )
+    .unwrap();
+    let both_out = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&both_path)
+        .output()
+        .unwrap();
+    assert_eq!(both_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&both_out.stderr).contains("sessions.identities.hank"),
+        "stderr: {}",
+        String::from_utf8_lossy(&both_out.stderr)
+    );
+
+    // Reject inline plaintext `secret` field via deny_unknown_fields.
+    let inline_path = dir.path().join("identities-inline.yaml");
+    std::fs::write(
+        &inline_path,
+        r#"
+sessions:
+  identities:
+    hank:
+      secret: "plaintext-forbidden"
+"#,
+    )
+    .unwrap();
+    let inline_out = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&inline_path)
+        .output()
+        .unwrap();
+    assert_eq!(inline_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&inline_out.stderr).contains("secret"),
+        "stderr: {}",
+        String::from_utf8_lossy(&inline_out.stderr)
+    );
+}

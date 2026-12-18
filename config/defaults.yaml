@@ -24,6 +24,8 @@ sessions:
   ttl_seconds: 3600
   # Upper bound in seconds on wait_for_message blocking duration; 0 disables the cap.
   max_wait_seconds: 0
+  # Permanent named bot identities keyed by session_id with pre-provisioned secret sources.
+  identities: {}
 
 logging:
   # Tracing filter level for broker logs written to stderr.

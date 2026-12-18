@@ -102,6 +102,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
             generated_secret: old_secret.clone(),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: TimestampMs::new(1_000).unwrap(),
         })
         .unwrap();
@@ -111,6 +112,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
         SessionsConfig {
             ttl_seconds: 60,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         },
         shipped_display_format(),
     );
@@ -246,6 +248,7 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
             generated_secret: old_secret.clone(),
             has_active_listener: false,
             session_ttl_seconds: 60,
+            static_identity: None,
             now: TimestampMs::new(1_000).unwrap(),
         })
         .unwrap();
@@ -255,6 +258,7 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
         SessionsConfig {
             ttl_seconds: 60,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         },
         shipped_display_format(),
     );
@@ -317,6 +321,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
         SessionsConfig {
             ttl_seconds: 3_600,
             max_wait_seconds: 30,
+            identities: std::collections::BTreeMap::new(),
         },
         shipped_display_format(),
     );

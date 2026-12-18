@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use agentelegraph::broker::{BrokerOptions, BrokerService};
+use agentelegraph::broker::{BrokerOptions, BrokerService, resolve_static_identities};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
 use agentelegraph::server::serve;
@@ -38,6 +38,9 @@ async fn run_server(
         .init();
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let static_identities =
+        resolve_static_identities(&config.sessions.identities, home.as_deref())?;
+    let static_identity_count = static_identities.len();
     let db_path = config.resolved_db_path(home.as_deref());
     let store = SqliteStore::open(
         &db_path,
@@ -49,7 +52,8 @@ async fn run_server(
     let broker = BrokerService::with_options(
         Box::new(store),
         BrokerOptions::new(config.sessions.clone(), config.display.clone())
-            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe),
+            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
+            .with_static_identities(static_identities),
     );
 
     let bind_addr = config.bind_addr()?;
@@ -70,6 +74,7 @@ async fn run_server(
         addr = %local_addr,
         mcp_path = %config.server.mcp_path,
         db_path = %db_path.display(),
+        static_identities = static_identity_count,
         agy_version = agy_version.as_deref().unwrap_or("unknown"),
         antigravity_user_markdown_safe,
         "agentelegraph broker listening"

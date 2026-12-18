@@ -1,10 +1,13 @@
 ---
-state: proposed
+state: implemented
 needs:
   - broker-prefactoring
 touches:
   - config/defaults.yaml
   - config/schema.yaml
+  - src/broker/identities.rs
+  - src/broker/mod.rs
+  - src/broker/options.rs
   - src/broker/register.rs
   - src/broker/service.rs
   - src/cli/daemon/serve.rs
@@ -12,10 +15,10 @@ touches:
   - src/core/model/session.rs
   - src/core/state.rs
   - src/storage/contract_tests.rs
+  - src/storage/mod.rs
   - src/storage/sqlite/sessions.rs
   - tests/config_cli.rs
   - tests/e2e_broker/sessions.rs
-observed-commit: 9c9f6b6
 ---
 
 # Permanent bot identities across vendor switches

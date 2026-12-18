@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::config::SqliteSynchronous;
 use crate::core::{
     ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, MessageId, RegisterInput,
-    RegisterMode, SendMessageInput, SessionId, SessionSecret, TimestampMs,
+    RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy, TimestampMs,
 };
 
 use super::sqlite::SqliteStore;
@@ -46,6 +46,7 @@ fn register_input(
         generated_secret: sec(secret),
         has_active_listener: false,
         session_ttl_seconds: ttl_seconds,
+        static_identity: None,
         now: ts(now_ms),
     }
 }
@@ -55,6 +56,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_health_check(make_store);
     contract_register_validation_and_secret_verification(make_store);
     contract_register_refresh_and_expiry_reclaim(make_store);
+    contract_static_identity_takeover_and_unauth_rejection(make_store);
     contract_mark_session_exited_and_reclaim(make_store);
     contract_list_sessions_ordering_ttl_and_unread_counts(make_store);
     contract_send_and_drain_unread_fifo(make_store);
@@ -260,6 +262,134 @@ fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn()
     let drained = store.drain_unread(&sid("worker"), ts(63_500)).unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].body, "survives reclaim");
+}
+
+fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    let hank_secret = sec("hank-static-secret");
+    let allow_policy = StaticIdentityPolicy {
+        secret: hank_secret.clone(),
+        allow_takeover: true,
+    };
+    let locked_policy = StaticIdentityPolicy {
+        secret: hank_secret.clone(),
+        allow_takeover: false,
+    };
+
+    // Register a peer to exchange messages with hank.
+    store
+        .register(register_input(
+            "agnes",
+            Harness::Antigravity,
+            "sec-agnes",
+            1_000,
+            60,
+        ))
+        .unwrap();
+
+    // Missing or wrong secret fails even on first registration of a static identity.
+    for provided in [None, Some(sec("wrong-secret"))] {
+        let err = store.register(RegisterInput {
+            provided_secret: provided,
+            static_identity: Some(allow_policy.clone()),
+            ..register_input("hank", Harness::ClaudeCode, "gen-ignored", 1_000, 60)
+        });
+        assert!(matches!(
+            err,
+            Err(StorageError::Domain(
+                DomainError::UnauthorizedSession { .. }
+            ))
+        ));
+    }
+
+    // First authorized registration persists the configured secret.
+    let first = store
+        .register(RegisterInput {
+            provided_secret: Some(hank_secret.clone()),
+            static_identity: Some(allow_policy.clone()),
+            workspace: "/repo/claude".to_owned(),
+            supports_claude_channel: true,
+            ..register_input("hank", Harness::ClaudeCode, "gen-ignored", 1_000, 60)
+        })
+        .unwrap();
+    assert!(first.created);
+    assert!(!first.superseded_existing);
+    assert_eq!(first.session_secret, hank_secret);
+
+    // Enqueue a pending message for hank before vendor switch.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("agnes"),
+            to_session: sid("hank"),
+            thread_id: Some("handoff".to_owned()),
+            body: "queued across vendor switch".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_500),
+        })
+        .unwrap();
+
+    // With allow_takeover=false, live takeover is rejected even with matching secret.
+    let locked_err = store.register(RegisterInput {
+        provided_secret: Some(hank_secret.clone()),
+        has_active_listener: true,
+        static_identity: Some(locked_policy),
+        ..register_input("hank", Harness::Codex, "gen-ignored", 2_000, 60)
+    });
+    assert!(matches!(
+        locked_err,
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // With allow_takeover=true, Codex immediately supersedes Claude even while listening,
+    // retaining configured secret, original registered_at, and queued messages.
+    let taken_over = store
+        .register(RegisterInput {
+            provided_secret: Some(hank_secret.clone()),
+            has_active_listener: true,
+            workspace: "/repo/codex".to_owned(),
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            static_identity: Some(allow_policy.clone()),
+            ..register_input("hank", Harness::Codex, "gen-ignored", 2_000, 60)
+        })
+        .unwrap();
+    assert!(!taken_over.created);
+    assert!(taken_over.superseded_existing);
+    assert_eq!(taken_over.session_secret, hank_secret);
+    assert_eq!(
+        taken_over.session.vendor,
+        ClientVendor::Known(Harness::Codex)
+    );
+    assert_eq!(taken_over.session.workspace, "/repo/codex");
+    assert_eq!(taken_over.session.mode, RegisterMode::OnDemand);
+    assert_eq!(taken_over.session.registered_at, ts(1_000));
+    assert_eq!(taken_over.session.last_seen_at, ts(2_000));
+    assert!(
+        store
+            .verify_session_secret(&sid("hank"), &hank_secret)
+            .unwrap()
+    );
+
+    // Even after clean exit AND past TTL expiry, unauthenticated hijack is rejected.
+    assert!(store.mark_session_exited(&sid("hank"), ts(2_500)).unwrap());
+    let unauth_past_ttl = store.register(RegisterInput {
+        provided_secret: None,
+        static_identity: Some(allow_policy),
+        ..register_input("hank", Harness::OpenCode, "gen-hijack", 100_000, 60)
+    });
+    assert!(matches!(
+        unauth_past_ttl,
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Queued message remains intact and drainable.
+    let drained = store.drain_unread(&sid("hank"), ts(2_600)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "queued across vendor switch");
 }
 
 fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> S) {

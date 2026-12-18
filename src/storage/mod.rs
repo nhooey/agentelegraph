@@ -28,6 +28,7 @@ pub struct StoredRegistration {
     pub session: SessionRecord,
     pub session_secret: SessionSecret,
     pub created: bool,
+    pub superseded_existing: bool,
 }
 
 /// Typed storage errors.
@@ -162,6 +163,7 @@ impl BrokerStore for InMemoryStore {
             session: outcome.session,
             session_secret: outcome.session_secret,
             created: outcome.created,
+            superseded_existing: outcome.superseded_existing,
         })
     }
 

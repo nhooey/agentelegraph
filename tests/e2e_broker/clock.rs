@@ -82,6 +82,7 @@ async fn e2e_broker_start_with_broker_options_drives_ttl_expiry_and_reclaim_with
         .with_sessions_config(SessionsConfig {
             ttl_seconds: 30,
             max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
         })
         .with_clock(Arc::new(clock.clone()));
     let server =
