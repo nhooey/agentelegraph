@@ -565,7 +565,7 @@ fn format_outbound_registration_and_sessions_markdown_match_canonical_templates(
             &fmt,
             RenderTarget::Markdown
         ),
-        "📡 ❯ 🤖·`agentelegraph` listening for inbound messages (4.2s)"
+        "📡 ❯ 🤖·`agentelegraph` listening for inbound messages (4s)"
     );
     assert_eq!(
         format_registration_with_style_and_duration(
@@ -1167,19 +1167,31 @@ fn markdown_blockquote_card_divider_aligns_with_header_and_respects_caps() {
 }
 
 #[test]
-fn format_humantime_ms_formats_milliseconds_tenths_and_minutes() {
+fn format_humantime_ms_formats_milliseconds_whole_seconds_minutes_and_hours() {
     assert_eq!(format_humantime_ms(0), "0ms");
     assert_eq!(format_humantime_ms(420), "420ms");
     assert_eq!(format_humantime_ms(999), "999ms");
-    assert_eq!(format_humantime_ms(1_000), "1.0s");
-    assert_eq!(format_humantime_ms(4_200), "4.2s");
-    assert_eq!(format_humantime_ms(4_249), "4.2s");
-    assert_eq!(format_humantime_ms(4_250), "4.3s");
-    assert_eq!(format_humantime_ms(59_949), "59.9s");
-    assert_eq!(format_humantime_ms(59_950), "1m");
+    assert_eq!(format_humantime_ms(1_000), "1s");
+    assert_eq!(format_humantime_ms(1_499), "1s");
+    assert_eq!(format_humantime_ms(1_500), "2s");
+    assert_eq!(format_humantime_ms(4_200), "4s");
+    assert_eq!(format_humantime_ms(4_499), "4s");
+    assert_eq!(format_humantime_ms(4_500), "5s");
+    assert_eq!(format_humantime_ms(59_499), "59s");
+    assert_eq!(format_humantime_ms(59_500), "1m");
     assert_eq!(format_humantime_ms(60_000), "1m");
     assert_eq!(format_humantime_ms(72_000), "1m 12s");
     assert_eq!(format_humantime_ms(72_500), "1m 13s");
+    assert_eq!(format_humantime_ms(3_600_000), "1h");
+    assert_eq!(format_humantime_ms(3_720_000), "1h 2m");
+    assert_eq!(format_humantime_ms(3_725_000), "1h 2m 5s");
+    assert_eq!(format_humantime_ms(86_400_000), "1day");
+
+    let expected_max_secs = (u64::MAX / 1_000) + 1;
+    assert_eq!(
+        format_humantime_ms(u64::MAX),
+        humantime::format_duration(std::time::Duration::from_secs(expected_max_secs)).to_string()
+    );
 }
 
 #[test]

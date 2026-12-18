@@ -9,8 +9,9 @@
 //! - Terminal column widths use `unicode-width` (`UnicodeWidthChar` / `UnicodeWidthStr`),
 //!   and plain ANSI stripping uses [`crate::util::ansi::strip_ansi`], while the
 //!   SGR-preserving terminal card wrapper stays tailored in this module.
-//! - UTC timestamp and compact humantime formatting are intentionally kept as tiny
-//!   `std`-only helpers rather than adding a datetime or duration-formatting crate.
+//! - UTC timestamp formatting ([`format_utc_timestamp`]) uses `chrono`, compact
+//!   duration formatting ([`format_humantime_ms`]) uses `humantime`, and relative
+//!   age formatting ([`format_relative_age`]) remains a small `std`-only helper.
 
 mod card;
 mod format;
@@ -317,7 +318,7 @@ pub fn format_registration_with_style(
 }
 
 /// Formats a registration status line with an optional end-to-end duration suffix
-/// (for example, ` (4.2s)`), omitting the suffix cleanly when `duration_ms` is `None`.
+/// (for example, ` (4s)` or ` (420ms)`), omitting the suffix cleanly when `duration_ms` is `None`.
 pub fn format_registration_with_style_and_duration(
     session_id: &str,
     mode: RegisterMode,
