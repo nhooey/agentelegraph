@@ -1,5 +1,7 @@
 //! Display formatting configuration, render targets, and pure timestamp/field helpers.
 
+use std::time::Duration;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -288,27 +290,20 @@ pub fn format_utc_timestamp(ts: TimestampMs) -> String {
         .unwrap_or_else(|| format!("{total_secs}s UTC"))
 }
 
-/// Formats a millisecond duration into a compact human-readable string (pure `std`).
+/// Formats a millisecond duration into a compact human-readable string via `humantime`.
 ///
-/// - `< 1000ms` → `"420ms"`
-/// - `< 60s` → `"4.2s"` (rounded to nearest tenth of a second, promoting `60.0s` to `"1m"`)
-/// - `>= 60s` → `"1m 12s"` (or `"1m"` when remaining seconds are zero)
+/// - `< 1s` → whole milliseconds (`"0ms"`, `"420ms"`, `"999ms"`)
+/// - `>= 1s` → rounded to whole seconds via `humantime::format_duration`
+///   (`"1s"`, `"4s"`, `"1m"`, `"1m 12s"`, `"1h 2m"`)
 pub fn format_humantime_ms(ms: u64) -> String {
-    if ms < 1_000 {
-        return format!("{ms}ms");
+    if ms == 0 {
+        return "0ms".to_owned();
     }
-    let tenths = ms.saturating_add(50) / 100;
-    if tenths < 600 {
-        let secs = tenths / 10;
-        let frac = tenths % 10;
-        return format!("{secs}.{frac}s");
-    }
-    let total_secs = ms.saturating_add(500) / 1_000;
-    let mins = total_secs / 60;
-    let rem_secs = total_secs % 60;
-    if rem_secs == 0 {
-        format!("{mins}m")
+    let duration = if ms < 1_000 {
+        Duration::from_millis(ms)
     } else {
-        format!("{mins}m {rem_secs}s")
-    }
+        let rounded_secs = (ms / 1_000).saturating_add(u64::from(ms % 1_000 >= 500));
+        Duration::from_secs(rounded_secs)
+    };
+    humantime::format_duration(duration).to_string()
 }

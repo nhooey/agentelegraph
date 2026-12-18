@@ -185,7 +185,7 @@ pub(crate) struct CommonOpts {
     #[arg(long = "timeout-seconds")]
     pub(crate) timeout_seconds: Option<String>,
 
-    /// Strictly increasing soak durations with ms/s/m/h suffixes (e.g. 50ms,100ms or 10s,1m,5m,30m)
+    /// Strictly increasing soak durations in humantime format (e.g. 50ms,100ms or 10s,1m30s,5m,2h)
     #[arg(long = "checkpoints")]
     pub(crate) checkpoints: Option<String>,
 
@@ -635,6 +635,46 @@ pub(crate) fn parse_peers_spec(
     Ok(peers)
 }
 
+fn parse_checkpoint_duration(item: &str) -> Result<Duration, DriverError> {
+    let duration = humantime::parse_duration(item).map_err(|err| {
+        DriverError::Usage(format!(
+            "invalid --checkpoints duration '{item}' ({err}; expected humantime duration such as 50ms, 10s, 1m30s, 2h)"
+        ))
+    })?;
+    if duration.is_zero() {
+        return Err(DriverError::Usage(format!(
+            "invalid --checkpoints duration '{item}' (must be greater than 0)"
+        )));
+    }
+    if duration.subsec_nanos() % 1_000_000 != 0 {
+        return Err(DriverError::Usage(format!(
+            "invalid --checkpoints duration '{item}' (sub-millisecond precision is not supported)"
+        )));
+    }
+    Ok(duration)
+}
+
+fn checkpoint_spec_from_duration(
+    label: &str,
+    duration: Duration,
+) -> Result<CheckpointSpec, DriverError> {
+    let millis = if duration.subsec_nanos() == 0 {
+        None
+    } else {
+        let ms = u64::try_from(duration.as_millis()).map_err(|_| {
+            DriverError::Usage(format!(
+                "invalid --checkpoints duration '{label}' (overflow)"
+            ))
+        })?;
+        Some(ms)
+    };
+    Ok(CheckpointSpec {
+        label: label.to_owned(),
+        seconds: duration.as_secs(),
+        millis,
+    })
+}
+
 pub(crate) fn parse_checkpoints(raw_checkpoints: &str) -> Result<Vec<CheckpointSpec>, DriverError> {
     if raw_checkpoints.is_empty() {
         return Ok(Vec::new());
@@ -648,55 +688,28 @@ pub(crate) fn parse_checkpoints(raw_checkpoints: &str) -> Result<Vec<CheckpointS
         )));
     }
 
-    let mut specs = Vec::new();
-    let mut prev_ms: u64 = 0;
-
-    for raw_item in raw_checkpoints.split(',') {
-        let item = raw_item.trim();
-        let (num_str, multiplier_ms, is_millis) = if let Some(prefix) = item.strip_suffix("ms") {
-            (prefix, 1u64, true)
-        } else if let Some(prefix) = item.strip_suffix('s') {
-            (prefix, 1_000u64, false)
-        } else if let Some(prefix) = item.strip_suffix('m') {
-            (prefix, 60_000u64, false)
-        } else if let Some(prefix) = item.strip_suffix('h') {
-            (prefix, 3_600_000u64, false)
-        } else {
-            return Err(DriverError::Usage(format!(
-                "invalid --checkpoints duration '{item}' (expected positive integer with ms, s, m, or h suffix, e.g. 50ms,10s,1m,5m)"
-            )));
-        };
-
-        let num_bytes = num_str.as_bytes();
-        let first_ok = num_bytes.first().is_some_and(|b| matches!(*b, b'1'..=b'9'));
-        let rest_ok = num_bytes.iter().skip(1).all(u8::is_ascii_digit);
-        if !first_ok || !rest_ok {
-            return Err(DriverError::Usage(format!(
-                "invalid --checkpoints duration '{item}' (expected positive integer with ms, s, m, or h suffix, e.g. 50ms,10s,1m,5m)"
-            )));
-        }
-        let num = num_str.parse::<u64>().map_err(|_| {
-            DriverError::Usage(format!(
-                "invalid --checkpoints duration '{item}' (overflow)"
-            ))
-        })?;
-        let duration_ms = num.checked_mul(multiplier_ms).ok_or_else(|| {
-            DriverError::Usage(format!(
-                "invalid --checkpoints duration '{item}' (overflow)"
-            ))
-        })?;
-        if duration_ms <= prev_ms {
-            return Err(DriverError::Usage(format!(
-                "--checkpoints durations must be strictly increasing (got '{item}' after {prev_ms}ms)"
-            )));
-        }
-        prev_ms = duration_ms;
-        specs.push(CheckpointSpec {
-            label: item.to_owned(),
-            seconds: duration_ms / 1_000,
-            millis: is_millis.then_some(duration_ms),
-        });
-    }
+    let (specs, _) = raw_checkpoints.split(',').try_fold(
+        (Vec::new(), None::<Duration>),
+        |(mut specs, prev), raw_item| {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                return Err(DriverError::Usage(format!(
+                    "--checkpoints contains an empty entry: {raw_checkpoints}"
+                )));
+            }
+            let duration = parse_checkpoint_duration(item)?;
+            if let Some(prev_duration) = prev
+                && duration <= prev_duration
+            {
+                return Err(DriverError::Usage(format!(
+                    "--checkpoints durations must be strictly increasing (got '{item}' after {})",
+                    humantime::format_duration(prev_duration)
+                )));
+            }
+            specs.push(checkpoint_spec_from_duration(item, duration)?);
+            Ok((specs, Some(duration)))
+        },
+    )?;
 
     Ok(specs)
 }
@@ -762,7 +775,7 @@ mod tests {
 
     #[test]
     fn parse_checkpoints_accepts_strictly_increasing_and_rejects_bad() {
-        let ok = parse_checkpoints("50ms,10s,1m,5m").unwrap();
+        let ok = parse_checkpoints("50ms,500ms,1s500ms,10s,1m,1m30s,2h").unwrap();
         assert_eq!(
             ok,
             vec![
@@ -770,6 +783,16 @@ mod tests {
                     label: "50ms".to_owned(),
                     seconds: 0,
                     millis: Some(50),
+                },
+                CheckpointSpec {
+                    label: "500ms".to_owned(),
+                    seconds: 0,
+                    millis: Some(500),
+                },
+                CheckpointSpec {
+                    label: "1s500ms".to_owned(),
+                    seconds: 1,
+                    millis: Some(1_500),
                 },
                 CheckpointSpec {
                     label: "10s".to_owned(),
@@ -782,29 +805,49 @@ mod tests {
                     millis: None,
                 },
                 CheckpointSpec {
-                    label: "5m".to_owned(),
-                    seconds: 300,
+                    label: "1m30s".to_owned(),
+                    seconds: 90,
+                    millis: None,
+                },
+                CheckpointSpec {
+                    label: "2h".to_owned(),
+                    seconds: 7_200,
                     millis: None,
                 },
             ]
         );
         assert_eq!(ok[0].duration(), Duration::from_millis(50));
-        assert_eq!(ok[1].duration(), Duration::from_secs(10));
+        assert_eq!(ok[2].duration(), Duration::from_millis(1_500));
+        assert_eq!(ok[3].duration(), Duration::from_secs(10));
+        assert_eq!(ok[5].duration(), Duration::from_secs(90));
+        assert_eq!(ok[6].duration(), Duration::from_secs(7_200));
         assert!(parse_checkpoints("").unwrap().is_empty());
+
+        let spaced = parse_checkpoints("10s, 1m 30s").unwrap();
+        assert_eq!(spaced[1].label, "1m 30s");
+        assert_eq!(spaced[1].duration(), Duration::from_secs(90));
 
         for bad in [
             "5m,1m",
             "0s",
             "0ms",
+            "0m0s",
             "abc",
             "1s,1s",
             "50ms,50ms",
             "1000ms,1s",
             "60s,1m",
+            "90s,1m30s",
             "1s,",
             ",1s",
+            "1s,,2s",
+            "1s, ,2s",
+            "   ",
             "-5s",
             "10",
+            "500us",
+            "1s500us",
+            "999999999999999999999999s",
         ] {
             assert!(
                 parse_checkpoints(bad).is_err(),

@@ -1,14 +1,14 @@
 ---
-state: proposed
+state: implemented
 needs:
   - chrono-utc-timestamps
 touches:
   - Cargo.toml
   - Cargo.lock
   - src/core/display/format.rs
+  - src/core/display/mod.rs
   - src/core/display/tests.rs
   - src/bin/mux_e2e/cli.rs
-observed-commit: 9c9f6b6
 ---
 
 # Adopt humantime for duration parsing and formatting
