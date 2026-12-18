@@ -1,18 +1,19 @@
 ---
-state: proposed
+state: implemented
 needs:
   - explicit-state-machines-and-typing
   - dedup-bin-utilities
 touches:
-  - src/core/harness.rs
+  - Cargo.toml
+  - src/core/harness/
   - src/core/state.rs
+  - src/core/state/
   - src/launch/
   - src/setup/mod.rs
   - src/hooks/
   - src/bin/mux_e2e/
-  - src/bin/live_agents_test.rs
+  - src/bin/live_agents_test/
   - workarounds/harness/antigravity/src/canaries/
-observed-commit: 9c9f6b6
 ---
 
 # Internal HarnessAdapter trait and nested module splits

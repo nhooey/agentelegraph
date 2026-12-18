@@ -29,7 +29,13 @@ pub use filter::{
     SendTarget, SessionFilter, check_recipient_count_guard, glob_match, resolve_send_target,
     validate_idempotency_key, validate_wait_reply_seconds,
 };
-pub use harness::{AGENT_CONTEXT_ENV_VARS, Harness};
+pub use harness::{
+    AGENT_CONTEXT_ENV_VARS, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, EmbeddedAsset,
+    Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets, HarnessSetupKind,
+    LiveHeadlessInput, LiveHeadlessInvocation, MuxE2eLaunchFragment, MuxE2eLaunchInput,
+    MuxE2eStagedAssetKind, MuxE2eStagedFile, OpenCodeAdapter, PreToolUseHookSchema,
+    SHARED_SKILL_MD, build_headless_agy_mcp_config,
+};
 pub use model::{
     ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState, DeliveryStatus, DomainError,
     ExistingSession, IdempotencyKey, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody,

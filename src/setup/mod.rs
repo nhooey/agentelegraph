@@ -4,18 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::core::Harness;
+use crate::core::{Harness, HarnessAdapter, HarnessSetupKind, SHARED_SKILL_MD};
 
-const SKILL_MD: &str = include_str!("../../skills/agentelegraph/SKILL.md");
-const CLAUDE_PLUGIN_JSON: &str = include_str!("../../plugins/claude/.claude-plugin/plugin.json");
-const CLAUDE_MCP_JSON: &str = include_str!("../../plugins/claude/.mcp.json");
-const CLAUDE_HOOKS_JSON: &str = include_str!("../../plugins/claude/hooks/hooks.json");
-const ANTIGRAVITY_PLUGIN_JSON: &str = include_str!("../../plugins/antigravity/plugin.json");
-const ANTIGRAVITY_MCP_JSON: &str = include_str!("../../plugins/antigravity/mcp_config.json");
-const ANTIGRAVITY_HOOKS_JSON: &str = include_str!("../../plugins/antigravity/hooks.json");
-const CODEX_PLUGIN_JSON: &str = include_str!("../../plugins/codex/.codex-plugin/plugin.json");
-const CODEX_MCP_JSON: &str = include_str!("../../plugins/codex/.mcp.json");
-const OPENCODE_PLUGIN_TS: &str = include_str!("../../plugins/opencode/agentelegraph.ts");
 const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/modules/launchd-agent.plist.in");
 
 const DEFAULT_BROKER_HOST: &str = "127.0.0.1";
@@ -98,109 +88,14 @@ pub fn plan_setup(
 
     for &client in input.clients {
         match client {
-            SetupClient::Harness(Harness::ClaudeCode) => {
-                let root = input
-                    .home_dir
-                    .join(".claude")
-                    .join("plugins")
-                    .join("agentelegraph");
-                files.push(PlannedFile {
-                    path: root.join(".claude-plugin").join("plugin.json"),
-                    contents: CLAUDE_PLUGIN_JSON.to_owned(),
-                });
-                files.push(PlannedFile {
-                    path: root.join(".mcp.json"),
-                    contents: render_mcp_config(
-                        CLAUDE_MCP_JSON,
-                        &bin_str,
-                        input.broker_url,
-                        input.transport,
-                    ),
-                });
-                files.push(PlannedFile {
-                    path: root.join("hooks").join("hooks.json"),
-                    contents: render_hooks_config(CLAUDE_HOOKS_JSON, &bin_str),
-                });
-                files.push(PlannedFile {
-                    path: root.join("skills").join("agentelegraph").join("SKILL.md"),
-                    contents: SKILL_MD.to_owned(),
-                });
-            }
-            SetupClient::Harness(Harness::Antigravity) => {
-                let root = input
-                    .home_dir
-                    .join(".gemini")
-                    .join("config")
-                    .join("plugins")
-                    .join("agentelegraph");
-                files.push(PlannedFile {
-                    path: root.join("plugin.json"),
-                    contents: ANTIGRAVITY_PLUGIN_JSON.to_owned(),
-                });
-                files.push(PlannedFile {
-                    path: root.join("mcp_config.json"),
-                    contents: render_mcp_config(
-                        ANTIGRAVITY_MCP_JSON,
-                        &bin_str,
-                        input.broker_url,
-                        input.transport,
-                    ),
-                });
-                files.push(PlannedFile {
-                    path: root.join("hooks.json"),
-                    contents: render_hooks_config(ANTIGRAVITY_HOOKS_JSON, &bin_str),
-                });
-                files.push(PlannedFile {
-                    path: root.join("skills").join("agentelegraph").join("SKILL.md"),
-                    contents: SKILL_MD.to_owned(),
-                });
-            }
-            SetupClient::Harness(Harness::Codex) => {
-                let root = input
-                    .home_dir
-                    .join(".codex")
-                    .join("plugins")
-                    .join("agentelegraph");
-                files.push(PlannedFile {
-                    path: root.join(".codex-plugin").join("plugin.json"),
-                    contents: CODEX_PLUGIN_JSON.to_owned(),
-                });
-                files.push(PlannedFile {
-                    path: root.join(".mcp.json"),
-                    contents: render_mcp_config(
-                        CODEX_MCP_JSON,
-                        &bin_str,
-                        input.broker_url,
-                        input.transport,
-                    ),
-                });
-                files.push(PlannedFile {
-                    path: root.join("skills").join("agentelegraph").join("SKILL.md"),
-                    contents: SKILL_MD.to_owned(),
-                });
-            }
-            SetupClient::Harness(Harness::OpenCode) => {
-                let config_dir = input.home_dir.join(".config").join("opencode");
-                let config_path = opencode_config_path(input.home_dir);
-                if let Some(contents) =
-                    merge_opencode_mcp_config(existing_opencode_json, input.broker_url)
-                {
-                    files.push(PlannedFile {
-                        path: config_path,
-                        contents,
-                    });
-                }
-                files.push(PlannedFile {
-                    path: config_dir.join("plugins").join("agentelegraph.ts"),
-                    contents: OPENCODE_PLUGIN_TS.to_owned(),
-                });
-                files.push(PlannedFile {
-                    path: config_dir
-                        .join("skills")
-                        .join("agentelegraph")
-                        .join("SKILL.md"),
-                    contents: SKILL_MD.to_owned(),
-                });
+            SetupClient::Harness(harness) => {
+                plan_harness_setup(
+                    harness.adapter(),
+                    input,
+                    &bin_str,
+                    existing_opencode_json,
+                    &mut files,
+                );
             }
             SetupClient::ClaudeDesktop => {
                 let config_path = claude_desktop_config_path(input.home_dir, input.xdg_config_home);
@@ -228,6 +123,87 @@ pub fn plan_setup(
     }
 
     files
+}
+
+fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
+    segments
+        .iter()
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
+fn plan_harness_setup(
+    adapter: &dyn HarnessAdapter,
+    input: &SetupPlanInput<'_>,
+    bin_str: &str,
+    existing_opencode_json: Option<&str>,
+    files: &mut Vec<PlannedFile>,
+) {
+    let assets = adapter.plugin_assets();
+    match adapter.setup_kind() {
+        HarnessSetupKind::PluginBundle {
+            root_rel,
+            manifest_rel,
+            mcp_rel,
+            hooks_rel,
+        } => {
+            let root = join_segments(input.home_dir, root_rel);
+            if let Some(manifest) = assets.plugin_manifest {
+                files.push(PlannedFile {
+                    path: join_segments(&root, manifest_rel),
+                    contents: manifest.contents.to_owned(),
+                });
+            }
+            if let Some(mcp) = assets.mcp_config {
+                files.push(PlannedFile {
+                    path: join_segments(&root, mcp_rel),
+                    contents: render_mcp_config(
+                        mcp.contents,
+                        bin_str,
+                        input.broker_url,
+                        input.transport,
+                    ),
+                });
+            }
+            if let (Some(rel), Some(hooks)) = (hooks_rel, assets.hooks_config) {
+                files.push(PlannedFile {
+                    path: join_segments(&root, rel),
+                    contents: render_hooks_config(hooks.contents, bin_str),
+                });
+            }
+            files.push(PlannedFile {
+                path: root.join("skills").join("agentelegraph").join("SKILL.md"),
+                contents: SHARED_SKILL_MD.contents.to_owned(),
+            });
+        }
+        HarnessSetupKind::OpenCodeConfig {
+            config_dir_rel,
+            config_file_name,
+            plugin_script_rel,
+        } => {
+            let config_dir = join_segments(input.home_dir, config_dir_rel);
+            if let Some(contents) =
+                merge_opencode_mcp_config(existing_opencode_json, input.broker_url)
+            {
+                files.push(PlannedFile {
+                    path: config_dir.join(config_file_name),
+                    contents,
+                });
+            }
+            if let Some(script) = assets.plugin_script {
+                files.push(PlannedFile {
+                    path: join_segments(&config_dir, plugin_script_rel),
+                    contents: script.contents.to_owned(),
+                });
+            }
+            files.push(PlannedFile {
+                path: config_dir
+                    .join("skills")
+                    .join("agentelegraph")
+                    .join("SKILL.md"),
+                contents: SHARED_SKILL_MD.contents.to_owned(),
+            });
+        }
+    }
 }
 
 /// Thin filesystem shell around [`plan_setup`]: reads existing OpenCode and Claude Desktop
@@ -590,19 +566,14 @@ pub fn detect_installed_clients(
     let mut detected: Vec<SetupClient> = match path_env {
         Some(raw) => {
             let dirs: Vec<PathBuf> = std::env::split_paths(raw).collect();
-            [
-                Harness::ClaudeCode,
-                Harness::Antigravity,
-                Harness::Codex,
-                Harness::OpenCode,
-            ]
-            .into_iter()
-            .filter(|client| {
-                dirs.iter()
-                    .any(|dir| dir.join(client.binary_name()).is_file())
-            })
-            .map(SetupClient::Harness)
-            .collect()
+            Harness::ALL
+                .into_iter()
+                .filter(|client| {
+                    dirs.iter()
+                        .any(|dir| dir.join(client.adapter().binary_name()).is_file())
+                })
+                .map(SetupClient::Harness)
+                .collect()
         }
         None => Vec::new(),
     };
