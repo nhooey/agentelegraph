@@ -1,0 +1,224 @@
+//! Stateful randomized `proptest` differential harness asserting lockstep behavioral
+//! parity between [`InMemoryStore`] and [`SqliteStore`] (including on-disk restarts).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod ops;
+mod oracle;
+
+use agentelegraph::config::SqliteSynchronous;
+use agentelegraph::core::{
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs,
+};
+use agentelegraph::storage::{
+    BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+};
+use proptest::prelude::*;
+use proptest::test_runner::{Config as ProptestRunnerConfig, TestError, TestRunner};
+
+use crate::ops::arb_store_ops;
+use crate::oracle::{
+    InMemorySqliteStore, RestartableStore, TempSqliteStore, run_differential_sequence,
+};
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn sqlite_in_memory_matches_in_memory_store_across_random_ops(
+        ops in arb_store_ops(1..=60, false),
+    ) {
+        let mut reference = InMemoryStore::new();
+        let mut candidate = InMemorySqliteStore::new();
+        run_differential_sequence(&mut reference, &mut candidate, &ops)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 48,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn sqlite_file_with_restarts_matches_in_memory_store_across_random_ops(
+        ops in arb_store_ops(1..=45, true),
+    ) {
+        let mut reference = InMemoryStore::new();
+        let mut candidate = TempSqliteStore::new(SqliteSynchronous::Normal);
+        run_differential_sequence(&mut reference, &mut candidate, &ops)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn sqlite_file_full_sync_with_restarts_matches_in_memory_store(
+        ops in arb_store_ops(1..=25, true),
+    ) {
+        let mut reference = InMemoryStore::new();
+        let mut candidate = TempSqliteStore::new(SqliteSynchronous::Full);
+        run_differential_sequence(&mut reference, &mut candidate, &ops)?;
+    }
+}
+
+/// Deliberately buggy store wrapper that omits `mark_session_exited` mutations so we can
+/// verify the differential oracle catches divergences and shrinks them deterministically.
+struct FaultyExitStore(InMemoryStore);
+
+impl BrokerStore for FaultyExitStore {
+    fn health_check(&self) -> Result<(), StorageError> {
+        self.0.health_check()
+    }
+
+    fn list_sessions(
+        &self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Result<Vec<PeerSummary>, StorageError> {
+        self.0.list_sessions(now, ttl_seconds)
+    }
+
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError> {
+        self.0.get_session(session_id)
+    }
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        self.0.verify_session_secret(session_id, secret)
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.list_messages(query)
+    }
+
+    fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
+        self.0.register(input)
+    }
+
+    fn mark_session_exited(
+        &mut self,
+        _session_id: &SessionId,
+        _exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        // Synthetic bug: ignores clean-exit updates and always reports false.
+        Ok(false)
+    }
+
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
+        self.0.send_message(input)
+    }
+
+    fn drain_unread(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.drain_unread(session_id, now)
+    }
+
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.0
+            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        self.0.revoke_message(from_session, message_id, now)
+    }
+
+    fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
+        self.0.prune_expired(now, ttl_seconds)
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        self.0.load_mcp_session(mcp_session_id)
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        self.0.save_mcp_session(session)
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.0
+            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.0.delete_mcp_session(mcp_session_id)
+    }
+}
+
+impl RestartableStore for FaultyExitStore {
+    fn restart(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn synthetic_fault_injection_detects_divergence_and_shrinks_deterministically() {
+    let run_once = || {
+        let mut runner = TestRunner::new_with_rng(
+            ProptestRunnerConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestRunnerConfig::default()
+            },
+            proptest::test_runner::TestRng::deterministic_rng(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+            ),
+        );
+        let result = runner.run(&arb_store_ops(1..=25, false), |ops| {
+            let mut reference = InMemoryStore::new();
+            let mut candidate = FaultyExitStore(InMemoryStore::new());
+            run_differential_sequence(&mut reference, &mut candidate, &ops)
+        });
+        match result {
+            Err(TestError::Fail(_, minimal_ops)) => minimal_ops,
+            Ok(()) => panic!("expected synthetic fault to be detected by differential oracle"),
+            Err(TestError::Abort(reason)) => panic!("unexpected proptest abort: {reason}"),
+        }
+    };
+
+    let first = run_once();
+    let second = run_once();
+    assert_eq!(first, second, "shrinking must be deterministic");
+    assert!(
+        first.len() <= 2,
+        "expected minimal failing sequence (register + mark_session_exited), got {} ops: {first:?}",
+        first.len()
+    );
+}

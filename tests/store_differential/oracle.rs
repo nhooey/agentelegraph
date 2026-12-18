@@ -1,0 +1,855 @@
+//! Lockstep differential execution oracle comparing a reference [`RestartableStore`]
+//! against any candidate [`RestartableStore`].
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+
+use agentelegraph::config::SqliteSynchronous;
+use agentelegraph::core::{
+    DeliveryStatus, DomainError, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, MessageRecord,
+    RegisterInput, SendMessageInput, SessionId, SessionSecret, TimestampMs,
+};
+use agentelegraph::storage::sqlite::SqliteStore;
+use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
+use proptest::test_runner::TestCaseError;
+use tempfile::TempDir;
+
+use crate::ops::{
+    ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget, RecipientChoice, SecretChoice,
+    StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION, parse_idempotency_key, parse_secret,
+    parse_session_id, static_policy_for,
+};
+
+/// Extension of [`BrokerStore`] supporting simulated process restarts.
+///
+/// External `StorageBackend` plugins (Plan `08`) and durable backends can implement this trait
+/// to run the full differential sequence oracle without rewriting any step logic.
+pub trait RestartableStore: BrokerStore {
+    fn restart(&mut self) -> Result<(), StorageError>;
+}
+
+impl RestartableStore for InMemoryStore {
+    fn restart(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// In-memory SQLite wrapper implementing [`RestartableStore`] (no-op restart).
+pub struct InMemorySqliteStore(SqliteStore);
+
+impl InMemorySqliteStore {
+    pub fn new() -> Self {
+        let store =
+            SqliteStore::open(Path::new(":memory:"), 5_000, SqliteSynchronous::Full).unwrap();
+        Self(store)
+    }
+}
+
+impl BrokerStore for InMemorySqliteStore {
+    fn health_check(&self) -> Result<(), StorageError> {
+        self.0.health_check()
+    }
+
+    fn list_sessions(
+        &self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Result<Vec<agentelegraph::core::PeerSummary>, StorageError> {
+        self.0.list_sessions(now, ttl_seconds)
+    }
+
+    fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<agentelegraph::core::SessionRecord>, StorageError> {
+        self.0.get_session(session_id)
+    }
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        self.0.verify_session_secret(session_id, secret)
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.list_messages(query)
+    }
+
+    fn register(
+        &mut self,
+        input: RegisterInput,
+    ) -> Result<agentelegraph::storage::StoredRegistration, StorageError> {
+        self.0.register(input)
+    }
+
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        self.0.mark_session_exited(session_id, exited_at)
+    }
+
+    fn send_message(
+        &mut self,
+        input: SendMessageInput,
+    ) -> Result<agentelegraph::storage::StoredMessage, StorageError> {
+        self.0.send_message(input)
+    }
+
+    fn drain_unread(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.drain_unread(session_id, now)
+    }
+
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.0
+            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        self.0.revoke_message(from_session, message_id, now)
+    }
+
+    fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
+        self.0.prune_expired(now, ttl_seconds)
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        self.0.load_mcp_session(mcp_session_id)
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        self.0.save_mcp_session(session)
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.0
+            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.0.delete_mcp_session(mcp_session_id)
+    }
+}
+
+impl RestartableStore for InMemorySqliteStore {
+    fn restart(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// On-disk temporary WAL-mode [`SqliteStore`] that closes and reopens its database file on
+/// [`RestartableStore::restart`].
+pub struct TempSqliteStore {
+    _dir: TempDir,
+    db_path: PathBuf,
+    synchronous: SqliteSynchronous,
+    inner: Option<SqliteStore>,
+}
+
+impl TempSqliteStore {
+    pub fn new(synchronous: SqliteSynchronous) -> Self {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("differential.sqlite3");
+        let store = SqliteStore::open(&db_path, 5_000, synchronous).unwrap();
+        Self {
+            _dir: dir,
+            db_path,
+            synchronous,
+            inner: Some(store),
+        }
+    }
+
+    fn inner(&self) -> &SqliteStore {
+        self.inner.as_ref().unwrap()
+    }
+
+    fn inner_mut(&mut self) -> &mut SqliteStore {
+        self.inner.as_mut().unwrap()
+    }
+}
+
+impl BrokerStore for TempSqliteStore {
+    fn health_check(&self) -> Result<(), StorageError> {
+        self.inner().health_check()
+    }
+
+    fn list_sessions(
+        &self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Result<Vec<agentelegraph::core::PeerSummary>, StorageError> {
+        self.inner().list_sessions(now, ttl_seconds)
+    }
+
+    fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<agentelegraph::core::SessionRecord>, StorageError> {
+        self.inner().get_session(session_id)
+    }
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        self.inner().verify_session_secret(session_id, secret)
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner().list_messages(query)
+    }
+
+    fn register(
+        &mut self,
+        input: RegisterInput,
+    ) -> Result<agentelegraph::storage::StoredRegistration, StorageError> {
+        self.inner_mut().register(input)
+    }
+
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        self.inner_mut().mark_session_exited(session_id, exited_at)
+    }
+
+    fn send_message(
+        &mut self,
+        input: SendMessageInput,
+    ) -> Result<agentelegraph::storage::StoredMessage, StorageError> {
+        self.inner_mut().send_message(input)
+    }
+
+    fn drain_unread(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner_mut().drain_unread(session_id, now)
+    }
+
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.inner_mut()
+            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        self.inner_mut()
+            .revoke_message(from_session, message_id, now)
+    }
+
+    fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
+        self.inner_mut().prune_expired(now, ttl_seconds)
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        self.inner().load_mcp_session(mcp_session_id)
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        self.inner_mut().save_mcp_session(session)
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.inner_mut()
+            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.inner_mut().delete_mcp_session(mcp_session_id)
+    }
+}
+
+impl RestartableStore for TempSqliteStore {
+    fn restart(&mut self) -> Result<(), StorageError> {
+        // Explicitly drop the live connection before reopening the same file path.
+        drop(self.inner.take());
+        let reopened = SqliteStore::open(&self.db_path, 5_000, self.synchronous)?;
+        self.inner = Some(reopened);
+        Ok(())
+    }
+}
+
+/// Comparable projection of `Result<T, StorageError>` for parity assertions.
+#[derive(Debug, PartialEq, Eq)]
+enum ComparableResult<'a, T> {
+    Ok(&'a T),
+    DomainErr(&'a DomainError),
+}
+
+fn project_result<'a, T>(
+    label: &str,
+    step: usize,
+    side: &str,
+    res: &'a Result<T, StorageError>,
+) -> Result<ComparableResult<'a, T>, TestCaseError> {
+    match res {
+        Ok(val) => Ok(ComparableResult::Ok(val)),
+        Err(StorageError::Domain(err)) => Ok(ComparableResult::DomainErr(err)),
+        Err(StorageError::Sqlite(err)) => Err(TestCaseError::fail(format!(
+            "step {step} ({label}): unexpected {side} sqlite error: {err}"
+        ))),
+        Err(StorageError::Serialization(err)) => Err(TestCaseError::fail(format!(
+            "step {step} ({label}): unexpected {side} serialization error: {err}"
+        ))),
+        Err(StorageError::Io { path, message }) => Err(TestCaseError::fail(format!(
+            "step {step} ({label}): unexpected {side} I/O error at {path}: {message}"
+        ))),
+    }
+}
+
+fn compare_results<T: PartialEq + Debug>(
+    label: &str,
+    step: usize,
+    reference: &Result<T, StorageError>,
+    candidate: &Result<T, StorageError>,
+) -> Result<(), TestCaseError> {
+    let ref_proj = project_result(label, step, "reference", reference)?;
+    let cand_proj = project_result(label, step, "candidate", candidate)?;
+    if ref_proj != cand_proj {
+        return Err(TestCaseError::fail(format!(
+            "step {step} ({label}): store divergence\n  reference: {ref_proj:?}\n  candidate: {cand_proj:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Mutable logical state tracked by the step driver to synthesize realistic secrets,
+/// timestamps, and message-ID targets without depending on either store's internals.
+struct OracleTracker {
+    now_ms: i64,
+    current_secrets: BTreeMap<SessionId, SessionSecret>,
+    previous_secrets: BTreeMap<SessionId, SessionSecret>,
+    seen_message_ids: Vec<MessageId>,
+}
+
+impl OracleTracker {
+    fn new() -> Self {
+        Self {
+            now_ms: 10_000,
+            current_secrets: BTreeMap::new(),
+            previous_secrets: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+        }
+    }
+
+    fn now(&self) -> TimestampMs {
+        TimestampMs::new(self.now_ms).unwrap()
+    }
+
+    fn timestamp_minus(&self, back_ms: i64) -> TimestampMs {
+        TimestampMs::new(self.now_ms.saturating_sub(back_ms).max(0)).unwrap()
+    }
+
+    fn resolve_secret(
+        &self,
+        session_name: &str,
+        session_id: &SessionId,
+        choice: SecretChoice,
+    ) -> Option<SessionSecret> {
+        match choice {
+            SecretChoice::None => None,
+            SecretChoice::CurrentStored => self.current_secrets.get(session_id).cloned(),
+            SecretChoice::PreviousStale => self.previous_secrets.get(session_id).cloned(),
+            SecretChoice::StaticConfigured => {
+                static_policy_for(session_name).map(|policy| policy.secret)
+            }
+            SecretChoice::Wrong => Some(parse_secret("sec-wrong")),
+        }
+    }
+
+    fn record_secret(&mut self, session_id: &SessionId, new_secret: SessionSecret) {
+        if let Some(prev) = self
+            .current_secrets
+            .insert(session_id.clone(), new_secret.clone())
+            && prev != new_secret
+        {
+            self.previous_secrets.insert(session_id.clone(), prev);
+        }
+    }
+
+    fn resolve_message_target(&self, target: MessageTarget) -> MessageId {
+        match target {
+            MessageTarget::Earliest => self
+                .seen_message_ids
+                .first()
+                .copied()
+                .unwrap_or_else(|| MessageId::new(1).unwrap()),
+            MessageTarget::Latest => self
+                .seen_message_ids
+                .last()
+                .copied()
+                .unwrap_or_else(|| MessageId::new(1).unwrap()),
+            MessageTarget::ByIndex(idx) => {
+                if self.seen_message_ids.is_empty() {
+                    MessageId::new(1).unwrap()
+                } else {
+                    self.seen_message_ids[idx % self.seen_message_ids.len()]
+                }
+            }
+            MessageTarget::Unknown(raw) => MessageId::new(raw.max(1)).unwrap(),
+        }
+    }
+
+    fn record_message_id(&mut self, id: MessageId) {
+        if !self.seen_message_ids.contains(&id) {
+            self.seen_message_ids.push(id);
+        }
+    }
+}
+
+/// Runs `ops` in lockstep against `reference` and `candidate`, asserting identical return values,
+/// error variants, invariants, and full observable state after every step.
+pub fn run_differential_sequence<R: RestartableStore, C: RestartableStore>(
+    reference: &mut R,
+    candidate: &mut C,
+    ops: &[StoreOp],
+) -> Result<(), TestCaseError> {
+    let mut tracker = OracleTracker::new();
+
+    for (step, op) in ops.iter().enumerate() {
+        apply_op(step, op, &mut tracker, reference, candidate)?;
+        assert_observable_state_parity(step, &tracker, reference, candidate)?;
+    }
+    Ok(())
+}
+
+fn apply_op<R: RestartableStore, C: RestartableStore>(
+    step: usize,
+    op: &StoreOp,
+    tracker: &mut OracleTracker,
+    reference: &mut R,
+    candidate: &mut C,
+) -> Result<(), TestCaseError> {
+    match op {
+        StoreOp::AdvanceClock { delta_ms } => {
+            tracker.now_ms = tracker.now_ms.saturating_add(*delta_ms);
+        }
+        StoreOp::Register {
+            session_idx,
+            vendor,
+            workspace,
+            description,
+            supports_claude_channel,
+            mode,
+            caller_already_bound,
+            secret_choice,
+            has_active_listener,
+            ttl_seconds,
+        } => {
+            let session_name = ALL_SESSIONS[*session_idx];
+            let session_id = parse_session_id(session_name);
+            let provided_secret = tracker.resolve_secret(session_name, &session_id, *secret_choice);
+            let generated_secret = parse_secret(&format!("sec-gen-{step}"));
+            let input = RegisterInput {
+                session_id: session_id.clone(),
+                vendor: vendor.clone(),
+                workspace: workspace.clone(),
+                description: description.clone(),
+                supports_claude_channel: *supports_claude_channel,
+                mode: *mode,
+                caller_already_bound: *caller_already_bound,
+                provided_secret,
+                generated_secret,
+                has_active_listener: *has_active_listener,
+                session_ttl_seconds: *ttl_seconds,
+                static_identity: static_policy_for(session_name),
+                now: tracker.now(),
+            };
+            let ref_res = reference.register(input.clone());
+            let cand_res = candidate.register(input);
+            compare_results("register", step, &ref_res, &cand_res)?;
+            if let Ok(stored) = ref_res {
+                tracker.record_secret(&session_id, stored.session_secret);
+            }
+        }
+        StoreOp::MarkSessionExited { session_idx } => {
+            let session_id = parse_session_id(ALL_SESSIONS[*session_idx]);
+            let now = tracker.now();
+            let ref_res = reference.mark_session_exited(&session_id, now);
+            let cand_res = candidate.mark_session_exited(&session_id, now);
+            compare_results("mark_session_exited", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::SendMessage {
+            from_idx,
+            to,
+            thread_id,
+            idempotency_key,
+            body,
+            metadata,
+        } => {
+            let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
+            let to_session = match *to {
+                RecipientChoice::Pool(idx) => parse_session_id(ALL_SESSIONS[idx]),
+                RecipientChoice::UnknownGhost => parse_session_id(UNKNOWN_TARGET_SESSION),
+            };
+            let input = SendMessageInput {
+                from_session,
+                to_session,
+                thread_id: thread_id.clone(),
+                idempotency_key: idempotency_key.as_deref().map(parse_idempotency_key),
+                body: body.clone(),
+                metadata: metadata.clone(),
+                now: tracker.now(),
+            };
+            let ref_res = reference.send_message(input.clone());
+            let cand_res = candidate.send_message(input);
+            compare_results("send_message", step, &ref_res, &cand_res)?;
+            if let Ok(stored) = ref_res {
+                tracker.record_message_id(stored.message.id);
+            }
+        }
+        StoreOp::DrainUnread {
+            session_idx,
+            backdate_ms,
+            verify_immediate_redrain_empty,
+        } => {
+            let session_id = parse_session_id(ALL_SESSIONS[*session_idx]);
+            let drain_now = tracker.timestamp_minus(*backdate_ms);
+            let ref_res = reference.drain_unread(&session_id, drain_now);
+            let cand_res = candidate.drain_unread(&session_id, drain_now);
+            compare_results("drain_unread", step, &ref_res, &cand_res)?;
+            if let Ok(ref drained) = ref_res {
+                assert_fifo_delivered(step, "drain_unread", &session_id, drain_now, drained)?;
+            }
+            if *verify_immediate_redrain_empty {
+                let ref_again = reference.drain_unread(&session_id, drain_now);
+                let cand_again = candidate.drain_unread(&session_id, drain_now);
+                compare_results("drain_unread_redrain", step, &ref_again, &cand_again)?;
+                if let Ok(ref redrained) = ref_again
+                    && !redrained.is_empty()
+                {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (drain_unread_redrain): expected empty immediate re-drain, got {} messages",
+                        redrained.len()
+                    )));
+                }
+            }
+        }
+        StoreOp::DrainMatchingReply {
+            to_idx,
+            from_idx,
+            thread_id,
+            since_back_ms,
+            backdate_ms,
+        } => {
+            let to_session = parse_session_id(ALL_SESSIONS[*to_idx]);
+            let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
+            let since = tracker.timestamp_minus(*since_back_ms);
+            let drain_now = tracker.timestamp_minus(*backdate_ms);
+            let ref_res = reference.drain_matching_reply(
+                &to_session,
+                &from_session,
+                thread_id.as_deref(),
+                since,
+                drain_now,
+            );
+            let cand_res = candidate.drain_matching_reply(
+                &to_session,
+                &from_session,
+                thread_id.as_deref(),
+                since,
+                drain_now,
+            );
+            compare_results("drain_matching_reply", step, &ref_res, &cand_res)?;
+            if let Ok(Some(ref reply)) = ref_res {
+                assert_fifo_delivered(
+                    step,
+                    "drain_matching_reply",
+                    &to_session,
+                    drain_now,
+                    std::slice::from_ref(reply),
+                )?;
+            }
+        }
+        StoreOp::ListMessages {
+            caller_idx,
+            peer_idx,
+            thread_id,
+            since_target,
+            limit,
+        } => {
+            let query = MessageHistoryQuery {
+                caller_session: parse_session_id(ALL_SESSIONS[*caller_idx]),
+                peer: peer_idx.map(|idx| parse_session_id(ALL_SESSIONS[idx])),
+                thread_id: thread_id.clone(),
+                since_id: since_target.map(|t| tracker.resolve_message_target(t)),
+                limit: *limit,
+            };
+            let ref_res = reference.list_messages(&query);
+            let cand_res = candidate.list_messages(&query);
+            compare_results("list_messages", step, &ref_res, &cand_res)?;
+            if let Ok(ref rows) = ref_res {
+                assert_history_invariants(step, &query, rows)?;
+            }
+        }
+        StoreOp::ListSessions { ttl_seconds } => {
+            let now = tracker.now();
+            let ref_res = reference.list_sessions(now, *ttl_seconds);
+            let cand_res = candidate.list_sessions(now, *ttl_seconds);
+            compare_results("list_sessions", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::RevokeMessage { caller_idx, target } => {
+            let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
+            let message_id = tracker.resolve_message_target(*target);
+            let now = tracker.now();
+            let ref_res = reference.revoke_message(&caller, message_id, now);
+            let cand_res = candidate.revoke_message(&caller, message_id, now);
+            compare_results("revoke_message", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::PruneExpired { ttl_seconds } => {
+            let now = tracker.now();
+            let ref_res = reference.prune_expired(now, *ttl_seconds);
+            let cand_res = candidate.prune_expired(now, *ttl_seconds);
+            compare_results("prune_expired", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::SaveMcpSession {
+            mcp_idx,
+            payload_idx,
+            bound_session_idx,
+        } => {
+            let session = StoredMcpSession {
+                mcp_session_id: MCP_SESSIONS[*mcp_idx].to_owned(),
+                initialize_params_json: MCP_INIT_PAYLOADS[*payload_idx].to_owned(),
+                bound_session_id: bound_session_idx.map(|idx| parse_session_id(ALL_SESSIONS[idx])),
+                updated_at_ms: tracker.now(),
+            };
+            let ref_res = reference.save_mcp_session(&session);
+            let cand_res = candidate.save_mcp_session(&session);
+            compare_results("save_mcp_session", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::BindMcpSession {
+            mcp_idx,
+            session_idx,
+        } => {
+            let mcp_id = MCP_SESSIONS[*mcp_idx];
+            let bound = parse_session_id(ALL_SESSIONS[*session_idx]);
+            let now = tracker.now();
+            let ref_res = reference.bind_mcp_session(mcp_id, &bound, now);
+            let cand_res = candidate.bind_mcp_session(mcp_id, &bound, now);
+            compare_results("bind_mcp_session", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::DeleteMcpSession { mcp_idx } => {
+            let mcp_id = MCP_SESSIONS[*mcp_idx];
+            let ref_res = reference.delete_mcp_session(mcp_id);
+            let cand_res = candidate.delete_mcp_session(mcp_id);
+            compare_results("delete_mcp_session", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::Restart => {
+            let ref_res = reference.restart();
+            let cand_res = candidate.restart();
+            compare_results("restart", step, &ref_res, &cand_res)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_fifo_delivered(
+    step: usize,
+    label: &str,
+    recipient: &SessionId,
+    delivered_at: TimestampMs,
+    drained: &[MessageRecord],
+) -> Result<(), TestCaseError> {
+    for pair in drained.windows(2) {
+        if pair[0].id >= pair[1].id {
+            return Err(TestCaseError::fail(format!(
+                "step {step} ({label}): expected strictly ascending FIFO message IDs, saw {} then {}",
+                pair[0].id, pair[1].id
+            )));
+        }
+    }
+    for msg in drained {
+        if msg.to_session != *recipient {
+            return Err(TestCaseError::fail(format!(
+                "step {step} ({label}): drained message {} belonged to {}, expected {}",
+                msg.id, msg.to_session, recipient
+            )));
+        }
+        if msg.status != (DeliveryStatus::Delivered { at: delivered_at }) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} ({label}): drained message {} had status {:?}, expected Delivered({delivered_at:?})",
+                msg.id, msg.status
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn assert_history_invariants(
+    step: usize,
+    query: &MessageHistoryQuery,
+    rows: &[MessageRecord],
+) -> Result<(), TestCaseError> {
+    let effective_limit = query.effective_limit();
+    if rows.len() > effective_limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (list_messages): returned {} rows exceeding effective_limit {effective_limit}",
+            rows.len()
+        )));
+    }
+    for pair in rows.windows(2) {
+        if pair[0].id >= pair[1].id {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (list_messages): expected strictly ascending IDs, saw {} then {}",
+                pair[0].id, pair[1].id
+            )));
+        }
+    }
+    let normalized_thread = query.normalized_thread_id();
+    for msg in rows {
+        if let Some(since_id) = query.since_id
+            && msg.id <= since_id
+        {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (list_messages): returned message {} <= since_id {}",
+                msg.id, since_id
+            )));
+        }
+        if !query.matches_scope_and_filters(msg, normalized_thread.as_deref()) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (list_messages): returned out-of-scope message {} for query {query:?}",
+                msg.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies full observable state equivalence across health, sessions, secrets,
+/// non-destructive message history, and persisted MCP sessions.
+fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
+    step: usize,
+    tracker: &OracleTracker,
+    reference: &R,
+    candidate: &C,
+) -> Result<(), TestCaseError> {
+    let now = tracker.now();
+    compare_results(
+        "state.health_check",
+        step,
+        &reference.health_check(),
+        &candidate.health_check(),
+    )?;
+
+    for &ttl in TTL_BUCKETS_SECS {
+        compare_results(
+            "state.list_sessions",
+            step,
+            &reference.list_sessions(now, ttl),
+            &candidate.list_sessions(now, ttl),
+        )?;
+    }
+
+    let wrong_secret = parse_secret("sec-wrong");
+    for &name in ALL_SESSIONS {
+        let sid = parse_session_id(name);
+        compare_results(
+            "state.get_session",
+            step,
+            &reference.get_session(&sid),
+            &candidate.get_session(&sid),
+        )?;
+
+        compare_results(
+            "state.verify_wrong_secret",
+            step,
+            &reference.verify_session_secret(&sid, &wrong_secret),
+            &candidate.verify_session_secret(&sid, &wrong_secret),
+        )?;
+        if let Some(secret) = tracker.current_secrets.get(&sid) {
+            compare_results(
+                "state.verify_current_secret",
+                step,
+                &reference.verify_session_secret(&sid, secret),
+                &candidate.verify_session_secret(&sid, secret),
+            )?;
+        }
+        if let Some(secret) = tracker.previous_secrets.get(&sid) {
+            compare_results(
+                "state.verify_previous_secret",
+                step,
+                &reference.verify_session_secret(&sid, secret),
+                &candidate.verify_session_secret(&sid, secret),
+            )?;
+        }
+
+        let history_query = MessageHistoryQuery {
+            limit: MAX_HISTORY_LIMIT,
+            ..MessageHistoryQuery::new(sid)
+        };
+        compare_results(
+            "state.list_messages",
+            step,
+            &reference.list_messages(&history_query),
+            &candidate.list_messages(&history_query),
+        )?;
+    }
+
+    for &mcp_id in MCP_SESSIONS {
+        compare_results(
+            "state.load_mcp_session",
+            step,
+            &reference.load_mcp_session(mcp_id),
+            &candidate.load_mcp_session(mcp_id),
+        )?;
+    }
+
+    Ok(())
+}

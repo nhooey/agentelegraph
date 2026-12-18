@@ -77,7 +77,7 @@ pub fn strip_ansi(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -154,5 +154,203 @@ mod tests {
             stripper.strip_into(std::slice::from_ref(byte), &mut streamed);
         }
         assert_eq!(streamed, b"beforeafter");
+    }
+
+    /// Partitions `input` into contiguous slices according to `sizes` (preserving
+    /// zero-length chunks) and appends any unconsumed tail as a final chunk.
+    pub(crate) fn split_chunks<'a>(input: &'a [u8], sizes: &[usize]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::with_capacity(sizes.len() + 1);
+        let mut rest = input;
+        for &size in sizes {
+            let take = size.min(rest.len());
+            let (head, tail) = rest.split_at(take);
+            chunks.push(head);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            chunks.push(rest);
+        }
+        chunks
+    }
+
+    /// Generates well-formed VT100/ANSI escape sequences (CSI/SGR, OSC with BEL/ST,
+    /// DCS/APC/PM/SOS control strings, charset designations, and two-byte escapes).
+    pub(crate) fn arb_well_formed_ansi_escape() -> impl proptest::strategy::Strategy<Value = Vec<u8>>
+    {
+        use proptest::prelude::*;
+
+        let csi = (
+            prop::collection::vec(0x30_u8..=0x3f_u8, 0..=12),
+            prop::collection::vec(0x20_u8..=0x2f_u8, 0..=2),
+            0x40_u8..=0x7e_u8,
+        )
+            .prop_map(|(params, inter, final_byte)| {
+                let mut seq = Vec::with_capacity(2 + params.len() + inter.len() + 1);
+                seq.extend_from_slice(b"\x1b[");
+                seq.extend_from_slice(&params);
+                seq.extend_from_slice(&inter);
+                seq.push(final_byte);
+                seq
+            });
+
+        let osc_payload = prop::collection::vec(
+            prop_oneof![
+                Just(b"0;title".to_vec()),
+                Just("2;🚀 window".as_bytes().to_vec()),
+                Just(b"8;;https://example.com".to_vec()),
+                Just(b"8;;".to_vec()),
+                (0x20_u8..=0x7e_u8).prop_map(|b| vec![b]),
+            ],
+            0..=4,
+        );
+        let osc = (osc_payload, any::<bool>()).prop_map(|(parts, use_st)| {
+            let mut seq = b"\x1b]".to_vec();
+            for part in parts {
+                seq.extend_from_slice(&part);
+            }
+            if use_st {
+                seq.extend_from_slice(b"\x1b\\");
+            } else {
+                seq.push(0x07);
+            }
+            seq
+        });
+
+        let control_string = (
+            prop::sample::select(&b"P_^X"[..]),
+            prop::collection::vec(0x20_u8..=0x7e_u8, 0..=16),
+        )
+            .prop_map(|(intro, payload)| {
+                let mut seq = Vec::with_capacity(4 + payload.len());
+                seq.push(0x1b);
+                seq.push(intro);
+                seq.extend_from_slice(&payload);
+                seq.extend_from_slice(b"\x1b\\");
+                seq
+            });
+
+        const CHARSET_OR_TWO_BYTE: &[&[u8]] = &[
+            b"\x1b(B", b"\x1b)0", b"\x1b*A", b"\x1b+B", b"\x1b7", b"\x1b8", b"\x1b=", b"\x1b>",
+        ];
+        let charset_or_two_byte =
+            prop::sample::select(CHARSET_OR_TWO_BYTE).prop_map(<[u8]>::to_vec);
+
+        prop_oneof![
+            5 => csi,
+            3 => osc,
+            2 => control_string,
+            2 => charset_or_two_byte,
+        ]
+    }
+
+    #[allow(clippy::panic)]
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_structured_ansi_segment() -> impl Strategy<Value = Vec<u8>> {
+            let plain_ascii = "[a-zA-Z0-9 _.:/\\-]{1,12}".prop_map(String::into_bytes);
+            let multibyte_utf8 = prop_oneof![
+                Just("中文".as_bytes().to_vec()),
+                Just("日本語".as_bytes().to_vec()),
+                Just("cafe\u{0301}".as_bytes().to_vec()),
+                Just("🚀⚠️⏳✅".as_bytes().to_vec()),
+                any::<char>().prop_map(|c| {
+                    let mut buf = [0_u8; 4];
+                    c.encode_utf8(&mut buf).as_bytes().to_vec()
+                }),
+            ];
+            let control_bytes = prop::sample::select(&[b'\r', b'\n', b'\t', 0x07_u8, 0x08_u8][..])
+                .prop_map(|b| vec![b]);
+            let malformed_escape = prop_oneof![
+                Just(b"\x1b".to_vec()),
+                Just(b"\x1b[".to_vec()),
+                Just(b"\x1b[38;5;".to_vec()),
+                Just(b"\x1b]0;unterminated".to_vec()),
+                Just(b"\x1bPtruncated".to_vec()),
+                Just(b"\x1b[\x1b[0m".to_vec()),
+                prop::collection::vec(0x80_u8..=0xff_u8, 1..=4),
+            ];
+
+            prop_oneof![
+                4 => plain_ascii,
+                4 => multibyte_utf8,
+                5 => arb_well_formed_ansi_escape(),
+                2 => control_bytes,
+                2 => malformed_escape,
+            ]
+        }
+
+        fn arb_structured_ansi_stream() -> impl Strategy<Value = Vec<u8>> {
+            prop::collection::vec(arb_structured_ansi_segment(), 0..=24)
+                .prop_map(|segments| segments.concat())
+        }
+
+        fn arb_chunk_sizes() -> impl Strategy<Value = Vec<usize>> {
+            prop::collection::vec(0_usize..=16, 0..=64)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn chunked_ansi_stripper_matches_single_shot_on_structured_streams(
+                stream in arb_structured_ansi_stream(),
+                chunk_sizes in arb_chunk_sizes(),
+            ) {
+                let single_shot = strip_ansi_bytes(&stream);
+
+                let mut chunked_stripper = AnsiStripper::new();
+                let mut chunked_out = Vec::new();
+                for chunk in split_chunks(&stream, &chunk_sizes) {
+                    chunked_stripper.strip_into(chunk, &mut chunked_out);
+                }
+                prop_assert_eq!(&chunked_out, &single_shot);
+
+                let mut byte_stripper = AnsiStripper::new();
+                let mut byte_out = Vec::new();
+                for byte in &stream {
+                    byte_stripper.strip_into(std::slice::from_ref(byte), &mut byte_out);
+                }
+                prop_assert_eq!(&byte_out, &single_shot);
+            }
+
+            #[test]
+            fn chunked_ansi_stripper_matches_single_shot_on_arbitrary_bytes(
+                stream in prop::collection::vec(any::<u8>(), 0..=256),
+                chunk_sizes in arb_chunk_sizes(),
+            ) {
+                let single_shot = strip_ansi_bytes(&stream);
+
+                let mut chunked_stripper = AnsiStripper::new();
+                let mut chunked_out = Vec::new();
+                for chunk in split_chunks(&stream, &chunk_sizes) {
+                    chunked_stripper.strip_into(chunk, &mut chunked_out);
+                }
+                prop_assert_eq!(chunked_out, single_shot);
+            }
+
+            #[test]
+            fn strip_ansi_is_idempotent_on_utf8_streams_with_escapes(
+                parts in prop::collection::vec(
+                    prop_oneof![
+                        "[^\\x1b]{0,16}",
+                        arb_well_formed_ansi_escape()
+                            .prop_map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    ],
+                    0..=16,
+                ),
+            ) {
+                let raw = parts.concat();
+                let once = strip_ansi(&raw);
+                let twice = strip_ansi(&once);
+                prop_assert_eq!(&twice, &once);
+                prop_assert!(!once.contains('\x1b'));
+            }
+        }
     }
 }
