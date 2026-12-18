@@ -19,7 +19,7 @@ use crate::protocol::mcp::{
 };
 use crate::storage::StorageError;
 
-use super::service::{BrokerError, BrokerService, now_ms};
+use super::service::{BrokerError, BrokerService};
 use super::wait::wait_heartbeat_interval;
 
 /// Maximum wall-clock duration a foreground `send_message(..., wait_reply_seconds)` call may block.
@@ -102,7 +102,7 @@ impl BrokerService {
         )?;
         let wait_reply_seconds =
             validate_wait_reply_seconds(params.wait_reply_seconds, &target, params.dry_run)?;
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
 
         match target {
             SendTarget::Single(to_session) => {
@@ -276,7 +276,7 @@ impl BrokerService {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
 
-                    let drain_now = now_ms()?;
+                    let drain_now = self.clock.now_ms()?;
                     let claimed = {
                         let mut store = self.store.lock().await;
                         if self.shutdown_token.is_cancelled()
@@ -334,7 +334,7 @@ impl BrokerService {
             ReplyWaitOutcome::Cancelled => (None, false, outbound_rendered),
             ReplyWaitOutcome::Received(reply_record) => {
                 if echo_rendered {
-                    let reply_now = now_ms()?;
+                    let reply_now = self.clock.now_ms()?;
                     let reply_card = format_inbound_message_with_style(
                         &reply_record,
                         reply_now,
@@ -577,7 +577,7 @@ impl BrokerService {
             )
             .await?;
         let message_id = MessageId::new(params.message_id)?;
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
 
         let message = {
             let mut store = self.store.lock().await;

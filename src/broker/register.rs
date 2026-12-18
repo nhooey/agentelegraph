@@ -11,7 +11,7 @@ use crate::core::{
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
 
-use super::service::{BrokerError, BrokerService, now_ms};
+use super::service::{BrokerError, BrokerService};
 
 impl BrokerService {
     pub async fn register(
@@ -39,7 +39,7 @@ impl BrokerService {
         let caller_already_bound = bound_session.is_some_and(|bound| *bound == session_id);
 
         let mode = params.mode.unwrap_or_default();
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let (stored, active_peers) = {
             let mut store = self.store.lock().await;
             let has_active_listener = self.has_active_listener(&session_id);

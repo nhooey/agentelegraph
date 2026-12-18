@@ -2,6 +2,9 @@
 
 pub mod sqlite;
 
+#[cfg(test)]
+mod contract_tests;
+
 use std::collections::BTreeMap;
 
 use crate::core::{

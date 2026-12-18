@@ -1,0 +1,961 @@
+//! Generic `BrokerStore` contract test suite verifying behavioral parity across
+//! `InMemoryStore` and WAL-mode in-memory `SqliteStore`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::config::SqliteSynchronous;
+use crate::core::{
+    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, MessageId, RegisterInput,
+    RegisterMode, SendMessageInput, SessionId, SessionSecret, TimestampMs,
+};
+
+use super::sqlite::SqliteStore;
+use super::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
+
+fn sid(raw: &str) -> SessionId {
+    SessionId::parse(raw).unwrap()
+}
+
+fn sec(raw: &str) -> SessionSecret {
+    SessionSecret::parse(raw).unwrap()
+}
+
+fn ts(ms: i64) -> TimestampMs {
+    TimestampMs::new(ms).unwrap()
+}
+
+fn register_input(
+    session_id: &str,
+    vendor: Harness,
+    secret: &str,
+    now_ms: i64,
+    ttl_seconds: u64,
+) -> RegisterInput {
+    RegisterInput {
+        session_id: sid(session_id),
+        vendor: ClientVendor::Known(vendor),
+        workspace: "/repo/project".to_owned(),
+        description: None,
+        supports_claude_channel: false,
+        mode: RegisterMode::Listen,
+        caller_already_bound: false,
+        provided_secret: None,
+        generated_secret: sec(secret),
+        has_active_listener: false,
+        session_ttl_seconds: ttl_seconds,
+        now: ts(now_ms),
+    }
+}
+
+/// Runs the complete `BrokerStore` behavioral contract against any backend factory.
+pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
+    contract_health_check(make_store);
+    contract_register_validation_and_secret_verification(make_store);
+    contract_register_refresh_and_expiry_reclaim(make_store);
+    contract_mark_session_exited_and_reclaim(make_store);
+    contract_list_sessions_ordering_ttl_and_unread_counts(make_store);
+    contract_send_and_drain_unread_fifo(make_store);
+    contract_drain_matching_reply(make_store);
+    contract_revoke_message(make_store);
+    contract_prune_expired(make_store);
+    contract_mcp_sessions_round_trip(make_store);
+}
+
+fn contract_health_check<S: BrokerStore>(make_store: fn() -> S) {
+    let store = make_store();
+    store.health_check().unwrap();
+    assert!(store.get_session(&sid("missing")).unwrap().is_none());
+    assert!(
+        !store
+            .verify_session_secret(&sid("missing"), &sec("any-secret"))
+            .unwrap()
+    );
+}
+
+fn contract_register_validation_and_secret_verification<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    // Reject empty and /nix/store workspaces.
+    let empty_ws = store.register(RegisterInput {
+        workspace: "   ".to_owned(),
+        ..register_input("bad-empty", Harness::Codex, "sec-1", 1_000, 3_600)
+    });
+    assert!(matches!(
+        empty_ws,
+        Err(StorageError::Domain(DomainError::EmptyWorkspace))
+    ));
+
+    let nix_ws = store.register(RegisterInput {
+        workspace: "/nix/store/abc123-pkg".to_owned(),
+        ..register_input("bad-nix", Harness::Codex, "sec-1", 1_000, 3_600)
+    });
+    assert!(matches!(
+        nix_ws,
+        Err(StorageError::Domain(DomainError::NixStoreWorkspace { .. }))
+    ));
+
+    // Fresh registration normalizes workspace and blank description.
+    let created = store
+        .register(RegisterInput {
+            workspace: "  /repo/app  ".to_owned(),
+            description: Some("   ".to_owned()),
+            supports_claude_channel: true,
+            mode: RegisterMode::OnDemand,
+            ..register_input("alpha", Harness::ClaudeCode, "sec-alpha", 1_000, 3_600)
+        })
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(created.session_secret, sec("sec-alpha"));
+    assert_eq!(created.session.workspace, "/repo/app");
+    assert_eq!(created.session.description, None);
+    assert!(created.session.supports_claude_channel);
+    assert_eq!(created.session.mode, RegisterMode::OnDemand);
+    assert_eq!(created.session.registered_at, ts(1_000));
+    assert_eq!(created.session.last_seen_at, ts(1_000));
+    assert_eq!(created.session.exited_at, None);
+
+    let fetched = store.get_session(&sid("alpha")).unwrap().unwrap();
+    assert_eq!(fetched, created.session);
+
+    assert!(
+        store
+            .verify_session_secret(&sid("alpha"), &sec("sec-alpha"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .verify_session_secret(&sid("alpha"), &sec("wrong-secret"))
+            .unwrap()
+    );
+}
+
+fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    store
+        .register(register_input(
+            "peer",
+            Harness::Antigravity,
+            "sec-peer",
+            1_000,
+            60,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "worker",
+            Harness::Antigravity,
+            "sec-old",
+            1_000,
+            60,
+        ))
+        .unwrap();
+
+    // Enqueue a pending message before refresh/reclaim to verify durability.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("peer"),
+            to_session: sid("worker"),
+            thread_id: Some("carryover".to_owned()),
+            body: "survives reclaim".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_500),
+        })
+        .unwrap();
+
+    // Authorized refresh with matching secret preserves registered_at and secret.
+    let refreshed_by_secret = store
+        .register(RegisterInput {
+            description: Some("updated via secret".to_owned()),
+            provided_secret: Some(sec("sec-old")),
+            generated_secret: sec("ignored-secret"),
+            ..register_input("worker", Harness::Antigravity, "ignored-secret", 2_000, 60)
+        })
+        .unwrap();
+    assert!(!refreshed_by_secret.created);
+    assert_eq!(refreshed_by_secret.session_secret, sec("sec-old"));
+    assert_eq!(refreshed_by_secret.session.registered_at, ts(1_000));
+    assert_eq!(refreshed_by_secret.session.last_seen_at, ts(2_000));
+    assert_eq!(
+        refreshed_by_secret.session.description.as_deref(),
+        Some("updated via secret")
+    );
+
+    // Authorized refresh by already-bound connection without provided_secret also preserves secret.
+    let refreshed_by_bound = store
+        .register(RegisterInput {
+            description: Some("updated via bound".to_owned()),
+            caller_already_bound: true,
+            ..register_input("worker", Harness::Antigravity, "ignored-2", 3_000, 60)
+        })
+        .unwrap();
+    assert!(!refreshed_by_bound.created);
+    assert_eq!(refreshed_by_bound.session_secret, sec("sec-old"));
+    assert_eq!(refreshed_by_bound.session.registered_at, ts(1_000));
+    assert_eq!(refreshed_by_bound.session.last_seen_at, ts(3_000));
+
+    // At exact TTL boundary (last_seen_at = 3_000, ttl = 60s -> 63_000), hijack is rejected.
+    let at_boundary = store.register(register_input(
+        "worker",
+        Harness::Codex,
+        "sec-hijack",
+        63_000,
+        60,
+    ));
+    assert!(matches!(
+        at_boundary,
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Past TTL with an active listener is still rejected.
+    let with_listener = store.register(RegisterInput {
+        has_active_listener: true,
+        ..register_input("worker", Harness::Codex, "sec-hijack", 90_000, 60)
+    });
+    assert!(matches!(
+        with_listener,
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Past TTL without an active listener reclaims the session and rotates secret.
+    let reclaimed = store
+        .register(RegisterInput {
+            workspace: "/repo/reclaimed".to_owned(),
+            description: Some("new owner".to_owned()),
+            supports_claude_channel: true,
+            mode: RegisterMode::OnDemand,
+            ..register_input("worker", Harness::Codex, "sec-new", 63_001, 60)
+        })
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session_secret, sec("sec-new"));
+    assert_eq!(
+        reclaimed.session.vendor,
+        ClientVendor::Known(Harness::Codex)
+    );
+    assert_eq!(reclaimed.session.workspace, "/repo/reclaimed");
+    assert_eq!(reclaimed.session.registered_at, ts(63_001));
+    assert_eq!(reclaimed.session.last_seen_at, ts(63_001));
+    assert_eq!(reclaimed.session.exited_at, None);
+
+    assert!(
+        !store
+            .verify_session_secret(&sid("worker"), &sec("sec-old"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .verify_session_secret(&sid("worker"), &sec("sec-new"))
+            .unwrap()
+    );
+
+    // Pending messages queued before expiry remain drainable after reclaim.
+    let drained = store.drain_unread(&sid("worker"), ts(63_500)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "survives reclaim");
+}
+
+fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    // Unknown session returns false.
+    assert!(!store.mark_session_exited(&sid("ghost"), ts(1_000)).unwrap());
+
+    store
+        .register(register_input(
+            "sender",
+            Harness::Codex,
+            "sec-sender",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "worker",
+            Harness::Antigravity,
+            "sec-old",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("worker"),
+            thread_id: Some("exit-test".to_owned()),
+            body: "queued before exit".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_100),
+        })
+        .unwrap();
+
+    assert!(
+        store
+            .mark_session_exited(&sid("worker"), ts(1_200))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_session(&sid("worker"))
+            .unwrap()
+            .unwrap()
+            .exited_at,
+        Some(ts(1_200))
+    );
+
+    // Exited session disappears from active listings even within TTL.
+    let active = store.list_sessions(ts(1_300), 3_600).unwrap();
+    let active_ids: Vec<&str> = active.iter().map(|p| p.session_id.as_str()).collect();
+    assert_eq!(active_ids, vec!["sender"]);
+
+    // Active listener still blocks unauthorized reclaim of an exited session.
+    let blocked = store.register(RegisterInput {
+        has_active_listener: true,
+        ..register_input("worker", Harness::Codex, "sec-hijack", 1_350, 3_600)
+    });
+    assert!(matches!(
+        blocked,
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Without an active listener, exited session reclaims immediately, rotating secret and clearing exited_at.
+    let reclaimed = store
+        .register(register_input(
+            "worker",
+            Harness::OpenCode,
+            "sec-new",
+            1_400,
+            3_600,
+        ))
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session_secret, sec("sec-new"));
+    assert_eq!(reclaimed.session.exited_at, None);
+    assert!(
+        !store
+            .verify_session_secret(&sid("worker"), &sec("sec-old"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .verify_session_secret(&sid("worker"), &sec("sec-new"))
+            .unwrap()
+    );
+
+    let drained = store.drain_unread(&sid("worker"), ts(1_500)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "queued before exit");
+}
+
+fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    // Register out of alphabetical order to verify deterministic ascending session_id sort.
+    store
+        .register(register_input(
+            "charlie",
+            Harness::Codex,
+            "sec-c",
+            5_000,
+            60,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "alpha",
+            Harness::Antigravity,
+            "sec-a",
+            10_000,
+            60,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "bravo",
+            Harness::ClaudeCode,
+            "sec-b",
+            10_000,
+            60,
+        ))
+        .unwrap();
+
+    // Send 2 pending messages to alpha, revoke 1, deliver 0 -> unread_count == 1.
+    let revoked_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("bravo"),
+            to_session: sid("alpha"),
+            thread_id: None,
+            body: "revoke me".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(10_100),
+        })
+        .unwrap();
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("bravo"),
+            to_session: sid("alpha"),
+            thread_id: None,
+            body: "keep me".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(10_200),
+        })
+        .unwrap();
+    store
+        .revoke_message(&sid("bravo"), revoked_msg.id, ts(10_300))
+        .unwrap();
+
+    // At now = 65_000 with ttl = 60 (cutoff = 5_000), charlie (last_seen_at = 5_000) is included.
+    let at_boundary = store.list_sessions(ts(65_000), 60).unwrap();
+    let ids: Vec<&str> = at_boundary.iter().map(|p| p.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha", "bravo", "charlie"]);
+    assert_eq!(at_boundary[0].unread_count, 1);
+    assert_eq!(at_boundary[1].unread_count, 0);
+    assert_eq!(at_boundary[2].unread_count, 0);
+
+    // At now = 65_001 with ttl = 60 (cutoff = 5_001), charlie is excluded.
+    let past_boundary = store.list_sessions(ts(65_001), 60).unwrap();
+    let ids_after: Vec<&str> = past_boundary
+        .iter()
+        .map(|p| p.session_id.as_str())
+        .collect();
+    assert_eq!(ids_after, vec!["alpha", "bravo"]);
+}
+
+fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    store
+        .register(register_input(
+            "sender",
+            Harness::ClaudeCode,
+            "sec-s",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "receiver",
+            Harness::Antigravity,
+            "sec-r",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "bystander",
+            Harness::Codex,
+            "sec-b",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+
+    // Reject empty body and unknown recipient.
+    let empty_err = store.send_message(SendMessageInput {
+        from_session: sid("sender"),
+        to_session: sid("receiver"),
+        thread_id: None,
+        body: "   \n\t ".to_owned(),
+        metadata: BTreeMap::new(),
+        now: ts(1_100),
+    });
+    assert!(matches!(
+        empty_err,
+        Err(StorageError::Domain(DomainError::EmptyMessageBody))
+    ));
+
+    let unknown_err = store.send_message(SendMessageInput {
+        from_session: sid("sender"),
+        to_session: sid("nobody"),
+        thread_id: None,
+        body: "hello".to_owned(),
+        metadata: BTreeMap::new(),
+        now: ts(1_100),
+    });
+    assert!(matches!(
+        unknown_err,
+        Err(StorageError::Domain(
+            DomainError::UnknownTargetSession { .. }
+        ))
+    ));
+
+    let m1 = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("  thread-1  ".to_owned()),
+            body: "  first line  ".to_owned(),
+            metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+            now: ts(1_200),
+        })
+        .unwrap();
+    let m2 = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("   ".to_owned()),
+            body: "second".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_300),
+        })
+        .unwrap();
+    let other = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("bystander"),
+            thread_id: None,
+            body: "for bystander".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_350),
+        })
+        .unwrap();
+
+    assert!(m1.id < m2.id && m2.id < other.id);
+    assert_eq!(m1.status, DeliveryStatus::Pending);
+    assert_eq!(m1.thread_id.as_deref(), Some("thread-1"));
+    assert_eq!(m1.body, "  first line  ");
+    assert_eq!(m2.thread_id, None);
+
+    // Mark receiver exited before drain to confirm drain clears exited_at and advances last_seen_at.
+    assert!(
+        store
+            .mark_session_exited(&sid("receiver"), ts(1_400))
+            .unwrap()
+    );
+
+    let drained = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].id, m1.id);
+    assert_eq!(drained[0].body, "  first line  ");
+    assert_eq!(drained[0].metadata.get("k").map(String::as_str), Some("v"));
+    assert_eq!(
+        drained[0].status,
+        DeliveryStatus::Delivered { at: ts(1_500) }
+    );
+    assert_eq!(drained[1].id, m2.id);
+    assert_eq!(
+        drained[1].status,
+        DeliveryStatus::Delivered { at: ts(1_500) }
+    );
+
+    let receiver_record = store.get_session(&sid("receiver")).unwrap().unwrap();
+    assert_eq!(receiver_record.last_seen_at, ts(1_500));
+    assert_eq!(receiver_record.exited_at, None);
+
+    // Subsequent drain with an earlier timestamp does not regress last_seen_at and returns empty.
+    let second_drain = store.drain_unread(&sid("receiver"), ts(1_450)).unwrap();
+    assert!(second_drain.is_empty());
+    assert_eq!(
+        store
+            .get_session(&sid("receiver"))
+            .unwrap()
+            .unwrap()
+            .last_seen_at,
+        ts(1_500)
+    );
+
+    // Bystander's message remains untouched.
+    let bystander_msgs = store.drain_unread(&sid("bystander"), ts(1_600)).unwrap();
+    assert_eq!(bystander_msgs.len(), 1);
+    assert_eq!(bystander_msgs[0].id, other.id);
+}
+
+fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    for (name, secret) in [
+        ("sender", "sec-s"),
+        ("target", "sec-t"),
+        ("bystander", "sec-b"),
+    ] {
+        store
+            .register(register_input(
+                name,
+                Harness::Antigravity,
+                secret,
+                1_000,
+                3_600,
+            ))
+            .unwrap();
+    }
+
+    // 1. Before `since` (1_500) -> must not match.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("target"),
+            to_session: sid("sender"),
+            thread_id: Some("t1".to_owned()),
+            body: "too old".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_200),
+        })
+        .unwrap();
+    // 2. Wrong sender at >= since -> must not match.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("bystander"),
+            to_session: sid("sender"),
+            thread_id: Some("t1".to_owned()),
+            body: "wrong peer".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_600),
+        })
+        .unwrap();
+    // 3. Wrong thread at >= since -> must not match Some("t1"), but matches None.
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("target"),
+            to_session: sid("sender"),
+            thread_id: Some("t2".to_owned()),
+            body: "other thread".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_700),
+        })
+        .unwrap();
+    // 4 & 5. Two matching replies on t1 at >= since -> earliest claimed first.
+    let first_match = store
+        .send_message(SendMessageInput {
+            from_session: sid("target"),
+            to_session: sid("sender"),
+            thread_id: Some("t1".to_owned()),
+            body: "first match".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_800),
+        })
+        .unwrap();
+    let second_match = store
+        .send_message(SendMessageInput {
+            from_session: sid("target"),
+            to_session: sid("sender"),
+            thread_id: Some("t1".to_owned()),
+            body: "second match".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_900),
+        })
+        .unwrap();
+
+    // Mark sender exited to confirm drain_matching_reply refreshes heartbeat and clears exited_at.
+    assert!(
+        store
+            .mark_session_exited(&sid("sender"), ts(1_950))
+            .unwrap()
+    );
+
+    let claimed = store
+        .drain_matching_reply(
+            &sid("sender"),
+            &sid("target"),
+            Some("t1"),
+            ts(1_500),
+            ts(2_000),
+        )
+        .unwrap()
+        .expect("earliest matching reply must be claimed");
+    assert_eq!(claimed.id, first_match.id);
+    assert_eq!(claimed.status, DeliveryStatus::Delivered { at: ts(2_000) });
+
+    let sender_rec = store.get_session(&sid("sender")).unwrap().unwrap();
+    assert_eq!(sender_rec.last_seen_at, ts(2_000));
+    assert_eq!(sender_rec.exited_at, None);
+
+    // Unthreaded (None) matches earliest remaining from target >= since ("other thread").
+    let unthreaded = store
+        .drain_matching_reply(&sid("sender"), &sid("target"), None, ts(1_500), ts(2_100))
+        .unwrap()
+        .expect("unthreaded claim must pick earliest remaining message from target >= since");
+    assert_eq!(unthreaded.body, "other thread");
+
+    // Second t1 reply is claimed next.
+    let claimed_second = store
+        .drain_matching_reply(
+            &sid("sender"),
+            &sid("target"),
+            Some("t1"),
+            ts(1_500),
+            ts(2_200),
+        )
+        .unwrap()
+        .expect("second matching reply must be claimed");
+    assert_eq!(claimed_second.id, second_match.id);
+
+    // No further matching reply on t1.
+    assert!(
+        store
+            .drain_matching_reply(
+                &sid("sender"),
+                &sid("target"),
+                Some("t1"),
+                ts(1_500),
+                ts(2_300),
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Unmatched messages remain intact for drain_unread.
+    let remaining = store.drain_unread(&sid("sender"), ts(2_400)).unwrap();
+    let bodies: Vec<&str> = remaining.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec!["too old", "wrong peer"]);
+}
+
+fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    store
+        .register(register_input(
+            "sender",
+            Harness::Antigravity,
+            "sec-s",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "receiver",
+            Harness::Codex,
+            "sec-r",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+
+    // Unknown message ID.
+    let missing_err = store
+        .revoke_message(&sid("sender"), MessageId::new(999).unwrap(), ts(1_050))
+        .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        StorageError::Domain(DomainError::UnknownMessage { .. })
+    ));
+
+    let pending = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("revoke".to_owned()),
+            body: "withdraw".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_100),
+        })
+        .unwrap();
+    let delivered_target = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("keep".to_owned()),
+            body: "keep".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_200),
+        })
+        .unwrap();
+
+    // Unauthorized revocation by recipient fails.
+    let unauth_err = store
+        .revoke_message(&sid("receiver"), pending.id, ts(1_250))
+        .unwrap_err();
+    assert!(matches!(
+        unauth_err,
+        StorageError::Domain(DomainError::UnauthorizedSession { .. })
+    ));
+
+    // Authorized revocation succeeds.
+    let revoked = store
+        .revoke_message(&sid("sender"), pending.id, ts(1_300))
+        .unwrap();
+    assert_eq!(revoked.id, pending.id);
+    assert_eq!(revoked.status, DeliveryStatus::Revoked { at: ts(1_300) });
+
+    // Revoking an already-revoked message fails with MessageNotRevocable(Revoked).
+    let already_revoked_err = store
+        .revoke_message(&sid("sender"), pending.id, ts(1_350))
+        .unwrap_err();
+    assert!(matches!(
+        already_revoked_err,
+        StorageError::Domain(DomainError::MessageNotRevocable {
+            state: DeliveryState::Revoked,
+            ..
+        })
+    ));
+
+    // Revoked message is neither counted as unread nor returned by drain_matching_reply / drain_unread.
+    assert!(
+        store
+            .drain_matching_reply(
+                &sid("receiver"),
+                &sid("sender"),
+                Some("revoke"),
+                ts(1_000),
+                ts(1_400),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let delivered = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, delivered_target.id);
+
+    // Revoking an already-delivered message fails with MessageNotRevocable(Delivered).
+    let delivered_err = store
+        .revoke_message(&sid("sender"), delivered_target.id, ts(1_600))
+        .unwrap_err();
+    assert!(matches!(
+        delivered_err,
+        StorageError::Domain(DomainError::MessageNotRevocable {
+            state: DeliveryState::Delivered,
+            ..
+        })
+    ));
+}
+
+fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    store
+        .register(register_input(
+            "stale",
+            Harness::Codex,
+            "sec-stale",
+            1_000,
+            30,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "boundary",
+            Harness::Antigravity,
+            "sec-boundary",
+            30_000,
+            30,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "active",
+            Harness::OpenCode,
+            "sec-active",
+            50_000,
+            30,
+        ))
+        .unwrap();
+
+    // Message TO stale (should be pruned with stale) and message FROM stale TO active (must survive).
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("stale"),
+            thread_id: None,
+            body: "to stale".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(50_100),
+        })
+        .unwrap();
+    store
+        .send_message(SendMessageInput {
+            from_session: sid("stale"),
+            to_session: sid("active"),
+            thread_id: None,
+            body: "from stale to active".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(50_200),
+        })
+        .unwrap();
+
+    // At now = 60_000 with ttl = 30s, cutoff = 30_000:
+    // stale (1_000) < 30_000 -> pruned; boundary (30_000) >= 30_000 -> kept; active (50_000) -> kept.
+    let removed = store.prune_expired(ts(60_000), 30).unwrap();
+    assert_eq!(removed, 1);
+
+    assert!(store.get_session(&sid("stale")).unwrap().is_none());
+    assert!(
+        !store
+            .verify_session_secret(&sid("stale"), &sec("sec-stale"))
+            .unwrap()
+    );
+    assert!(store.get_session(&sid("boundary")).unwrap().is_some());
+    assert!(store.get_session(&sid("active")).unwrap().is_some());
+
+    // Message to active survives; message to pruned stale was dropped.
+    let active_msgs = store.drain_unread(&sid("active"), ts(60_100)).unwrap();
+    assert_eq!(active_msgs.len(), 1);
+    assert_eq!(active_msgs[0].body, "from stale to active");
+
+    let stale_msgs = store.drain_unread(&sid("stale"), ts(60_200)).unwrap();
+    assert!(stale_msgs.is_empty());
+}
+
+fn contract_mcp_sessions_round_trip<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    let mcp_id = "mcp-contract-session";
+
+    assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
+
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: mcp_id.to_owned(),
+            initialize_params_json: r#"{"protocolVersion":"2025-03-26"}"#.to_owned(),
+            bound_session_id: None,
+            updated_at_ms: ts(1_000),
+        })
+        .unwrap();
+    let saved = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(saved.bound_session_id, None);
+    assert_eq!(saved.updated_at_ms, ts(1_000));
+
+    store
+        .bind_mcp_session(mcp_id, &sid("peer-1"), ts(2_000))
+        .unwrap();
+    let bound = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(bound.bound_session_id, Some(sid("peer-1")));
+    assert_eq!(bound.updated_at_ms, ts(2_000));
+
+    // Re-saving with bound_session_id = None preserves existing binding.
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: mcp_id.to_owned(),
+            initialize_params_json: r#"{"protocolVersion":"2025-06-18"}"#.to_owned(),
+            bound_session_id: None,
+            updated_at_ms: ts(3_000),
+        })
+        .unwrap();
+    let reloaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
+    assert_eq!(reloaded.bound_session_id, Some(sid("peer-1")));
+    assert_eq!(
+        reloaded.initialize_params_json,
+        r#"{"protocolVersion":"2025-06-18"}"#
+    );
+    assert_eq!(reloaded.updated_at_ms, ts(3_000));
+
+    store.delete_mcp_session(mcp_id).unwrap();
+    assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
+}
+
+fn make_in_memory_store() -> InMemoryStore {
+    InMemoryStore::new()
+}
+
+fn make_sqlite_in_memory_store() -> SqliteStore {
+    SqliteStore::open(Path::new(":memory:"), 5_000, SqliteSynchronous::Full).unwrap()
+}
+
+#[test]
+fn in_memory_store_satisfies_broker_store_contract() {
+    run_broker_store_contract(make_in_memory_store);
+}
+
+#[test]
+fn sqlite_in_memory_store_satisfies_broker_store_contract() {
+    run_broker_store_contract(make_sqlite_in_memory_store);
+}

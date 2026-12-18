@@ -11,14 +11,14 @@ use crate::channels::PushChannelRegistry;
 use crate::config::SessionsConfig;
 use crate::core::{
     ClientVendor, DisplayFormat, DomainError, Harness, ProgrammaticRenderPolicy, RecipientStatus,
-    RenderTarget, SessionFilter, SessionId, SessionRow, TimestampMs, format_sessions_with_style,
+    RenderTarget, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
 };
-use crate::hooks::timing::default_register_timing_dir;
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
 use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
-use crate::util::now_unix_ms;
 
+use super::clock::Clock;
 use super::hub::WakeupHub;
+use super::options::BrokerOptions;
 
 /// Typed errors produced by broker operations.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +88,7 @@ pub struct BrokerService {
     pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
     pub(super) display: DisplayFormat,
+    pub(super) clock: Arc<dyn Clock>,
     pub(super) antigravity_user_markdown_safe: bool,
     pub(super) timing_dir: Option<PathBuf>,
     pub(super) mcp_tools_listed_count: Arc<AtomicU64>,
@@ -95,22 +96,35 @@ pub struct BrokerService {
 }
 
 impl BrokerService {
+    /// Constructs a [`BrokerService`] from a backing [`BrokerStore`] and consolidated [`BrokerOptions`].
+    pub fn with_options(store: Box<dyn BrokerStore>, options: BrokerOptions) -> Self {
+        let BrokerOptions {
+            sessions_config,
+            display,
+            clock,
+            timing_dir,
+            antigravity_user_markdown_safe,
+        } = options;
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            hub: WakeupHub::new(),
+            channels: PushChannelRegistry::with_display_format(display.clone()),
+            sessions_config,
+            display,
+            clock,
+            antigravity_user_markdown_safe,
+            timing_dir,
+            mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
+            shutdown_token: CancellationToken::new(),
+        }
+    }
+
     pub fn new(
         store: Box<dyn BrokerStore>,
         sessions_config: SessionsConfig,
         display_format: DisplayFormat,
     ) -> Self {
-        Self {
-            store: Arc::new(Mutex::new(store)),
-            hub: WakeupHub::new(),
-            channels: PushChannelRegistry::with_display_format(display_format.clone()),
-            sessions_config,
-            display: display_format,
-            antigravity_user_markdown_safe: true,
-            timing_dir: default_register_timing_dir(),
-            mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
-            shutdown_token: CancellationToken::new(),
-        }
+        Self::with_options(store, BrokerOptions::new(sessions_config, display_format))
     }
 
     pub fn with_display_format(
@@ -158,6 +172,11 @@ impl BrokerService {
         &self.display
     }
 
+    /// Returns the [`Clock`] used by this broker for timestamp generation.
+    pub const fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     /// Returns the transport-agnostic [`PushChannelRegistry`] backing live push delivery.
     pub const fn push_channels(&self) -> &PushChannelRegistry {
         &self.channels
@@ -165,7 +184,7 @@ impl BrokerService {
 
     /// Checks storage readiness and returns live session, pending message, and channel counts.
     pub async fn health_metrics(&self) -> Result<HealthMetrics, BrokerError> {
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let ttl = self.sessions_config.ttl_seconds;
         let sessions = {
             let store = self.store.lock().await;
@@ -237,7 +256,7 @@ impl BrokerService {
         params: ListSessionsParams,
         bound_session: Option<&SessionId>,
     ) -> Result<ListSessionsResponse, BrokerError> {
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let effective_ttl = params
             .ttl_seconds
             .or_else(|| params.filter.as_ref().and_then(|f| f.ttl_seconds))
@@ -310,7 +329,7 @@ impl BrokerService {
         mcp_session_id: &str,
         bound_session_id: &SessionId,
     ) -> Result<(), BrokerError> {
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
         store.bind_mcp_session(mcp_session_id, bound_session_id, now)?;
         Ok(())
@@ -320,7 +339,7 @@ impl BrokerService {
     /// cancelling any active waiter or push channel subscriber for its bound broker
     /// session and marking that session cleanly exited when no other active listener remains.
     pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
-        let now = now_ms()?;
+        let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
         let bound_session_id = store
             .load_mcp_session(mcp_session_id)?
@@ -335,8 +354,4 @@ impl BrokerService {
         }
         Ok(())
     }
-}
-
-pub(super) fn now_ms() -> Result<TimestampMs, DomainError> {
-    TimestampMs::new(now_unix_ms())
 }

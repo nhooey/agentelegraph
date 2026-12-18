@@ -2,7 +2,9 @@
 
 mod auth;
 mod cancel;
+mod clock;
 pub mod hub;
+mod options;
 mod register;
 mod send;
 mod service;
@@ -12,6 +14,8 @@ mod wait;
 mod tests;
 
 pub use auth::WaitAuthPlan;
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use hub::{WaiterGuard, WakeupHub};
+pub use options::BrokerOptions;
 pub use service::{BrokerError, BrokerService, HealthMetrics};
 pub use wait::WaitOutcome;
