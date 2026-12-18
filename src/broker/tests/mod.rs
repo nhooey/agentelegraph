@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod ack;
+mod activity;
 mod auth;
 mod clock;
 mod history;

@@ -236,6 +236,23 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect active peer conversations and requests waiting for acknowledgment or reply.
+    Activity {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Lookback window in seconds for active conversations (default 3600).
+        #[arg(long = "window-seconds", value_name = "SECONDS")]
+        window_seconds: Option<u64>,
+        /// Show only waiting requests and omit the active conversations table.
+        #[arg(long = "waiting-only")]
+        waiting_only: bool,
+        /// Maximum number of rows returned per section (default 50, capped at 200).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Output raw JSON from the broker's `GET /activity` endpoint.
+        #[arg(long)]
+        json: bool,
+    },
     /// List active registered sessions from the local broker.
     #[command(visible_alias = "list")]
     Sessions {
@@ -739,6 +756,22 @@ pub async fn run(cli: Cli) -> ExitCode {
                 json,
             };
             broker::status::run(broker.config.as_deref(), &flags, &args).await
+        }
+        Some(Command::Activity {
+            broker,
+            window_seconds,
+            waiting_only,
+            limit,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            let args = broker::activity::ActivityCliArgs {
+                window_seconds,
+                waiting_only,
+                limit,
+                json,
+            };
+            broker::activity::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Sessions { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
@@ -1353,5 +1386,21 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "status", "--from", "hank"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "activity"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "activity",
+                "--window-seconds",
+                "300",
+                "--waiting-only",
+                "--limit",
+                "25",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
     }
 }

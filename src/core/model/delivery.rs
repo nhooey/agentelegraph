@@ -452,3 +452,20 @@ pub fn compute_ack_deadline(
         None
     }
 }
+
+/// Computes purely whether a `require_ack` message is still unacknowledged at or past its
+/// delivery-assigned acknowledgment deadline at `now`.
+#[must_use]
+pub const fn is_ack_lease_expired(
+    require_ack: bool,
+    ack_state: AckState,
+    ack_deadline_at_ms: Option<TimestampMs>,
+    now: TimestampMs,
+) -> bool {
+    require_ack
+        && matches!(ack_state, AckState::Unacked)
+        && match ack_deadline_at_ms {
+            Some(deadline) => now.as_i64() >= deadline.as_i64(),
+            None => false,
+        }
+}

@@ -14,6 +14,7 @@
 //!   duration formatting ([`format_humantime_ms`]) uses `humantime`, and relative
 //!   age formatting ([`format_relative_age`]) remains a small `std`-only helper.
 
+mod activity;
 mod card;
 mod format;
 mod table;
@@ -27,6 +28,7 @@ use crate::core::model::{ClientVendor, MessageRecord, RecipientStatus, RegisterM
 
 use self::format::format_denoted_field;
 
+pub use self::activity::format_activity_snapshot;
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, format_message_card,
     format_message_with_style, format_multi_message_card, format_multi_message_with_style,

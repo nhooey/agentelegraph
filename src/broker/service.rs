@@ -11,10 +11,10 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
-    ClientVendor, DEFAULT_HISTORY_LIMIT, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT,
-    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, RecipientStatus, RedeliveryPolicy,
-    RenderTarget, RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
-    normalize_optional_text,
+    ActivityQuery, ActivitySnapshot, ClientVendor, DEFAULT_HISTORY_LIMIT, DisplayFormat,
+    DomainError, Harness, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId,
+    ProgrammaticRenderPolicy, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings,
+    SessionFilter, SessionId, SessionRow, format_sessions_with_style, normalize_optional_text,
 };
 use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
@@ -383,6 +383,26 @@ impl BrokerService {
         .map(|msg| msg.with_ack_expired(now))
         .collect();
         Ok(MessageHistoryResponse { messages })
+    }
+
+    /// Computes a strictly metadata-only activity and wait-time snapshot against the broker clock,
+    /// joining live `WakeupHub` and `PushChannelRegistry` listener liveness onto waiting recipients.
+    ///
+    /// Never exposes message bodies, modifies delivery state, updates `last_seen_at`, or wakes
+    /// parked listeners.
+    pub async fn activity(&self, query: &ActivityQuery) -> Result<ActivitySnapshot, BrokerError> {
+        let now = self.clock.now_ms()?;
+        let ttl = self.sessions_config.ttl_seconds;
+        let mut snapshot = {
+            let store = self.store.lock().await;
+            store.activity_snapshot(query, now, ttl)?
+        };
+        for row in &mut snapshot.waiting_requests {
+            if self.has_active_listener(&row.to_session) {
+                row.recipient_status = RecipientStatus::Listening;
+            }
+        }
+        Ok(snapshot)
     }
 
     pub const fn session_ttl_seconds(&self) -> u64 {

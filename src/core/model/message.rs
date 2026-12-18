@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::delivery::{
-    AckState, AckStatus, DeliveryState, DeliveryStatus, compute_ack_deadline, validate_ack_parts,
-    validate_ack_timeout_seconds,
+    AckState, AckStatus, DeliveryState, DeliveryStatus, compute_ack_deadline, is_ack_lease_expired,
+    validate_ack_parts, validate_ack_timeout_seconds,
 };
 use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
 use super::normalize_optional_text;
@@ -65,12 +65,12 @@ impl MessageRecord {
     /// delivery-assigned acknowledgment deadline at `now`.
     #[must_use]
     pub const fn is_ack_expired(&self, now: TimestampMs) -> bool {
-        self.require_ack
-            && matches!(self.ack_state, AckState::Unacked)
-            && match self.ack_deadline_at_ms {
-                Some(deadline) => now.as_i64() >= deadline.as_i64(),
-                None => false,
-            }
+        is_ack_lease_expired(
+            self.require_ack,
+            self.ack_state,
+            self.ack_deadline_at_ms,
+            now,
+        )
     }
 
     /// Returns a copy of this record with `ack_expired` projected purely against `now`.

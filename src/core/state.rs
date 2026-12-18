@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    AckMessageInput, AckState, DeliveryStatus, DomainError, ExistingSession, MessageBody,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace,
+    AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow,
+    DeliveryState, DeliveryStatus, DomainError, ExistingSession, MessageBody, MessageHistoryQuery,
+    MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, WaitingRequestRow, Workspace,
+    classify_stored_recipient_status, elapsed_ms_since, message_activity_at,
     normalize_optional_text, resolve_registration, validate_ack_note, validate_ack_transition,
     validate_send_ack_lease,
 };
@@ -586,6 +588,190 @@ impl BrokerState {
                 recent
             }
         }
+    }
+
+    /// Projects a strictly metadata-only [`ActivitySnapshot`] of active conversations within
+    /// `query.window_seconds` and currently waiting requests at `now`, without exposing message bodies.
+    #[must_use]
+    pub fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> ActivitySnapshot {
+        let limit = query.effective_limit();
+        if limit == 0 {
+            return ActivitySnapshot {
+                generated_at: now,
+                window_seconds: query.window_seconds,
+                waiting_only: query.waiting_only,
+                conversations: Vec::new(),
+                waiting_requests: Vec::new(),
+            };
+        }
+
+        let conversations = if query.waiting_only {
+            Vec::new()
+        } else {
+            self.project_active_conversations(query.cutoff(now), now, limit)
+        };
+        let waiting_requests = self.project_waiting_requests(now, session_ttl_seconds, limit);
+
+        ActivitySnapshot {
+            generated_at: now,
+            window_seconds: query.window_seconds,
+            waiting_only: query.waiting_only,
+            conversations,
+            waiting_requests,
+        }
+    }
+
+    fn project_active_conversations(
+        &self,
+        cutoff: TimestampMs,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Vec<ConversationActivityRow> {
+        struct GroupAcc {
+            message_count: usize,
+            latest_activity_at: TimestampMs,
+            latest_id: MessageId,
+            latest_status: DeliveryState,
+        }
+
+        let mut groups: BTreeMap<(SessionId, SessionId, Option<String>), GroupAcc> =
+            BTreeMap::new();
+
+        for msg in self.messages.values() {
+            let activity_at =
+                message_activity_at(msg.created_at, msg.status, msg.ack_updated_at_ms);
+            if activity_at < cutoff {
+                continue;
+            }
+            let key = (
+                msg.from_session.clone(),
+                msg.to_session.clone(),
+                msg.thread_id.clone(),
+            );
+            let status = msg.status.state();
+            groups
+                .entry(key)
+                .and_modify(|acc| {
+                    acc.message_count = acc.message_count.saturating_add(1);
+                    if (activity_at, msg.id) > (acc.latest_activity_at, acc.latest_id) {
+                        acc.latest_activity_at = activity_at;
+                        acc.latest_id = msg.id;
+                        acc.latest_status = status;
+                    }
+                })
+                .or_insert(GroupAcc {
+                    message_count: 1,
+                    latest_activity_at: activity_at,
+                    latest_id: msg.id,
+                    latest_status: status,
+                });
+        }
+
+        let mut rows: Vec<ConversationActivityRow> = groups
+            .into_iter()
+            .map(
+                |((from_session, to_session, thread_id), acc)| ConversationActivityRow {
+                    from_session,
+                    to_session,
+                    thread_id,
+                    message_count: acc.message_count,
+                    latest_status: acc.latest_status,
+                    last_activity_at: acc.latest_activity_at,
+                    idle_ms: elapsed_ms_since(now, acc.latest_activity_at),
+                },
+            )
+            .collect();
+
+        rows.sort_by(|a, b| {
+            b.last_activity_at
+                .cmp(&a.last_activity_at)
+                .then_with(|| a.from_session.cmp(&b.from_session))
+                .then_with(|| a.to_session.cmp(&b.to_session))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        rows.truncate(limit);
+        rows
+    }
+
+    fn project_waiting_requests(
+        &self,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+        limit: usize,
+    ) -> Vec<WaitingRequestRow> {
+        let mut rows: Vec<WaitingRequestRow> = self
+            .messages
+            .values()
+            .filter(|msg| self.is_message_waiting(msg))
+            .map(|msg| {
+                let recipient = self.sessions.get(&msg.to_session);
+                let recipient_status = classify_stored_recipient_status(
+                    recipient.map(|s| s.last_seen_at),
+                    recipient.and_then(|s| s.exited_at),
+                    now,
+                    session_ttl_seconds,
+                );
+                WaitingRequestRow {
+                    message_id: msg.id,
+                    from_session: msg.from_session.clone(),
+                    to_session: msg.to_session.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    delivery_state: msg.status.state(),
+                    ack_state: msg.ack_state,
+                    ack_expired: msg.is_ack_expired(now),
+                    delivery_attempts: msg.delivery_attempts,
+                    waiting_ms: elapsed_ms_since(now, msg.created_at),
+                    recipient_status,
+                }
+            })
+            .collect();
+
+        rows.sort_by(|a, b| {
+            b.waiting_ms
+                .cmp(&a.waiting_ms)
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        rows.truncate(limit);
+        rows
+    }
+
+    fn is_message_waiting(&self, msg: &MessageRecord) -> bool {
+        match msg.status {
+            DeliveryStatus::Pending => true,
+            DeliveryStatus::Revoked { .. } => false,
+            DeliveryStatus::Delivered { .. } => {
+                if msg.ack_state.is_terminal() {
+                    return false;
+                }
+                if msg.require_ack {
+                    return true;
+                }
+                let Some(ref thread_id) = msg.thread_id else {
+                    return false;
+                };
+                !self.has_threaded_reply(msg, thread_id)
+            }
+        }
+    }
+
+    fn has_threaded_reply(&self, original: &MessageRecord, thread_id: &str) -> bool {
+        self.messages
+            .range((
+                std::ops::Bound::Excluded(original.id),
+                std::ops::Bound::Unbounded,
+            ))
+            .any(|(_, candidate)| {
+                candidate.from_session == original.to_session
+                    && candidate.to_session == original.from_session
+                    && candidate.thread_id.as_deref() == Some(thread_id)
+                    && !matches!(candidate.status, DeliveryStatus::Revoked { .. })
+                    && candidate.created_at >= original.created_at
+            })
     }
 
     /// Prunes sessions whose heartbeat is older than `ttl_seconds`, keeping active sessions and their messages intact.

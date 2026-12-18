@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    AckStatus, DomainError, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionId,
-    TimestampMs,
+    AckStatus, ActivityQuery, ActivitySnapshot, DEFAULT_ACTIVITY_LIMIT,
+    DEFAULT_ACTIVITY_WINDOW_SECONDS, DomainError, MAX_ACTIVITY_LIMIT, MessageRecord, PeerSummary,
+    RecipientStatus, RegisterMode, SessionId, TimestampMs,
 };
 pub use crate::protocol::mcp::{
     AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
@@ -69,6 +70,37 @@ pub struct UpdateMessageStatusRequest {
 pub struct MessageStatusResponse {
     pub message: MessageRecord,
 }
+
+/// Query parameters accepted by `GET /activity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityQueryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl ActivityQueryParams {
+    /// Resolves optional HTTP query parameters into a bounded domain [`ActivityQuery`].
+    #[must_use]
+    pub fn into_query(&self) -> ActivityQuery {
+        ActivityQuery {
+            window_seconds: self
+                .window_seconds
+                .unwrap_or(DEFAULT_ACTIVITY_WINDOW_SECONDS),
+            waiting_only: self.waiting_only.unwrap_or(false),
+            limit: self
+                .limit
+                .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
+                .min(MAX_ACTIVITY_LIMIT),
+        }
+    }
+}
+
+/// Response payload for `GET /activity` (strictly metadata-only, zero message bodies).
+pub type ActivityResponse = ActivitySnapshot;
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +569,58 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<MessageStatusResponse>(status_json).unwrap(),
             status_resp
+        );
+    }
+
+    #[test]
+    fn activity_dtos_round_trip_json_without_message_bodies() {
+        use crate::core::{
+            AckState, ConversationActivityRow, DeliveryState, MessageId, WaitingRequestRow,
+        };
+
+        let params = ActivityQueryParams {
+            window_seconds: Some(300),
+            waiting_only: Some(true),
+            limit: Some(500),
+        };
+        let query = params.into_query();
+        assert_eq!(query.window_seconds, 300);
+        assert!(query.waiting_only);
+        assert_eq!(query.limit, MAX_ACTIVITY_LIMIT);
+
+        let now = TimestampMs::new(1_700_000_012_000).unwrap();
+        let snapshot = ActivityResponse {
+            generated_at: now,
+            window_seconds: 300,
+            waiting_only: false,
+            conversations: vec![ConversationActivityRow {
+                from_session: SessionId::parse("hank").unwrap(),
+                to_session: SessionId::parse("agnes").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                message_count: 2,
+                latest_status: DeliveryState::Delivered,
+                last_activity_at: TimestampMs::new(1_700_000_000_000).unwrap(),
+                idle_ms: 12_000,
+            }],
+            waiting_requests: vec![WaitingRequestRow {
+                message_id: MessageId::new(7).unwrap(),
+                from_session: SessionId::parse("hank").unwrap(),
+                to_session: SessionId::parse("agnes").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                delivery_state: DeliveryState::Delivered,
+                ack_state: AckState::Unacked,
+                ack_expired: true,
+                delivery_attempts: 1,
+                waiting_ms: 12_000,
+                recipient_status: RecipientStatus::Stale,
+            }],
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json["conversations"][0].get("body").is_none());
+        assert!(json["waiting_requests"][0].get("body").is_none());
+        assert_eq!(
+            serde_json::from_value::<ActivityResponse>(json).unwrap(),
+            snapshot
         );
     }
 }

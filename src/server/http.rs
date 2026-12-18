@@ -26,10 +26,10 @@ use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
 use crate::core::{DomainError, RecipientStatus, TimestampMs};
 use crate::protocol::http::{
-    AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
-    HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams,
-    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, SessionSummaryDto,
-    SessionsResponse, UpdateMessageStatusRequest, WaitForMessageRequest,
+    AckMessageParams, ActivityQueryParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
+    CancelWaitersResponse, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
+    ListMessagesQueryParams, RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest,
+    SessionSummaryDto, SessionsResponse, UpdateMessageStatusRequest, WaitForMessageRequest,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
@@ -209,6 +209,7 @@ fn build_router_with_shutdown(
 
     Router::new()
         .route("/healthz", get(healthz_handler))
+        .route("/activity", get(activity_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
         .route("/messages", get(list_messages_handler))
@@ -340,6 +341,33 @@ async fn healthz_handler(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(HealthResponse::degraded(err.to_string())),
         ),
+    }
+}
+
+async fn activity_handler(
+    State(broker): State<BrokerService>,
+    query: Result<Query<ActivityQueryParams>, QueryRejection>,
+) -> Response {
+    let Query(params) = match query {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid query parameters: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let activity_query = params.into_query();
+    match broker.activity(&activity_query).await {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, false);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
     }
 }
 

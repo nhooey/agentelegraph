@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, DeliveryStatus, DomainError, MAX_HISTORY_LIMIT, MessageHistoryQuery,
-    MessageId, MessageRecord, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
-    SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, DeliveryStatus, DomainError,
+    MAX_ACTIVITY_LIMIT, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, MessageRecord,
+    RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
@@ -17,9 +17,9 @@ use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
 use crate::ops::{
-    ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget, RecipientChoice, SecretChoice,
-    StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION, parse_idempotency_key, parse_secret,
-    parse_session_id, static_policy_for,
+    ACTIVITY_WINDOW_BUCKETS_SECS, ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget,
+    RecipientChoice, SecretChoice, StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION,
+    parse_idempotency_key, parse_secret, parse_session_id, static_policy_for,
 };
 
 /// Extension of [`BrokerStore`] supporting simulated process restarts.
@@ -88,6 +88,15 @@ impl BrokerStore for InMemorySqliteStore {
         message_id: MessageId,
     ) -> Result<MessageRecord, StorageError> {
         self.0.get_message(caller_session, message_id)
+    }
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        self.0.activity_snapshot(query, now, session_ttl_seconds)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -255,6 +264,16 @@ impl BrokerStore for TempSqliteStore {
         message_id: MessageId,
     ) -> Result<MessageRecord, StorageError> {
         self.inner().get_message(caller_session, message_id)
+    }
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        self.inner()
+            .activity_snapshot(query, now, session_ttl_seconds)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -738,6 +757,25 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let cand_res = candidate.list_sessions(now, *ttl_seconds);
             compare_results("list_sessions", step, &ref_res, &cand_res)?;
         }
+        StoreOp::ActivitySnapshot {
+            window_seconds,
+            waiting_only,
+            limit,
+            ttl_seconds,
+        } => {
+            let now = tracker.now();
+            let query = ActivityQuery {
+                window_seconds: *window_seconds,
+                waiting_only: *waiting_only,
+                limit: *limit,
+            };
+            let ref_res = reference.activity_snapshot(&query, now, *ttl_seconds);
+            let cand_res = candidate.activity_snapshot(&query, now, *ttl_seconds);
+            compare_results("activity_snapshot", step, &ref_res, &cand_res)?;
+            if let Ok(ref snap) = ref_res {
+                assert_activity_invariants(step, &query, now, snap)?;
+            }
+        }
         StoreOp::RevokeMessage { caller_idx, target } => {
             let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
             let message_id = tracker.resolve_message_target(*target);
@@ -883,6 +921,66 @@ fn assert_history_invariants(
     Ok(())
 }
 
+fn assert_activity_invariants(
+    step: usize,
+    query: &ActivityQuery,
+    now: TimestampMs,
+    snapshot: &ActivitySnapshot,
+) -> Result<(), TestCaseError> {
+    let effective_limit = query.effective_limit();
+    if snapshot.generated_at != now {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (activity_snapshot): generated_at {:?} != now {now:?}",
+            snapshot.generated_at
+        )));
+    }
+    if query.waiting_only && !snapshot.conversations.is_empty() {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (activity_snapshot): waiting_only=true must return empty conversations, got {}",
+            snapshot.conversations.len()
+        )));
+    }
+    if snapshot.conversations.len() > effective_limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (activity_snapshot): returned {} conversations exceeding effective_limit {effective_limit}",
+            snapshot.conversations.len()
+        )));
+    }
+    if snapshot.waiting_requests.len() > effective_limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (activity_snapshot): returned {} waiting_requests exceeding effective_limit {effective_limit}",
+            snapshot.waiting_requests.len()
+        )));
+    }
+    for pair in snapshot.conversations.windows(2) {
+        let ord = pair[1]
+            .last_activity_at
+            .cmp(&pair[0].last_activity_at)
+            .then_with(|| pair[0].from_session.cmp(&pair[1].from_session))
+            .then_with(|| pair[0].to_session.cmp(&pair[1].to_session))
+            .then_with(|| pair[0].thread_id.cmp(&pair[1].thread_id));
+        if ord.is_gt() {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (activity_snapshot): conversations out of deterministic order: {:?} before {:?}",
+                pair[0], pair[1]
+            )));
+        }
+    }
+    for pair in snapshot.waiting_requests.windows(2) {
+        let ord = pair[1]
+            .waiting_ms
+            .cmp(&pair[0].waiting_ms)
+            .then_with(|| pair[0].message_id.cmp(&pair[1].message_id));
+        if ord.is_gt() {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (activity_snapshot): waiting_requests out of deterministic order: {:?} before {:?}",
+                pair[0], pair[1]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verifies full observable state equivalence across health, sessions, secrets,
 /// non-destructive message history, and persisted MCP sessions.
 fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
@@ -960,6 +1058,20 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
                 &candidate.get_message(&sid, latest_id),
             )?;
         }
+    }
+
+    for &window_seconds in ACTIVITY_WINDOW_BUCKETS_SECS {
+        let query = ActivityQuery {
+            window_seconds,
+            waiting_only: false,
+            limit: MAX_ACTIVITY_LIMIT,
+        };
+        compare_results(
+            "state.activity_snapshot",
+            step,
+            &reference.activity_snapshot(&query, now, 60),
+            &candidate.activity_snapshot(&query, now, 60),
+        )?;
     }
 
     for &mcp_id in MCP_SESSIONS {

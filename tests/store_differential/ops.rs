@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
-    AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT,
-    RedeliveryPolicy, RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
+    AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_ACTIVITY_LIMIT,
+    MAX_HISTORY_LIMIT, RedeliveryPolicy, RegisterMode, SessionId, SessionSecret,
+    StaticIdentityPolicy,
 };
 use proptest::prelude::*;
 
@@ -47,6 +48,12 @@ pub const TTL_BUCKETS_SECS: &[u64] = &[0, 5, 10, 60];
 
 /// History query limits testing zero, small pages, defaults, and clamping above `MAX_HISTORY_LIMIT`.
 const HISTORY_LIMITS: &[usize] = &[0, 1, 2, 5, 50, MAX_HISTORY_LIMIT + 15];
+
+/// Activity lookback windows (seconds) spanning zero, short, and long windows.
+pub const ACTIVITY_WINDOW_BUCKETS_SECS: &[u64] = &[0, 5, 30, 3_600];
+
+/// Activity query limits testing zero, small pages, defaults, and clamping above `MAX_ACTIVITY_LIMIT`.
+const ACTIVITY_LIMITS: &[usize] = &[0, 1, 2, 5, 50, MAX_ACTIVITY_LIMIT + 10];
 
 /// MCP protocol versions cycled across `save_mcp_session` updates.
 pub const MCP_INIT_PAYLOADS: &[&str] = &[
@@ -173,6 +180,12 @@ pub enum StoreOp {
         note: Option<String>,
     },
     ListSessions {
+        ttl_seconds: u64,
+    },
+    ActivitySnapshot {
+        window_seconds: u64,
+        waiting_only: bool,
+        limit: usize,
         ttl_seconds: u64,
     },
     RevokeMessage {
@@ -498,6 +511,21 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let list_sessions =
         arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::ListSessions { ttl_seconds });
 
+    let activity_snapshot = (
+        prop::sample::select(ACTIVITY_WINDOW_BUCKETS_SECS),
+        any::<bool>(),
+        prop::sample::select(ACTIVITY_LIMITS),
+        arb_ttl_seconds(),
+    )
+        .prop_map(|(window_seconds, waiting_only, limit, ttl_seconds)| {
+            StoreOp::ActivitySnapshot {
+                window_seconds,
+                waiting_only,
+                limit,
+                ttl_seconds,
+            }
+        });
+
     let prune = arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::PruneExpired { ttl_seconds });
 
     let save_mcp = (
@@ -536,6 +564,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (6, advance.boxed()),
         (4, exit.boxed()),
         (4, list_sessions.boxed()),
+        (6, activity_snapshot.boxed()),
         (4, prune.boxed()),
         (3, save_mcp.boxed()),
         (2, bind_mcp.boxed()),

@@ -21,8 +21,9 @@ use rusqlite::Connection;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy,
-    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, MessageHistoryQuery, MessageId,
+    MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
     BrokerStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
@@ -115,6 +116,15 @@ impl BrokerStore for SqliteStore {
         message_id: MessageId,
     ) -> Result<MessageRecord, StorageError> {
         self.get_message_sql(caller_session, message_id)
+    }
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        self.activity_snapshot_sql(query, now, session_ttl_seconds)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
