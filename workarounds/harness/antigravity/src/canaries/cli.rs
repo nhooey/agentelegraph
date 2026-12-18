@@ -12,6 +12,7 @@ pub(crate) const CANARY_PLAIN_USER_MARKDOWN_MARKER: &str = "CANARY_HOOK_USER_MAR
 pub(crate) const CANARY_LLM_FALLBACK_MARKER: &str = "CANARY_LLM_FALLBACK_EXECUTED";
 pub(crate) const CANARY_PUSH_NOTIFICATION_METHOD: &str = "notifications/agentelegraph/canary_push";
 pub(crate) const CANARY_PUSH_NOTIFICATION_MARKER: &str = "CANARY_MCP_PUSH_RECEIVED";
+pub(crate) const CANARY_PUSH_SETUP_TOKEN: &str = "push-setup";
 pub(crate) const CANARY_STDIO_BG_ACK_MARKER: &str = "CANARY_STDIO_BG_ACK";
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub(crate) const TURN1_TOOLS_LIST_DELAY_MS: u64 = 1500;
