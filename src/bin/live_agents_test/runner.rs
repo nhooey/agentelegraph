@@ -388,7 +388,7 @@ fn spawn_agent(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, contents)?;
+        agentelegraph::util::fs::write_atomic(path, contents.as_bytes())?;
     }
 
     let mut cmd = Command::new(binary);

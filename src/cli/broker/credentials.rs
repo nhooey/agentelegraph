@@ -279,9 +279,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let claude_dir = dir.path().join("secrets");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(
-            claude_dir.join("claude-abc.json"),
-            r#"{"session_id":"claude-peer","session_secret":"sec-claude","mode":"listen"}"#,
+        agentelegraph::util::fs::write_owner_only_atomic(
+            &claude_dir.join("claude-abc.json"),
+            br#"{"session_id":"claude-peer","session_secret":"sec-claude","mode":"listen"}"#,
         )
         .unwrap();
 

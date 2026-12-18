@@ -1280,9 +1280,9 @@ mod tests {
         let transcript_path = cli_root.join("transcript.jsonl");
 
         // 1. Real user turn at step 0: PreInvocation pre-registers and records CLI provenance.
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript_path,
-            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+            b"{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
         )
         .unwrap();
         let env = AntigravityPromptSubmitEnv {
@@ -1313,13 +1313,14 @@ mod tests {
 
         // 2. Background task / timer wakeup 10 minutes later (> 60s dedupe window) with the
         // same stale lastUserInput after PLANNER_RESPONSE (step 5) MUST be a no-op!
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript_path,
             concat!(
                 "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
                 "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
                 "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
         let wakeup_payload = json!({
@@ -1337,12 +1338,13 @@ mod tests {
 
         // 3. A genuine new USER_INPUT /agentelegraph register at step 10 (even 2s after step 0)
         // MUST execute normally.
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript_path,
             concat!(
                 "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
                 "{\"step_index\":10,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
         let explicit_rerun_payload = json!({

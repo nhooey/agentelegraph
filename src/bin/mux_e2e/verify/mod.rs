@@ -6,7 +6,7 @@ mod workflows;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
 use serde::{Deserialize, Serialize};
@@ -125,10 +125,7 @@ pub(crate) fn continue_support_reason(harness: PeerHarness) -> Result<(), &'stat
 }
 
 fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    u64::try_from(agentelegraph::util::now_unix_ms() / 1_000).unwrap_or(0)
 }
 
 pub(crate) async fn verify_checkpoint_pass(

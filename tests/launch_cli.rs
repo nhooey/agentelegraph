@@ -445,7 +445,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     let release_resumed = ws.path().join("release-resumed");
     let release_sibling = ws.path().join("release-sibling");
     // Pre-create release_idle so the idle named session exits immediately after printing its footer.
-    std::fs::write(&release_idle, b"already-idle").unwrap();
+    agentelegraph::util::fs::write_atomic(&release_idle, b"already-idle").unwrap();
 
     // Persist cached conversation_id -> session_id mapping for the `--continue` session.
     update_conversation_state(
@@ -513,7 +513,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                 .await
                 .unwrap();
             if resp.cancelled {
-                std::fs::write(&release_path, b"released").unwrap();
+                agentelegraph::util::fs::write_atomic(&release_path, b"released").unwrap();
             }
             resp.cancelled
         })
@@ -1118,12 +1118,16 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
                 String::from_utf8_lossy(&out).into_owned()
             });
 
+            // Synchronous PTY timing pause inside `spawn_blocking`.
+            #[allow(clippy::disallowed_methods)]
             std::thread::sleep(Duration::from_millis(60));
             // Write pasted user command WITHOUT Enter yet, then sleep past the 200ms fallback.
             writer
                 .write_all(b"\x1b[200~/agentelegraph register as \"custom-peer\"\x1b[201~")
                 .unwrap();
             writer.flush().unwrap();
+            // Synchronous PTY timing pause inside `spawn_blocking`.
+            #[allow(clippy::disallowed_methods)]
             std::thread::sleep(Duration::from_millis(350));
             writer.write_all(b"\r").unwrap();
             writer.flush().unwrap();
@@ -1202,6 +1206,8 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
                 String::from_utf8_lossy(&out).into_owned()
             });
 
+            // Synchronous PTY timing pause inside `spawn_blocking`.
+            #[allow(clippy::disallowed_methods)]
             std::thread::sleep(Duration::from_millis(60));
             writer
                 .write_all(
@@ -1577,7 +1583,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
             )
             .await
             .unwrap();
-        std::fs::write(&release_for_wait, "cancelled\n").unwrap();
+        agentelegraph::util::fs::write_atomic(&release_for_wait, b"cancelled\n").unwrap();
         resp.cancelled
     });
 

@@ -41,7 +41,7 @@ display:
   outbound_prefix: "OUT >>"
   inbound_prefix: "IN <<"
 "#;
-    std::fs::write(&config_path, user_yaml).unwrap();
+    agentelegraph::util::fs::write_atomic(&config_path, user_yaml.as_bytes()).unwrap();
 
     let flags = FlagOverrides {
         host: Some("127.0.0.1".to_owned()),
@@ -440,7 +440,11 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
 
     // 2. Explicit `display.programmatic_render: never` restores `echo_rendered: true` for Antigravity.
     let never_cfg_path = dir.path().join("never.yaml");
-    std::fs::write(&never_cfg_path, "display:\n  programmatic_render: never\n").unwrap();
+    agentelegraph::util::fs::write_atomic(
+        &never_cfg_path,
+        b"display:\n  programmatic_render: never\n",
+    )
+    .unwrap();
     let never_config = load_config(
         Some((
             never_cfg_path.as_path(),

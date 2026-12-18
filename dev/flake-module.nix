@@ -60,6 +60,7 @@
       checks = import ./checks {
         inherit
           pkgs
+          craneLib
           craneBuild
           agentelegraph
           muxE2eApp

@@ -136,9 +136,9 @@ fn build_peer_command_isolates_xdg_sets_agy_wrapped_and_supports_continue_resume
     let temp = tempfile::tempdir().unwrap();
     let run_dir = temp.path().join("agentelegraph-e2e-unit-01");
     std::fs::create_dir_all(run_dir.join("config")).unwrap();
-    std::fs::write(
-        run_dir.join("config/opencode-peer-delta.json"),
-        r#"{"mcp":{"agentelegraph":{"type":"remote","url":"http://127.0.0.1:8123/mcp","enabled":true}}}"#,
+    agentelegraph::util::fs::write_atomic(
+        &run_dir.join("config/opencode-peer-delta.json"),
+        br#"{"mcp":{"agentelegraph":{"type":"remote","url":"http://127.0.0.1:8123/mcp","enabled":true}}}"#,
     )
     .unwrap();
 

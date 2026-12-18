@@ -1512,9 +1512,9 @@ mod tests {
         let transcript = dir.path().join("transcript.jsonl");
 
         // 1. Fresh USER_INPUT step 0 -> not a non-user wakeup; first call proceeds, repeat deduplicates.
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript,
-            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
+            b"{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
         )
         .unwrap();
         let tail0 = inspect_transcript_tail(&transcript).unwrap();
@@ -1548,13 +1548,14 @@ mod tests {
         ));
 
         // 2. After PLANNER_RESPONSE (step 5), a timer or task wakeup at initialNumSteps=6 is detected.
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript,
             concat!(
                 "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
                 "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
                 "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
         let tail5 = inspect_transcript_tail(&transcript).unwrap();
@@ -1564,13 +1565,14 @@ mod tests {
         assert!(is_non_user_wakeup(&tail5, Some(6)));
 
         // 3. A brand-new USER_INPUT at step 10 (even within 5s, with identical prompt) proceeds!
-        std::fs::write(
+        crate::util::fs::write_atomic(
             &transcript,
             concat!(
                 "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\"}\n",
                 "{\"step_index\":10,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}\n",
                 "{\"step_index\":11,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\"}\n",
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
         let tail10 = inspect_transcript_tail(&transcript).unwrap();

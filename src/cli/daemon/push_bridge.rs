@@ -1019,9 +1019,9 @@ mod tests {
         // Subdirectory should be ignored cleanly.
         std::fs::create_dir_all(dir.path().join("surfaces")).unwrap();
         // Incomplete entry without session_secret should be ignored.
-        std::fs::write(
-            dir.path().join("conv-incomplete.json"),
-            r#"{"conversation_id":"conv-incomplete","session_id":"agy-main","updated_at_ms":500}"#,
+        agentelegraph::util::fs::write_atomic(
+            &dir.path().join("conv-incomplete.json"),
+            br#"{"conversation_id":"conv-incomplete","session_id":"agy-main","updated_at_ms":500}"#,
         )
         .unwrap();
         record_registration_credentials(dir.path(), "conv-old", "agy-main", "secret-old", 100)

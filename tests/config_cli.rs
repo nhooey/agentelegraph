@@ -12,10 +12,14 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
 }
 
+fn write_fixture(path: &Path, content: &str) {
+    agentelegraph::util::fs::write_atomic(path, content.as_bytes()).unwrap();
+}
+
 fn isolated_cmd(dir: &Path) -> Command {
     let empty_system_config = dir.join(".empty-system-config.yaml");
     if !empty_system_config.exists() {
-        std::fs::write(&empty_system_config, "").unwrap();
+        write_fixture(&empty_system_config, "");
     }
     let mut cmd = Command::new(bin_path());
     cmd.env("XDG_CONFIG_HOME", dir)
@@ -47,7 +51,7 @@ fn config_print_default_and_schema_match_shipped_files() {
 fn config_show_outputs_effective_yaml_with_file_and_env_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.yaml");
-    std::fs::write(&cfg_path, "server:\n  port: 8444\n").unwrap();
+    write_fixture(&cfg_path, "server:\n  port: 8444\n");
 
     let output = isolated_cmd(dir.path())
         .env("AGENTELEGRAPH__LOGGING__LEVEL", "debug")
@@ -73,7 +77,7 @@ fn config_show_outputs_effective_yaml_with_file_and_env_overrides() {
 fn config_check_accepts_valid_and_rejects_invalid_configs_with_exit_code_2() {
     let dir = tempfile::tempdir().unwrap();
     let valid_path = dir.path().join("valid.yaml");
-    std::fs::write(&valid_path, "server:\n  port: 8555\n").unwrap();
+    write_fixture(&valid_path, "server:\n  port: 8555\n");
 
     let ok = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
@@ -87,7 +91,7 @@ fn config_check_accepts_valid_and_rejects_invalid_configs_with_exit_code_2() {
     );
 
     let unknown_key_path = dir.path().join("unknown.yaml");
-    std::fs::write(&unknown_key_path, "server:\n  unknown_field: 1\n").unwrap();
+    write_fixture(&unknown_key_path, "server:\n  unknown_field: 1\n");
 
     let bad = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
@@ -115,7 +119,7 @@ fn config_show_merges_system_user_env_and_cli_plugin_flags() {
     let dir = tempfile::tempdir().unwrap();
     let system_path = dir.path().join("system.yaml");
     let user_path = dir.path().join("user.yaml");
-    std::fs::write(
+    write_fixture(
         &system_path,
         r#"
 server:
@@ -141,9 +145,8 @@ plugins:
         options:
           prefix: "ag:"
 "#,
-    )
-    .unwrap();
-    std::fs::write(
+    );
+    write_fixture(
         &user_path,
         r#"
 plugins:
@@ -157,8 +160,7 @@ plugins:
   multiplexer:
     order: [cmux, zellij]
 "#,
-    )
-    .unwrap();
+    );
 
     let output = isolated_cmd(dir.path())
         .args([
@@ -225,8 +227,8 @@ fn config_show_and_check_respect_system_config_env_var_and_flag_override() {
     let dir = tempfile::tempdir().unwrap();
     let env_sys = dir.path().join("env-system.yaml");
     let flag_sys = dir.path().join("flag-system.yaml");
-    std::fs::write(&env_sys, "server:\n  port: 8201\n").unwrap();
-    std::fs::write(&flag_sys, "server:\n  port: 8202\n").unwrap();
+    write_fixture(&env_sys, "server:\n  port: 8201\n");
+    write_fixture(&flag_sys, "server:\n  port: 8202\n");
 
     let from_env = isolated_cmd(dir.path())
         .env(SYSTEM_CONFIG_ENV_VAR, &env_sys)
@@ -281,11 +283,10 @@ fn config_check_rejects_unknown_plugin_aliases_with_available_names() {
     );
 
     let bad_mux_path = dir.path().join("bad-mux.yaml");
-    std::fs::write(
+    write_fixture(
         &bad_mux_path,
         "plugins:\n  multiplexer:\n    order: [cmux, ghostmux]\n",
-    )
-    .unwrap();
+    );
     let bad_mux = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&bad_mux_path)
@@ -305,7 +306,7 @@ fn config_check_rejects_unknown_plugin_aliases_with_available_names() {
 fn config_show_and_check_bridge_legacy_keys_and_emit_deprecation_warnings() {
     let dir = tempfile::tempdir().unwrap();
     let legacy_path = dir.path().join("legacy.yaml");
-    std::fs::write(
+    write_fixture(
         &legacy_path,
         r#"
 storage:
@@ -316,8 +317,7 @@ launch:
   sync_mux_title: false
   sync_cmux_workspace: true
 "#,
-    )
-    .unwrap();
+    );
 
     let show = isolated_cmd(dir.path())
         .args(["config", "show", "--config"])
@@ -380,7 +380,7 @@ fn config_check_and_show_validate_permanent_bot_identities() {
     let dir = tempfile::tempdir().unwrap();
 
     let valid_path = dir.path().join("identities-valid.yaml");
-    std::fs::write(
+    write_fixture(
         &valid_path,
         r#"
 sessions:
@@ -392,8 +392,7 @@ sessions:
       secret_file: "/run/secrets/agnes"
       allow_takeover: false
 "#,
-    )
-    .unwrap();
+    );
 
     let ok_check = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
@@ -433,7 +432,7 @@ sessions:
 
     // Reject ambiguous secret source (both secret_env and secret_file).
     let both_path = dir.path().join("identities-both.yaml");
-    std::fs::write(
+    write_fixture(
         &both_path,
         r#"
 sessions:
@@ -442,8 +441,7 @@ sessions:
       secret_env: HANK_SECRET
       secret_file: "/run/secrets/hank"
 "#,
-    )
-    .unwrap();
+    );
     let both_out = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&both_path)
@@ -458,7 +456,7 @@ sessions:
 
     // Reject inline plaintext `secret` field via deny_unknown_fields.
     let inline_path = dir.path().join("identities-inline.yaml");
-    std::fs::write(
+    write_fixture(
         &inline_path,
         r#"
 sessions:
@@ -466,8 +464,7 @@ sessions:
     hank:
       secret: "plaintext-forbidden"
 "#,
-    )
-    .unwrap();
+    );
     let inline_out = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&inline_path)
@@ -486,7 +483,7 @@ fn config_check_and_show_validate_additive_policy_grants_and_roles() {
     let dir = tempfile::tempdir().unwrap();
 
     let valid_path = dir.path().join("policy-valid.yaml");
-    std::fs::write(
+    write_fixture(
         &valid_path,
         r#"
 sessions:
@@ -506,8 +503,7 @@ policy:
     - from: ["role:worker"]
       to: ["role:coordinator"]
 "#,
-    )
-    .unwrap();
+    );
 
     let ok_check = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
@@ -542,11 +538,10 @@ policy:
 
     // Reject invalid role name on `sessions.identities.<id>.roles` (leading `role:` prefix).
     let bad_role_path = dir.path().join("policy-bad-role.yaml");
-    std::fs::write(
+    write_fixture(
         &bad_role_path,
         "sessions:\n  identities:\n    hank:\n      secret_env: HANK_SECRET\n      roles: [\"role:coordinator\"]\n",
-    )
-    .unwrap();
+    );
     let bad_role = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&bad_role_path)
@@ -561,11 +556,10 @@ policy:
 
     // Reject empty `from` list in a grant.
     let empty_from_path = dir.path().join("policy-empty-from.yaml");
-    std::fs::write(
+    write_fixture(
         &empty_from_path,
         "policy:\n  grants:\n    - from: []\n      to: [\"*\"]\n",
-    )
-    .unwrap();
+    );
     let empty_from = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&empty_from_path)
@@ -580,11 +574,10 @@ policy:
 
     // Reject malformed `role:` selector in `to`.
     let bad_role_sel_path = dir.path().join("policy-bad-role-sel.yaml");
-    std::fs::write(
+    write_fixture(
         &bad_role_sel_path,
         "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"role:\"]\n",
-    )
-    .unwrap();
+    );
     let bad_role_sel = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&bad_role_sel_path)
@@ -599,11 +592,10 @@ policy:
 
     // Reject legacy/unknown `deny_to` field via `deny_unknown_fields`.
     let deny_to_path = dir.path().join("policy-deny-to.yaml");
-    std::fs::write(
+    write_fixture(
         &deny_to_path,
         "policy:\n  grants:\n    - from: [\"hank\"]\n      to: [\"*\"]\n      deny_to: [\"vault\"]\n",
-    )
-    .unwrap();
+    );
     let deny_to = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
         .arg(&deny_to_path)

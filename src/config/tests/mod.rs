@@ -72,7 +72,7 @@ fn shipped_schema_yaml_matches_generated_schema() {
     let generated = render_schema_yaml().unwrap();
     if std::env::var_os("UPDATE_SCHEMA").is_some() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/schema.yaml");
-        std::fs::write(path, &generated).unwrap();
+        crate::util::fs::write_atomic(&path, generated.as_bytes()).unwrap();
         return;
     }
     assert_eq!(

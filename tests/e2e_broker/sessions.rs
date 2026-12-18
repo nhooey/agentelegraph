@@ -10,8 +10,6 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use futures_util::StreamExt;
 #[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 #[allow(unused_imports)]
 use tempfile::tempdir;
@@ -33,7 +31,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer};
+use crate::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listeners_stay_protected()
@@ -197,7 +195,7 @@ async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("broker.db");
     let server = TestServer::start(&db_path).await;
-    let http = Client::new();
+    let http = localhost_http_client();
 
     let health_0: Value = http
         .get(format!("{}/healthz", server.base_url))
@@ -486,7 +484,7 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
     .await;
 
     // Hook pre-registers the renamed session `opt-beta` over loopback HTTP.
-    let http = reqwest::Client::new();
+    let http = localhost_http_client();
     let pre_reg: Value = http
         .post(format!("{}/sessions/register", server.base_url))
         .json(&json!({
@@ -565,7 +563,8 @@ async fn e2e_permanent_bot_identity_switches_vendors_without_ttl_wait_and_blocks
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("permanent-identities.sqlite3");
     let agnes_secret_path = dir.path().join("agnes.secret");
-    std::fs::write(&agnes_secret_path, "agnes-test-token\n").unwrap();
+    agentelegraph::util::fs::write_owner_only_atomic(&agnes_secret_path, b"agnes-test-token\n")
+        .unwrap();
 
     let hank_secret = "hank-test-token";
     let agnes_secret = "agnes-test-token";
@@ -610,7 +609,7 @@ sessions:
     )
     .await;
 
-    let http = Client::new();
+    let http = localhost_http_client();
 
     // 1. Even before first registration, missing secret -> 409 Conflict and wrong secret -> 403 Forbidden.
     let missing_first = http

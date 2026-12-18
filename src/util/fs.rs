@@ -129,6 +129,7 @@ mod tests {
         let target = dir.path().join("secret.json");
 
         // Seed with looser permissions first to verify atomic replacement enforces 0o600.
+        #[allow(clippy::disallowed_methods)]
         std::fs::write(&target, b"old-secret").unwrap();
         #[cfg(unix)]
         {

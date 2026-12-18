@@ -13,6 +13,9 @@ pub use shell::{format_shell_command, format_shell_command_with_env, shell_quote
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch.
+// Canonical wall-clock seam for production code; all other call sites should use
+// `now_unix_ms` or `BrokerService`'s injectable `Clock`.
+#[allow(clippy::disallowed_methods)]
 pub fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

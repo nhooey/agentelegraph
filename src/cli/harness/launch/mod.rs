@@ -98,41 +98,10 @@ fn save_codex_cached_state(
     let Some(path) = codex_state_file_path(state_dir, &state.session_id) else {
         return Ok(());
     };
-    std::fs::create_dir_all(state_dir)?;
-    restrict_dir_permissions(state_dir)?;
+    agentelegraph::util::fs::ensure_owner_only_dir(state_dir)?;
     let payload = serde_json::to_string_pretty(state)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_file(&path, payload.as_bytes())
-}
-
-#[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    std::fs::write(path, bytes)
+    agentelegraph::util::fs::write_owner_only_atomic(&path, payload.as_bytes())
 }
 
 /// Attempts loopback HTTP `POST /sessions/register` for a Codex session before `exec`,

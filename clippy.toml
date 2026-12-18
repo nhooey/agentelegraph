@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use `BrokerClient` or `McpHttpClient` so loopback requests configure `.no_proxy()`" },
+    { path = "reqwest::get", reason = "use `BrokerClient` or `McpHttpClient` so loopback requests configure `.no_proxy()`" },
+    { path = "std::thread::sleep", reason = "use `tokio::time::sleep` in async code; add a documented localized `#[allow(clippy::disallowed_methods)]` only in synchronous PTY/CLI helpers where truly needed" },
+    { path = "std::fs::write", reason = "use `crate::util::fs::write_owner_only_atomic` for state/secret files or `crate::util::fs::write_atomic` for non-secret files" },
+    { path = "std::time::SystemTime::now", reason = "use `crate::util::now_unix_ms` or `BrokerService`'s injectable `Clock` so wall-clock access flows through one seam" },
+]

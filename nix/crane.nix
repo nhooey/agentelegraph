@@ -28,7 +28,9 @@ let
     root = ../.;
     pname = "agentelegraph";
     extraFilesets = [
+      ../clippy.toml
       ../config
+      ../deny.toml
       ../migrations
       ../nix/modules/launchd-agent.plist.in
       ../plugins

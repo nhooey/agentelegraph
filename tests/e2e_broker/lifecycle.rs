@@ -8,8 +8,6 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use futures_util::StreamExt;
 #[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 #[allow(unused_imports)]
 use tempfile::tempdir;
@@ -29,7 +27,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer};
+use crate::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
@@ -261,7 +259,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
     let db_path = dir.path().join("e2e-clean-exit-reclaim.sqlite3");
 
     let server = TestServer::start(&db_path).await;
-    let http = Client::new();
+    let http = localhost_http_client();
 
     let mut coord = McpHttpClient::connect(&server.base_url, "codex").await;
     coord

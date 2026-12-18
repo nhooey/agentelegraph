@@ -12,7 +12,7 @@ use crate::support::{
     fixtures_dir, parse_json_stdout, required_tools_present, run_driver, scrub_mux_env,
 };
 
-fn wait_for_file_content(path: &Path, timeout: std::time::Duration) -> String {
+async fn wait_for_file_content(path: &Path, timeout: std::time::Duration) -> String {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Ok(content) = std::fs::read_to_string(path)
@@ -25,7 +25,7 @@ fn wait_for_file_content(path: &Path, timeout: std::time::Duration) -> String {
             "timed out waiting for non-empty file {}",
             path.display()
         );
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -212,7 +212,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         fixture = mcp_ready_fixture.display(),
     );
     run_in_tmux_pane("mcp-race", &race_cmd, &race_exit);
-    let race_code = wait_for_file_content(&race_exit, Duration::from_secs(8));
+    let race_code = wait_for_file_content(&race_exit, Duration::from_secs(8)).await;
     assert_eq!(race_code.trim(), "0", "tmux mcp-race pane failed");
 
     let health_after_race: Value = http
@@ -285,7 +285,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
     let fb_started = Instant::now();
     run_in_tmux_pane("mcp-fallback", &fb_cmd, &fb_exit);
-    let fb_code = wait_for_file_content(&fb_exit, Duration::from_secs(5));
+    let fb_code = wait_for_file_content(&fb_exit, Duration::from_secs(5)).await;
     assert_eq!(fb_code.trim(), "0", "tmux mcp-fallback pane failed");
     assert!(
         fb_started.elapsed() >= Duration::from_millis(200),
@@ -318,7 +318,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
     let exit_started = Instant::now();
     run_in_tmux_pane("exit-hang", &exit_cmd, &exit_code_file);
-    let exit_code = wait_for_file_content(&exit_code_file, Duration::from_secs(3));
+    let exit_code = wait_for_file_content(&exit_code_file, Duration::from_secs(3)).await;
     let exit_elapsed = exit_started.elapsed();
     assert_eq!(
         exit_code.trim(),
