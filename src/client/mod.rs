@@ -1,6 +1,7 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages`, `/messages/send`, `/messages/wait`,
-//! `/messages/revoke`, `/waiters/cancel`)
+//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages`, `/messages/{id}`,
+//! `/messages/{id}/status`, `/messages/send`, `/messages/wait`, `/messages/revoke`,
+//! `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
 pub mod mcp;
@@ -13,10 +14,11 @@ use tokio::time::Instant;
 
 use crate::core::SessionId;
 use crate::protocol::http::{
-    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
-    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, MessageHistoryResponse,
-    RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
-    SendMessageParams, SendMessageResponse, SessionsResponse, WaitForMessageParams,
+    AckMessageParams, AckMessageResponse, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
+    CancelWaitersResponse, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
+    ListMessagesQueryParams, MessageHistoryResponse, MessageStatusResponse, RegisterParams,
+    RegisterResponse, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
+    SendMessageResponse, SessionsResponse, UpdateMessageStatusRequest, WaitForMessageParams,
     WaitForMessageResponse,
 };
 
@@ -266,6 +268,52 @@ impl BrokerClient {
             req = req.header(HEADER_SESSION_SECRET, secret);
         }
         let resp = req
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
+    }
+
+    /// Fetches `GET /messages/{id}` authenticated via `X-Agentelegraph-Session-Id` and
+    /// `X-Agentelegraph-Session-Secret` HTTP headers.
+    pub async fn get_message(
+        &self,
+        session_id: Option<&str>,
+        session_secret: Option<&str>,
+        message_id: i64,
+    ) -> Result<BrokerResponse<MessageStatusResponse>, BrokerClientError> {
+        let url = format!("{}/messages/{message_id}", self.base_url);
+        let mut req = self.client.get(&url).timeout(self.timeout);
+        if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(HEADER_SESSION_ID, id);
+        }
+        if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(HEADER_SESSION_SECRET, secret);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
+    }
+
+    /// Sends `POST /messages/{id}/status` to update recipient acknowledgment progress.
+    pub async fn ack_message(
+        &self,
+        params: &AckMessageParams,
+    ) -> Result<BrokerResponse<AckMessageResponse>, BrokerClientError> {
+        let url = format!("{}/messages/{}/status", self.base_url, params.message_id);
+        let payload = UpdateMessageStatusRequest {
+            status: params.status,
+            note: params.note.clone(),
+            session_id: params.session_id.clone(),
+            session_secret: params.session_secret.clone(),
+        };
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(self.timeout)
+            .json(&payload)
             .send()
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;
@@ -1341,6 +1389,152 @@ mod tests {
             .unwrap();
         assert_eq!(eve_resp.status_code, 200);
         assert!(eve_resp.body.unwrap().messages.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ack_message_and_get_message_round_trip_with_auth_and_conflict_checks() {
+        use crate::core::{AckState, AckStatus};
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+
+        let register = |id: &str| {
+            let client = client.clone();
+            let id = id.to_owned();
+            async move {
+                client
+                    .register_session(&RegisterParams {
+                        session_id: Some(id),
+                        vendor: "codex".to_owned(),
+                        workspace: "/repo".to_owned(),
+                        description: None,
+                        supports_claude_channel: Some(false),
+                        session_secret: None,
+                        mode: None,
+                        include_recent_messages: None,
+                    })
+                    .await
+                    .unwrap()
+                    .body
+                    .unwrap()
+            }
+        };
+
+        let hank = register("hank").await;
+        let agnes = register("agnes").await;
+        let eve = register("eve").await;
+
+        let msg = client
+            .send_message(&SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                body: "please review".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+
+        // Unauthenticated GET /messages/{id} -> 401.
+        let unauth = client
+            .get_message(None, None, msg.id.as_i64())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status_code, 401);
+
+        // Third-party eve GET /messages/{id} -> 403.
+        let eve_get = client
+            .get_message(Some("eve"), Some(&eve.session_secret), msg.id.as_i64())
+            .await
+            .unwrap();
+        assert_eq!(eve_get.status_code, 403);
+
+        // Sender hank cannot ack own message -> 403.
+        let sender_ack = client
+            .ack_message(&AckMessageParams {
+                message_id: msg.id.as_i64(),
+                status: AckStatus::Accepted,
+                note: None,
+                session_id: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sender_ack.status_code, 403);
+
+        // Recipient agnes acks accepted -> finished with note.
+        let accepted = client
+            .ack_message(&AckMessageParams {
+                message_id: msg.id.as_i64(),
+                status: AckStatus::Accepted,
+                note: Some("queued".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.status_code, 200);
+        let accepted_msg = accepted.body.unwrap().message;
+        assert_eq!(accepted_msg.ack_state, AckState::Accepted);
+        assert_eq!(accepted_msg.ack_note.as_deref(), Some("queued"));
+
+        let finished = client
+            .ack_message(&AckMessageParams {
+                message_id: msg.id.as_i64(),
+                status: AckStatus::Finished,
+                note: Some("done".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(finished.status_code, 200);
+        assert_eq!(finished.body.unwrap().message.ack_state, AckState::Finished);
+
+        // Further transition after terminal finished -> 409 Conflict.
+        let conflict = client
+            .ack_message(&AckMessageParams {
+                message_id: msg.id.as_i64(),
+                status: AckStatus::Started,
+                note: None,
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(conflict.status_code, 409);
+
+        // Sender hank inspects final status via GET /messages/{id}.
+        let inspected = client
+            .get_message(Some("hank"), Some(&hank.session_secret), msg.id.as_i64())
+            .await
+            .unwrap();
+        assert_eq!(inspected.status_code, 200);
+        let inspected_msg = inspected.body.unwrap().message;
+        assert_eq!(inspected_msg.ack_state, AckState::Finished);
+        assert_eq!(inspected_msg.ack_note.as_deref(), Some("done"));
+        assert!(inspected_msg.ack_updated_at_ms.is_some());
 
         server.abort();
     }

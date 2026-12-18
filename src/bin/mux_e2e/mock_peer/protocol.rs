@@ -7,7 +7,8 @@ use agentelegraph::client::mcp::McpHttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) const EXPECTED_MCP_TOOLS: [&str; 5] = [
+pub(crate) const EXPECTED_MCP_TOOLS: [&str; 6] = [
+    "ack_message",
     "list_sessions",
     "register",
     "revoke_message",

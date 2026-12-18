@@ -16,7 +16,7 @@ use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::channels::advertised_mcp_capabilities;
 use crate::core::SessionId;
 use crate::protocol::mcp::{
-    ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
+    AckMessageParams, ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
     WaitForMessageParams, tool_definitions,
 };
 
@@ -24,8 +24,9 @@ const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const BIND_BARRIER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`Mcp-Session-Id` registration barrier that serializes concurrent sibling tool calls
-/// (`wait_for_message`, `send_message`, `revoke_message`) behind an in-flight `register`
-/// (or auto-registering `wait_for_message`) until `bound_session` and SQLite persistence finish.
+/// (`wait_for_message`, `send_message`, `revoke_message`, `ack_message`) behind an in-flight
+/// `register` (or auto-registering `wait_for_message`) until `bound_session` and SQLite
+/// persistence finish.
 #[derive(Clone)]
 struct BindBarrier {
     in_flight: Arc<watch::Sender<usize>>,
@@ -172,7 +173,7 @@ impl Drop for McpSessionCancelGuard {
     }
 }
 
-/// `rmcp::ServerHandler` exposing `agentelegraph`'s five peer-messaging tools
+/// `rmcp::ServerHandler` exposing `agentelegraph`'s six peer-messaging tools
 /// and advertising experimental push-channel capabilities.
 ///
 /// One instance is created per Streamable HTTP `Mcp-Session-Id` connection, so
@@ -283,7 +284,7 @@ impl ServerHandler for BrokerMcpHandler {
         let mut info = ServerInfo::new(capabilities);
         info.server_info = Implementation::new("agentelegraph", crate::VERSION);
         info.instructions = Some(
-            "Local peer MCP broker: register, list_sessions, send_message, revoke_message, wait_for_message (or Claude Channels)."
+            "Local peer MCP broker: register, list_sessions, send_message, revoke_message, wait_for_message, ack_message (or Claude Channels)."
                 .to_owned(),
         );
         info
@@ -417,6 +418,31 @@ impl ServerHandler for BrokerMcpHandler {
                                     .persist_bound_session(
                                         mcp_session_id.as_deref(),
                                         resp.message.from_session.clone(),
+                                    )
+                                    .await;
+                            }
+                            ok_json_result(&resp)
+                        }
+                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+                    }
+                }
+                "ack_message" => {
+                    let params: AckMessageParams = match serde_json::from_value(args) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
+                        }
+                    };
+                    let bound = handler
+                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
+                        .await;
+                    match broker.ack_message(params, bound.as_ref()).await {
+                        Ok(resp) => {
+                            if bound.as_ref() != Some(&resp.message.to_session) {
+                                handler
+                                    .persist_bound_session(
+                                        mcp_session_id.as_deref(),
+                                        resp.message.to_session.clone(),
                                     )
                                     .await;
                             }

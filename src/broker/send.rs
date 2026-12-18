@@ -41,7 +41,7 @@ struct SendSingleRequest {
 /// Mutually exclusive outcome of the optional synchronous reply wait on `send_single_message`.
 enum ReplyWaitOutcome {
     NotRequested,
-    Received(MessageRecord),
+    Received(Box<MessageRecord>),
     TimedOut,
     Cancelled,
 }
@@ -316,7 +316,7 @@ impl BrokerService {
                     };
 
                     if let Some(reply_record) = claimed {
-                        break ReplyWaitOutcome::Received(reply_record);
+                        break ReplyWaitOutcome::Received(Box::new(reply_record));
                     }
 
                     tokio::select! {
@@ -354,6 +354,7 @@ impl BrokerService {
             ReplyWaitOutcome::TimedOut => (None, true, outbound_rendered),
             ReplyWaitOutcome::Cancelled => (None, false, outbound_rendered),
             ReplyWaitOutcome::Received(reply_record) => {
+                let reply_record = *reply_record;
                 if echo_rendered {
                     let reply_now = self.clock.now_ms()?;
                     let reply_card = format_inbound_message_with_style(

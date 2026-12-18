@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
-    ClientVendor, Harness, IdempotencyKey, MAX_HISTORY_LIMIT, RegisterMode, SessionId,
-    SessionSecret, StaticIdentityPolicy,
+    AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT,
+    RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
 };
 use proptest::prelude::*;
 
@@ -157,6 +157,16 @@ pub enum StoreOp {
         thread_id: Option<String>,
         since_target: Option<MessageTarget>,
         limit: usize,
+    },
+    GetMessage {
+        caller_idx: usize,
+        target: MessageTarget,
+    },
+    AckMessage {
+        caller_idx: usize,
+        target: MessageTarget,
+        status: AckStatus,
+        note: Option<String>,
     },
     ListSessions {
         ttl_seconds: u64,
@@ -312,6 +322,26 @@ fn arb_since_back_ms() -> impl Strategy<Value = i64> {
     prop::sample::select(&[0_i64, 500_i64, 5_000_i64, 100_000_i64][..])
 }
 
+fn arb_ack_status() -> impl Strategy<Value = AckStatus> {
+    prop_oneof![
+        Just(AckStatus::Accepted),
+        Just(AckStatus::Started),
+        Just(AckStatus::Finished),
+        Just(AckStatus::Failed),
+    ]
+}
+
+fn arb_ack_note() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        4 => Just(None),
+        2 => Just(Some("   ".to_owned())),
+        4 => Just(Some("  working on it  ".to_owned())),
+        3 => Just(Some("build failed: ✅ 日本語".to_owned())),
+        1 => Just(Some("n".repeat(MAX_ACK_NOTE_BYTES))),
+        1 => Just(Some("n".repeat(MAX_ACK_NOTE_BYTES + 1))),
+    ]
+}
+
 /// Strategy generating a single [`StoreOp`].
 pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let register = (
@@ -418,6 +448,22 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let revoke = (arb_session_idx(), arb_message_target())
         .prop_map(|(caller_idx, target)| StoreOp::RevokeMessage { caller_idx, target });
 
+    let get_message = (arb_session_idx(), arb_message_target())
+        .prop_map(|(caller_idx, target)| StoreOp::GetMessage { caller_idx, target });
+
+    let ack_message = (
+        arb_session_idx(),
+        arb_message_target(),
+        arb_ack_status(),
+        arb_ack_note(),
+    )
+        .prop_map(|(caller_idx, target, status, note)| StoreOp::AckMessage {
+            caller_idx,
+            target,
+            status,
+            note,
+        });
+
     let advance = prop::sample::select(CLOCK_DELTAS_MS)
         .prop_map(|delta_ms| StoreOp::AdvanceClock { delta_ms });
 
@@ -458,6 +504,8 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (8, drain_unread.boxed()),
         (8, drain_matching.boxed()),
         (8, list_messages.boxed()),
+        (6, get_message.boxed()),
+        (8, ack_message.boxed()),
         (6, revoke.boxed()),
         (6, advance.boxed()),
         (4, exit.boxed()),

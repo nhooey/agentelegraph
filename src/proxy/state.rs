@@ -56,7 +56,7 @@ pub fn classify_tool_retry_policy(tool_name: &str) -> ToolRetryPolicy {
     match tool_name {
         "wait_for_message" | "wait" | "register" | "list_sessions" | "query" | "revoke_message"
         | "revoke" => ToolRetryPolicy::AlwaysRetry,
-        "send_message" | "send" => ToolRetryPolicy::PreSendOnly,
+        "send_message" | "send" | "ack_message" | "ack" => ToolRetryPolicy::PreSendOnly,
         _ => ToolRetryPolicy::Never,
     }
 }
@@ -385,6 +385,12 @@ impl SessionIdentity {
         update_opt_string(&mut self.session_secret, args.get("session_secret"));
     }
 
+    /// Captures `session_id` and `session_secret` from `ack_message` / `ack`.
+    pub fn observe_ack_request(&mut self, args: &Value) {
+        update_opt_string(&mut self.session_id, args.get("session_id"));
+        update_opt_string(&mut self.session_secret, args.get("session_secret"));
+    }
+
     /// Merges credentials from a local XDG state cache without overwriting live credentials
     /// already observed on the connection.
     pub fn merge_cached_credentials(
@@ -511,6 +517,8 @@ impl ProxyState {
             "send_message" | "send" | "revoke_message" | "revoke"
         ) {
             self.identity.observe_sender_request(args);
+        } else if matches!(tool_name, "ack_message" | "ack") {
+            self.identity.observe_ack_request(args);
         }
     }
 
@@ -731,9 +739,9 @@ mod tests {
             body_preview: "forbidden".to_owned(),
         };
 
-        // send_message / send: retry ONLY on PreConnect, never mid-flight or HTTP status.
-        for send_tool in ["send_message", "send"] {
-            let policy = classify_tool_retry_policy(send_tool);
+        // send_message / send / ack_message / ack: retry ONLY on PreConnect, never mid-flight or HTTP status.
+        for pre_send_tool in ["send_message", "send", "ack_message", "ack"] {
+            let policy = classify_tool_retry_policy(pre_send_tool);
             assert_eq!(policy, ToolRetryPolicy::PreSendOnly);
             assert!(pre_connect.is_retryable(policy));
             assert!(!mid_flight.is_retryable(policy));

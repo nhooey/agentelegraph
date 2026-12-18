@@ -322,7 +322,7 @@ pub fn build_channel_notification_with_style(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::core::{DeliveryStatus, MessageId, TimestampMs};
+    use crate::core::{AckState, DeliveryStatus, MessageId, TimestampMs};
 
     use super::*;
 
@@ -337,6 +337,9 @@ mod tests {
             metadata: BTreeMap::from([("repo".to_owned(), "agentelegraph".to_owned())]),
             status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(12345).unwrap(),
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
         }
     }
 

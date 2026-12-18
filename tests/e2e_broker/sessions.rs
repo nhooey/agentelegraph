@@ -224,7 +224,7 @@ async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
 
     // Calling tools/list increments the counter monotonically across clients.
     let tools_a = client_a.list_tools().await;
-    assert_eq!(tools_a["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(tools_a["tools"].as_array().unwrap().len(), 6);
 
     let health_1: Value = http
         .get(format!("{}/healthz", server.base_url))

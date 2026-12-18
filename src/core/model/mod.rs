@@ -14,13 +14,16 @@ mod tests;
 
 use std::fmt;
 
-pub use delivery::{DeliveryState, DeliveryStatus};
+pub use delivery::{
+    AckState, AckStatus, DeliveryState, DeliveryStatus, MAX_ACK_NOTE_BYTES, validate_ack_note,
+    validate_ack_parts, validate_ack_transition,
+};
 pub use ids::{
     IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,
 };
 pub use message::{
-    DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
-    MessageRecord, SendMessageInput,
+    AckMessageInput, DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES,
+    MessageHistoryQuery, MessageRecord, SendMessageInput,
 };
 pub use session::{
     ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
@@ -65,6 +68,25 @@ pub enum DomainError {
     },
     InvalidDeliveryState {
         value: String,
+    },
+    InvalidAckState {
+        value: String,
+    },
+    InvalidAckStatus {
+        value: String,
+    },
+    InvalidAckNote {
+        reason: String,
+    },
+    InvalidAckTransition {
+        message_id: MessageId,
+        delivery_state: DeliveryState,
+        current: AckState,
+        requested: AckStatus,
+    },
+    UnauthorizedAck {
+        message_id: MessageId,
+        session_id: SessionId,
     },
     InvalidRegisterMode {
         value: String,
@@ -132,6 +154,41 @@ impl fmt::Display for DomainError {
             Self::InvalidDeliveryState { value } => {
                 write!(f, "invalid delivery state: \"{value}\"")
             }
+            Self::InvalidAckState { value } => {
+                write!(f, "invalid ack_state: \"{value}\"")
+            }
+            Self::InvalidAckStatus { value } => {
+                write!(
+                    f,
+                    "invalid ack status: \"{value}\" (expected accepted, started, finished, or failed)"
+                )
+            }
+            Self::InvalidAckNote { reason } => write!(f, "invalid ack_note: {reason}"),
+            Self::InvalidAckTransition {
+                message_id,
+                delivery_state,
+                current,
+                requested,
+            } => {
+                if matches!(delivery_state, DeliveryState::Revoked) {
+                    write!(
+                        f,
+                        "message {message_id} cannot be acknowledged as \"{requested}\" because its delivery state is \"revoked\""
+                    )
+                } else {
+                    write!(
+                        f,
+                        "message {message_id} cannot transition ack_state from \"{current}\" to \"{requested}\""
+                    )
+                }
+            }
+            Self::UnauthorizedAck {
+                message_id,
+                session_id,
+            } => write!(
+                f,
+                "session \"{session_id}\" is not the recipient of message {message_id} and cannot acknowledge it"
+            ),
             Self::InvalidRegisterMode { value } => {
                 write!(f, "invalid register mode: \"{value}\"")
             }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::delivery::{DeliveryState, DeliveryStatus};
+use super::delivery::{AckState, AckStatus, DeliveryState, DeliveryStatus, validate_ack_parts};
 use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
 use super::normalize_optional_text;
 
@@ -29,6 +29,9 @@ pub struct MessageRecord {
     pub metadata: BTreeMap<String, String>,
     pub status: DeliveryStatus,
     pub created_at: TimestampMs,
+    pub ack_state: AckState,
+    pub ack_updated_at_ms: Option<TimestampMs>,
+    pub ack_note: Option<String>,
 }
 
 impl MessageRecord {
@@ -61,6 +64,11 @@ struct MessageRecordWireRef<'a> {
     delivered_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revoked_at: Option<TimestampMs>,
+    ack_state: AckState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_updated_at_ms: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_note: &'a Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +86,12 @@ struct MessageRecordWire {
     delivered_at: Option<TimestampMs>,
     #[serde(default)]
     revoked_at: Option<TimestampMs>,
+    #[serde(default)]
+    ack_state: AckState,
+    #[serde(default)]
+    ack_updated_at_ms: Option<TimestampMs>,
+    #[serde(default)]
+    ack_note: Option<String>,
 }
 
 impl Serialize for MessageRecord {
@@ -95,6 +109,9 @@ impl Serialize for MessageRecord {
             created_at: self.created_at,
             delivered_at,
             revoked_at,
+            ack_state: self.ack_state,
+            ack_updated_at_ms: self.ack_updated_at_ms,
+            ack_note: &self.ack_note,
         }
         .serialize(serializer)
     }
@@ -105,6 +122,12 @@ impl<'de> Deserialize<'de> for MessageRecord {
         let wire = MessageRecordWire::deserialize(deserializer)?;
         let status = DeliveryStatus::from_parts(wire.state, wire.delivered_at, wire.revoked_at)
             .map_err(serde::de::Error::custom)?;
+        let ack_note = validate_ack_parts(
+            wire.ack_state,
+            wire.ack_updated_at_ms,
+            wire.ack_note.as_deref(),
+        )
+        .map_err(serde::de::Error::custom)?;
         Ok(Self {
             id: wire.id,
             from_session: wire.from_session,
@@ -115,8 +138,21 @@ impl<'de> Deserialize<'de> for MessageRecord {
             metadata: wire.metadata,
             status,
             created_at: wire.created_at,
+            ack_state: wire.ack_state,
+            ack_updated_at_ms: wire.ack_updated_at_ms,
+            ack_note,
         })
     }
+}
+
+/// Input to `ack_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AckMessageInput {
+    pub caller_session: SessionId,
+    pub message_id: MessageId,
+    pub status: AckStatus,
+    pub note: Option<String>,
+    pub now: TimestampMs,
 }
 
 /// Input to `send_message`.

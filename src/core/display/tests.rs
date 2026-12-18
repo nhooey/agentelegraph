@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::config::load_shipped_defaults;
 use crate::core::harness::Harness;
-use crate::core::model::{DeliveryStatus, MessageId, PeerSummary, SessionId, TimestampMs};
+use crate::core::model::{
+    AckState, DeliveryStatus, MessageId, PeerSummary, SessionId, TimestampMs,
+};
 
 use super::wrap::{
     display_width_str, strip_ansi_and_backticks_width, visible_width_ansi, wrap_ansi_line_to_width,
@@ -25,6 +27,9 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         metadata: BTreeMap::new(),
         status: DeliveryStatus::Pending,
         created_at: TimestampMs::new(1000).unwrap(),
+        ack_state: AckState::Unacked,
+        ack_updated_at_ms: None,
+        ack_note: None,
     }
 }
 

@@ -8,8 +8,9 @@ mod contract_tests;
 use std::collections::BTreeMap;
 
 use crate::core::{
-    BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
-    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord,
+    PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -75,6 +76,14 @@ pub trait BrokerStore: Send {
         &self,
         query: &MessageHistoryQuery,
     ) -> Result<Vec<MessageRecord>, StorageError>;
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError>;
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError>;
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError>;
 
@@ -173,6 +182,20 @@ impl BrokerStore for InMemoryStore {
         query: &MessageHistoryQuery,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         Ok(self.state.list_messages(query))
+    }
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        Ok(self.state.get_message(caller_session, message_id)?)
+    }
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
+        let outcome = self.state.ack_message(input)?;
+        self.state = outcome.state;
+        Ok(outcome.message)
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {

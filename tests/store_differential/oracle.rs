@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    DeliveryStatus, DomainError, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, MessageRecord,
-    RegisterInput, SendMessageInput, SessionId, SessionSecret, TimestampMs,
+    AckMessageInput, DeliveryStatus, DomainError, MAX_HISTORY_LIMIT, MessageHistoryQuery,
+    MessageId, MessageRecord, RegisterInput, SendMessageInput, SessionId, SessionSecret,
+    TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
@@ -79,6 +80,18 @@ impl BrokerStore for InMemorySqliteStore {
         query: &MessageHistoryQuery,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.list_messages(query)
+    }
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        self.0.get_message(caller_session, message_id)
+    }
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
+        self.0.ack_message(input)
     }
 
     fn register(
@@ -232,6 +245,18 @@ impl BrokerStore for TempSqliteStore {
         query: &MessageHistoryQuery,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner().list_messages(query)
+    }
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        self.inner().get_message(caller_session, message_id)
+    }
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
+        self.inner_mut().ack_message(input)
     }
 
     fn register(
@@ -639,6 +664,56 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 assert_history_invariants(step, &query, rows)?;
             }
         }
+        StoreOp::GetMessage { caller_idx, target } => {
+            let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
+            let message_id = tracker.resolve_message_target(*target);
+            let ref_res = reference.get_message(&caller, message_id);
+            let cand_res = candidate.get_message(&caller, message_id);
+            compare_results("get_message", step, &ref_res, &cand_res)?;
+            if let Ok(ref msg) = ref_res
+                && msg.from_session != caller
+                && msg.to_session != caller
+            {
+                return Err(TestCaseError::fail(format!(
+                    "step {step} (get_message): returned out-of-scope message {} for caller {caller}",
+                    msg.id
+                )));
+            }
+        }
+        StoreOp::AckMessage {
+            caller_idx,
+            target,
+            status,
+            note,
+        } => {
+            let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
+            let message_id = tracker.resolve_message_target(*target);
+            let now = tracker.now();
+            let input = AckMessageInput {
+                caller_session: caller.clone(),
+                message_id,
+                status: *status,
+                note: note.clone(),
+                now,
+            };
+            let ref_res = reference.ack_message(input.clone());
+            let cand_res = candidate.ack_message(input);
+            compare_results("ack_message", step, &ref_res, &cand_res)?;
+            if let Ok(ref msg) = ref_res {
+                if msg.to_session != caller {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (ack_message): allowed non-recipient {caller} to ack message {} addressed to {}",
+                        msg.id, msg.to_session
+                    )));
+                }
+                if msg.ack_state != status.into_ack_state() || msg.ack_updated_at_ms != Some(now) {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (ack_message): unexpected post-ack fields on message {}: state={:?}, updated_at={:?}",
+                        msg.id, msg.ack_state, msg.ack_updated_at_ms
+                    )));
+                }
+            }
+        }
         StoreOp::ListSessions { ttl_seconds } => {
             let now = tracker.now();
             let ref_res = reference.list_sessions(now, *ttl_seconds);
@@ -832,7 +907,7 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
 
         let history_query = MessageHistoryQuery {
             limit: MAX_HISTORY_LIMIT,
-            ..MessageHistoryQuery::new(sid)
+            ..MessageHistoryQuery::new(sid.clone())
         };
         compare_results(
             "state.list_messages",
@@ -840,6 +915,15 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
             &reference.list_messages(&history_query),
             &candidate.list_messages(&history_query),
         )?;
+
+        if let Some(&latest_id) = tracker.seen_message_ids.last() {
+            compare_results(
+                "state.get_message",
+                step,
+                &reference.get_message(&sid, latest_id),
+                &candidate.get_message(&sid, latest_id),
+            )?;
+        }
     }
 
     for &mcp_id in MCP_SESSIONS {

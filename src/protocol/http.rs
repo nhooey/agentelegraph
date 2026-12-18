@@ -3,11 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    DomainError, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionId, TimestampMs,
+    AckStatus, DomainError, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionId,
+    TimestampMs,
 };
 pub use crate::protocol::mcp::{
-    RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
-    SendMessageParams, SendMessageResponse, WaitForMessageParams, WaitForMessageResponse,
+    AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
+    RevokeMessageResponse, SendMessageParams, SendMessageResponse, WaitForMessageParams,
+    WaitForMessageResponse,
 };
 
 /// Request payload for `POST /sessions/register`.
@@ -48,6 +50,24 @@ pub struct ListMessagesQueryParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageHistoryResponse {
     pub messages: Vec<MessageRecord>,
+}
+
+/// Request payload for `POST /messages/{id}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMessageStatusRequest {
+    pub status: AckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
+}
+
+/// Response payload for `GET /messages/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageStatusResponse {
+    pub message: MessageRecord,
 }
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
@@ -453,7 +473,7 @@ mod tests {
     fn message_history_dtos_round_trip_json() {
         use std::collections::BTreeMap;
 
-        use crate::core::{DeliveryStatus, MessageId};
+        use crate::core::{AckState, DeliveryStatus, MessageId};
 
         let query = ListMessagesQueryParams {
             peer: Some("agnes".to_owned()),
@@ -479,12 +499,39 @@ mod tests {
                 metadata: BTreeMap::new(),
                 status: DeliveryStatus::Delivered { at: now },
                 created_at: now,
+                ack_state: AckState::Accepted,
+                ack_updated_at_ms: Some(now),
+                ack_note: Some("picked up".to_owned()),
             }],
         };
         let resp_json = serde_json::to_value(&response).unwrap();
         assert_eq!(
             serde_json::from_value::<MessageHistoryResponse>(resp_json).unwrap(),
             response
+        );
+
+        let update_req = UpdateMessageStatusRequest {
+            status: AckStatus::Started,
+            note: Some("running checks".to_owned()),
+            session_id: Some("agnes".to_owned()),
+            session_secret: None,
+        };
+        let update_json = serde_json::to_value(&update_req).unwrap();
+        assert_eq!(update_json["status"], "started");
+        assert_eq!(update_json["note"], "running checks");
+        assert!(update_json.get("session_secret").is_none());
+        assert_eq!(
+            serde_json::from_value::<UpdateMessageStatusRequest>(update_json).unwrap(),
+            update_req
+        );
+
+        let status_resp = MessageStatusResponse {
+            message: response.messages[0].clone(),
+        };
+        let status_json = serde_json::to_value(&status_resp).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MessageStatusResponse>(status_json).unwrap(),
+            status_resp
         );
     }
 }

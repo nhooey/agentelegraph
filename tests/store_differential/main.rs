@@ -8,8 +8,8 @@ mod oracle;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
-    SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::{
     BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
@@ -104,6 +104,18 @@ impl BrokerStore for FaultyExitStore {
         query: &MessageHistoryQuery,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.list_messages(query)
+    }
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        self.0.get_message(caller_session, message_id)
+    }
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
+        self.0.ack_message(input)
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {

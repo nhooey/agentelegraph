@@ -204,18 +204,42 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
         status,
         created_at: TimestampMs::new(1_000).unwrap(),
+        ack_state: AckState::Unacked,
+        ack_updated_at_ms: None,
+        ack_note: None,
     };
 
-    // Pending omits revoked_at and idempotency_key (when None) and serializes delivered_at as null.
+    // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note (when None) and serializes delivered_at as null.
     let pending = base(DeliveryStatus::Pending);
     let pending_val = serde_json::to_value(&pending).unwrap();
     assert_eq!(pending_val["state"], "pending");
+    assert_eq!(pending_val["ack_state"], "unacked");
     assert!(pending_val.get("delivered_at").unwrap().is_null());
     assert!(pending_val.get("revoked_at").is_none());
     assert!(pending_val.get("idempotency_key").is_none());
+    assert!(pending_val.get("ack_updated_at_ms").is_none());
+    assert!(pending_val.get("ack_note").is_none());
     assert_eq!(
         serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
         pending
+    );
+
+    // Acked message serializes ack_state, ack_updated_at_ms, and ack_note cleanly.
+    let acked = MessageRecord {
+        ack_state: AckState::Failed,
+        ack_updated_at_ms: Some(TimestampMs::new(1_800).unwrap()),
+        ack_note: Some("missing tool".to_owned()),
+        ..base(DeliveryStatus::Delivered {
+            at: TimestampMs::new(1_500).unwrap(),
+        })
+    };
+    let acked_val = serde_json::to_value(&acked).unwrap();
+    assert_eq!(acked_val["ack_state"], "failed");
+    assert_eq!(acked_val["ack_updated_at_ms"], 1_800);
+    assert_eq!(acked_val["ack_note"], "missing tool");
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(acked_val).unwrap(),
+        acked
     );
 
     // Keyed message serializes idempotency_key and round-trips cleanly.
@@ -283,6 +307,18 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
             "body": "hi", "metadata": {}, "state": "revoked",
             "created_at": 1000, "delivered_at": 1500, "revoked_at": 1600
         }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "delivered",
+            "created_at": 1000, "delivered_at": 1500,
+            "ack_state": "unacked", "ack_updated_at_ms": 1600
+        }),
+        serde_json::json!({
+            "id": 42, "from_session": "s", "to_session": "r", "thread_id": null,
+            "body": "hi", "metadata": {}, "state": "delivered",
+            "created_at": 1000, "delivered_at": 1500,
+            "ack_state": "accepted"
+        }),
     ];
     for bad in impossible_cases {
         assert!(
@@ -290,6 +326,128 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
             "expected invalid MessageRecord JSON to fail: {bad}"
         );
     }
+}
+
+#[test]
+fn ack_state_transition_matrix_enforces_all_valid_and_invalid_transitions() {
+    let msg_id = MessageId::new(77).unwrap();
+    let all_states = [
+        AckState::Unacked,
+        AckState::Accepted,
+        AckState::Started,
+        AckState::Finished,
+        AckState::Failed,
+    ];
+    let all_statuses = [
+        AckStatus::Accepted,
+        AckStatus::Started,
+        AckStatus::Finished,
+        AckStatus::Failed,
+    ];
+
+    for delivery_state in [
+        DeliveryState::Pending,
+        DeliveryState::Delivered,
+        DeliveryState::Revoked,
+    ] {
+        for current in all_states {
+            for requested in all_statuses {
+                let expected_ok = delivery_state != DeliveryState::Revoked
+                    && matches!(
+                        (current, requested),
+                        (
+                            AckState::Unacked,
+                            AckStatus::Accepted
+                                | AckStatus::Started
+                                | AckStatus::Finished
+                                | AckStatus::Failed
+                        ) | (
+                            AckState::Accepted,
+                            AckStatus::Started | AckStatus::Finished | AckStatus::Failed
+                        ) | (AckState::Started, AckStatus::Finished | AckStatus::Failed)
+                    );
+                let res = validate_ack_transition(delivery_state, current, requested, msg_id);
+                if expected_ok {
+                    assert_eq!(
+                        res,
+                        Ok(requested.into_ack_state()),
+                        "expected ({delivery_state:?}, {current:?} -> {requested:?}) to succeed"
+                    );
+                } else {
+                    assert_eq!(
+                        res,
+                        Err(DomainError::InvalidAckTransition {
+                            message_id: msg_id,
+                            delivery_state,
+                            current,
+                            requested,
+                        }),
+                        "expected ({delivery_state:?}, {current:?} -> {requested:?}) to fail"
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(!AckState::Unacked.is_terminal());
+    assert!(!AckState::Accepted.is_terminal());
+    assert!(!AckState::Started.is_terminal());
+    assert!(AckState::Finished.is_terminal());
+    assert!(AckState::Failed.is_terminal());
+
+    // Round-trip parsing of AckState and AckStatus strings.
+    for state in all_states {
+        assert_eq!(AckState::parse(state.as_str()), Ok(state));
+    }
+    assert!(matches!(
+        AckState::parse("bogus"),
+        Err(DomainError::InvalidAckState { .. })
+    ));
+    for status in all_statuses {
+        assert_eq!(AckStatus::parse(status.as_str()), Ok(status));
+    }
+    assert!(matches!(
+        AckStatus::parse("unacked"),
+        Err(DomainError::InvalidAckStatus { .. })
+    ));
+}
+
+#[test]
+fn validate_ack_note_trims_and_enforces_500_utf8_byte_limit() {
+    assert_eq!(validate_ack_note(None), Ok(None));
+    assert_eq!(validate_ack_note(Some("")), Ok(None));
+    assert_eq!(validate_ack_note(Some("   \t\n ")), Ok(None));
+    assert_eq!(
+        validate_ack_note(Some("  running tests  "))
+            .unwrap()
+            .as_deref(),
+        Some("running tests")
+    );
+
+    // Exact 500 UTF-8 byte boundary passes (ASCII and multi-byte UTF-8).
+    let exact_ascii = "n".repeat(MAX_ACK_NOTE_BYTES);
+    assert_eq!(
+        validate_ack_note(Some(&exact_ascii)).unwrap().as_deref(),
+        Some(exact_ascii.as_str())
+    );
+    let exact_utf8 = "é".repeat(MAX_ACK_NOTE_BYTES / 2);
+    assert_eq!(exact_utf8.len(), MAX_ACK_NOTE_BYTES);
+    assert_eq!(
+        validate_ack_note(Some(&exact_utf8)).unwrap().as_deref(),
+        Some(exact_utf8.as_str())
+    );
+
+    // 501 UTF-8 bytes fails cleanly with InvalidAckNote.
+    let over_ascii = "n".repeat(MAX_ACK_NOTE_BYTES + 1);
+    assert!(matches!(
+        validate_ack_note(Some(&over_ascii)),
+        Err(DomainError::InvalidAckNote { .. })
+    ));
+    let over_utf8 = format!("{exact_utf8}a");
+    assert!(matches!(
+        validate_ack_note(Some(&over_utf8)),
+        Err(DomainError::InvalidAckNote { .. })
+    ));
 }
 
 mod prop_tests {

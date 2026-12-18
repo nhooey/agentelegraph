@@ -1,12 +1,14 @@
-//! Message insert, idempotent deduplication, atomic FIFO drain, and revocation SQL queries.
+//! Message insert, idempotent deduplication, atomic FIFO drain, acknowledgment, and revocation SQL queries.
 
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
-    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery,
-    MessageId, MessageRecord, SendMessageInput, SessionId, TimestampMs, normalize_optional_text,
+    AckMessageInput, AckState, DeliveryState, DeliveryStatus, DomainError, IdempotencyKey,
+    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, SendMessageInput, SessionId,
+    TimestampMs, normalize_optional_text, validate_ack_note, validate_ack_parts,
+    validate_ack_transition,
 };
 use crate::storage::{StorageError, StoredMessage};
 
@@ -21,6 +23,9 @@ struct RawPendingRow {
     body: String,
     metadata_json: String,
     created_at: i64,
+    ack_state: String,
+    ack_updated_at_ms: Option<i64>,
+    ack_note: Option<String>,
 }
 
 impl RawPendingRow {
@@ -34,6 +39,9 @@ impl RawPendingRow {
             body: row.get(5)?,
             metadata_json: row.get(6)?,
             created_at: row.get(7)?,
+            ack_state: row.get(8)?,
+            ack_updated_at_ms: row.get(9)?,
+            ack_note: row.get(10)?,
         })
     }
 
@@ -42,6 +50,9 @@ impl RawPendingRow {
         delivered_at: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
         let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
+        let ack_state = AckState::parse(&self.ack_state)?;
+        let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
+        let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
         Ok(MessageRecord {
             id: MessageId::new(self.id)?,
             from_session: SessionId::parse(&self.from_session)?,
@@ -56,6 +67,9 @@ impl RawPendingRow {
             metadata,
             status: DeliveryStatus::Delivered { at: delivered_at },
             created_at: TimestampMs::new(self.created_at)?,
+            ack_state,
+            ack_updated_at_ms,
+            ack_note,
         })
     }
 }
@@ -72,6 +86,9 @@ struct RawFullMessageRow {
     created_at: i64,
     delivered_at: Option<i64>,
     revoked_at: Option<i64>,
+    ack_state: String,
+    ack_updated_at_ms: Option<i64>,
+    ack_note: Option<String>,
 }
 
 impl RawFullMessageRow {
@@ -88,6 +105,9 @@ impl RawFullMessageRow {
             created_at: row.get(8)?,
             delivered_at: row.get(9)?,
             revoked_at: row.get(10)?,
+            ack_state: row.get(11)?,
+            ack_updated_at_ms: row.get(12)?,
+            ack_note: row.get(13)?,
         })
     }
 
@@ -105,6 +125,9 @@ impl RawFullMessageRow {
         status: DeliveryStatus,
     ) -> Result<MessageRecord, StorageError> {
         let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
+        let ack_state = AckState::parse(&self.ack_state)?;
+        let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
+        let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
         Ok(MessageRecord {
             id: MessageId::new(self.id)?,
             from_session,
@@ -119,6 +142,9 @@ impl RawFullMessageRow {
             metadata,
             status,
             created_at: TimestampMs::new(self.created_at)?,
+            ack_state,
+            ack_updated_at_ms,
+            ack_note,
         })
     }
 
@@ -132,12 +158,14 @@ impl RawFullMessageRow {
 pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+    ack_state, ack_updated_at_ms, ack_note
 FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+            ack_state, ack_updated_at_ms, ack_note
         FROM messages
         WHERE from_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -148,7 +176,8 @@ FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+            ack_state, ack_updated_at_ms, ack_note
         FROM messages
         WHERE to_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -164,7 +193,8 @@ pub(super) const SQL_LIST_HISTORY_CALLER_SINCE: &str = "
 SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+        ack_state, ack_updated_at_ms, ack_note
     FROM messages
     WHERE from_session = ?1
       AND id > ?2
@@ -176,7 +206,8 @@ UNION
 SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+        ack_state, ack_updated_at_ms, ack_note
     FROM messages
     WHERE to_session = ?1
       AND id > ?2
@@ -190,12 +221,14 @@ LIMIT ?4";
 pub(super) const SQL_LIST_HISTORY_PEER_RECENT: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+    ack_state, ack_updated_at_ms, ack_note
 FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+            ack_state, ack_updated_at_ms, ack_note
         FROM messages
         WHERE from_session = ?1
           AND to_session = ?2
@@ -207,7 +240,8 @@ FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+            ack_state, ack_updated_at_ms, ack_note
         FROM messages
         WHERE from_session = ?2
           AND to_session = ?1
@@ -224,7 +258,8 @@ pub(super) const SQL_LIST_HISTORY_PEER_SINCE: &str = "
 SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+        ack_state, ack_updated_at_ms, ack_note
     FROM messages
     WHERE from_session = ?1
       AND to_session = ?2
@@ -237,7 +272,8 @@ UNION
 SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+        ack_state, ack_updated_at_ms, ack_note
     FROM messages
     WHERE from_session = ?2
       AND to_session = ?1
@@ -334,7 +370,10 @@ impl SqliteStore {
                         delivery_state,
                         created_at_ms,
                         delivered_at_ms,
-                        revoked_at_ms
+                        revoked_at_ms,
+                        ack_state,
+                        ack_updated_at_ms,
+                        ack_note
                      FROM messages
                      WHERE from_session = ?1 AND idempotency_key = ?2
                      LIMIT 1",
@@ -406,6 +445,9 @@ impl SqliteStore {
                 metadata: input.metadata,
                 status: DeliveryStatus::Pending,
                 created_at: input.now,
+                ack_state: AckState::Unacked,
+                ack_updated_at_ms: None,
+                ack_note: None,
             },
             deduplicated: false,
         })
@@ -430,7 +472,10 @@ impl SqliteStore {
                     idempotency_key,
                     body,
                     metadata_json,
-                    created_at_ms
+                    created_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note
                  FROM messages
                  WHERE to_session = ?1 AND delivery_state = 'pending'
                  ORDER BY id ASC",
@@ -487,7 +532,10 @@ impl SqliteStore {
                     idempotency_key,
                     body,
                     metadata_json,
-                    created_at_ms
+                    created_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note
                  FROM messages
                  WHERE to_session = ?1
                    AND delivery_state = 'pending'
@@ -553,7 +601,10 @@ impl SqliteStore {
                     delivery_state,
                     created_at_ms,
                     delivered_at_ms,
-                    revoked_at_ms
+                    revoked_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -588,5 +639,125 @@ impl SqliteStore {
         tx.commit()?;
 
         row.into_record_with_status(row_from, revoked_status)
+    }
+
+    pub(super) fn get_message_sql(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata_json,
+                    delivery_state,
+                    created_at_ms,
+                    delivered_at_ms,
+                    revoked_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note
+                 FROM messages
+                 WHERE id = ?1",
+                params![message_id.as_i64()],
+                RawFullMessageRow::from_row,
+            )
+            .optional()?;
+
+        let Some(row) = row else {
+            return Err(StorageError::Domain(DomainError::UnknownMessage {
+                message_id,
+            }));
+        };
+
+        let record = row.into_record()?;
+        if record.from_session != *caller_session && record.to_session != *caller_session {
+            return Err(StorageError::Domain(DomainError::UnauthorizedSession {
+                session_id: caller_session.clone(),
+            }));
+        }
+        Ok(record)
+    }
+
+    pub(super) fn ack_message_sql(
+        &mut self,
+        input: AckMessageInput,
+    ) -> Result<MessageRecord, StorageError> {
+        let ack_note = validate_ack_note(input.note.as_deref())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row = tx
+            .query_row(
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata_json,
+                    delivery_state,
+                    created_at_ms,
+                    delivered_at_ms,
+                    revoked_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note
+                 FROM messages
+                 WHERE id = ?1",
+                params![input.message_id.as_i64()],
+                RawFullMessageRow::from_row,
+            )
+            .optional()?;
+
+        let Some(row) = row else {
+            return Err(StorageError::Domain(DomainError::UnknownMessage {
+                message_id: input.message_id,
+            }));
+        };
+
+        let record = row.into_record()?;
+        if record.to_session != input.caller_session {
+            return Err(StorageError::Domain(DomainError::UnauthorizedAck {
+                message_id: input.message_id,
+                session_id: input.caller_session,
+            }));
+        }
+
+        let next_ack_state = validate_ack_transition(
+            record.status.state(),
+            record.ack_state,
+            input.status,
+            input.message_id,
+        )?;
+
+        tx.execute(
+            "UPDATE messages
+             SET ack_state = ?1, ack_updated_at_ms = ?2, ack_note = ?3
+             WHERE id = ?4",
+            params![
+                next_ack_state.as_str(),
+                input.now.as_i64(),
+                ack_note.as_deref(),
+                input.message_id.as_i64(),
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(MessageRecord {
+            ack_state: next_ack_state,
+            ack_updated_at_ms: Some(input.now),
+            ack_note,
+            ..record
+        })
     }
 }

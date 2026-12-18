@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use agentelegraph::client::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy};
-use agentelegraph::core::{Harness, PreviewMode, RegisterMode};
+use agentelegraph::core::{AckStatus, Harness, PreviewMode, RegisterMode};
 use agentelegraph::setup::SetupClient;
 
 #[derive(Debug, Parser)]
@@ -209,11 +209,20 @@ pub enum Command {
         #[command(flatten)]
         overrides: ServeOverrides,
     },
-    /// Check whether the local broker is running and print health metrics.
+    /// Check whether the local broker is running, or inspect a single message's status.
     Status {
         #[command(flatten)]
         broker: BrokerEndpointArgs,
-        /// Output raw JSON from the broker's /healthz endpoint.
+        /// Inspect delivery and acknowledgment status for a single message ID (`GET /messages/{id}`).
+        #[arg(long, value_name = "MESSAGE_ID")]
+        message: Option<i64>,
+        /// Caller session ID when inspecting `--message` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SESSION_ID", requires = "message")]
+        from: Option<String>,
+        /// Caller `session_secret` when inspecting `--message` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SECRET", requires = "message")]
+        secret: Option<String>,
+        /// Output raw JSON from the broker's `/healthz` or `/messages/{id}` endpoint.
         #[arg(long)]
         json: bool,
     },
@@ -263,6 +272,28 @@ pub enum Command {
         #[arg(long, value_name = "SECRET")]
         secret: Option<String>,
         /// Output raw JSON from the broker's `/messages/revoke` endpoint.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report recipient acknowledgment status (`accepted`, `started`, `finished`, `failed`) for a message.
+    Ack {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Numeric ID of the message to acknowledge.
+        message_id: i64,
+        /// Recipient acknowledgment transition status.
+        #[arg(value_enum)]
+        status: AckStatusArg,
+        /// Optional short note (`<= 500` UTF-8 bytes) describing progress or failure details.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Caller session ID (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SESSION_ID")]
+        from: Option<String>,
+        /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SECRET")]
+        secret: Option<String>,
+        /// Output raw JSON from the broker's `POST /messages/{id}/status` endpoint.
         #[arg(long)]
         json: bool,
     },
@@ -513,6 +544,25 @@ impl From<RegisterModeArg> for RegisterMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AckStatusArg {
+    Accepted,
+    Started,
+    Finished,
+    Failed,
+}
+
+impl From<AckStatusArg> for AckStatus {
+    fn from(value: AckStatusArg) -> Self {
+        match value {
+            AckStatusArg::Accepted => Self::Accepted,
+            AckStatusArg::Started => Self::Started,
+            AckStatusArg::Finished => Self::Finished,
+            AckStatusArg::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PreviewFormatArg {
     Auto,
     Terminal,
@@ -664,9 +714,21 @@ pub async fn run(cli: Cli) -> ExitCode {
             )
             .await
         }
-        Some(Command::Status { broker, json }) => {
+        Some(Command::Status {
+            broker,
+            message,
+            from,
+            secret,
+            json,
+        }) => {
             let flags = FlagOverrides::from(&broker);
-            broker::status::run(broker.config.as_deref(), &flags, json).await
+            let args = broker::status::StatusCliArgs {
+                message_id: message,
+                from,
+                secret,
+                json,
+            };
+            broker::status::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Sessions { broker, json }) => {
             let flags = FlagOverrides::from(&broker);
@@ -758,6 +820,26 @@ pub async fn run(cli: Cli) -> ExitCode {
                 json,
             )
             .await
+        }
+        Some(Command::Ack {
+            broker,
+            message_id,
+            status,
+            note,
+            from,
+            secret,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            let args = broker::ack::AckCliArgs {
+                message_id,
+                status: status.into(),
+                note,
+                from,
+                secret,
+                json,
+            };
+            broker::ack::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Messages {
             broker,
@@ -1217,5 +1299,45 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "messages"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "ack",
+                "42",
+                "accepted",
+                "--note",
+                "on it",
+                "--from",
+                "agnes",
+                "--secret",
+                "sec-agnes",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "ack", "42", "started"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "ack", "42", "finished"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "ack", "42", "failed"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "ack", "42", "unacked"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "ack", "42"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "status",
+                "--message",
+                "42",
+                "--from",
+                "hank",
+                "--secret",
+                "sec-hank",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "status", "--from", "hank"]).is_err());
     }
 }
