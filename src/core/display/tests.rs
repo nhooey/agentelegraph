@@ -20,6 +20,7 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         from_session: SessionId::parse(from).unwrap(),
         to_session: SessionId::parse("receiver").unwrap(),
         thread_id: thread_id.map(ToOwned::to_owned),
+        idempotency_key: None,
         body: body.to_owned(),
         metadata: BTreeMap::new(),
         status: DeliveryStatus::Pending,

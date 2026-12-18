@@ -1,22 +1,139 @@
-//! Message insert, atomic FIFO drain, and revocation SQL queries.
+//! Message insert, idempotent deduplication, atomic FIFO drain, and revocation SQL queries.
 
 use std::collections::BTreeMap;
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
-    DeliveryState, DeliveryStatus, DomainError, MessageBody, MessageId, MessageRecord,
-    SendMessageInput, SessionId, TimestampMs, normalize_optional_text,
+    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageId,
+    MessageRecord, SendMessageInput, SessionId, TimestampMs, normalize_optional_text,
 };
-use crate::storage::StorageError;
+use crate::storage::{StorageError, StoredMessage};
 
 use super::SqliteStore;
+
+struct RawPendingRow {
+    id: i64,
+    from_session: String,
+    to_session: String,
+    thread_id: Option<String>,
+    idempotency_key: Option<String>,
+    body: String,
+    metadata_json: String,
+    created_at: i64,
+}
+
+impl RawPendingRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            from_session: row.get(1)?,
+            to_session: row.get(2)?,
+            thread_id: row.get(3)?,
+            idempotency_key: row.get(4)?,
+            body: row.get(5)?,
+            metadata_json: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    }
+
+    fn into_delivered_record(
+        self,
+        delivered_at: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
+        Ok(MessageRecord {
+            id: MessageId::new(self.id)?,
+            from_session: SessionId::parse(&self.from_session)?,
+            to_session: SessionId::parse(&self.to_session)?,
+            thread_id: self.thread_id,
+            idempotency_key: self
+                .idempotency_key
+                .as_deref()
+                .map(IdempotencyKey::parse)
+                .transpose()?,
+            body: self.body,
+            metadata,
+            status: DeliveryStatus::Delivered { at: delivered_at },
+            created_at: TimestampMs::new(self.created_at)?,
+        })
+    }
+}
+
+struct RawFullMessageRow {
+    id: i64,
+    from_session: String,
+    to_session: String,
+    thread_id: Option<String>,
+    idempotency_key: Option<String>,
+    body: String,
+    metadata_json: String,
+    delivery_state: String,
+    created_at: i64,
+    delivered_at: Option<i64>,
+    revoked_at: Option<i64>,
+}
+
+impl RawFullMessageRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            from_session: row.get(1)?,
+            to_session: row.get(2)?,
+            thread_id: row.get(3)?,
+            idempotency_key: row.get(4)?,
+            body: row.get(5)?,
+            metadata_json: row.get(6)?,
+            delivery_state: row.get(7)?,
+            created_at: row.get(8)?,
+            delivered_at: row.get(9)?,
+            revoked_at: row.get(10)?,
+        })
+    }
+
+    fn decode_status(&self) -> Result<DeliveryStatus, DomainError> {
+        DeliveryStatus::from_parts(
+            DeliveryState::parse(&self.delivery_state)?,
+            self.delivered_at.map(TimestampMs::new).transpose()?,
+            self.revoked_at.map(TimestampMs::new).transpose()?,
+        )
+    }
+
+    fn into_record_with_status(
+        self,
+        from_session: SessionId,
+        status: DeliveryStatus,
+    ) -> Result<MessageRecord, StorageError> {
+        let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
+        Ok(MessageRecord {
+            id: MessageId::new(self.id)?,
+            from_session,
+            to_session: SessionId::parse(&self.to_session)?,
+            thread_id: self.thread_id,
+            idempotency_key: self
+                .idempotency_key
+                .as_deref()
+                .map(IdempotencyKey::parse)
+                .transpose()?,
+            body: self.body,
+            metadata,
+            status,
+            created_at: TimestampMs::new(self.created_at)?,
+        })
+    }
+
+    fn into_record(self) -> Result<MessageRecord, StorageError> {
+        let from_session = SessionId::parse(&self.from_session)?;
+        let status = self.decode_status()?;
+        self.into_record_with_status(from_session, status)
+    }
+}
 
 impl SqliteStore {
     pub(super) fn send_message_sql(
         &mut self,
         input: SendMessageInput,
-    ) -> Result<MessageRecord, StorageError> {
+    ) -> Result<StoredMessage, StorageError> {
         let body = MessageBody::parse(&input.body)?;
         let thread_id = normalize_optional_text(input.thread_id.as_deref());
         let metadata_json = serde_json::to_string(&input.metadata)?;
@@ -24,6 +141,42 @@ impl SqliteStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(ref key) = input.idempotency_key
+            && let Some(existing_row) = tx
+                .query_row(
+                    "SELECT
+                        id,
+                        from_session,
+                        to_session,
+                        thread_id,
+                        idempotency_key,
+                        body,
+                        metadata_json,
+                        delivery_state,
+                        created_at_ms,
+                        delivered_at_ms,
+                        revoked_at_ms
+                     FROM messages
+                     WHERE from_session = ?1 AND idempotency_key = ?2
+                     LIMIT 1",
+                    params![input.from_session.as_str(), key.as_str()],
+                    RawFullMessageRow::from_row,
+                )
+                .optional()?
+        {
+            let existing = existing_row.into_record()?;
+            if existing.matches_idempotent_send(&input.to_session, &body, thread_id.as_deref()) {
+                return Ok(StoredMessage {
+                    message: existing,
+                    deduplicated: true,
+                });
+            }
+            return Err(StorageError::Domain(DomainError::IdempotencyConflict {
+                idempotency_key: key.clone(),
+                existing_message_id: existing.id,
+            }));
+        }
 
         let target_exists: Option<i64> = tx
             .query_row(
@@ -43,16 +196,18 @@ impl SqliteStore {
                 from_session,
                 to_session,
                 thread_id,
+                idempotency_key,
                 body,
                 metadata_json,
                 delivery_state,
                 created_at_ms,
                 delivered_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, NULL)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, NULL)",
             params![
                 input.from_session.as_str(),
                 input.to_session.as_str(),
                 thread_id.as_deref(),
+                input.idempotency_key.as_ref().map(IdempotencyKey::as_str),
                 body.as_str(),
                 &metadata_json,
                 input.now.as_i64(),
@@ -62,15 +217,19 @@ impl SqliteStore {
         let row_id = tx.last_insert_rowid();
         tx.commit()?;
 
-        Ok(MessageRecord {
-            id: MessageId::new(row_id)?,
-            from_session: input.from_session,
-            to_session: input.to_session,
-            thread_id,
-            body: body.into_inner(),
-            metadata: input.metadata,
-            status: DeliveryStatus::Pending,
-            created_at: input.now,
+        Ok(StoredMessage {
+            message: MessageRecord {
+                id: MessageId::new(row_id)?,
+                from_session: input.from_session,
+                to_session: input.to_session,
+                thread_id,
+                idempotency_key: input.idempotency_key,
+                body: body.into_inner(),
+                metadata: input.metadata,
+                status: DeliveryStatus::Pending,
+                created_at: input.now,
+            },
+            deduplicated: false,
         })
     }
 
@@ -83,34 +242,22 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        struct RawPendingRow {
-            id: i64,
-            from_session: String,
-            to_session: String,
-            thread_id: Option<String>,
-            body: String,
-            metadata_json: String,
-            created_at: i64,
-        }
-
         let pending_rows: Vec<RawPendingRow> = {
             let mut stmt = tx.prepare(
-                "SELECT id, from_session, to_session, thread_id, body, metadata_json, created_at_ms
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata_json,
+                    created_at_ms
                  FROM messages
                  WHERE to_session = ?1 AND delivery_state = 'pending'
                  ORDER BY id ASC",
             )?;
-            let mapped = stmt.query_map(params![session_id.as_str()], |row| {
-                Ok(RawPendingRow {
-                    id: row.get(0)?,
-                    from_session: row.get(1)?,
-                    to_session: row.get(2)?,
-                    thread_id: row.get(3)?,
-                    body: row.get(4)?,
-                    metadata_json: row.get(5)?,
-                    created_at: row.get(6)?,
-                })
-            })?;
+            let mapped = stmt.query_map(params![session_id.as_str()], RawPendingRow::from_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
@@ -135,19 +282,7 @@ impl SqliteStore {
 
         pending_rows
             .into_iter()
-            .map(|row| {
-                let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
-                Ok(MessageRecord {
-                    id: MessageId::new(row.id)?,
-                    from_session: SessionId::parse(&row.from_session)?,
-                    to_session: SessionId::parse(&row.to_session)?,
-                    thread_id: row.thread_id,
-                    body: row.body,
-                    metadata,
-                    status: DeliveryStatus::Delivered { at: now },
-                    created_at: TimestampMs::new(row.created_at)?,
-                })
-            })
+            .map(|row| row.into_delivered_record(now))
             .collect()
     }
 
@@ -164,19 +299,17 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        struct RawPendingRow {
-            id: i64,
-            from_session: String,
-            to_session: String,
-            thread_id: Option<String>,
-            body: String,
-            metadata_json: String,
-            created_at: i64,
-        }
-
         let matched_row: Option<RawPendingRow> = tx
             .query_row(
-                "SELECT id, from_session, to_session, thread_id, body, metadata_json, created_at_ms
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata_json,
+                    created_at_ms
                  FROM messages
                  WHERE to_session = ?1
                    AND delivery_state = 'pending'
@@ -191,17 +324,7 @@ impl SqliteStore {
                     since.as_i64(),
                     expected_thread.as_deref(),
                 ],
-                |row| {
-                    Ok(RawPendingRow {
-                        id: row.get(0)?,
-                        from_session: row.get(1)?,
-                        to_session: row.get(2)?,
-                        thread_id: row.get(3)?,
-                        body: row.get(4)?,
-                        metadata_json: row.get(5)?,
-                        created_at: row.get(6)?,
-                    })
-                },
+                RawPendingRow::from_row,
             )
             .optional()?;
 
@@ -225,19 +348,7 @@ impl SqliteStore {
         tx.commit()?;
 
         matched_row
-            .map(|row| {
-                let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
-                Ok(MessageRecord {
-                    id: MessageId::new(row.id)?,
-                    from_session: SessionId::parse(&row.from_session)?,
-                    to_session: SessionId::parse(&row.to_session)?,
-                    thread_id: row.thread_id,
-                    body: row.body,
-                    metadata,
-                    status: DeliveryStatus::Delivered { at: now },
-                    created_at: TimestampMs::new(row.created_at)?,
-                })
-            })
+            .map(|row| row.into_delivered_record(now))
             .transpose()
     }
 
@@ -251,19 +362,6 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        struct RawMessageRow {
-            id: i64,
-            from_session: String,
-            to_session: String,
-            thread_id: Option<String>,
-            body: String,
-            metadata_json: String,
-            delivery_state: String,
-            created_at: i64,
-            delivered_at: Option<i64>,
-            revoked_at: Option<i64>,
-        }
-
         let row = tx
             .query_row(
                 "SELECT
@@ -271,6 +369,7 @@ impl SqliteStore {
                     from_session,
                     to_session,
                     thread_id,
+                    idempotency_key,
                     body,
                     metadata_json,
                     delivery_state,
@@ -280,20 +379,7 @@ impl SqliteStore {
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
-                |row| {
-                    Ok(RawMessageRow {
-                        id: row.get(0)?,
-                        from_session: row.get(1)?,
-                        to_session: row.get(2)?,
-                        thread_id: row.get(3)?,
-                        body: row.get(4)?,
-                        metadata_json: row.get(5)?,
-                        delivery_state: row.get(6)?,
-                        created_at: row.get(7)?,
-                        delivered_at: row.get(8)?,
-                        revoked_at: row.get(9)?,
-                    })
-                },
+                RawFullMessageRow::from_row,
             )
             .optional()?;
 
@@ -310,11 +396,7 @@ impl SqliteStore {
             }));
         }
 
-        let current_status = DeliveryStatus::from_parts(
-            DeliveryState::parse(&row.delivery_state)?,
-            row.delivered_at.map(TimestampMs::new).transpose()?,
-            row.revoked_at.map(TimestampMs::new).transpose()?,
-        )?;
+        let current_status = row.decode_status()?;
         let revoked_status = current_status.revoke(now).map_err(|state| {
             StorageError::Domain(DomainError::MessageNotRevocable { message_id, state })
         })?;
@@ -327,16 +409,6 @@ impl SqliteStore {
         )?;
         tx.commit()?;
 
-        let metadata: BTreeMap<String, String> = serde_json::from_str(&row.metadata_json)?;
-        Ok(MessageRecord {
-            id: MessageId::new(row.id)?,
-            from_session: row_from,
-            to_session: SessionId::parse(&row.to_session)?,
-            thread_id: row.thread_id,
-            body: row.body,
-            metadata,
-            status: revoked_status,
-            created_at: TimestampMs::new(row.created_at)?,
-        })
+        row.into_record_with_status(row_from, revoked_status)
     }
 }

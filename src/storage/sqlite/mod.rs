@@ -24,7 +24,9 @@ use crate::core::{
     MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId,
     SessionRecord, SessionSecret, TimestampMs,
 };
-use crate::storage::{BrokerStore, StorageError, StoredMcpSession, StoredRegistration};
+use crate::storage::{
+    BrokerStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+};
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
@@ -112,7 +114,7 @@ impl BrokerStore for SqliteStore {
         self.mark_session_exited_sql(session_id, exited_at)
     }
 
-    fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
         self.send_message_sql(input)
     }
 

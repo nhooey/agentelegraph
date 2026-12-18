@@ -8,8 +8,9 @@ use std::path::Path;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, MessageId, RegisterInput,
-    RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy, TimestampMs,
+    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, IdempotencyKey, MessageId,
+    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy,
+    TimestampMs,
 };
 
 use super::sqlite::SqliteStore;
@@ -60,6 +61,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_mark_session_exited_and_reclaim(make_store);
     contract_list_sessions_ordering_ttl_and_unread_counts(make_store);
     contract_send_and_drain_unread_fifo(make_store);
+    contract_send_message_idempotency_keys(make_store);
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
     contract_prune_expired(make_store);
@@ -162,6 +164,7 @@ fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn()
             from_session: sid("peer"),
             to_session: sid("worker"),
             thread_id: Some("carryover".to_owned()),
+            idempotency_key: None,
             body: "survives reclaim".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_500),
@@ -322,6 +325,7 @@ fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_s
             from_session: sid("agnes"),
             to_session: sid("hank"),
             thread_id: Some("handoff".to_owned()),
+            idempotency_key: None,
             body: "queued across vendor switch".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_500),
@@ -421,6 +425,7 @@ fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> 
             from_session: sid("sender"),
             to_session: sid("worker"),
             thread_id: Some("exit-test".to_owned()),
+            idempotency_key: None,
             body: "queued before exit".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_100),
@@ -525,16 +530,19 @@ fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_st
             from_session: sid("bravo"),
             to_session: sid("alpha"),
             thread_id: None,
+            idempotency_key: None,
             body: "revoke me".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(10_100),
         })
-        .unwrap();
+        .unwrap()
+        .message;
     store
         .send_message(SendMessageInput {
             from_session: sid("bravo"),
             to_session: sid("alpha"),
             thread_id: None,
+            idempotency_key: None,
             body: "keep me".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(10_200),
@@ -597,6 +605,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         from_session: sid("sender"),
         to_session: sid("receiver"),
         thread_id: None,
+        idempotency_key: None,
         body: "   \n\t ".to_owned(),
         metadata: BTreeMap::new(),
         now: ts(1_100),
@@ -610,6 +619,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         from_session: sid("sender"),
         to_session: sid("nobody"),
         thread_id: None,
+        idempotency_key: None,
         body: "hello".to_owned(),
         metadata: BTreeMap::new(),
         now: ts(1_100),
@@ -621,36 +631,44 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         ))
     ));
 
-    let m1 = store
+    let m1_stored = store
         .send_message(SendMessageInput {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: Some("  thread-1  ".to_owned()),
+            idempotency_key: None,
             body: "  first line  ".to_owned(),
             metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
             now: ts(1_200),
         })
         .unwrap();
-    let m2 = store
+    assert!(!m1_stored.deduplicated);
+    let m1 = m1_stored.message;
+    let m2_stored = store
         .send_message(SendMessageInput {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: Some("   ".to_owned()),
+            idempotency_key: None,
             body: "second".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_300),
         })
         .unwrap();
+    assert!(!m2_stored.deduplicated);
+    let m2 = m2_stored.message;
     let other = store
         .send_message(SendMessageInput {
             from_session: sid("sender"),
             to_session: sid("bystander"),
             thread_id: None,
+            idempotency_key: None,
             body: "for bystander".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_350),
         })
-        .unwrap();
+        .unwrap()
+        .message;
 
     assert!(m1.id < m2.id && m2.id < other.id);
     assert_eq!(m1.status, DeliveryStatus::Pending);
@@ -702,6 +720,192 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
     assert_eq!(bystander_msgs[0].id, other.id);
 }
 
+fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    for (name, secret) in [
+        ("sender-a", "sec-a"),
+        ("sender-b", "sec-b"),
+        ("peer-1", "sec-1"),
+        ("peer-2", "sec-2"),
+    ] {
+        store
+            .register(register_input(
+                name,
+                Harness::Antigravity,
+                secret,
+                1_000,
+                3_600,
+            ))
+            .unwrap();
+    }
+
+    let key = IdempotencyKey::parse("idem-key-1").unwrap();
+
+    // 1. First insert stores idempotency_key with deduplicated = false.
+    let first = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-1"),
+            thread_id: Some("  t1  ".to_owned()),
+            idempotency_key: Some(key.clone()),
+            body: "hello idempotent".to_owned(),
+            metadata: BTreeMap::from([("attempt".to_owned(), "1".to_owned())]),
+            now: ts(1_100),
+        })
+        .unwrap();
+    assert!(!first.deduplicated);
+    assert_eq!(first.message.idempotency_key.as_ref(), Some(&key));
+    assert_eq!(first.message.thread_id.as_deref(), Some("t1"));
+
+    // 2. Matching retry returns original record with deduplicated = true and inserts no second row.
+    let retry = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-1"),
+            thread_id: Some("t1".to_owned()),
+            idempotency_key: Some(key.clone()),
+            body: "hello idempotent".to_owned(),
+            metadata: BTreeMap::from([("attempt".to_owned(), "2".to_owned())]),
+            now: ts(1_200),
+        })
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.message, first.message);
+
+    // 3. Reusing the key with different recipient, thread, or body fails with IdempotencyConflict.
+    for (to, thread, body) in [
+        ("peer-2", Some("t1"), "hello idempotent"),
+        ("peer-1", Some("t2"), "hello idempotent"),
+        ("peer-1", None, "hello idempotent"),
+        ("peer-1", Some("t1"), "mutated body"),
+    ] {
+        let err = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender-a"),
+                to_session: sid(to),
+                thread_id: thread.map(ToOwned::to_owned),
+                idempotency_key: Some(key.clone()),
+                body: body.to_owned(),
+                metadata: BTreeMap::new(),
+                now: ts(1_300),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Domain(DomainError::IdempotencyConflict {
+                idempotency_key,
+                existing_message_id,
+            }) if idempotency_key == key && existing_message_id == first.message.id
+        ));
+    }
+
+    // 4. Different sender is isolated and can use the same key with a different payload.
+    let other_sender = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-b"),
+            to_session: sid("peer-2"),
+            thread_id: None,
+            idempotency_key: Some(key.clone()),
+            body: "independent sender".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_400),
+        })
+        .unwrap();
+    assert!(!other_sender.deduplicated);
+    assert_ne!(other_sender.message.id, first.message.id);
+    assert_eq!(other_sender.message.idempotency_key.as_ref(), Some(&key));
+
+    // 5. Keyless sends with identical payloads are allowed repeatedly and create distinct rows.
+    let k1 = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "repeatable".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_500),
+        })
+        .unwrap();
+    let k2 = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "repeatable".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_501),
+        })
+        .unwrap();
+    assert!(!k1.deduplicated);
+    assert!(!k2.deduplicated);
+    assert!(k1.message.id < k2.message.id);
+
+    // 6. After delivery, draining yields only 1 row for peer-1 and preserves idempotency_key;
+    // retrying the delivered keyed message still deduplicates without inserting a new row.
+    let drained = store.drain_unread(&sid("peer-1"), ts(1_600)).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, first.message.id);
+    assert_eq!(drained[0].idempotency_key.as_ref(), Some(&key));
+
+    let retry_after_delivery = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-1"),
+            thread_id: Some("t1".to_owned()),
+            idempotency_key: Some(key.clone()),
+            body: "hello idempotent".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_700),
+        })
+        .unwrap();
+    assert!(retry_after_delivery.deduplicated);
+    assert_eq!(retry_after_delivery.message.id, first.message.id);
+    assert_eq!(
+        retry_after_delivery.message.status,
+        DeliveryStatus::Delivered { at: ts(1_600) }
+    );
+    assert!(
+        store
+            .drain_unread(&sid("peer-1"), ts(1_800))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Revoking a keyed message preserves idempotency_key, and retrying still deduplicates.
+    let revoke_key = IdempotencyKey::parse("idem-revoke").unwrap();
+    let pending_rev = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-1"),
+            thread_id: None,
+            idempotency_key: Some(revoke_key.clone()),
+            body: "revoke keyed".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_900),
+        })
+        .unwrap();
+    let revoked = store
+        .revoke_message(&sid("sender-a"), pending_rev.message.id, ts(1_950))
+        .unwrap();
+    assert_eq!(revoked.idempotency_key.as_ref(), Some(&revoke_key));
+
+    let retry_after_revoke = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender-a"),
+            to_session: sid("peer-1"),
+            thread_id: None,
+            idempotency_key: Some(revoke_key),
+            body: "revoke keyed".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(2_000),
+        })
+        .unwrap();
+    assert!(retry_after_revoke.deduplicated);
+    assert_eq!(retry_after_revoke.message, revoked);
+}
+
 fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
     let mut store = make_store();
 
@@ -727,6 +931,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("target"),
             to_session: sid("sender"),
             thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
             body: "too old".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_200),
@@ -738,6 +943,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("bystander"),
             to_session: sid("sender"),
             thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
             body: "wrong peer".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_600),
@@ -749,6 +955,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("target"),
             to_session: sid("sender"),
             thread_id: Some("t2".to_owned()),
+            idempotency_key: None,
             body: "other thread".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_700),
@@ -760,21 +967,25 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("target"),
             to_session: sid("sender"),
             thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
             body: "first match".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_800),
         })
-        .unwrap();
+        .unwrap()
+        .message;
     let second_match = store
         .send_message(SendMessageInput {
             from_session: sid("target"),
             to_session: sid("sender"),
             thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
             body: "second match".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_900),
         })
-        .unwrap();
+        .unwrap()
+        .message;
 
     // Mark sender exited to confirm drain_matching_reply refreshes heartbeat and clears exited_at.
     assert!(
@@ -876,21 +1087,25 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: Some("revoke".to_owned()),
+            idempotency_key: None,
             body: "withdraw".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_100),
         })
-        .unwrap();
+        .unwrap()
+        .message;
     let delivered_target = store
         .send_message(SendMessageInput {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: Some("keep".to_owned()),
+            idempotency_key: None,
             body: "keep".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_200),
         })
-        .unwrap();
+        .unwrap()
+        .message;
 
     // Unauthorized revocation by recipient fails.
     let unauth_err = store
@@ -987,6 +1202,7 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("active"),
             to_session: sid("stale"),
             thread_id: None,
+            idempotency_key: None,
             body: "to stale".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(50_100),
@@ -997,6 +1213,7 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             from_session: sid("stale"),
             to_session: sid("active"),
             thread_id: None,
+            idempotency_key: None,
             body: "from stale to active".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(50_200),

@@ -182,6 +182,9 @@ pub struct SendCommandArgs {
     /// Human-readable subject for the message thread.
     #[arg(long, value_name = "SUBJECT")]
     thread: Option<String>,
+    /// Optional idempotency key (`<= 128` UTF-8 bytes) for deduplicating single-recipient retries.
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    idempotency_key: Option<String>,
     /// Wait up to `<SECONDS>` for a correlated reply on a single-recipient send.
     #[arg(long = "wait-reply", value_name = "SECONDS")]
     wait_reply: Option<u64>,
@@ -661,6 +664,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 max_recipients,
                 min_recipients,
                 thread,
+                idempotency_key,
                 wait_reply,
                 from,
                 secret,
@@ -684,6 +688,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 max_recipients,
                 min_recipients,
                 thread,
+                idempotency_key,
                 wait_reply,
                 from,
                 secret,
@@ -770,6 +775,18 @@ mod tests {
                 "agy-main",
                 "--port",
                 "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "peer-1",
+                "hello",
+                "--idempotency-key",
+                "req-42",
                 "--json"
             ])
             .is_ok()
@@ -904,6 +921,18 @@ mod tests {
                 "sec",
                 "--port",
                 "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "peer-1",
+                "hello",
+                "--idempotency-key",
+                "req-42",
                 "--json"
             ])
             .is_ok()

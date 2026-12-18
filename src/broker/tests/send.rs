@@ -1324,3 +1324,209 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
     assert!(inbox.messages.iter().any(|m| m.id == timed_out_id));
     assert!(inbox.messages.iter().any(|m| m.id == cancelled_id));
 }
+
+#[tokio::test]
+async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_with_wait_reply() {
+    let broker = test_broker();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let receiver = broker
+        .register(
+            RegisterParams {
+                session_id: Some("receiver".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode: Some(RegisterMode::Listen),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. to_filter + idempotency_key fails fast with IdempotencyKeyUnsupported.
+    let filter_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter::default()),
+                max_recipients: Some(2),
+                idempotency_key: Some("k-filter".to_owned()),
+                body: "nope".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        filter_err,
+        BrokerError::Domain(DomainError::IdempotencyKeyUnsupported { .. })
+    ));
+
+    // 2. First keyed send persists once and wakes a parked recipient waiter.
+    let waiter_broker = broker.clone();
+    let recv_id = receiver.session.session_id.clone();
+    let first_waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&recv_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let first = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                thread_id: Some("  Sync  ".to_owned()),
+                idempotency_key: Some("  req-1  ".to_owned()),
+                body: "deliver once".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    assert!(!first.deduplicated);
+    let first_json = serde_json::to_value(&first).unwrap();
+    assert!(first_json.get("deduplicated").is_none());
+    assert_eq!(first_json["message"]["idempotency_key"], "req-1");
+    let first_id = first.message.as_ref().unwrap().id;
+
+    let (_, drained) = tokio::time::timeout(Duration::from_secs(1), first_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.messages.len(), 1);
+    assert_eq!(drained.messages[0].id, first_id);
+
+    // 3. Park a second waiter on receiver and retry with matching key+payload:
+    // response must report deduplicated: true and MUST NOT wake the parked waiter.
+    let waiter2_broker = broker.clone();
+    let recv_id2 = receiver.session.session_id.clone();
+    let second_waiter = tokio::spawn(async move {
+        waiter2_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&recv_id2),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let retry = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                thread_id: Some("Sync".to_owned()),
+                idempotency_key: Some("req-1".to_owned()),
+                body: "deliver once".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.message.as_ref().unwrap().id, first_id);
+    assert_eq!(retry.pushed_via_claude_channel, Some(false));
+    let retry_json = serde_json::to_value(&retry).unwrap();
+    assert_eq!(retry_json["deduplicated"], true);
+    assert_eq!(retry_json["message"]["idempotency_key"], "req-1");
+
+    // Receiver replies after handling the first message.
+    broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("sender".to_owned()),
+                thread_id: Some("Sync".to_owned()),
+                body: "handled once".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&receiver.session.session_id),
+        )
+        .await
+        .unwrap();
+
+    // 4. Retrying with wait_reply_seconds still claims the correlated reply without re-inserting.
+    let retry_with_reply = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                thread_id: Some("Sync".to_owned()),
+                idempotency_key: Some("req-1".to_owned()),
+                body: "deliver once".to_owned(),
+                wait_reply_seconds: Some(2),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap();
+    assert!(retry_with_reply.deduplicated);
+    assert_eq!(retry_with_reply.message.as_ref().unwrap().id, first_id);
+    assert_eq!(
+        retry_with_reply.reply.as_ref().unwrap().from_session,
+        receiver.session.session_id
+    );
+
+    // Confirm the second waiter timed out with zero messages (was never woken by retries).
+    let (_, second_wait_resp) = tokio::time::timeout(Duration::from_secs(3), second_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second_wait_resp.timed_out);
+    assert!(second_wait_resp.messages.is_empty());
+
+    // 5. Conflicting body returns IdempotencyConflict.
+    let conflict = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("receiver".to_owned()),
+                thread_id: Some("Sync".to_owned()),
+                idempotency_key: Some("req-1".to_owned()),
+                body: "different payload".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.session_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        BrokerError::Storage(crate::storage::StorageError::Domain(
+            DomainError::IdempotencyConflict { existing_message_id, .. }
+        )) if existing_message_id == first_id
+    ));
+}

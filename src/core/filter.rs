@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use wildmatch::WildMatch;
 
 use crate::core::model::{
-    ClientVendor, DomainError, PeerSummary, RecipientStatus, RegisterMode, SessionId,
+    ClientVendor, DomainError, IdempotencyKey, PeerSummary, RecipientStatus, RegisterMode,
+    SessionId,
 };
 
 /// Matches `text` against a case-sensitive glob `pattern` via [`wildmatch::WildMatch`].
@@ -179,6 +180,25 @@ pub fn validate_wait_reply_seconds(
         });
     }
     Ok(Some(secs))
+}
+
+/// Validates an optional `idempotency_key` against the resolved send target.
+///
+/// Returns `Ok(Some(key))` for a valid key on a single-recipient send, `Ok(None)` when no key
+/// was supplied, or a typed [`DomainError`] when combined with `to_filter` or invalid.
+pub fn validate_idempotency_key(
+    idempotency_key: Option<&str>,
+    target: &SendTarget,
+) -> Result<Option<IdempotencyKey>, DomainError> {
+    let Some(raw) = idempotency_key else {
+        return Ok(None);
+    };
+    if matches!(target, SendTarget::Filtered { .. }) {
+        return Err(DomainError::IdempotencyKeyUnsupported {
+            reason: "`idempotency_key` is only supported for single-recipient `to_session` sends, not `to_filter`",
+        });
+    }
+    Ok(Some(IdempotencyKey::parse(raw)?))
 }
 
 /// Enforces `min_recipients <= matched.len() <= max_recipients` before any messages are enqueued.
@@ -466,6 +486,34 @@ mod tests {
         assert!(matches!(
             validate_wait_reply_seconds(Some(15), &filtered, false),
             Err(DomainError::WaitReplyUnsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_idempotency_key_accepts_single_and_rejects_filter_or_invalid_keys() {
+        let single = SendTarget::Single(SessionId::parse("peer").unwrap());
+        let filtered = SendTarget::Filtered {
+            filter: SessionFilter::default(),
+            min_recipients: 1,
+            max_recipients: 2,
+            dry_run: false,
+        };
+
+        assert_eq!(validate_idempotency_key(None, &single), Ok(None));
+        assert_eq!(validate_idempotency_key(None, &filtered), Ok(None));
+        assert_eq!(
+            validate_idempotency_key(Some("  req-123  "), &single)
+                .unwrap()
+                .map(|k| k.as_str().to_owned()),
+            Some("req-123".to_owned())
+        );
+        assert!(matches!(
+            validate_idempotency_key(Some("req-123"), &filtered),
+            Err(DomainError::IdempotencyKeyUnsupported { .. })
+        ));
+        assert!(matches!(
+            validate_idempotency_key(Some("   "), &single),
+            Err(DomainError::InvalidIdempotencyKey { .. })
         ));
     }
 }

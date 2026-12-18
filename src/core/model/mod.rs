@@ -15,7 +15,9 @@ mod tests;
 use std::fmt;
 
 pub use delivery::{DeliveryState, DeliveryStatus};
-pub use ids::{MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace};
+pub use ids::{
+    IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,
+};
 pub use message::{MessageRecord, SendMessageInput};
 pub use session::{
     ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
@@ -38,6 +40,16 @@ pub enum DomainError {
     },
     InvalidSessionSecret {
         reason: String,
+    },
+    InvalidIdempotencyKey {
+        reason: String,
+    },
+    IdempotencyKeyUnsupported {
+        reason: &'static str,
+    },
+    IdempotencyConflict {
+        idempotency_key: IdempotencyKey,
+        existing_message_id: MessageId,
     },
     InvalidMessageId {
         value: i64,
@@ -96,6 +108,17 @@ impl fmt::Display for DomainError {
         match self {
             Self::InvalidSessionId { reason } => write!(f, "invalid session_id: {reason}"),
             Self::InvalidSessionSecret { reason } => write!(f, "invalid session_secret: {reason}"),
+            Self::InvalidIdempotencyKey { reason } => {
+                write!(f, "invalid idempotency_key: {reason}")
+            }
+            Self::IdempotencyKeyUnsupported { reason } => f.write_str(reason),
+            Self::IdempotencyConflict {
+                idempotency_key,
+                existing_message_id,
+            } => write!(
+                f,
+                "idempotency_key \"{idempotency_key}\" was already used for message {existing_message_id} with a different recipient, thread, or body"
+            ),
             Self::InvalidMessageId { value } => write!(f, "invalid message_id: {value}"),
             Self::InvalidTimestamp { value } => write!(f, "invalid timestamp_ms: {value}"),
             Self::InvalidVendor { reason } => write!(f, "invalid vendor: {reason}"),

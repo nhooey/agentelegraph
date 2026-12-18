@@ -6,12 +6,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
 use crate::core::{
-    DomainError, MessageBody, MessageId, MessageRecord, MultiRecipientItem, RecipientStatus,
-    RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
-    check_recipient_count_guard, format_inbound_message_with_style,
+    DomainError, IdempotencyKey, MessageBody, MessageId, MessageRecord, MultiRecipientItem,
+    RecipientStatus, RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId,
+    TimestampMs, check_recipient_count_guard, format_inbound_message_with_style,
     format_multi_message_with_style, format_outbound_confirmation_with_style,
     format_recipient_warning, format_revoke_with_style, resolve_send_target,
-    validate_wait_reply_seconds,
+    validate_idempotency_key, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -31,6 +31,7 @@ struct SendSingleRequest {
     from_session: SessionId,
     to_session: SessionId,
     thread_id: Option<String>,
+    idempotency_key: Option<IdempotencyKey>,
     body: String,
     metadata: std::collections::BTreeMap<String, String>,
     wait_reply_duration: Option<Duration>,
@@ -100,6 +101,7 @@ impl BrokerService {
             params.max_recipients,
             params.dry_run,
         )?;
+        let idempotency_key = validate_idempotency_key(params.idempotency_key.as_deref(), &target)?;
         let wait_reply_seconds =
             validate_wait_reply_seconds(params.wait_reply_seconds, &target, params.dry_run)?;
         let now = self.clock.now_ms()?;
@@ -114,6 +116,7 @@ impl BrokerService {
                         from_session,
                         to_session,
                         thread_id: params.thread_id,
+                        idempotency_key,
                         body: params.body,
                         metadata: params.metadata,
                         wait_reply_duration,
@@ -154,23 +157,25 @@ impl BrokerService {
             from_session,
             to_session,
             thread_id,
+            idempotency_key,
             body,
             metadata,
             wait_reply_duration,
             now,
         } = request;
 
-        let (message, recipient_last_seen_at, recipient_exited) = {
+        let (stored, recipient_last_seen_at, recipient_exited) = {
             let mut store = self.store.lock().await;
-            let message = match store.send_message(SendMessageInput {
+            let stored = match store.send_message(SendMessageInput {
                 from_session,
                 to_session: to_session.clone(),
                 thread_id,
+                idempotency_key,
                 body,
                 metadata,
                 now,
             }) {
-                Ok(msg) => msg,
+                Ok(stored) => stored,
                 Err(StorageError::Domain(DomainError::UnknownTargetSession { target })) => {
                     let active_sessions = store
                         .list_sessions(now, self.sessions_config.ttl_seconds)
@@ -188,8 +193,10 @@ impl BrokerService {
                 .map_or((now, false), |record| {
                     (record.last_seen_at, record.exited_at.is_some())
                 });
-            (message, recipient_last_seen_at, recipient_exited)
+            (stored, recipient_last_seen_at, recipient_exited)
         };
+        let message = stored.message;
+        let deduplicated = stored.deduplicated;
 
         // Register our scoped reply waiter BEFORE waking the recipient so an immediate reply
         // routes directly to this synchronous call instead of racing a parked background listener.
@@ -202,21 +209,26 @@ impl BrokerService {
         });
 
         let had_waiter = self.hub.has_active_waiter(&to_session);
-        // Prefer waking a matching scoped reply waiter on the target before its general listener.
-        let woke_reply = self.hub.notify_reply_waiters(
-            &to_session,
-            &message.from_session,
-            message.thread_id.as_deref(),
-        );
-        if !woke_reply {
-            self.hub.notify(&to_session);
-        }
-        // Dispatch through the target's active push driver (if any) when no scoped
-        // reply waiter is already claiming this reply synchronously.
-        let push_outcome = if woke_reply {
-            PushOutcome::NoSubscriber
+        let (woke_reply, push_outcome) = if deduplicated {
+            (false, PushOutcome::NoSubscriber)
         } else {
-            self.channels.push_message(&message).await
+            // Prefer waking a matching scoped reply waiter on the target before its general listener.
+            let woke_reply = self.hub.notify_reply_waiters(
+                &to_session,
+                &message.from_session,
+                message.thread_id.as_deref(),
+            );
+            if !woke_reply {
+                self.hub.notify(&to_session);
+            }
+            // Dispatch through the target's active push driver (if any) when no scoped
+            // reply waiter is already claiming this reply synchronously.
+            let push_outcome = if woke_reply {
+                PushOutcome::NoSubscriber
+            } else {
+                self.channels.push_message(&message).await
+            };
+            (woke_reply, push_outcome)
         };
         let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
         let has_listener = had_waiter
@@ -367,6 +379,7 @@ impl BrokerService {
             matched_sessions: None,
             recipients_count: None,
             dry_run: false,
+            deduplicated,
             reply,
             reply_timed_out,
             echo_rendered,
@@ -425,15 +438,16 @@ impl BrokerService {
             } else {
                 let mut enqueued = Vec::with_capacity(matched.len());
                 for (to_session, last_seen_at) in matched {
-                    let msg = store.send_message(SendMessageInput {
+                    let stored = store.send_message(SendMessageInput {
                         from_session: from_session.clone(),
                         to_session,
                         thread_id: thread_id.clone(),
+                        idempotency_key: None,
                         body: validated_body.as_str().to_owned(),
                         metadata: metadata.clone(),
                         now,
                     })?;
-                    enqueued.push((msg, last_seen_at));
+                    enqueued.push((stored.message, last_seen_at));
                 }
                 (matched_ids, enqueued)
             }
@@ -471,6 +485,7 @@ impl BrokerService {
                 matched_sessions: Some(matched_ids),
                 recipients_count: Some(count),
                 dry_run: true,
+                deduplicated: false,
                 reply: None,
                 reply_timed_out: false,
                 echo_rendered,
@@ -556,6 +571,7 @@ impl BrokerService {
             matched_sessions: Some(matched_ids),
             recipients_count: Some(count),
             dry_run: false,
+            deduplicated: false,
             reply: None,
             reply_timed_out: false,
             echo_rendered,

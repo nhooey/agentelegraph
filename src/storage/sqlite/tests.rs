@@ -70,6 +70,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 from_session: sid("claude-1"),
                 to_session: sid("agy-1"),
                 thread_id: Some("thread-42".to_owned()),
+                idempotency_key: None,
                 body: "hello across restart".to_owned(),
                 metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
                 now: ts(1_500),
@@ -166,21 +167,25 @@ fn sqlite_revoke_message_preserves_audit_row_and_blocks_delivery() {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: Some("Cancel me".to_owned()),
+            idempotency_key: None,
             body: "oops wrong peer".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_100),
         })
-        .unwrap();
+        .unwrap()
+        .message;
     let kept = store
         .send_message(SendMessageInput {
             from_session: sid("sender"),
             to_session: sid("receiver"),
             thread_id: None,
+            idempotency_key: None,
             body: "keep this".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(1_200),
         })
-        .unwrap();
+        .unwrap()
+        .message;
 
     // Unauthorized revocation by recipient fails.
     let unauth = store
@@ -265,6 +270,7 @@ fn sqlite_reclaims_expired_session_and_rotates_secret_while_blocking_live_duplic
             from_session: sid("peer"),
             to_session: sid("reclaim-me"),
             thread_id: Some("Audit".to_owned()),
+            idempotency_key: None,
             body: "pending before expiry".to_owned(),
             metadata: BTreeMap::new(),
             now: ts(2_000),
@@ -444,8 +450,8 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
     assert_eq!(drained[0].body, "survives upgrade");
     assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
 
-    // 3. Legacy v2 and v3 databases upgrade cleanly without re-running earlier DDL.
-    for stop_at in [2_usize, 3_usize] {
+    // 3. Legacy v2, v3, and v6 databases upgrade cleanly without re-running earlier DDL.
+    for stop_at in [2_usize, 3_usize, 6_usize] {
         let path = dir.path().join(format!("legacy_v{stop_at}.sqlite3"));
         {
             let conn = Connection::open(&path).unwrap();
@@ -570,6 +576,7 @@ fn sqlite_and_memory_clean_exit_reclaim_parity_preserves_unread_messages() {
                 from_session: sender_id.clone(),
                 to_session: worker_id.clone(),
                 thread_id: Some("reclaim".to_owned()),
+                idempotency_key: None,
                 body: "queued before clean exit".to_owned(),
                 metadata: BTreeMap::new(),
                 now: TimestampMs::new(1_100).unwrap(),
@@ -705,6 +712,7 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
                 from_session: target.clone(),
                 to_session: sender.clone(),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "too old".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_200),
@@ -716,6 +724,7 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
                 from_session: bystander.clone(),
                 to_session: sender.clone(),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "wrong peer".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_600),
@@ -727,6 +736,7 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
                 from_session: target.clone(),
                 to_session: sender.clone(),
                 thread_id: Some("t2".to_owned()),
+                idempotency_key: None,
                 body: "wrong thread".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_700),
@@ -738,21 +748,25 @@ fn sqlite_and_memory_drain_matching_reply_parity() {
                 from_session: target.clone(),
                 to_session: sender.clone(),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "first matching reply".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_800),
             })
-            .unwrap();
+            .unwrap()
+            .message;
         let expected_second = store
             .send_message(SendMessageInput {
                 from_session: target.clone(),
                 to_session: sender.clone(),
                 thread_id: Some("t1".to_owned()),
+                idempotency_key: None,
                 body: "second matching reply".to_owned(),
                 metadata: BTreeMap::new(),
                 now: ts(1_900),
             })
-            .unwrap();
+            .unwrap()
+            .message;
 
         // Claim matching reply on t1.
         let claimed = store

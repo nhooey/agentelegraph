@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::client::mcp::unwrap_tool_call_result;
 use crate::config::ProxyConfig;
+use crate::core::IdempotencyKey;
 
 /// Reconnect timeout and exponential backoff bounds for broker recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,38 @@ pub fn classify_tool_retry_policy(tool_name: &str) -> ToolRetryPolicy {
     }
 }
 
+/// Classifies the safe retry boundary for an MCP `tools/call` invocation, upgrading
+/// single-recipient `send_message` / `send` calls carrying a valid `idempotency_key`
+/// (and no `to_filter`) to [`ToolRetryPolicy::AlwaysRetry`].
+#[must_use]
+pub fn classify_tool_call_retry_policy(
+    tool_name: &str,
+    arguments: Option<&Value>,
+) -> ToolRetryPolicy {
+    if matches!(tool_name, "send_message" | "send")
+        && is_idempotent_single_recipient_send(arguments)
+    {
+        return ToolRetryPolicy::AlwaysRetry;
+    }
+    classify_tool_retry_policy(tool_name)
+}
+
+fn is_idempotent_single_recipient_send(arguments: Option<&Value>) -> bool {
+    let Some(args) = arguments.and_then(Value::as_object) else {
+        return false;
+    };
+    let has_valid_key = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| IdempotencyKey::parse(raw).is_ok());
+    let has_single_target = args
+        .get("to_session")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| !raw.trim().is_empty());
+    let has_filter = args.get("to_filter").is_some_and(|val| !val.is_null());
+    has_valid_key && has_single_target && !has_filter
+}
+
 /// Classifies the safe retry boundary for any downstream JSON-RPC method.
 #[must_use]
 pub fn classify_method_retry_policy(method: &str, params: Option<&Value>) -> ToolRetryPolicy {
@@ -67,7 +100,10 @@ pub fn classify_method_retry_policy(method: &str, params: Option<&Value>) -> Too
         "tools/call" => params
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
-            .map_or(ToolRetryPolicy::Never, classify_tool_retry_policy),
+            .map_or(ToolRetryPolicy::Never, |name| {
+                let arguments = params.and_then(|p| p.get("arguments"));
+                classify_tool_call_retry_policy(name, arguments)
+            }),
         "initialize" | "tools/list" | "ping" | "resources/list" | "prompts/list" => {
             ToolRetryPolicy::AlwaysRetry
         }
@@ -732,6 +768,92 @@ mod tests {
             ToolRetryPolicy::Never
         );
         assert!(!pre_connect.is_retryable(ToolRetryPolicy::Never));
+    }
+
+    #[test]
+    fn method_retry_policy_upgrades_keyed_single_send_only() {
+        for send_tool in ["send_message", "send"] {
+            // Single-recipient with valid idempotency_key -> AlwaysRetry.
+            let keyed = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_session": "peer",
+                    "body": "hello",
+                    "idempotency_key": "req-1"
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&keyed)),
+                ToolRetryPolicy::AlwaysRetry
+            );
+
+            // Keyless single-recipient -> PreSendOnly.
+            let keyless = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_session": "peer",
+                    "body": "hello"
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&keyless)),
+                ToolRetryPolicy::PreSendOnly
+            );
+
+            // Blank or oversized idempotency_key -> PreSendOnly.
+            let blank_key = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_session": "peer",
+                    "body": "hello",
+                    "idempotency_key": "   "
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&blank_key)),
+                ToolRetryPolicy::PreSendOnly
+            );
+            let long_key = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_session": "peer",
+                    "body": "hello",
+                    "idempotency_key": "k".repeat(129)
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&long_key)),
+                ToolRetryPolicy::PreSendOnly
+            );
+
+            // to_filter (with or without to_session) -> PreSendOnly even if idempotency_key is set.
+            let filtered = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_filter": { "vendor": ["codex"] },
+                    "max_recipients": 2,
+                    "body": "hello",
+                    "idempotency_key": "req-1"
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&filtered)),
+                ToolRetryPolicy::PreSendOnly
+            );
+            let ambiguous = json!({
+                "name": send_tool,
+                "arguments": {
+                    "to_session": "peer",
+                    "to_filter": { "vendor": ["codex"] },
+                    "body": "hello",
+                    "idempotency_key": "req-1"
+                }
+            });
+            assert_eq!(
+                classify_method_retry_policy("tools/call", Some(&ambiguous)),
+                ToolRetryPolicy::PreSendOnly
+            );
+        }
     }
 
     #[test]

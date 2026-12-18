@@ -31,6 +31,13 @@ pub struct StoredRegistration {
     pub superseded_existing: bool,
 }
 
+/// Result of storing (or deduplicating) a peer-to-peer message in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub message: MessageRecord,
+    pub deduplicated: bool,
+}
+
 /// Typed storage errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -72,7 +79,7 @@ pub trait BrokerStore: Send {
         exited_at: TimestampMs,
     ) -> Result<bool, StorageError>;
 
-    fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError>;
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError>;
 
     fn drain_unread(
         &mut self,
@@ -177,10 +184,13 @@ impl BrokerStore for InMemoryStore {
         Ok(updated)
     }
 
-    fn send_message(&mut self, input: SendMessageInput) -> Result<MessageRecord, StorageError> {
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
         let outcome = self.state.send_message(input)?;
         self.state = outcome.state;
-        Ok(outcome.message)
+        Ok(StoredMessage {
+            message: outcome.message,
+            deduplicated: outcome.deduplicated,
+        })
     }
 
     fn drain_unread(

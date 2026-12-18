@@ -223,6 +223,7 @@ mod tests {
             from_session: SessionId::parse("agy-main").unwrap(),
             to_session: SessionId::parse("claude-1").unwrap(),
             thread_id: Some("Lean wire".to_owned()),
+            idempotency_key: None,
             body: "Single copy body".to_owned(),
             metadata: BTreeMap::new(),
             status: DeliveryStatus::Delivered { at: now },
