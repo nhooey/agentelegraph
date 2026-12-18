@@ -34,6 +34,7 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         9,
         include_str!("../../../migrations/0009_message_ack_status.sql"),
     ),
+    (10, include_str!("../../../migrations/0010_ack_leases.sql")),
 ];
 
 impl SqliteStore {

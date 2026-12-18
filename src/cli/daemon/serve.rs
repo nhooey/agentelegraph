@@ -52,6 +52,7 @@ async fn run_server(
     let broker = BrokerService::with_options(
         Box::new(store),
         BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_messages_config(config.messages.clone())
             .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
             .with_static_identities(static_identities)
             .with_policy(config.policy.clone()),

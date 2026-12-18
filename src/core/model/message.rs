@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::delivery::{AckState, AckStatus, DeliveryState, DeliveryStatus, validate_ack_parts};
+use super::delivery::{
+    AckState, AckStatus, DeliveryState, DeliveryStatus, compute_ack_deadline, validate_ack_parts,
+    validate_ack_timeout_seconds,
+};
 use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
 use super::normalize_optional_text;
 
@@ -32,20 +35,77 @@ pub struct MessageRecord {
     pub ack_state: AckState,
     pub ack_updated_at_ms: Option<TimestampMs>,
     pub ack_note: Option<String>,
+    pub require_ack: bool,
+    pub ack_timeout_seconds: Option<u64>,
+    pub ack_deadline_at_ms: Option<TimestampMs>,
+    pub delivery_attempts: u32,
+    pub ack_expired: bool,
 }
 
 impl MessageRecord {
-    /// Returns `true` when this stored record matches a retry's `(to_session, body, normalized thread_id)`.
+    /// Returns `true` when this stored record matches a retry's `(to_session, body, normalized
+    /// thread_id, require_ack, ack_timeout_seconds)`.
     #[must_use]
     pub fn matches_idempotent_send(
         &self,
         to_session: &SessionId,
         body: &MessageBody,
         thread_id: Option<&str>,
+        require_ack: bool,
+        ack_timeout_seconds: Option<u64>,
     ) -> bool {
         self.to_session == *to_session
             && self.body == body.as_str()
             && self.thread_id.as_deref() == thread_id
+            && self.require_ack == require_ack
+            && self.ack_timeout_seconds == ack_timeout_seconds
+    }
+
+    /// Computes purely whether this `require_ack` message is still unacknowledged at or past its
+    /// delivery-assigned acknowledgment deadline at `now`.
+    #[must_use]
+    pub const fn is_ack_expired(&self, now: TimestampMs) -> bool {
+        self.require_ack
+            && matches!(self.ack_state, AckState::Unacked)
+            && match self.ack_deadline_at_ms {
+                Some(deadline) => now.as_i64() >= deadline.as_i64(),
+                None => false,
+            }
+    }
+
+    /// Returns a copy of this record with `ack_expired` projected purely against `now`.
+    #[must_use]
+    pub fn with_ack_expired(mut self, now: TimestampMs) -> Self {
+        self.ack_expired = self.is_ack_expired(now);
+        self
+    }
+
+    /// Transitions this pending record to `Delivered { at }`, incrementing `delivery_attempts`
+    /// and computing `ack_deadline_at_ms` when `require_ack` is enabled.
+    pub fn deliver(self, at: TimestampMs) -> Result<Self, DeliveryState> {
+        let status = self.status.deliver(at)?;
+        let ack_deadline_at_ms =
+            compute_ack_deadline(self.require_ack, self.ack_timeout_seconds, at);
+        let delivery_attempts = self.delivery_attempts.saturating_add(1);
+        Ok(Self {
+            status,
+            ack_deadline_at_ms,
+            delivery_attempts,
+            ack_expired: false,
+            ..self
+        })
+    }
+
+    /// Transitions a delivered message whose acknowledgment lease expired back to `Pending`,
+    /// clearing `delivered_at` and `ack_deadline_at_ms` while preserving `delivery_attempts`.
+    pub fn requeue_expired(self) -> Result<Self, DeliveryState> {
+        let status = self.status.requeue_expired()?;
+        Ok(Self {
+            status,
+            ack_deadline_at_ms: None,
+            ack_expired: false,
+            ..self
+        })
     }
 }
 
@@ -69,6 +129,13 @@ struct MessageRecordWireRef<'a> {
     ack_updated_at_ms: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ack_note: &'a Option<String>,
+    require_ack: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_deadline_at_ms: Option<TimestampMs>,
+    delivery_attempts: u32,
+    ack_expired: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +159,16 @@ struct MessageRecordWire {
     ack_updated_at_ms: Option<TimestampMs>,
     #[serde(default)]
     ack_note: Option<String>,
+    #[serde(default)]
+    require_ack: bool,
+    #[serde(default)]
+    ack_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    ack_deadline_at_ms: Option<TimestampMs>,
+    #[serde(default)]
+    delivery_attempts: u32,
+    #[serde(default)]
+    ack_expired: bool,
 }
 
 impl Serialize for MessageRecord {
@@ -112,6 +189,11 @@ impl Serialize for MessageRecord {
             ack_state: self.ack_state,
             ack_updated_at_ms: self.ack_updated_at_ms,
             ack_note: &self.ack_note,
+            require_ack: self.require_ack,
+            ack_timeout_seconds: self.ack_timeout_seconds,
+            ack_deadline_at_ms: self.ack_deadline_at_ms,
+            delivery_attempts: self.delivery_attempts,
+            ack_expired: self.ack_expired,
         }
         .serialize(serializer)
     }
@@ -128,6 +210,8 @@ impl<'de> Deserialize<'de> for MessageRecord {
             wire.ack_note.as_deref(),
         )
         .map_err(serde::de::Error::custom)?;
+        let ack_timeout_seconds = validate_ack_timeout_seconds(wire.ack_timeout_seconds)
+            .map_err(serde::de::Error::custom)?;
         Ok(Self {
             id: wire.id,
             from_session: wire.from_session,
@@ -141,6 +225,11 @@ impl<'de> Deserialize<'de> for MessageRecord {
             ack_state: wire.ack_state,
             ack_updated_at_ms: wire.ack_updated_at_ms,
             ack_note,
+            require_ack: wire.require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms: wire.ack_deadline_at_ms,
+            delivery_attempts: wire.delivery_attempts,
+            ack_expired: wire.ack_expired,
         })
     }
 }
@@ -164,6 +253,8 @@ pub struct SendMessageInput {
     pub idempotency_key: Option<IdempotencyKey>,
     pub body: String,
     pub metadata: BTreeMap<String, String>,
+    pub require_ack: bool,
+    pub ack_timeout_seconds: Option<u64>,
     pub now: TimestampMs,
 }
 

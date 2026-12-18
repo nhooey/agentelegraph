@@ -54,10 +54,12 @@ impl BrokerService {
             .resolve_authorized_session(bound_session, caller_session, session_secret)
             .await?;
         let message_id = MessageId::new(message_id)?;
+        let now = self.clock.now_ms()?;
         let message = {
             let store = self.store.lock().await;
             store.get_message(&caller_session, message_id)?
-        };
+        }
+        .with_ack_expired(now);
         Ok(MessageStatusResponse { message })
     }
 }

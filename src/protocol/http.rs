@@ -502,6 +502,11 @@ mod tests {
                 ack_state: AckState::Accepted,
                 ack_updated_at_ms: Some(now),
                 ack_note: Some("picked up".to_owned()),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 1,
+                ack_expired: false,
             }],
         };
         let resp_json = serde_json::to_value(&response).unwrap();

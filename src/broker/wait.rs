@@ -306,7 +306,7 @@ impl BrokerService {
                 if cancel.is_cancelled() || superseded.is_cancelled() {
                     break WaitOutcome::Cancelled;
                 }
-                store.drain_unread(&session_id, now)?
+                store.drain_unread(&session_id, now, self.redelivery_policy())?
             };
 
             if !drained.is_empty() {

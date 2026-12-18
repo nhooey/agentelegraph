@@ -74,13 +74,19 @@ impl BrokerService {
             }
             let active_peers = store.list_sessions(now, self.sessions_config.ttl_seconds)?;
             let recent_messages = match include_recent_limit {
-                Some(limit) => Some(store.list_messages(&MessageHistoryQuery {
-                    caller_session: stored.session.session_id.clone(),
-                    peer: None,
-                    thread_id: None,
-                    since_id: None,
-                    limit,
-                })?),
+                Some(limit) => Some(
+                    store
+                        .list_messages(&MessageHistoryQuery {
+                            caller_session: stored.session.session_id.clone(),
+                            peer: None,
+                            thread_id: None,
+                            since_id: None,
+                            limit,
+                        })?
+                        .into_iter()
+                        .map(|msg| msg.with_ack_expired(now))
+                        .collect(),
+                ),
                 None => None,
             };
             (stored, active_peers, recent_messages)

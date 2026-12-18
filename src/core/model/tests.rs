@@ -207,6 +207,11 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         ack_state: AckState::Unacked,
         ack_updated_at_ms: None,
         ack_note: None,
+        require_ack: false,
+        ack_timeout_seconds: None,
+        ack_deadline_at_ms: None,
+        delivery_attempts: 0,
+        ack_expired: false,
     };
 
     // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note (when None) and serializes delivered_at as null.
@@ -876,5 +881,90 @@ mod prop_tests {
         assert!(!exited_res.created);
         assert!(!exited_res.superseded_existing);
         assert_eq!(exited_res.session_secret, configured_secret);
+    }
+
+    #[test]
+    fn delivery_status_requeue_expired_and_ack_lease_helpers() {
+        let t = |ms: i64| TimestampMs::new(ms).unwrap();
+
+        // DeliveryStatus::requeue_expired only transitions Delivered -> Pending.
+        assert_eq!(
+            DeliveryStatus::Delivered { at: t(1_000) }.requeue_expired(),
+            Ok(DeliveryStatus::Pending)
+        );
+        assert_eq!(
+            DeliveryStatus::Pending.requeue_expired(),
+            Err(DeliveryState::Pending)
+        );
+        assert_eq!(
+            DeliveryStatus::Revoked { at: t(1_000) }.requeue_expired(),
+            Err(DeliveryState::Revoked)
+        );
+
+        // resolve_ack_lease validates combinations cleanly.
+        assert_eq!(resolve_ack_lease(false, None, 60), Ok((false, None)));
+        assert_eq!(resolve_ack_lease(true, None, 60), Ok((true, Some(60))));
+        assert_eq!(resolve_ack_lease(true, Some(15), 60), Ok((true, Some(15))));
+        assert!(matches!(
+            resolve_ack_lease(true, Some(0), 60),
+            Err(DomainError::InvalidAckTimeout { .. })
+        ));
+        assert!(matches!(
+            resolve_ack_lease(false, Some(15), 60),
+            Err(DomainError::InvalidAckTimeout { .. })
+        ));
+        assert!(matches!(
+            resolve_ack_lease(true, Some(u64::MAX), 60),
+            Err(DomainError::InvalidAckTimeout { .. })
+        ));
+
+        // MessageRecord deliver -> is_ack_expired -> requeue_expired preserves delivery_attempts.
+        let pending = MessageRecord {
+            id: MessageId::new(1).unwrap(),
+            from_session: SessionId::parse("hank").unwrap(),
+            to_session: SessionId::parse("agnes").unwrap(),
+            thread_id: None,
+            idempotency_key: None,
+            body: "check lease".to_owned(),
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Pending,
+            created_at: t(1_000),
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            ack_deadline_at_ms: None,
+            delivery_attempts: 0,
+            ack_expired: false,
+        };
+        assert!(!pending.is_ack_expired(t(999_999)));
+
+        let delivered = pending.deliver(t(2_000)).unwrap();
+        assert_eq!(delivered.delivery_attempts, 1);
+        assert_eq!(delivered.ack_deadline_at_ms, Some(t(32_000)));
+        assert!(!delivered.is_ack_expired(t(31_999)));
+        assert!(delivered.is_ack_expired(t(32_000)));
+        assert!(delivered.clone().with_ack_expired(t(32_000)).ack_expired);
+        assert!(!delivered.clone().with_ack_expired(t(31_999)).ack_expired);
+
+        // Once acknowledged, is_ack_expired is always false.
+        let acked = MessageRecord {
+            ack_state: AckState::Accepted,
+            ack_updated_at_ms: Some(t(5_000)),
+            ..delivered.clone()
+        };
+        assert!(!acked.is_ack_expired(t(99_000)));
+
+        // Re-queueing clears delivered_at and ack_deadline_at_ms while keeping delivery_attempts = 1.
+        let requeued = delivered.requeue_expired().unwrap();
+        assert_eq!(requeued.status, DeliveryStatus::Pending);
+        assert_eq!(requeued.ack_deadline_at_ms, None);
+        assert_eq!(requeued.delivery_attempts, 1);
+        assert!(!requeued.is_ack_expired(t(99_000)));
+
+        let second_delivery = requeued.deliver(t(35_000)).unwrap();
+        assert_eq!(second_delivery.delivery_attempts, 2);
+        assert_eq!(second_delivery.ack_deadline_at_ms, Some(t(65_000)));
     }
 }

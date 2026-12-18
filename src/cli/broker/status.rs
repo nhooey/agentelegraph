@@ -45,6 +45,21 @@ pub fn format_message_status(resp: &MessageStatusResponse) -> String {
     if let Some(ref note) = msg.ack_note {
         lines.push(format!("ack_note: {note}"));
     }
+    if msg.require_ack {
+        lines.push("require_ack: true".to_owned());
+    }
+    if let Some(timeout_secs) = msg.ack_timeout_seconds {
+        lines.push(format!("ack_timeout_seconds: {timeout_secs}"));
+    }
+    if let Some(deadline_ms) = msg.ack_deadline_at_ms {
+        lines.push(format!("ack_deadline_at_ms: {}", deadline_ms.as_i64()));
+    }
+    if msg.delivery_attempts > 0 || msg.require_ack {
+        lines.push(format!("delivery_attempts: {}", msg.delivery_attempts));
+    }
+    if msg.require_ack || msg.ack_expired {
+        lines.push(format!("ack_expired: {}", msg.ack_expired));
+    }
     lines.join("\n")
 }
 
@@ -223,6 +238,11 @@ mod tests {
                 ack_state: AckState::Finished,
                 ack_updated_at_ms: Some(acked),
                 ack_note: Some("all checks green".to_owned()),
+                require_ack: true,
+                ack_timeout_seconds: Some(60),
+                ack_deadline_at_ms: Some(TimestampMs::new(61_500).unwrap()),
+                delivery_attempts: 2,
+                ack_expired: false,
             },
         };
         let rendered = format_message_status(&resp);
@@ -235,5 +255,10 @@ mod tests {
         assert!(rendered.contains("ack_state: finished"));
         assert!(rendered.contains("ack_updated_at_ms: 2000"));
         assert!(rendered.contains("ack_note: all checks green"));
+        assert!(rendered.contains("require_ack: true"));
+        assert!(rendered.contains("ack_timeout_seconds: 60"));
+        assert!(rendered.contains("ack_deadline_at_ms: 61500"));
+        assert!(rendered.contains("delivery_attempts: 2"));
+        assert!(rendered.contains("ack_expired: false"));
     }
 }

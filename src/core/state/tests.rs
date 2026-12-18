@@ -260,6 +260,8 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
             idempotency_key: None,
             body: "first".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(200),
         })
         .unwrap()
@@ -271,6 +273,8 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
             idempotency_key: None,
             body: "second".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(201),
         })
         .unwrap()
@@ -283,7 +287,7 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
         .unwrap();
     assert_eq!(receiver.unread_count, 2);
 
-    let drained = state.drain_unread(&sid("receiver"), ts(300));
+    let drained = state.drain_unread(&sid("receiver"), ts(300), RedeliveryPolicy::DISABLED);
     let bodies: Vec<&str> = drained.delivered.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, vec!["first", "second"]);
     assert!(
@@ -293,7 +297,10 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
             .all(|m| m.status.state() == DeliveryState::Delivered)
     );
 
-    let drained_again = drained.state.drain_unread(&sid("receiver"), ts(301));
+    let drained_again =
+        drained
+            .state
+            .drain_unread(&sid("receiver"), ts(301), RedeliveryPolicy::DISABLED);
     assert!(drained_again.delivered.is_empty());
 }
 
@@ -341,6 +348,8 @@ fn prune_expired_keeps_active_sessions_and_their_unread_messages() {
             idempotency_key: None,
             body: "still needed".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(50_100),
         })
         .unwrap()
@@ -413,6 +422,8 @@ fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
             idempotency_key: None,
             body: "to be revoked".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(200),
         })
         .unwrap();
@@ -425,6 +436,8 @@ fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
             idempotency_key: None,
             body: "to be delivered".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(201),
         })
         .unwrap();
@@ -480,7 +493,9 @@ fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
     assert_eq!(receiver.unread_count, 1);
 
     // Drain delivers only the second message.
-    let drained = revoked.state.drain_unread(&sid("receiver"), ts(300));
+    let drained = revoked
+        .state
+        .drain_unread(&sid("receiver"), ts(300), RedeliveryPolicy::DISABLED);
     assert_eq!(drained.delivered.len(), 1);
     assert_eq!(drained.delivered[0].id, second.message.id);
 
@@ -549,13 +564,15 @@ proptest! {
                     idempotency_key: None,
                     body: body.clone(),
                     metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
                     now: ts(10 + i64::try_from(idx).unwrap()),
                 })
                 .unwrap()
                 .state;
         }
 
-        let drained = state.drain_unread(&sid("b"), ts(1_000));
+        let drained = state.drain_unread(&sid("b"), ts(1_000), RedeliveryPolicy::DISABLED);
         let got: Vec<String> = drained.delivered.into_iter().map(|m| m.body).collect();
         prop_assert_eq!(got, non_blank);
     }
@@ -658,6 +675,8 @@ fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_mess
             idempotency_key: None,
             body: "queued before exit".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_200),
         })
         .unwrap()
@@ -688,6 +707,8 @@ fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_mess
             idempotency_key: None,
             body: "queued during relaunch".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_700),
         })
         .unwrap()
@@ -758,7 +779,10 @@ fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_mess
         .unwrap();
     assert_eq!(worker_peer.unread_count, 2);
 
-    let drained = reclaimed.state.drain_unread(&sid("worker"), ts(2_100));
+    let drained =
+        reclaimed
+            .state
+            .drain_unread(&sid("worker"), ts(2_100), RedeliveryPolicy::DISABLED);
     let bodies: Vec<&str> = drained.delivered.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, vec!["queued before exit", "queued during relaunch"]);
 }
@@ -847,6 +871,8 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             idempotency_key: Some(key.clone()),
             body: "hello once".to_owned(),
             metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(200),
         })
         .unwrap();
@@ -865,6 +891,8 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             idempotency_key: Some(key.clone()),
             body: "hello once".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(300),
         })
         .unwrap();
@@ -889,6 +917,8 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
                 idempotency_key: Some(key.clone()),
                 body: body.to_owned(),
                 metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
                 now: ts(400),
             })
             .unwrap_err();
@@ -911,6 +941,8 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             idempotency_key: Some(key.clone()),
             body: "other sender payload".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(500),
         })
         .unwrap();
@@ -953,6 +985,8 @@ fn list_messages_enforces_caller_scope_filters_pagination_and_non_destructive_re
                     idempotency_key: None,
                     body: body.to_owned(),
                     metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
                     now: ts(at),
                 })
                 .unwrap()
@@ -973,7 +1007,9 @@ fn list_messages_enforces_caller_scope_filters_pagination_and_non_destructive_re
     let m6 = send(m5.state, "agnes", "hank", Some("Deploy"), "a->h 6", 205);
 
     // Deliver m2 and m6 to hank, revoke m4 from hank, leave m1 pending.
-    let drained = m6.state.drain_unread(&sid("hank"), ts(300));
+    let drained = m6
+        .state
+        .drain_unread(&sid("hank"), ts(300), RedeliveryPolicy::DISABLED);
     let revoked = drained
         .state
         .revoke_message(&sid("hank"), m4.message.id, ts(301))
@@ -1135,6 +1171,8 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             idempotency_key: None,
             body: "deploy v1".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(200),
         })
         .unwrap();
@@ -1147,6 +1185,8 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             idempotency_key: None,
             body: "run smoke".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(201),
         })
         .unwrap();
@@ -1159,6 +1199,8 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             idempotency_key: None,
             body: "withdraw me".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(202),
         })
         .unwrap();
@@ -1169,7 +1211,9 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
         .revoke_message(&sid("hank"), m3.message.id, ts(210))
         .unwrap()
         .state;
-    let state = state.drain_unread(&sid("agnes"), ts(220)).state;
+    let state = state
+        .drain_unread(&sid("agnes"), ts(220), RedeliveryPolicy::DISABLED)
+        .state;
 
     // 1. Unknown message returns UnknownMessage for both ack and get.
     let missing_id = MessageId::new(999).unwrap();
@@ -1397,4 +1441,75 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             ..
         })
     ));
+}
+
+#[test]
+fn state_ack_lease_expiry_and_bounded_redelivery_lifecycle() {
+    let mut state = BrokerState::new();
+    for (id, secret) in [("hank", "sec-h"), ("agnes", "sec-a")] {
+        state = state
+            .register(RegisterInput {
+                session_id: sid(id),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec(secret),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state;
+    }
+
+    let sent = state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Lease".to_owned()),
+            idempotency_key: None,
+            body: "do work".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            now: ts(2_000),
+        })
+        .unwrap();
+    assert_eq!(sent.message.delivery_attempts, 0);
+    assert_eq!(sent.message.ack_deadline_at_ms, None);
+
+    // Attempt 1 sets ack_deadline_at_ms = 3_000 + 10_000 = 13_000.
+    let d1 = sent
+        .state
+        .drain_unread(&sid("agnes"), ts(3_000), RedeliveryPolicy::DISABLED);
+    assert_eq!(d1.delivered.len(), 1);
+    assert_eq!(d1.delivered[0].delivery_attempts, 1);
+    assert_eq!(d1.delivered[0].ack_deadline_at_ms, Some(ts(13_000)));
+
+    // Disabled policy does not redeliver after expiry.
+    let d_disabled = d1
+        .state
+        .drain_unread(&sid("agnes"), ts(15_000), RedeliveryPolicy::DISABLED);
+    assert!(d_disabled.delivered.is_empty());
+
+    // Enabled policy (max 2 attempts) redelivers once and then stops cleanly.
+    let d2 = d_disabled
+        .state
+        .drain_unread(&sid("agnes"), ts(15_000), RedeliveryPolicy::enabled(2));
+    assert_eq!(d2.delivered.len(), 1);
+    assert_eq!(d2.delivered[0].delivery_attempts, 2);
+    assert_eq!(d2.delivered[0].ack_deadline_at_ms, Some(ts(25_000)));
+
+    let d3 = d2
+        .state
+        .drain_unread(&sid("agnes"), ts(30_000), RedeliveryPolicy::enabled(2));
+    assert!(d3.delivered.is_empty());
+    let final_msg = d3.state.get_message(&sid("hank"), sent.message.id).unwrap();
+    assert_eq!(final_msg.delivery_attempts, 2);
+    assert!(final_msg.is_ack_expired(ts(30_000)));
 }

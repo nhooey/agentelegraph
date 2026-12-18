@@ -6,13 +6,34 @@ use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
     AckMessageInput, AckState, DeliveryState, DeliveryStatus, DomainError, IdempotencyKey,
-    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, SendMessageInput, SessionId,
-    TimestampMs, normalize_optional_text, validate_ack_note, validate_ack_parts,
-    validate_ack_transition,
+    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, RedeliveryPolicy, SendMessageInput,
+    SessionId, TimestampMs, compute_ack_deadline, normalize_optional_text, validate_ack_note,
+    validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
+    validate_send_ack_lease,
 };
 use crate::storage::{StorageError, StoredMessage};
 
 use super::SqliteStore;
+
+fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainError> {
+    let parsed = raw
+        .map(|value| {
+            u64::try_from(value).map_err(|_| DomainError::InvalidAckTimeout {
+                reason: format!("stored ack_timeout_seconds must be non-negative (got {value})"),
+            })
+        })
+        .transpose()?;
+    validate_ack_timeout_seconds(parsed)
+}
+
+fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
+    if raw < 0 {
+        return Err(DomainError::InvalidDeliveryState {
+            value: format!("negative delivery_attempts ({raw})"),
+        });
+    }
+    Ok(u32::try_from(raw).unwrap_or(u32::MAX))
+}
 
 struct RawPendingRow {
     id: i64,
@@ -26,6 +47,9 @@ struct RawPendingRow {
     ack_state: String,
     ack_updated_at_ms: Option<i64>,
     ack_note: Option<String>,
+    require_ack: i64,
+    ack_timeout_seconds: Option<i64>,
+    delivery_attempts: i64,
 }
 
 impl RawPendingRow {
@@ -42,6 +66,9 @@ impl RawPendingRow {
             ack_state: row.get(8)?,
             ack_updated_at_ms: row.get(9)?,
             ack_note: row.get(10)?,
+            require_ack: row.get(11)?,
+            ack_timeout_seconds: row.get(12)?,
+            delivery_attempts: row.get(13)?,
         })
     }
 
@@ -53,6 +80,11 @@ impl RawPendingRow {
         let ack_state = AckState::parse(&self.ack_state)?;
         let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
         let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
+        let require_ack = self.require_ack != 0;
+        let ack_timeout_seconds = decode_ack_timeout_seconds(self.ack_timeout_seconds)?;
+        let ack_deadline_at_ms =
+            compute_ack_deadline(require_ack, ack_timeout_seconds, delivered_at);
+        let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?.saturating_add(1);
         Ok(MessageRecord {
             id: MessageId::new(self.id)?,
             from_session: SessionId::parse(&self.from_session)?,
@@ -70,6 +102,11 @@ impl RawPendingRow {
             ack_state,
             ack_updated_at_ms,
             ack_note,
+            require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms,
+            delivery_attempts,
+            ack_expired: false,
         })
     }
 }
@@ -89,6 +126,10 @@ struct RawFullMessageRow {
     ack_state: String,
     ack_updated_at_ms: Option<i64>,
     ack_note: Option<String>,
+    require_ack: i64,
+    ack_timeout_seconds: Option<i64>,
+    ack_deadline_at_ms: Option<i64>,
+    delivery_attempts: i64,
 }
 
 impl RawFullMessageRow {
@@ -108,6 +149,10 @@ impl RawFullMessageRow {
             ack_state: row.get(11)?,
             ack_updated_at_ms: row.get(12)?,
             ack_note: row.get(13)?,
+            require_ack: row.get(14)?,
+            ack_timeout_seconds: row.get(15)?,
+            ack_deadline_at_ms: row.get(16)?,
+            delivery_attempts: row.get(17)?,
         })
     }
 
@@ -128,6 +173,10 @@ impl RawFullMessageRow {
         let ack_state = AckState::parse(&self.ack_state)?;
         let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
         let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
+        let require_ack = self.require_ack != 0;
+        let ack_timeout_seconds = decode_ack_timeout_seconds(self.ack_timeout_seconds)?;
+        let ack_deadline_at_ms = self.ack_deadline_at_ms.map(TimestampMs::new).transpose()?;
+        let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?;
         Ok(MessageRecord {
             id: MessageId::new(self.id)?,
             from_session,
@@ -145,6 +194,11 @@ impl RawFullMessageRow {
             ack_state,
             ack_updated_at_ms,
             ack_note,
+            require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms,
+            delivery_attempts,
+            ack_expired: false,
         })
     }
 
@@ -159,13 +213,15 @@ pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
     body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note
+    ack_state, ack_updated_at_ms, ack_note,
+    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
 FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note
+            ack_state, ack_updated_at_ms, ack_note,
+            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
         FROM messages
         WHERE from_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -177,7 +233,8 @@ FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note
+            ack_state, ack_updated_at_ms, ack_note,
+            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
         FROM messages
         WHERE to_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -194,7 +251,8 @@ SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note
+        ack_state, ack_updated_at_ms, ack_note,
+        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
     FROM messages
     WHERE from_session = ?1
       AND id > ?2
@@ -207,7 +265,8 @@ SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note
+        ack_state, ack_updated_at_ms, ack_note,
+        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
     FROM messages
     WHERE to_session = ?1
       AND id > ?2
@@ -222,13 +281,15 @@ pub(super) const SQL_LIST_HISTORY_PEER_RECENT: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
     body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note
+    ack_state, ack_updated_at_ms, ack_note,
+    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
 FROM (
     SELECT * FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note
+            ack_state, ack_updated_at_ms, ack_note,
+            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
         FROM messages
         WHERE from_session = ?1
           AND to_session = ?2
@@ -241,7 +302,8 @@ FROM (
         SELECT
             id, from_session, to_session, thread_id, idempotency_key,
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note
+            ack_state, ack_updated_at_ms, ack_note,
+            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
         FROM messages
         WHERE from_session = ?2
           AND to_session = ?1
@@ -259,7 +321,8 @@ SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note
+        ack_state, ack_updated_at_ms, ack_note,
+        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
     FROM messages
     WHERE from_session = ?1
       AND to_session = ?2
@@ -273,7 +336,8 @@ SELECT * FROM (
     SELECT
         id, from_session, to_session, thread_id, idempotency_key,
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note
+        ack_state, ack_updated_at_ms, ack_note,
+        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
     FROM messages
     WHERE from_session = ?2
       AND to_session = ?1
@@ -350,6 +414,10 @@ impl SqliteStore {
     ) -> Result<StoredMessage, StorageError> {
         let body = MessageBody::parse(&input.body)?;
         let thread_id = normalize_optional_text(input.thread_id.as_deref());
+        let ack_timeout_seconds =
+            validate_send_ack_lease(input.require_ack, input.ack_timeout_seconds)?;
+        let ack_timeout_sql =
+            ack_timeout_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
         let metadata_json = serde_json::to_string(&input.metadata)?;
 
         let tx = self
@@ -373,7 +441,11 @@ impl SqliteStore {
                         revoked_at_ms,
                         ack_state,
                         ack_updated_at_ms,
-                        ack_note
+                        ack_note,
+                        require_ack,
+                        ack_timeout_seconds,
+                        ack_deadline_at_ms,
+                        delivery_attempts
                      FROM messages
                      WHERE from_session = ?1 AND idempotency_key = ?2
                      LIMIT 1",
@@ -383,7 +455,13 @@ impl SqliteStore {
                 .optional()?
         {
             let existing = existing_row.into_record()?;
-            if existing.matches_idempotent_send(&input.to_session, &body, thread_id.as_deref()) {
+            if existing.matches_idempotent_send(
+                &input.to_session,
+                &body,
+                thread_id.as_deref(),
+                input.require_ack,
+                ack_timeout_seconds,
+            ) {
                 return Ok(StoredMessage {
                     message: existing,
                     deduplicated: true,
@@ -418,8 +496,12 @@ impl SqliteStore {
                 metadata_json,
                 delivery_state,
                 created_at_ms,
-                delivered_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, NULL)",
+                delivered_at_ms,
+                require_ack,
+                ack_timeout_seconds,
+                ack_deadline_at_ms,
+                delivery_attempts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, NULL, ?8, ?9, NULL, 0)",
             params![
                 input.from_session.as_str(),
                 input.to_session.as_str(),
@@ -428,6 +510,8 @@ impl SqliteStore {
                 body.as_str(),
                 &metadata_json,
                 input.now.as_i64(),
+                i64::from(input.require_ack),
+                ack_timeout_sql,
             ],
         )?;
 
@@ -448,6 +532,11 @@ impl SqliteStore {
                 ack_state: AckState::Unacked,
                 ack_updated_at_ms: None,
                 ack_note: None,
+                require_ack: input.require_ack,
+                ack_timeout_seconds,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 0,
+                ack_expired: false,
             },
             deduplicated: false,
         })
@@ -457,10 +546,32 @@ impl SqliteStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0 {
+            tx.execute(
+                "UPDATE messages
+                 SET delivery_state = 'pending',
+                     delivered_at_ms = NULL,
+                     ack_deadline_at_ms = NULL
+                 WHERE to_session = ?1
+                   AND delivery_state = 'delivered'
+                   AND require_ack = 1
+                   AND ack_state = 'unacked'
+                   AND ack_deadline_at_ms IS NOT NULL
+                   AND ack_deadline_at_ms <= ?2
+                   AND delivery_attempts < ?3",
+                params![
+                    session_id.as_str(),
+                    now.as_i64(),
+                    i64::from(redelivery.max_delivery_attempts),
+                ],
+            )?;
+        }
 
         let pending_rows: Vec<RawPendingRow> = {
             let mut stmt = tx.prepare(
@@ -475,7 +586,10 @@ impl SqliteStore {
                     created_at_ms,
                     ack_state,
                     ack_updated_at_ms,
-                    ack_note
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    delivery_attempts
                  FROM messages
                  WHERE to_session = ?1 AND delivery_state = 'pending'
                  ORDER BY id ASC",
@@ -484,13 +598,28 @@ impl SqliteStore {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        if !pending_rows.is_empty() {
-            tx.execute(
+        let delivered: Vec<MessageRecord> = pending_rows
+            .into_iter()
+            .map(|row| row.into_delivered_record(now))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if !delivered.is_empty() {
+            let mut update = tx.prepare(
                 "UPDATE messages
-                 SET delivery_state = 'delivered', delivered_at_ms = ?1
-                 WHERE to_session = ?2 AND delivery_state = 'pending'",
-                params![now.as_i64(), session_id.as_str()],
+                 SET delivery_state = 'delivered',
+                     delivered_at_ms = ?1,
+                     ack_deadline_at_ms = ?2,
+                     delivery_attempts = ?3
+                 WHERE id = ?4 AND delivery_state = 'pending'",
             )?;
+            for msg in &delivered {
+                update.execute(params![
+                    now.as_i64(),
+                    msg.ack_deadline_at_ms.map(TimestampMs::as_i64),
+                    i64::from(msg.delivery_attempts),
+                    msg.id.as_i64(),
+                ])?;
+            }
         }
 
         tx.execute(
@@ -503,10 +632,7 @@ impl SqliteStore {
 
         tx.commit()?;
 
-        pending_rows
-            .into_iter()
-            .map(|row| row.into_delivered_record(now))
-            .collect()
+        Ok(delivered)
     }
 
     pub(super) fn drain_matching_reply_sql(
@@ -516,8 +642,13 @@ impl SqliteStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
         let expected_thread = normalize_optional_text(thread_id);
+        let redeliver_flag =
+            i64::from(redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0);
+        let max_attempts = i64::from(redelivery.max_delivery_attempts);
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -535,13 +666,27 @@ impl SqliteStore {
                     created_at_ms,
                     ack_state,
                     ack_updated_at_ms,
-                    ack_note
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    delivery_attempts
                  FROM messages
                  WHERE to_session = ?1
-                   AND delivery_state = 'pending'
                    AND from_session = ?2
                    AND created_at_ms >= ?3
                    AND (?4 IS NULL OR thread_id = ?4)
+                   AND (
+                       delivery_state = 'pending'
+                       OR (
+                           ?5 != 0
+                           AND delivery_state = 'delivered'
+                           AND require_ack = 1
+                           AND ack_state = 'unacked'
+                           AND ack_deadline_at_ms IS NOT NULL
+                           AND ack_deadline_at_ms <= ?6
+                           AND delivery_attempts < ?7
+                       )
+                   )
                  ORDER BY id ASC
                  LIMIT 1",
                 params![
@@ -549,17 +694,32 @@ impl SqliteStore {
                     from_session.as_str(),
                     since.as_i64(),
                     expected_thread.as_deref(),
+                    redeliver_flag,
+                    now.as_i64(),
+                    max_attempts,
                 ],
                 RawPendingRow::from_row,
             )
             .optional()?;
 
-        if let Some(ref row) = matched_row {
+        let delivered = matched_row
+            .map(|row| row.into_delivered_record(now))
+            .transpose()?;
+
+        if let Some(ref msg) = delivered {
             tx.execute(
                 "UPDATE messages
-                 SET delivery_state = 'delivered', delivered_at_ms = ?1
-                 WHERE id = ?2 AND delivery_state = 'pending'",
-                params![now.as_i64(), row.id],
+                 SET delivery_state = 'delivered',
+                     delivered_at_ms = ?1,
+                     ack_deadline_at_ms = ?2,
+                     delivery_attempts = ?3
+                 WHERE id = ?4",
+                params![
+                    now.as_i64(),
+                    msg.ack_deadline_at_ms.map(TimestampMs::as_i64),
+                    i64::from(msg.delivery_attempts),
+                    msg.id.as_i64(),
+                ],
             )?;
         }
 
@@ -573,9 +733,7 @@ impl SqliteStore {
 
         tx.commit()?;
 
-        matched_row
-            .map(|row| row.into_delivered_record(now))
-            .transpose()
+        Ok(delivered)
     }
 
     pub(super) fn revoke_message_sql(
@@ -604,7 +762,11 @@ impl SqliteStore {
                     revoked_at_ms,
                     ack_state,
                     ack_updated_at_ms,
-                    ack_note
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    ack_deadline_at_ms,
+                    delivery_attempts
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -663,7 +825,11 @@ impl SqliteStore {
                     revoked_at_ms,
                     ack_state,
                     ack_updated_at_ms,
-                    ack_note
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    ack_deadline_at_ms,
+                    delivery_attempts
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -711,7 +877,11 @@ impl SqliteStore {
                     revoked_at_ms,
                     ack_state,
                     ack_updated_at_ms,
-                    ack_note
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    ack_deadline_at_ms,
+                    delivery_attempts
                  FROM messages
                  WHERE id = ?1",
                 params![input.message_id.as_i64()],

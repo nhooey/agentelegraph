@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::core::model::{
     AckMessageInput, AckState, DeliveryStatus, DomainError, ExistingSession, MessageBody,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
-    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
-    resolve_registration, validate_ack_note, validate_ack_transition,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace,
+    normalize_optional_text, resolve_registration, validate_ack_note, validate_ack_transition,
+    validate_send_ack_lease,
 };
 
 #[cfg(test)]
@@ -210,13 +211,21 @@ impl BrokerState {
     pub fn send_message(&self, input: SendMessageInput) -> Result<EnqueueOutcome, DomainError> {
         let body = MessageBody::parse(&input.body)?;
         let thread_id = normalize_optional_text(input.thread_id.as_deref());
+        let ack_timeout_seconds =
+            validate_send_ack_lease(input.require_ack, input.ack_timeout_seconds)?;
 
         if let Some(ref key) = input.idempotency_key
             && let Some(existing) = self.messages.values().find(|msg| {
                 msg.from_session == input.from_session && msg.idempotency_key.as_ref() == Some(key)
             })
         {
-            if existing.matches_idempotent_send(&input.to_session, &body, thread_id.as_deref()) {
+            if existing.matches_idempotent_send(
+                &input.to_session,
+                &body,
+                thread_id.as_deref(),
+                input.require_ack,
+                ack_timeout_seconds,
+            ) {
                 return Ok(EnqueueOutcome {
                     state: self.clone(),
                     message: existing.clone(),
@@ -250,6 +259,11 @@ impl BrokerState {
             ack_state: AckState::Unacked,
             ack_updated_at_ms: None,
             ack_note: None,
+            require_ack: input.require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 0,
+            ack_expired: false,
         };
 
         let messages = self
@@ -271,30 +285,36 @@ impl BrokerState {
         })
     }
 
-    /// Atomically drains all pending messages for `session_id` in FIFO order and marks them delivered.
-    pub fn drain_unread(&self, session_id: &SessionId, now: TimestampMs) -> DeliverOutcome {
-        let delivered: Vec<MessageRecord> = self
-            .messages
-            .values()
-            .filter(|msg| msg.to_session == *session_id && msg.status.is_pending())
-            .map(|msg| MessageRecord {
-                status: DeliveryStatus::Delivered { at: now },
-                ..msg.clone()
-            })
-            .collect();
-
+    /// Atomically re-queues eligible expired unacked `require_ack` messages (when `redelivery`
+    /// is enabled) and drains all pending messages for `session_id` in FIFO order, recording
+    /// `delivered_at`, `delivery_attempts`, and `ack_deadline_at_ms`.
+    pub fn drain_unread(
+        &self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+    ) -> DeliverOutcome {
+        let mut delivered = Vec::new();
         let messages = self
             .messages
             .iter()
             .map(|(id, msg)| {
-                let updated = if msg.to_session == *session_id && msg.status.is_pending() {
-                    MessageRecord {
-                        status: DeliveryStatus::Delivered { at: now },
-                        ..msg.clone()
-                    }
-                } else {
-                    msg.clone()
-                };
+                let candidate =
+                    if msg.to_session == *session_id && redelivery.should_requeue(msg, now) {
+                        msg.clone()
+                            .requeue_expired()
+                            .unwrap_or_else(|_| msg.clone())
+                    } else {
+                        msg.clone()
+                    };
+                let updated =
+                    if candidate.to_session == *session_id && candidate.status.is_pending() {
+                        let next = candidate.deliver(now).unwrap_or_else(|_| msg.clone());
+                        delivered.push(next.clone());
+                        next
+                    } else {
+                        candidate
+                    };
                 (*id, updated)
             })
             .collect();
@@ -327,9 +347,10 @@ impl BrokerState {
         }
     }
 
-    /// Atomically claims the earliest pending message addressed to `to_session` from `from_session`
-    /// created at or after `since` (and matching `thread_id` when supplied), marking only that
-    /// message delivered while leaving all other pending messages untouched.
+    /// Atomically claims the earliest pending (or eligible expired `require_ack` when `redelivery`
+    /// is enabled) message addressed to `to_session` from `from_session` created at or after
+    /// `since` (and matching `thread_id` when supplied), marking only that message delivered while
+    /// leaving all other messages untouched.
     pub fn drain_matching_reply(
         &self,
         to_session: &SessionId,
@@ -337,6 +358,7 @@ impl BrokerState {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> ClaimReplyOutcome {
         let expected_thread = normalize_optional_text(thread_id);
         let matched = self
@@ -344,16 +366,20 @@ impl BrokerState {
             .values()
             .find(|msg| {
                 msg.to_session == *to_session
-                    && msg.status.is_pending()
                     && msg.from_session == *from_session
                     && msg.created_at >= since
                     && expected_thread
                         .as_deref()
                         .is_none_or(|expected| msg.thread_id.as_deref() == Some(expected))
+                    && (msg.status.is_pending() || redelivery.should_requeue(msg, now))
             })
-            .map(|msg| MessageRecord {
-                status: DeliveryStatus::Delivered { at: now },
-                ..msg.clone()
+            .and_then(|msg| {
+                let pending = if msg.status.is_pending() {
+                    msg.clone()
+                } else {
+                    msg.clone().requeue_expired().ok()?
+                };
+                pending.deliver(now).ok()
             });
 
         let matched_id = matched.as_ref().map(|msg| msg.id);
@@ -361,13 +387,9 @@ impl BrokerState {
             .messages
             .iter()
             .map(|(id, msg)| {
-                let updated = if matched_id == Some(*id) {
-                    MessageRecord {
-                        status: DeliveryStatus::Delivered { at: now },
-                        ..msg.clone()
-                    }
-                } else {
-                    msg.clone()
+                let updated = match (&matched, matched_id) {
+                    (Some(claimed), Some(target_id)) if target_id == *id => claimed.clone(),
+                    _ => msg.clone(),
                 };
                 (*id, updated)
             })

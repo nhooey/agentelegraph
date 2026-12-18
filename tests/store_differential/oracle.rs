@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
     AckMessageInput, DeliveryStatus, DomainError, MAX_HISTORY_LIMIT, MessageHistoryQuery,
-    MessageId, MessageRecord, RegisterInput, SendMessageInput, SessionId, SessionSecret,
-    TimestampMs,
+    MessageId, MessageRecord, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
+    SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
@@ -120,8 +120,9 @@ impl BrokerStore for InMemorySqliteStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        self.0.drain_unread(session_id, now)
+        self.0.drain_unread(session_id, now, redelivery)
     }
 
     fn drain_matching_reply(
@@ -131,9 +132,10 @@ impl BrokerStore for InMemorySqliteStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
         self.0
-            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+            .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
     }
 
     fn revoke_message(
@@ -285,8 +287,9 @@ impl BrokerStore for TempSqliteStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        self.inner_mut().drain_unread(session_id, now)
+        self.inner_mut().drain_unread(session_id, now, redelivery)
     }
 
     fn drain_matching_reply(
@@ -296,9 +299,16 @@ impl BrokerStore for TempSqliteStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
-        self.inner_mut()
-            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+        self.inner_mut().drain_matching_reply(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+        )
     }
 
     fn revoke_message(
@@ -558,6 +568,8 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             idempotency_key,
             body,
             metadata,
+            require_ack,
+            ack_timeout_seconds,
         } => {
             let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
             let to_session = match *to {
@@ -571,6 +583,8 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 idempotency_key: idempotency_key.as_deref().map(parse_idempotency_key),
                 body: body.clone(),
                 metadata: metadata.clone(),
+                require_ack: *require_ack,
+                ack_timeout_seconds: *ack_timeout_seconds,
                 now: tracker.now(),
             };
             let ref_res = reference.send_message(input.clone());
@@ -583,19 +597,20 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
         StoreOp::DrainUnread {
             session_idx,
             backdate_ms,
+            redelivery,
             verify_immediate_redrain_empty,
         } => {
             let session_id = parse_session_id(ALL_SESSIONS[*session_idx]);
             let drain_now = tracker.timestamp_minus(*backdate_ms);
-            let ref_res = reference.drain_unread(&session_id, drain_now);
-            let cand_res = candidate.drain_unread(&session_id, drain_now);
+            let ref_res = reference.drain_unread(&session_id, drain_now, *redelivery);
+            let cand_res = candidate.drain_unread(&session_id, drain_now, *redelivery);
             compare_results("drain_unread", step, &ref_res, &cand_res)?;
             if let Ok(ref drained) = ref_res {
                 assert_fifo_delivered(step, "drain_unread", &session_id, drain_now, drained)?;
             }
             if *verify_immediate_redrain_empty {
-                let ref_again = reference.drain_unread(&session_id, drain_now);
-                let cand_again = candidate.drain_unread(&session_id, drain_now);
+                let ref_again = reference.drain_unread(&session_id, drain_now, *redelivery);
+                let cand_again = candidate.drain_unread(&session_id, drain_now, *redelivery);
                 compare_results("drain_unread_redrain", step, &ref_again, &cand_again)?;
                 if let Ok(ref redrained) = ref_again
                     && !redrained.is_empty()
@@ -613,6 +628,7 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             thread_id,
             since_back_ms,
             backdate_ms,
+            redelivery,
         } => {
             let to_session = parse_session_id(ALL_SESSIONS[*to_idx]);
             let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
@@ -624,6 +640,7 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 thread_id.as_deref(),
                 since,
                 drain_now,
+                *redelivery,
             );
             let cand_res = candidate.drain_matching_reply(
                 &to_session,
@@ -631,6 +648,7 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 thread_id.as_deref(),
                 since,
                 drain_now,
+                *redelivery,
             );
             compare_results("drain_matching_reply", step, &ref_res, &cand_res)?;
             if let Ok(Some(ref reply)) = ref_res {
@@ -801,6 +819,24 @@ fn assert_fifo_delivered(
             return Err(TestCaseError::fail(format!(
                 "step {step} ({label}): drained message {} had status {:?}, expected Delivered({delivered_at:?})",
                 msg.id, msg.status
+            )));
+        }
+        if msg.delivery_attempts == 0 {
+            return Err(TestCaseError::fail(format!(
+                "step {step} ({label}): drained message {} had delivery_attempts == 0",
+                msg.id
+            )));
+        }
+        let expected_deadline = if msg.require_ack {
+            msg.ack_timeout_seconds
+                .map(|secs| delivered_at.saturating_add_secs(secs))
+        } else {
+            None
+        };
+        if msg.ack_deadline_at_ms != expected_deadline {
+            return Err(TestCaseError::fail(format!(
+                "step {step} ({label}): drained message {} had ack_deadline_at_ms {:?}, expected {:?}",
+                msg.id, msg.ack_deadline_at_ms, expected_deadline
             )));
         }
     }

@@ -40,6 +40,9 @@ fn shipped_defaults_parse_cleanly() {
     );
     assert!(!effective.config.policy.enforce);
     assert!(effective.config.policy.grants.is_empty());
+    assert_eq!(effective.config.messages.default_ack_timeout_seconds, 60);
+    assert!(!effective.config.messages.redeliver_on_ack_timeout);
+    assert_eq!(effective.config.messages.max_delivery_attempts, 3);
 }
 
 #[test]

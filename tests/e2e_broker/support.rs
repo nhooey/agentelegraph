@@ -25,7 +25,9 @@ pub(crate) struct TestServer {
 impl TestServer {
     pub(crate) fn default_broker_options() -> BrokerOptions {
         let config = load_shipped_defaults().unwrap().config;
-        BrokerOptions::new(config.sessions, config.display).with_timing_dir(None)
+        BrokerOptions::new(config.sessions, config.display)
+            .with_messages_config(config.messages)
+            .with_timing_dir(None)
     }
 
     pub(crate) async fn start(db_path: &Path) -> Self {

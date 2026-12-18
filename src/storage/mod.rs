@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use crate::core::{
     AckMessageInput, BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord,
-    PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs,
+    PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord,
+    SessionSecret, TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -99,6 +99,7 @@ pub trait BrokerStore: Send {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError>;
 
     fn drain_matching_reply(
@@ -108,6 +109,7 @@ pub trait BrokerStore: Send {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError>;
 
     fn revoke_message(
@@ -232,8 +234,9 @@ impl BrokerStore for InMemoryStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        let outcome = self.state.drain_unread(session_id, now);
+        let outcome = self.state.drain_unread(session_id, now, redelivery);
         self.state = outcome.state;
         Ok(outcome.delivered)
     }
@@ -245,10 +248,16 @@ impl BrokerStore for InMemoryStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
-        let outcome =
-            self.state
-                .drain_matching_reply(to_session, from_session, thread_id, since, now);
+        let outcome = self.state.drain_matching_reply(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+        );
         self.state = outcome.state;
         Ok(outcome.reply)
     }

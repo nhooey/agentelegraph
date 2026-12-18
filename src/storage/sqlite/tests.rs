@@ -7,8 +7,8 @@ use tempfile::tempdir;
 
 use crate::config::{FlagOverrides, SqliteSynchronous, load_config, load_shipped_defaults};
 use crate::core::{
-    ClientVendor, DeliveryStatus, Harness, RegisterInput, RegisterMode, SendMessageInput,
-    SessionId, SessionSecret, TimestampMs,
+    ClientVendor, DeliveryStatus, Harness, RedeliveryPolicy, RegisterInput, RegisterMode,
+    SendMessageInput, SessionId, SessionSecret, TimestampMs,
 };
 use crate::storage::BrokerStore;
 
@@ -73,6 +73,8 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 idempotency_key: None,
                 body: "hello across restart".to_owned(),
                 metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
+                require_ack: false,
+                ack_timeout_seconds: None,
                 now: ts(1_500),
             })
             .unwrap();
@@ -108,7 +110,9 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
     assert_eq!(agy.unread_count, 1);
     assert_eq!(agy.mode, RegisterMode::OnDemand);
 
-    let delivered = reopened.drain_unread(&sid("agy-1"), ts(2_500)).unwrap();
+    let delivered = reopened
+        .drain_unread(&sid("agy-1"), ts(2_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].body, "hello across restart");
     assert_eq!(delivered[0].thread_id.as_deref(), Some("thread-42"));
@@ -117,7 +121,9 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
         Some("high")
     );
 
-    let second_drain = reopened.drain_unread(&sid("agy-1"), ts(2_600)).unwrap();
+    let second_drain = reopened
+        .drain_unread(&sid("agy-1"), ts(2_600), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert!(second_drain.is_empty());
 }
 
@@ -155,6 +161,8 @@ fn sqlite_revoke_message_persists_revoked_audit_row_columns() {
             idempotency_key: None,
             body: "oops wrong peer".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -234,7 +242,9 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
         .unwrap()
         .expect("legacy v1 session must survive upgrade");
     assert_eq!(legacy_session.mode, RegisterMode::Listen);
-    let drained = upgraded.drain_unread(&sid("legacy-peer"), ts(900)).unwrap();
+    let drained = upgraded
+        .drain_unread(&sid("legacy-peer"), ts(900), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].body, "survives upgrade");
     assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
@@ -526,7 +536,7 @@ fn sqlite_migration_v8_to_v9_backfills_unacked_enforces_check_and_persists_acros
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, MIGRATIONS.last().unwrap().0);
 
         for id in [1_i64, 2, 3] {
             let msg = store
@@ -576,4 +586,151 @@ fn sqlite_migration_v8_to_v9_backfills_unacked_enforces_check_and_persists_acros
     assert_eq!(reloaded.ack_updated_at_ms, Some(ts(1_500)));
     assert_eq!(reloaded.ack_note.as_deref(), Some("green"));
     assert_eq!(reloaded.status, DeliveryStatus::Delivered { at: ts(1_250) });
+}
+
+#[test]
+fn sqlite_migration_v9_to_v10_backfills_lease_defaults_enforces_checks_and_persists_across_reopen()
+{
+    use crate::core::{AckState, MessageId};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v9_to_v10.sqlite3");
+
+    // 1. Seed a real v9 SQLite database by running migrations 1..=9 and inserting rows.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v <= 9) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, 1_000_i64],
+            )
+            .unwrap();
+        }
+        for (id, sec) in [("hank", "sec-h"), ("agnes", "sec-a")] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, supports_claude_channel,
+                    registered_at_ms, last_seen_at_ms, session_secret, mode, exited_at_ms
+                 ) VALUES (?1, 'codex', '/repo', NULL, 0, 1000, 1000, ?2, 'listen', NULL)",
+                params![id, sec],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO messages (
+                id, from_session, to_session, thread_id, body, metadata_json,
+                delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, idempotency_key,
+                ack_state, ack_updated_at_ms, ack_note
+             ) VALUES
+                (1, 'hank', 'agnes', 'T1', 'legacy pending', '{}', 'pending', 1100, NULL, NULL, NULL, 'unacked', NULL, NULL),
+                (2, 'hank', 'agnes', 'T1', 'legacy delivered', '{}', 'delivered', 1200, 1250, NULL, NULL, 'accepted', 1300, 'ok')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Open via SqliteStore::open -> runs forward migration 0010.
+    let leased_id = {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 10);
+
+        for id in [1_i64, 2] {
+            let msg = store
+                .get_message(&sid("hank"), MessageId::new(id).unwrap())
+                .unwrap();
+            assert!(!msg.require_ack);
+            assert_eq!(msg.ack_timeout_seconds, None);
+            assert_eq!(msg.ack_deadline_at_ms, None);
+            assert_eq!(msg.delivery_attempts, 0);
+            assert!(!msg.is_ack_expired(ts(999_999)));
+        }
+
+        // SQLite CHECK constraints reject invalid require_ack, ack_timeout_seconds, and delivery_attempts.
+        assert!(
+            store
+                .conn
+                .execute("UPDATE messages SET require_ack = 2 WHERE id = 1", [])
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE messages SET ack_timeout_seconds = 0 WHERE id = 1",
+                    []
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conn
+                .execute(
+                    "UPDATE messages SET delivery_attempts = -1 WHERE id = 1",
+                    []
+                )
+                .is_err()
+        );
+
+        // Send and drain a new require_ack message, verifying lease columns persist across reopen.
+        let leased = store
+            .send_message(SendMessageInput {
+                from_session: sid("hank"),
+                to_session: sid("agnes"),
+                thread_id: Some("Lease".to_owned()),
+                idempotency_key: None,
+                body: "ack required".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(30),
+                now: ts(2_000),
+            })
+            .unwrap()
+            .message;
+
+        let drained = store
+            .drain_unread(&sid("agnes"), ts(2_500), RedeliveryPolicy::DISABLED)
+            .unwrap();
+        assert_eq!(drained.len(), 2);
+        let delivered_leased = drained.iter().find(|m| m.id == leased.id).unwrap();
+        assert!(delivered_leased.require_ack);
+        assert_eq!(delivered_leased.ack_timeout_seconds, Some(30));
+        assert_eq!(delivered_leased.ack_deadline_at_ms, Some(ts(32_500)));
+        assert_eq!(delivered_leased.delivery_attempts, 1);
+
+        leased.id
+    };
+
+    // 3. Reopen database and verify lease fields survive and redelivery works cleanly after expiry.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let reloaded = reopened.get_message(&sid("hank"), leased_id).unwrap();
+    assert!(reloaded.require_ack);
+    assert_eq!(reloaded.ack_state, AckState::Unacked);
+    assert_eq!(reloaded.ack_timeout_seconds, Some(30));
+    assert_eq!(reloaded.ack_deadline_at_ms, Some(ts(32_500)));
+    assert_eq!(reloaded.delivery_attempts, 1);
+    assert!(!reloaded.is_ack_expired(ts(32_499)));
+    assert!(reloaded.is_ack_expired(ts(32_500)));
+
+    let redelivered = reopened
+        .drain_unread(&sid("agnes"), ts(35_000), RedeliveryPolicy::enabled(2))
+        .unwrap();
+    assert_eq!(redelivered.len(), 1);
+    assert_eq!(redelivered[0].id, leased_id);
+    assert_eq!(redelivered[0].delivery_attempts, 2);
+    assert_eq!(redelivered[0].ack_deadline_at_ms, Some(ts(65_000)));
 }

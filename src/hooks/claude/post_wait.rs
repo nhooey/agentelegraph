@@ -231,6 +231,11 @@ mod tests {
             ack_state: AckState::Unacked,
             ack_updated_at_ms: None,
             ack_note: None,
+            require_ack: false,
+            ack_timeout_seconds: None,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 1,
+            ack_expired: false,
         };
 
         let response =

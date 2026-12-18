@@ -21,8 +21,8 @@ use rusqlite::Connection;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy,
+    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
     BrokerStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
@@ -141,8 +141,9 @@ impl BrokerStore for SqliteStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        self.drain_unread_sql(session_id, now)
+        self.drain_unread_sql(session_id, now, redelivery)
     }
 
     fn drain_matching_reply(
@@ -152,8 +153,9 @@ impl BrokerStore for SqliteStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
-        self.drain_matching_reply_sql(to_session, from_session, thread_id, since, now)
+        self.drain_matching_reply_sql(to_session, from_session, thread_id, since, now, redelivery)
     }
 
     fn revoke_message(

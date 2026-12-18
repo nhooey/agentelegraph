@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     /// Session liveness and long-poll wait settings.
     pub sessions: SessionsConfig,
+    /// Message delivery, acknowledgment lease, and redelivery settings.
+    pub messages: MessagesConfig,
     /// Broker logging settings.
     pub logging: LoggingConfig,
     /// Message and session list display formatting settings.
@@ -140,6 +142,30 @@ pub struct SessionsConfig {
     /// Permanent named bot identities keyed by `session_id` with pre-provisioned secret sources.
     #[serde(default)]
     pub identities: BTreeMap<String, StaticIdentityConfig>,
+}
+
+/// Message delivery, acknowledgment lease, and redelivery configuration under `messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesConfig {
+    /// Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).
+    #[schemars(range(min = 1))]
+    pub default_ack_timeout_seconds: u64,
+    /// Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait_for_message` (capped by `max_delivery_attempts`).
+    pub redeliver_on_ack_timeout: bool,
+    /// Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).
+    #[schemars(range(min = 1))]
+    pub max_delivery_attempts: u32,
+}
+
+impl Default for MessagesConfig {
+    fn default() -> Self {
+        Self {
+            default_ack_timeout_seconds: 60,
+            redeliver_on_ack_timeout: false,
+            max_delivery_attempts: 3,
+        }
+    }
 }
 
 /// Tracing filter level for broker logs written to stderr.
