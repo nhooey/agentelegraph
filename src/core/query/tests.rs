@@ -1,0 +1,290 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+
+use crate::core::filter::{SendTarget, check_recipient_count_guard, resolve_send_target};
+use crate::core::harness::Harness;
+use crate::core::model::{
+    AckState, ClientVendor, DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageId,
+    MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionId, TimestampMs,
+};
+
+use super::*;
+
+fn ts(ms: i64) -> TimestampMs {
+    TimestampMs::new(ms).unwrap()
+}
+
+fn sid(raw: &str) -> SessionId {
+    SessionId::parse(raw).unwrap()
+}
+
+fn peer(
+    id: &str,
+    vendor: ClientVendor,
+    workspace: &str,
+    mode: RegisterMode,
+    last_seen_at_ms: i64,
+) -> PeerSummary {
+    PeerSummary {
+        session_id: sid(id),
+        vendor,
+        workspace: workspace.to_owned(),
+        description: None,
+        supports_claude_channel: false,
+        mode,
+        registered_at: ts(1_000),
+        last_seen_at: ts(last_seen_at_ms),
+        unread_count: 0,
+    }
+}
+
+#[test]
+fn query_defaults_and_validation_reject_contradictory_bounds_and_invalid_limits() {
+    let default_q = Query::default();
+    assert_eq!(default_q.view, QueryView::Sessions);
+    assert!(default_q.include_body);
+    assert_eq!(default_q.effective_limit(), DEFAULT_QUERY_LIMIT);
+    assert!(!default_q.effective_include_body());
+    assert!(default_q.validate().is_ok());
+
+    let parsed_empty: Query = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed_empty, default_q);
+    assert!(Query::messages(MessageFilter::default()).effective_include_body());
+
+    // Equal bounds and boundary limits are valid.
+    let edge_valid = Query {
+        view: QueryView::Messages,
+        messages: Some(MessageFilter {
+            created_after_ms: Some(ts(5_000)),
+            created_before_ms: Some(ts(5_000)),
+            delivered_after_ms: Some(ts(6_000)),
+            delivered_before_ms: Some(ts(6_000)),
+            min_age_seconds: Some(10),
+            max_age_seconds: Some(10),
+            ..MessageFilter::default()
+        }),
+        limit: Some(MAX_QUERY_LIMIT),
+        ..Query::default()
+    };
+    assert!(edge_valid.validate().is_ok());
+
+    assert_eq!(
+        Query::messages(MessageFilter {
+            created_after_ms: Some(ts(10_000)),
+            created_before_ms: Some(ts(9_999)),
+            ..MessageFilter::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryTimeBounds {
+            field: "created",
+            after_ms: ts(10_000),
+            before_ms: ts(9_999),
+        })
+    );
+
+    assert_eq!(
+        Query::messages(MessageFilter {
+            delivered_after_ms: Some(ts(20_000)),
+            delivered_before_ms: Some(ts(15_000)),
+            ..MessageFilter::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryTimeBounds {
+            field: "delivered",
+            after_ms: ts(20_000),
+            before_ms: ts(15_000),
+        })
+    );
+
+    assert_eq!(
+        Query::messages(MessageFilter {
+            min_age_seconds: Some(60),
+            max_age_seconds: Some(30),
+            ..MessageFilter::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryAgeBounds {
+            min_age_seconds: 60,
+            max_age_seconds: 30,
+        })
+    );
+
+    let zero_limit = Query {
+        limit: Some(0),
+        ..Query::default()
+    };
+    assert_eq!(
+        zero_limit.validate(),
+        Err(DomainError::InvalidQueryLimit {
+            limit: 0,
+            max_limit: MAX_QUERY_LIMIT,
+        })
+    );
+    assert!(
+        zero_limit
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must be >= 1")
+    );
+
+    let over_limit = Query {
+        limit: Some(MAX_QUERY_LIMIT + 1),
+        ..Query::default()
+    };
+    assert_eq!(
+        over_limit.validate(),
+        Err(DomainError::InvalidQueryLimit {
+            limit: MAX_QUERY_LIMIT + 1,
+            max_limit: MAX_QUERY_LIMIT,
+        })
+    );
+
+    let bad_group_by = Query {
+        view: QueryView::Sessions,
+        group_by: Some(SummaryGroupBy::CountsByVendor),
+        ..Query::default()
+    };
+    assert_eq!(
+        bad_group_by.validate(),
+        Err(DomainError::InvalidQueryGroupBy { view: "sessions" })
+    );
+}
+
+#[test]
+fn query_and_response_round_trip_json_and_generate_schemas() {
+    let query = Query {
+        view: QueryView::Messages,
+        messages: Some(MessageFilter {
+            from_session: Some("coord*".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ack_state: vec![AckState::Unacked],
+            ack_expired: Some(false),
+            min_age_seconds: Some(5),
+            ..MessageFilter::default()
+        }),
+        sort: Some(QuerySort::CreatedAsc),
+        limit: Some(25),
+        include_body: false,
+        ..Query::default()
+    };
+    let encoded = serde_json::to_string(&query).unwrap();
+    let decoded: Query = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, query);
+
+    let record = MessageRecord {
+        id: MessageId::new(7).unwrap(),
+        from_session: sid("sender-1"),
+        to_session: sid("worker-1"),
+        thread_id: Some("deploy".to_owned()),
+        idempotency_key: Some(IdempotencyKey::parse("idem-7").unwrap()),
+        body: "secret body".to_owned(),
+        metadata: BTreeMap::new(),
+        status: DeliveryStatus::Delivered { at: ts(175_000) },
+        created_at: ts(170_000),
+        ack_state: AckState::Unacked,
+        ack_updated_at_ms: None,
+        ack_note: None,
+        require_ack: true,
+        ack_timeout_seconds: Some(15),
+        ack_deadline_at_ms: Some(ts(190_000)),
+        delivery_attempts: 2,
+        ack_expired: false,
+    };
+    let redacted = MessageQueryRow::from_record(
+        &record,
+        ts(200_000),
+        Some(RecipientStatus::Listening),
+        Some(RecipientStatus::Idle),
+        false,
+    );
+    assert_eq!(redacted.body, None);
+    assert_eq!(redacted.age_seconds, 30);
+    assert!(redacted.ack_expired);
+    assert_eq!(redacted.delivery_attempts, 2);
+
+    let response = QueryResponse::Messages(vec![redacted]);
+    let resp_json = serde_json::to_value(&response).unwrap();
+    assert_eq!(resp_json["view"], "messages");
+    assert!(resp_json["items"][0].get("body").is_none());
+    let decoded_resp: QueryResponse = serde_json::from_value(resp_json).unwrap();
+    assert_eq!(decoded_resp, response);
+    assert_eq!(decoded_resp.view(), QueryView::Messages);
+    assert_eq!(decoded_resp.len(), 1);
+    assert!(!decoded_resp.is_empty());
+
+    let delivery_schema = serde_json::to_value(schemars::schema_for!(DeliveryState)).unwrap();
+    assert_eq!(
+        delivery_schema["enum"],
+        serde_json::json!(["pending", "delivered", "revoked"])
+    );
+    let ack_schema = serde_json::to_value(schemars::schema_for!(AckState)).unwrap();
+    assert_eq!(
+        ack_schema["enum"],
+        serde_json::json!(["unacked", "accepted", "started", "finished", "failed"])
+    );
+    let _query_schema = schemars::schema_for!(Query);
+    let _response_schema = schemars::schema_for!(QueryResponse);
+}
+
+#[test]
+fn session_selector_matches_recency_stale_and_send_target_count_guards() {
+    let now = ts(100_000);
+    let fresh = peer(
+        "worker-1",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        90_000, // 10s ago
+    );
+    let older = peer(
+        "worker-2",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::OnDemand,
+        70_000, // 30s ago
+    );
+
+    // Empty status excludes Stale unless explicitly requested.
+    let default_selector = SessionSelector::default();
+    assert!(default_selector.matches_at(&fresh, RecipientStatus::Listening, now, None, false));
+    assert!(!default_selector.matches_at(&fresh, RecipientStatus::Stale, now, None, false));
+    let stale_selector = SessionSelector {
+        status: vec![RecipientStatus::Stale],
+        ..SessionSelector::default()
+    };
+    assert!(stale_selector.includes_stale());
+    assert!(stale_selector.matches_at(&fresh, RecipientStatus::Stale, now, None, false));
+
+    // SendTarget embeds SessionSelector directly and enforces recency + count guards.
+    let selector = SessionSelector {
+        session_id: Some("worker-*".to_owned()),
+        workspace: Some("*/agentelegraph".to_owned()),
+        last_seen_within_seconds: Some(15),
+        ..SessionSelector::default()
+    };
+    let target = resolve_send_target(None, Some(selector), Some(1), Some(2), false).unwrap();
+    let SendTarget::Filtered {
+        filter,
+        min_recipients,
+        max_recipients,
+        dry_run,
+    } = target
+    else {
+        panic!("expected SendTarget::Filtered");
+    };
+    assert!(!dry_run);
+
+    let caller = sid("coord");
+    let matched: Vec<SessionId> = [
+        (&fresh, RecipientStatus::Listening),
+        (&older, RecipientStatus::Idle),
+    ]
+    .into_iter()
+    .filter(|(p, status)| filter.matches_at(p, *status, now, Some(&caller), true))
+    .map(|(p, _)| p.session_id.clone())
+    .collect();
+    assert_eq!(matched, vec![sid("worker-1")]);
+    assert!(check_recipient_count_guard(&matched, min_recipients, max_recipients).is_ok());
+}

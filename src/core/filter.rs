@@ -1,13 +1,12 @@
-//! Pure recipient filtering and `*`/`?` glob matching backed by `wildmatch`.
+//! Pure `*`/`?` glob matching, unified send targeting, and atomic recipient count guards.
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use wildmatch::WildMatch;
 
-use crate::core::model::{
-    ClientVendor, DomainError, IdempotencyKey, PeerSummary, RecipientStatus, RegisterMode,
-    SessionId,
-};
+use crate::core::model::{DomainError, IdempotencyKey, SessionId};
+pub use crate::core::query::SessionSelector;
+
+/// Backwards-compatible alias for [`SessionSelector`] used by existing callers.
+pub type SessionFilter = SessionSelector;
 
 /// Matches `text` against a case-sensitive glob `pattern` via [`wildmatch::WildMatch`].
 ///
@@ -18,107 +17,13 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     WildMatch::new(pattern).matches(text)
 }
 
-/// Programmatic, typed faceted filter for querying sessions in `list_sessions`
-/// and selecting recipients in `send_message`.
-///
-/// All specified facets are AND-ed; array facets (`vendor`, `mode`, `status`) are OR-ed
-/// within each facet and match all values when empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionFilter {
-    /// Exact session ID or case-sensitive glob pattern (`*` matches 0+ chars, `?` matches 1 char).
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// Match sessions whose vendor is in this list (empty matches any vendor).
-    #[serde(default)]
-    pub vendor: Vec<ClientVendor>,
-    /// Exact workspace or case-sensitive glob pattern (`*` / `?`, e.g. `"*/agentelegraph"`).
-    #[serde(default)]
-    pub workspace: Option<String>,
-    /// Match sessions whose registration mode is in this list (empty matches any mode).
-    #[serde(default)]
-    pub mode: Vec<RegisterMode>,
-    /// Match sessions whose live liveness status is in this list (`"listening"`, `"idle"`, `"stale"`; empty matches any non-expired status).
-    #[serde(default)]
-    pub status: Vec<RecipientStatus>,
-    /// Whether to exclude the caller's own session (defaults to `false` on `list_sessions` and `true` on `send_message`).
-    #[serde(default)]
-    pub exclude_self: Option<bool>,
-    /// Explicit session IDs to exclude from the result.
-    #[serde(default)]
-    pub exclude_sessions: Vec<String>,
-    /// Optional override for the session liveness window in seconds.
-    #[serde(default)]
-    pub ttl_seconds: Option<u64>,
-}
-
-impl SessionFilter {
-    /// Returns `true` when this filter explicitly asks to include `RecipientStatus::Stale` sessions.
-    pub fn includes_stale(&self) -> bool {
-        self.status.contains(&RecipientStatus::Stale)
-    }
-
-    /// Resolves whether the caller's own session should be excluded given the call-site default.
-    pub fn effective_exclude_self(&self, default_exclude_self: bool) -> bool {
-        self.exclude_self.unwrap_or(default_exclude_self)
-    }
-
-    /// Evaluates whether `peer` with live `status` matches every facet in this filter.
-    pub fn matches(
-        &self,
-        peer: &PeerSummary,
-        status: RecipientStatus,
-        caller_session: Option<&SessionId>,
-        default_exclude_self: bool,
-    ) -> bool {
-        if self.effective_exclude_self(default_exclude_self)
-            && caller_session.is_some_and(|caller| *caller == peer.session_id)
-        {
-            return false;
-        }
-
-        if self
-            .exclude_sessions
-            .iter()
-            .any(|excluded| excluded.trim() == peer.session_id.as_str())
-        {
-            return false;
-        }
-
-        if let Some(pattern) = self.session_id.as_deref()
-            && !glob_match(pattern, peer.session_id.as_str())
-        {
-            return false;
-        }
-
-        if !self.vendor.is_empty() && !self.vendor.contains(&peer.vendor) {
-            return false;
-        }
-
-        if let Some(pattern) = self.workspace.as_deref()
-            && !glob_match(pattern, &peer.workspace)
-        {
-            return false;
-        }
-
-        if !self.mode.is_empty() && !self.mode.contains(&peer.mode) {
-            return false;
-        }
-
-        if !self.status.is_empty() && !self.status.contains(&status) {
-            return false;
-        }
-
-        true
-    }
-}
-
 /// Validated recipient target for `send_message`, making mutually exclusive 1:1 vs filtered
 /// sends and required count guards unrepresentable when invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendTarget {
     Single(SessionId),
     Filtered {
-        filter: SessionFilter,
+        filter: SessionSelector,
         min_recipients: usize,
         max_recipients: usize,
         dry_run: bool,
@@ -128,7 +33,7 @@ pub enum SendTarget {
 /// Validates the mutually exclusive `to_session` / `to_filter` inputs and count guard bounds.
 pub fn resolve_send_target(
     to_session: Option<&str>,
-    to_filter: Option<SessionFilter>,
+    to_filter: Option<SessionSelector>,
     min_recipients: Option<usize>,
     max_recipients: Option<usize>,
     dry_run: bool,
@@ -224,7 +129,9 @@ pub fn check_recipient_count_guard(
 mod tests {
     use super::*;
     use crate::core::harness::Harness;
-    use crate::core::model::TimestampMs;
+    use crate::core::model::{
+        ClientVendor, PeerSummary, RecipientStatus, RegisterMode, TimestampMs,
+    };
 
     fn peer(id: &str, vendor: Harness, workspace: &str, mode: RegisterMode) -> PeerSummary {
         PeerSummary {
@@ -315,6 +222,7 @@ mod tests {
             exclude_self: None,
             exclude_sessions: vec!["codex-worker-2".to_owned()],
             ttl_seconds: None,
+            last_seen_within_seconds: None,
         };
 
         assert!(filter.matches(&p_claude, RecipientStatus::Listening, None, false));
@@ -363,7 +271,7 @@ mod tests {
         assert_eq!(
             resolve_send_target(
                 Some("peer"),
-                Some(SessionFilter::default()),
+                Some(SessionSelector::default()),
                 None,
                 Some(2),
                 false
@@ -371,13 +279,13 @@ mod tests {
             Err(DomainError::AmbiguousRecipientTarget)
         );
         assert_eq!(
-            resolve_send_target(None, Some(SessionFilter::default()), None, None, false),
+            resolve_send_target(None, Some(SessionSelector::default()), None, None, false),
             Err(DomainError::MissingMaxRecipients)
         );
         assert_eq!(
             resolve_send_target(
                 None,
-                Some(SessionFilter::default()),
+                Some(SessionSelector::default()),
                 Some(3),
                 Some(2),
                 false
@@ -389,11 +297,12 @@ mod tests {
         );
 
         let filtered =
-            resolve_send_target(None, Some(SessionFilter::default()), None, Some(5), true).unwrap();
+            resolve_send_target(None, Some(SessionSelector::default()), None, Some(5), true)
+                .unwrap();
         assert_eq!(
             filtered,
             SendTarget::Filtered {
-                filter: SessionFilter::default(),
+                filter: SessionSelector::default(),
                 min_recipients: 1,
                 max_recipients: 5,
                 dry_run: true,
@@ -402,7 +311,7 @@ mod tests {
 
         let zero_min = resolve_send_target(
             None,
-            Some(SessionFilter::default()),
+            Some(SessionSelector::default()),
             Some(0),
             Some(5),
             false,
@@ -411,7 +320,7 @@ mod tests {
         assert_eq!(
             zero_min,
             SendTarget::Filtered {
-                filter: SessionFilter::default(),
+                filter: SessionSelector::default(),
                 min_recipients: 0,
                 max_recipients: 5,
                 dry_run: false,
@@ -460,7 +369,7 @@ mod tests {
     fn validate_wait_reply_seconds_rejects_filter_and_dry_run_and_allows_zero_or_single() {
         let single = SendTarget::Single(SessionId::parse("peer").unwrap());
         let filtered = SendTarget::Filtered {
-            filter: SessionFilter::default(),
+            filter: SessionSelector::default(),
             min_recipients: 1,
             max_recipients: 2,
             dry_run: false,
@@ -493,7 +402,7 @@ mod tests {
     fn validate_idempotency_key_accepts_single_and_rejects_filter_or_invalid_keys() {
         let single = SendTarget::Single(SessionId::parse("peer").unwrap());
         let filtered = SendTarget::Filtered {
-            filter: SessionFilter::default(),
+            filter: SessionSelector::default(),
             min_recipients: 1,
             max_recipients: 2,
             dry_run: false,
