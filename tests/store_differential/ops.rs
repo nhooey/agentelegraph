@@ -1,0 +1,482 @@
+//! Randomized `StoreOp` model and `proptest` strategies for differential `BrokerStore` testing.
+//!
+//! Designed as a pure, backend-agnostic operation vocabulary so future `BrokerStore` extensions
+//! (Plan `12` acks/leases/activity, Plans `04`/`05`/`10` migrations, and Plan `08` external
+//! `StorageBackend` plugins) can add new variants and reuse the same generator patterns.
+
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+use agentelegraph::core::{
+    ClientVendor, Harness, IdempotencyKey, MAX_HISTORY_LIMIT, RegisterMode, SessionId,
+    SessionSecret, StaticIdentityPolicy,
+};
+use proptest::prelude::*;
+
+/// Static identity session configured with `allow_takeover: true`.
+pub const STATIC_TAKEOVER_SESSION: &str = "static-takeover";
+
+/// Static identity session configured with `allow_takeover: false`.
+pub const STATIC_LOCKED_SESSION: &str = "static-locked";
+
+/// Unregistered target ID used to exercise `DomainError::UnknownTargetSession`.
+pub const UNKNOWN_TARGET_SESSION: &str = "ghost-peer";
+
+/// Bounded pool of sessions exercised by every generated sequence.
+pub const ALL_SESSIONS: &[&str] = &[
+    "alpha",
+    "beta",
+    "gamma",
+    STATIC_TAKEOVER_SESSION,
+    STATIC_LOCKED_SESSION,
+];
+
+/// Bounded pool of Streamable HTTP MCP transport session IDs.
+pub const MCP_SESSIONS: &[&str] = &["mcp-1", "mcp-2"];
+
+/// Bounded pool of idempotency keys (small to trigger frequent retries and conflicts).
+const IDEMPOTENCY_KEYS: &[&str] = &["idem-1", "idem-2", "idem-3"];
+
+/// Meaningful clock increments spanning sub-second ticks and exact TTL boundaries.
+const CLOCK_DELTAS_MS: &[i64] = &[
+    0, 1, 50, 500, 4_999, 5_000, 5_001, 9_999, 10_000, 10_001, 60_001,
+];
+
+/// TTL values (seconds) spanning zero, short, and standard windows.
+pub const TTL_BUCKETS_SECS: &[u64] = &[0, 5, 10, 60];
+
+/// History query limits testing zero, small pages, defaults, and clamping above `MAX_HISTORY_LIMIT`.
+const HISTORY_LIMITS: &[usize] = &[0, 1, 2, 5, 50, MAX_HISTORY_LIMIT + 15];
+
+/// MCP protocol versions cycled across `save_mcp_session` updates.
+pub const MCP_INIT_PAYLOADS: &[&str] = &[
+    r#"{"protocolVersion":"2025-03-26"}"#,
+    r#"{"protocolVersion":"2025-06-18"}"#,
+];
+
+/// Resolves the static identity policy (if any) for a session in [`ALL_SESSIONS`].
+pub fn static_policy_for(session_name: &str) -> Option<StaticIdentityPolicy> {
+    match session_name {
+        STATIC_TAKEOVER_SESSION => Some(StaticIdentityPolicy {
+            secret: parse_secret("sec-static-takeover"),
+            allow_takeover: true,
+        }),
+        STATIC_LOCKED_SESSION => Some(StaticIdentityPolicy {
+            secret: parse_secret("sec-static-locked"),
+            allow_takeover: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses a static test fixture session ID.
+pub fn parse_session_id(raw: &str) -> SessionId {
+    SessionId::parse(raw).unwrap()
+}
+
+/// Parses a static test fixture session secret.
+pub fn parse_secret(raw: &str) -> SessionSecret {
+    SessionSecret::parse(raw).unwrap()
+}
+
+/// Parses a static test fixture idempotency key.
+pub fn parse_idempotency_key(raw: &str) -> IdempotencyKey {
+    IdempotencyKey::parse(raw).unwrap()
+}
+
+/// How `Register` picks `provided_secret` relative to tracked oracle secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretChoice {
+    None,
+    CurrentStored,
+    PreviousStale,
+    StaticConfigured,
+    Wrong,
+}
+
+/// Dynamic selector for a message ID in `RevokeMessage` or `ListMessages.since_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageTarget {
+    Earliest,
+    Latest,
+    ByIndex(usize),
+    Unknown(i64),
+}
+
+/// Recipient selector for `SendMessage` (known pool or unregistered ghost session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientChoice {
+    Pool(usize),
+    UnknownGhost,
+}
+
+/// Logical operation executed in lockstep against both stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreOp {
+    AdvanceClock {
+        delta_ms: i64,
+    },
+    Register {
+        session_idx: usize,
+        vendor: ClientVendor,
+        workspace: String,
+        description: Option<String>,
+        supports_claude_channel: bool,
+        mode: RegisterMode,
+        caller_already_bound: bool,
+        secret_choice: SecretChoice,
+        has_active_listener: bool,
+        ttl_seconds: u64,
+    },
+    MarkSessionExited {
+        session_idx: usize,
+    },
+    SendMessage {
+        from_idx: usize,
+        to: RecipientChoice,
+        thread_id: Option<String>,
+        idempotency_key: Option<String>,
+        body: String,
+        metadata: BTreeMap<String, String>,
+    },
+    DrainUnread {
+        session_idx: usize,
+        backdate_ms: i64,
+        verify_immediate_redrain_empty: bool,
+    },
+    DrainMatchingReply {
+        to_idx: usize,
+        from_idx: usize,
+        thread_id: Option<String>,
+        since_back_ms: i64,
+        backdate_ms: i64,
+    },
+    ListMessages {
+        caller_idx: usize,
+        peer_idx: Option<usize>,
+        thread_id: Option<String>,
+        since_target: Option<MessageTarget>,
+        limit: usize,
+    },
+    ListSessions {
+        ttl_seconds: u64,
+    },
+    RevokeMessage {
+        caller_idx: usize,
+        target: MessageTarget,
+    },
+    PruneExpired {
+        ttl_seconds: u64,
+    },
+    SaveMcpSession {
+        mcp_idx: usize,
+        payload_idx: usize,
+        bound_session_idx: Option<usize>,
+    },
+    BindMcpSession {
+        mcp_idx: usize,
+        session_idx: usize,
+    },
+    DeleteMcpSession {
+        mcp_idx: usize,
+    },
+    Restart,
+}
+
+fn arb_session_idx() -> impl Strategy<Value = usize> {
+    0..ALL_SESSIONS.len()
+}
+
+fn arb_mcp_idx() -> impl Strategy<Value = usize> {
+    0..MCP_SESSIONS.len()
+}
+
+fn arb_vendor() -> impl Strategy<Value = ClientVendor> {
+    prop_oneof![
+        Just(ClientVendor::Known(Harness::Antigravity)),
+        Just(ClientVendor::Known(Harness::ClaudeCode)),
+        Just(ClientVendor::Known(Harness::Codex)),
+        Just(ClientVendor::Known(Harness::OpenCode)),
+        Just(ClientVendor::Other("custom-agent".to_owned())),
+    ]
+}
+
+fn arb_mode() -> impl Strategy<Value = RegisterMode> {
+    prop_oneof![
+        Just(RegisterMode::Listen),
+        Just(RegisterMode::OnDemand),
+        Just(RegisterMode::SendOnly),
+    ]
+}
+
+fn arb_workspace() -> impl Strategy<Value = String> {
+    prop_oneof![
+        6 => Just("/repo/a".to_owned()),
+        4 => Just("  /repo/b  ".to_owned()),
+        4 => Just("/repo/c".to_owned()),
+        1 => Just("   ".to_owned()),
+        1 => Just("/nix/store/abc123-pkg".to_owned()),
+    ]
+}
+
+fn arb_description() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        Just(None),
+        Just(Some("   ".to_owned())),
+        Just(Some("  worker  ".to_owned())),
+        Just(Some("primary".to_owned())),
+    ]
+}
+
+fn arb_secret_choice() -> impl Strategy<Value = SecretChoice> {
+    prop_oneof![
+        4 => Just(SecretChoice::CurrentStored),
+        3 => Just(SecretChoice::StaticConfigured),
+        3 => Just(SecretChoice::None),
+        2 => Just(SecretChoice::Wrong),
+        2 => Just(SecretChoice::PreviousStale),
+    ]
+}
+
+fn arb_ttl_seconds() -> impl Strategy<Value = u64> {
+    prop::sample::select(TTL_BUCKETS_SECS)
+}
+
+fn arb_thread_id() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        3 => Just(None),
+        2 => Just(Some("   ".to_owned())),
+        4 => Just(Some("t1".to_owned())),
+        2 => Just(Some("  t1  ".to_owned())),
+        3 => Just(Some("t2".to_owned())),
+    ]
+}
+
+fn arb_idempotency_key() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        4 => Just(None),
+        6 => prop::sample::select(IDEMPOTENCY_KEYS).prop_map(|k| Some((*k).to_owned())),
+    ]
+}
+
+fn arb_body() -> impl Strategy<Value = String> {
+    prop_oneof![
+        5 => Just("hello".to_owned()),
+        4 => Just("  indented body  ".to_owned()),
+        4 => Just("reply-ok".to_owned()),
+        3 => Just("unicode 🚀 日本語".to_owned()),
+        1 => Just("   \n\t ".to_owned()),
+    ]
+}
+
+fn arb_metadata() -> impl Strategy<Value = BTreeMap<String, String>> {
+    let key = prop_oneof![
+        Just("priority".to_owned()),
+        Just("tag".to_owned()),
+        Just("k\"quote".to_owned()),
+    ];
+    let val = prop_oneof![
+        Just("high".to_owned()),
+        Just("v\\slash\nline".to_owned()),
+        Just("🚀".to_owned()),
+        Just(String::new()),
+    ];
+    prop::collection::btree_map(key, val, 0..=2)
+}
+
+fn arb_recipient_choice() -> impl Strategy<Value = RecipientChoice> {
+    prop_oneof![
+        9 => arb_session_idx().prop_map(RecipientChoice::Pool),
+        1 => Just(RecipientChoice::UnknownGhost),
+    ]
+}
+
+fn arb_message_target() -> impl Strategy<Value = MessageTarget> {
+    prop_oneof![
+        3 => Just(MessageTarget::Earliest),
+        4 => Just(MessageTarget::Latest),
+        3 => (0usize..8).prop_map(MessageTarget::ByIndex),
+        1 => Just(MessageTarget::Unknown(999_999)),
+    ]
+}
+
+fn arb_backdate_ms() -> impl Strategy<Value = i64> {
+    prop_oneof![
+        6 => Just(0_i64),
+        2 => Just(500_i64),
+        1 => Just(2_500_i64),
+    ]
+}
+
+fn arb_since_back_ms() -> impl Strategy<Value = i64> {
+    prop::sample::select(&[0_i64, 500_i64, 5_000_i64, 100_000_i64][..])
+}
+
+/// Strategy generating a single [`StoreOp`].
+pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
+    let register = (
+        arb_session_idx(),
+        arb_vendor(),
+        arb_workspace(),
+        arb_description(),
+        any::<bool>(),
+        arb_mode(),
+        any::<bool>(),
+        arb_secret_choice(),
+        any::<bool>(),
+        arb_ttl_seconds(),
+    )
+        .prop_map(
+            |(
+                session_idx,
+                vendor,
+                workspace,
+                description,
+                supports_claude_channel,
+                mode,
+                caller_already_bound,
+                secret_choice,
+                has_active_listener,
+                ttl_seconds,
+            )| StoreOp::Register {
+                session_idx,
+                vendor,
+                workspace,
+                description,
+                supports_claude_channel,
+                mode,
+                caller_already_bound,
+                secret_choice,
+                has_active_listener,
+                ttl_seconds,
+            },
+        );
+
+    let send = (
+        arb_session_idx(),
+        arb_recipient_choice(),
+        arb_thread_id(),
+        arb_idempotency_key(),
+        arb_body(),
+        arb_metadata(),
+    )
+        .prop_map(
+            |(from_idx, to, thread_id, idempotency_key, body, metadata)| StoreOp::SendMessage {
+                from_idx,
+                to,
+                thread_id,
+                idempotency_key,
+                body,
+                metadata,
+            },
+        );
+
+    let drain_unread = (arb_session_idx(), arb_backdate_ms(), any::<bool>()).prop_map(
+        |(session_idx, backdate_ms, verify_immediate_redrain_empty)| StoreOp::DrainUnread {
+            session_idx,
+            backdate_ms,
+            verify_immediate_redrain_empty,
+        },
+    );
+
+    let drain_matching = (
+        arb_session_idx(),
+        arb_session_idx(),
+        arb_thread_id(),
+        arb_since_back_ms(),
+        arb_backdate_ms(),
+    )
+        .prop_map(
+            |(to_idx, from_idx, thread_id, since_back_ms, backdate_ms)| {
+                StoreOp::DrainMatchingReply {
+                    to_idx,
+                    from_idx,
+                    thread_id,
+                    since_back_ms,
+                    backdate_ms,
+                }
+            },
+        );
+
+    let list_messages = (
+        arb_session_idx(),
+        prop::option::of(arb_session_idx()),
+        arb_thread_id(),
+        prop::option::of(arb_message_target()),
+        prop::sample::select(HISTORY_LIMITS),
+    )
+        .prop_map(|(caller_idx, peer_idx, thread_id, since_target, limit)| {
+            StoreOp::ListMessages {
+                caller_idx,
+                peer_idx,
+                thread_id,
+                since_target,
+                limit,
+            }
+        });
+
+    let revoke = (arb_session_idx(), arb_message_target())
+        .prop_map(|(caller_idx, target)| StoreOp::RevokeMessage { caller_idx, target });
+
+    let advance = prop::sample::select(CLOCK_DELTAS_MS)
+        .prop_map(|delta_ms| StoreOp::AdvanceClock { delta_ms });
+
+    let exit = arb_session_idx().prop_map(|session_idx| StoreOp::MarkSessionExited { session_idx });
+
+    let list_sessions =
+        arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::ListSessions { ttl_seconds });
+
+    let prune = arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::PruneExpired { ttl_seconds });
+
+    let save_mcp = (
+        arb_mcp_idx(),
+        0..MCP_INIT_PAYLOADS.len(),
+        prop::option::of(arb_session_idx()),
+    )
+        .prop_map(
+            |(mcp_idx, payload_idx, bound_session_idx)| StoreOp::SaveMcpSession {
+                mcp_idx,
+                payload_idx,
+                bound_session_idx,
+            },
+        );
+
+    let bind_mcp = (arb_mcp_idx(), arb_session_idx()).prop_map(|(mcp_idx, session_idx)| {
+        StoreOp::BindMcpSession {
+            mcp_idx,
+            session_idx,
+        }
+    });
+
+    let delete_mcp = arb_mcp_idx().prop_map(|mcp_idx| StoreOp::DeleteMcpSession { mcp_idx });
+
+    let restart_weight = if include_restart { 3 } else { 0 };
+
+    let mut branches: Vec<(u32, BoxedStrategy<StoreOp>)> = vec![
+        (14, register.boxed()),
+        (16, send.boxed()),
+        (8, drain_unread.boxed()),
+        (8, drain_matching.boxed()),
+        (8, list_messages.boxed()),
+        (6, revoke.boxed()),
+        (6, advance.boxed()),
+        (4, exit.boxed()),
+        (4, list_sessions.boxed()),
+        (4, prune.boxed()),
+        (3, save_mcp.boxed()),
+        (2, bind_mcp.boxed()),
+        (2, delete_mcp.boxed()),
+    ];
+    if restart_weight > 0 {
+        branches.push((restart_weight, Just(StoreOp::Restart).boxed()));
+    }
+    prop::strategy::Union::new_weighted(branches).boxed()
+}
+
+/// Strategy generating a sequence of [`StoreOp`] steps of length in `len`.
+pub fn arb_store_ops(
+    len: RangeInclusive<usize>,
+    include_restart: bool,
+) -> impl Strategy<Value = Vec<StoreOp>> {
+    prop::collection::vec(arb_store_op(include_restart), len)
+}

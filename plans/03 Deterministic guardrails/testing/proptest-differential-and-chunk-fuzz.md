@@ -1,46 +1,46 @@
 ---
-state: proposed
+state: implemented
 needs:
   - 02 DRY and crate adoption/goal
 touches:
   - src/launch/exit_banner.rs
-  - src/storage/contract_tests.rs
-  - src/storage/mod.rs
   - src/storage/sqlite/tests.rs
   - src/util/ansi.rs
-  - tests/store_differential.rs
-observed-commit: 9c9f6b6
+  - tests/store_differential/main.rs
+  - tests/store_differential/ops.rs
+  - tests/store_differential/oracle.rs
 ---
 
 # Proptest differential store parity and chunk-boundary fuzzing
 
 ## Observed state
 
-`proptest = "1"` is already in `[dev-dependencies]` in `Cargo.toml`, but property testing is limited to one FIFO test inside `src/core/state.rs`.
-Two high-risk areas lack randomized property coverage:
+`proptest = "1"` is already in `[dev-dependencies]` in `Cargo.toml`, but property testing was limited to core state/model and PTY state-machine properties.
+Two high-risk areas lacked randomized property coverage:
 
-- `InMemoryStore` (`src/storage/mod.rs`) and `SqliteStore` (`src/storage/sqlite/`) rely on deterministic example tests (including `src/storage/contract_tests.rs` once [Multi-bot reliability and observability](../../12%20Multi-bot%20reliability%20and%20observability/_0-overview.md) lands and duplicated per-backend scenario tests in `src/storage/sqlite/tests.rs`) rather than lockstep randomized sequences of `register`, `send`, `wait`/`drain_unread`, `revoke`, `expire`/`prune_expired`, Plan `12` idempotency/history/ack/lease/activity operations, and SQLite `restart` (close and reopen).
-- Streaming byte processors `AnsiStripper` (`src/util/ansi.rs`) and `ExitBannerWatcher` (`src/launch/exit_banner.rs`) parse VT100 escape sequences and PTY exit banners across arbitrary chunk boundaries, yet their unit tests cover only hand-picked split points rather than arbitrary byte-chunk partitions.
+- `InMemoryStore` (`src/storage/mod.rs`) and `SqliteStore` (`src/storage/sqlite/`) relied on deterministic example tests (`src/storage/contract_tests.rs` and duplicated per-backend scenario tests in `src/storage/sqlite/tests.rs`) rather than lockstep randomized sequences of `register`, `send_message`, `drain_unread`/`drain_matching_reply`, `list_messages`, `list_sessions`, `mark_session_exited`, `revoke_message`, `prune_expired`, MCP session persistence, and SQLite `restart` (close and reopen).
+- Streaming byte processors `AnsiStripper` (`src/util/ansi.rs`) and `ExitBannerWatcher` (`src/launch/exit_banner.rs`) parse VT100 escape sequences and PTY exit banners across arbitrary chunk boundaries, yet their unit tests covered only hand-picked split points rather than arbitrary byte-chunk partitions.
 
 ## Desired state
 
-- A reusable stateful `proptest` differential harness (building on `src/storage/contract_tests.rs` and wired in `tests/store_differential.rs`) generates randomized `StoreOp` sequences covering:
-  - `register` (sessions, metadata updates, mode changes, static identities, secret mismatch rejections)
-  - `send` (valid deliveries, idempotency retries and conflicts, unknown targets, blank threads, metadata maps)
-  - `wait` / `drain_unread` / `drain_matching_reply` (FIFO ordering, empty drains, ack-lease tracking, idempotency on immediate re-drain)
-  - `ack_message` / `list_messages` / `activity_snapshot` (progress transitions, read-only scoping, metadata projection)
-  - `revoke` (pending revocation, already-delivered rejection, unauthorized caller rejection)
-  - `expire` / `prune_expired` (advancing logical timestamps across TTL boundaries)
+- A reusable stateful `proptest` differential harness (`tests/store_differential/`) generates randomized `StoreOp` sequences covering all `BrokerStore` operations landed through migration `0008`:
+  - `register` (sessions, metadata updates, mode changes, static identities, secret mismatch rejections, TTL expiry and clean-exit reclaims)
+  - `send_message` (valid deliveries, idempotency retries and conflicts, unknown targets, blank/normalized threads, metadata maps, self-messages)
+  - `drain_unread` / `drain_matching_reply` (FIFO ordering, empty drains, immediate re-drain idempotency, non-regressing heartbeats)
+  - `list_messages` / `list_sessions` (caller scoping, bidirectional `peer`, normalized `thread_id`, `since_id` cursor vs latest-N window, limit clamping, non-destructive reads)
+  - `mark_session_exited` / `revoke_message` (pending revocation, already-delivered and already-revoked rejections, unauthorized caller rejection)
+  - `prune_expired` and logical clock progression across TTL boundaries
+  - `save_mcp_session` / `bind_mcp_session` / `delete_mcp_session` / `load_mcp_session`
   - `restart` (closing and reopening `SqliteStore` on the same temp database path and asserting full state preservation against `InMemoryStore`)
-- At every step, the harness asserts identical return values, error variants, and observable state between `InMemoryStore` and `SqliteStore`.
-- Duplicated per-backend scenario tests in `src/storage/sqlite/tests.rs` are folded into `src/storage/contract_tests.rs` and the differential suite, leaving `src/storage/sqlite/tests.rs` focused strictly on SQLite-specific reopen, migration, `EXPLAIN QUERY PLAN`, and `mcp_sessions` behavior.
-- The `StoreOp` generator and step oracle are structured cleanly so [08 Storage plugins](../../08%20Storage%20plugins/conformance/storage-conformance-and-verify.md) can reuse and extend them across `StorageBackend` and external storage plugins without rewriting the harness.
-- Property tests in `src/util/ansi.rs` and `src/launch/exit_banner.rs` verify that feeding any generated byte stream (including multi-byte UTF-8, CSI/OSC/DCS sequences, partial escape codes, and Antigravity exit banners) across arbitrary chunk splits produces the exact same stripped output and detected conversation ID as feeding the entire buffer in one shot.
+- At every step, the harness asserts identical return values, domain error variants, and full observable state between `InMemoryStore` and `SqliteStore`.
+- Duplicated per-backend scenario tests in `src/storage/sqlite/tests.rs` are pruned once covered by `src/storage/contract_tests.rs` and the differential suite, leaving `src/storage/sqlite/tests.rs` focused strictly on SQLite-specific reopen/permissions, audit-row columns, migration (v1..v8), `PRAGMA synchronous`, `EXPLAIN QUERY PLAN`, and `mcp_sessions` behavior.
+- The `StoreOp` enum (`tests/store_differential/ops.rs`) and `RestartableStore` step oracle (`tests/store_differential/oracle.rs`) are structured as exhaustive, backend-agnostic extension points so follow-up Plan `12` ops (`ack_message`, `activity_snapshot` not yet landed at this baseline), Plans `04`/`05`/`10` migrations, and [08 Storage plugins](../../08%20Storage%20plugins/conformance/storage-conformance-and-verify.md) (`StorageBackend` plugins) can add new variants and backends without rewriting the harness.
+- Property tests in `src/util/ansi.rs` and `src/launch/exit_banner.rs` verify that feeding any generated byte stream (including multi-byte UTF-8, CSI/OSC/DCS/APC/PM/SOS sequences, partial/malformed escape codes, and Antigravity exit banners with mid-CSI and mid-UUID splits) across arbitrary chunk partitions produces the exact same stripped output and detected conversation ID as feeding the entire buffer in one shot.
 
 ## Transition
 
-- Implement the `StoreOp` strategy and lockstep `InMemoryStore` vs. `SqliteStore` differential `proptest` suite (including SQLite close/reopen restart steps and logical clock progression).
-- Delete duplicated per-backend scenario tests from `src/storage/sqlite/tests.rs` once covered by the contract and differential harness, keeping only SQLite-specific reopen, migration, index, and `mcp_sessions` tests.
-- Add arbitrary chunk-split property tests to `src/util/ansi.rs` for `AnsiStripper` comparing chunked `push_bytes` + `finish` against single-shot `strip_ansi_bytes`.
-- Add arbitrary chunk-split property tests to `src/launch/exit_banner.rs` for `ExitBannerWatcher` verifying identical banner/conversation-ID detection across any partition of input bytes (including splits mid-CSI sequence and mid-UUID).
-- Run `cargo nextest run --workspace` and verify all property tests pass quickly with deterministic shrinking on synthetic fault injection.
+- Implement the `StoreOp` strategy and lockstep `InMemoryStore` vs. `SqliteStore` differential `proptest` suite (including SQLite close/reopen restart steps, logical clock progression, and a deterministic synthetic fault-injection shrinking test).
+- Prune duplicated per-backend scenario tests from `src/storage/sqlite/tests.rs` once covered by `src/storage/contract_tests.rs` and the differential harness, keeping only SQLite-specific reopen, audit-row, migration, pragma, index, and `mcp_sessions` tests.
+- Add arbitrary chunk-split property tests to `src/util/ansi.rs` for `AnsiStripper` comparing chunked `strip_into` against single-shot `strip_ansi_bytes`.
+- Add arbitrary chunk-split property tests to `src/launch/exit_banner.rs` for `ExitBannerWatcher` and `PromptReadyWatcher` verifying identical banner/conversation-ID detection across any partition of input bytes (including splits mid-CSI sequence and mid-UUID).
+- Run scoped `cargo test`, `cargo clippy`, `cargo fmt`, and `plans check` to verify all property tests pass quickly with deterministic shrinking on synthetic fault injection.

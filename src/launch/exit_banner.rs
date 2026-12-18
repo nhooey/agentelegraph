@@ -462,4 +462,254 @@ mod tests {
         assert_eq!(matches, vec!["utf8-conv-99".to_owned()]);
         assert!(watcher.is_triggered());
     }
+
+    #[allow(clippy::panic)]
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::util::ansi::tests::{arb_well_formed_ansi_escape, split_chunks};
+
+        fn arb_uuid() -> impl Strategy<Value = String> {
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        }
+
+        fn arb_line_ending() -> impl Strategy<Value = &'static [u8]> {
+            prop_oneof![Just(&b"\n"[..]), Just(&b"\r\n"[..])]
+        }
+
+        /// Interleaves `escapes` at deterministic positions across `text` bytes so
+        /// ANSI sequences land mid-word, mid-prefix, and mid-UUID.
+        fn interleave_ansi(text: &str, escapes: &[Vec<u8>], positions: &[usize]) -> Vec<u8> {
+            let bytes = text.as_bytes();
+            let mut insertions: Vec<(usize, &[u8])> = escapes
+                .iter()
+                .zip(positions.iter())
+                .map(|(esc, &pos)| (pos % (bytes.len() + 1), esc.as_slice()))
+                .collect();
+            insertions.sort_by_key(|&(idx, _)| idx);
+
+            let mut out =
+                Vec::with_capacity(bytes.len() + escapes.iter().map(Vec::len).sum::<usize>());
+            let mut cursor = 0_usize;
+            for (idx, esc) in insertions {
+                if idx > cursor {
+                    out.extend_from_slice(&bytes[cursor..idx]);
+                    cursor = idx;
+                }
+                out.extend_from_slice(esc);
+            }
+            out.extend_from_slice(&bytes[cursor..]);
+            out
+        }
+
+        fn arb_noise_block() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                Just(b"normal output line\r\n".to_vec()),
+                Just("\x1b[33m⏳ 保存中…\x1b[0m\r\n".as_bytes().to_vec()),
+                Just(b"spinner...\r\x1b[2Kdone\r\n".to_vec()),
+                Just(b"prefix Resume with -c (or command below): suffix\r\n".to_vec()),
+                Just(b"Resume with -c (or command below):\r\nnot a conversation line\r\n".to_vec()),
+                Just(
+                    b"Resume with -c (or command below):\r\n\r\nagy --conversation=blank-gap\r\n"
+                        .to_vec()
+                ),
+                Just(b"agy --conversation=standalone-ignored\r\n".to_vec()),
+                Just(
+                    b"Resume with -c (or command below):\r\nagy --conversation=trailing words\r\n"
+                        .to_vec()
+                ),
+                Just(b"Resume with -c (or command below):\r\nagy --conversation=\r\n".to_vec()),
+                // Overlong line exceeding MAX_EXIT_LINE_LEN followed by newline.
+                Just({
+                    let mut line = vec![b'x'; MAX_EXIT_LINE_LEN + 64];
+                    line.extend_from_slice(b"\r\n");
+                    line
+                }),
+                // Arbitrary UTF-8 line that does not start with the banner or command prefix.
+                "[a-zA-Z0-9 _|:]{0,32}".prop_map(|s| format!("log: {s}\n").into_bytes()),
+            ]
+        }
+
+        fn arb_banner_stream() -> impl Strategy<Value = (Vec<u8>, String)> {
+            (
+                prop::collection::vec(arb_noise_block(), 0..=4),
+                any::<bool>(),
+                prop::collection::vec(arb_well_formed_ansi_escape(), 0..=6),
+                prop::collection::vec(0_usize..128, 6),
+                arb_line_ending(),
+                arb_uuid(),
+                prop::collection::vec(arb_well_formed_ansi_escape(), 0..=6),
+                prop::collection::vec(0_usize..128, 6),
+                arb_line_ending(),
+                any::<bool>(),
+                prop::collection::vec(arb_noise_block(), 0..=3),
+            )
+                .prop_map(
+                    |(
+                        prefix_noise,
+                        include_cr_rewrite,
+                        line1_escapes,
+                        line1_positions,
+                        eol1,
+                        expected_uuid,
+                        line2_escapes,
+                        line2_positions,
+                        eol2,
+                        include_second_banner,
+                        suffix_noise,
+                    )| {
+                        let mut stream = Vec::new();
+                        for block in prefix_noise {
+                            stream.extend_from_slice(&block);
+                        }
+                        if include_cr_rewrite {
+                            stream.extend_from_slice(b"updating spinner...\r\x1b[2K");
+                        }
+                        stream.extend_from_slice(&interleave_ansi(
+                            AGY_EXIT_BANNER,
+                            &line1_escapes,
+                            &line1_positions,
+                        ));
+                        stream.extend_from_slice(eol1);
+
+                        let cmd_line = format!("{AGY_CONVERSATION_CMD_PREFIX}{expected_uuid}");
+                        stream.extend_from_slice(&interleave_ansi(
+                            &cmd_line,
+                            &line2_escapes,
+                            &line2_positions,
+                        ));
+                        stream.extend_from_slice(eol2);
+
+                        if include_second_banner {
+                            stream.extend_from_slice(
+                                b"Resume with -c (or command below):\r\nagy --conversation=00000000-0000-0000-0000-000000000000\r\n",
+                            );
+                        }
+                        for block in suffix_noise {
+                            stream.extend_from_slice(&block);
+                        }
+                        (stream, expected_uuid)
+                    },
+                )
+        }
+
+        fn arb_mixed_stream() -> impl Strategy<Value = Vec<u8>> {
+            let segment = prop_oneof![
+                3 => arb_noise_block(),
+                3 => arb_well_formed_ansi_escape(),
+                2 => prop::collection::vec(any::<u8>(), 0..=24),
+                1 => Just(b"Resume with -c (or command below):\n".to_vec()),
+                1 => arb_uuid().prop_map(|id| format!("{AGY_CONVERSATION_CMD_PREFIX}{id}\r\n").into_bytes()),
+                1 => Just(b"\x1b[38;5;".to_vec()),
+                1 => Just(b"\r".to_vec()),
+                1 => Just(b"\n".to_vec()),
+            ];
+            prop::collection::vec(segment, 0..=20).prop_map(|parts| parts.concat())
+        }
+
+        fn arb_chunk_sizes() -> impl Strategy<Value = Vec<usize>> {
+            prop::collection::vec(0_usize..=16, 0..=80)
+        }
+
+        fn feed_partitioned(stream: &[u8], sizes: &[usize]) -> (ExitBannerWatcher, Vec<String>) {
+            let mut watcher = ExitBannerWatcher::default();
+            let mut matches = Vec::new();
+            for chunk in split_chunks(stream, sizes) {
+                if let Some(conv_id) = watcher.feed(chunk) {
+                    matches.push(conv_id);
+                }
+                assert!(
+                    watcher.line_buf_len() <= MAX_EXIT_LINE_LEN,
+                    "line buffer exceeded MAX_EXIT_LINE_LEN"
+                );
+            }
+            (watcher, matches)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 192,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn exit_banner_watcher_detects_expected_uuid_across_arbitrary_chunk_partitions(
+                (stream, expected_uuid) in arb_banner_stream(),
+                chunk_sizes in arb_chunk_sizes(),
+            ) {
+                let mut single = ExitBannerWatcher::default();
+                let single_match = single.feed(&stream);
+                prop_assert_eq!(single_match.as_deref(), Some(expected_uuid.as_str()));
+                prop_assert!(single.is_triggered());
+                prop_assert_eq!(single.conversation_id(), Some(expected_uuid.as_str()));
+
+                let (chunked, chunked_matches) = feed_partitioned(&stream, &chunk_sizes);
+                prop_assert_eq!(chunked_matches, vec![expected_uuid.clone()]);
+                prop_assert!(chunked.is_triggered());
+                prop_assert_eq!(chunked.conversation_id(), Some(expected_uuid.as_str()));
+
+                let mut byte_watcher = ExitBannerWatcher::default();
+                let mut byte_matches = Vec::new();
+                for byte in &stream {
+                    if let Some(conv_id) = byte_watcher.feed(std::slice::from_ref(byte)) {
+                        byte_matches.push(conv_id);
+                    }
+                    prop_assert!(byte_watcher.line_buf_len() <= MAX_EXIT_LINE_LEN);
+                }
+                prop_assert_eq!(byte_matches, vec![expected_uuid.clone()]);
+                prop_assert!(byte_watcher.is_triggered());
+                prop_assert_eq!(byte_watcher.conversation_id(), Some(expected_uuid.as_str()));
+            }
+
+            #[test]
+            fn exit_banner_watcher_chunked_equals_single_shot_on_arbitrary_streams(
+                stream in arb_mixed_stream(),
+                chunk_sizes in arb_chunk_sizes(),
+            ) {
+                let mut single = ExitBannerWatcher::default();
+                let single_match = single.feed(&stream);
+
+                let (chunked, chunked_matches) = feed_partitioned(&stream, &chunk_sizes);
+                prop_assert!(chunked_matches.len() <= 1);
+                prop_assert_eq!(chunked_matches.into_iter().next(), single_match);
+                prop_assert_eq!(chunked.is_triggered(), single.is_triggered());
+                prop_assert_eq!(chunked.conversation_id(), single.conversation_id());
+            }
+
+            #[test]
+            fn prompt_ready_watcher_chunked_equals_single_shot_across_arbitrary_partitions(
+                prefix in prop::collection::vec(arb_noise_block(), 0..=3),
+                marker_idx in prop::option::of(0..AGY_PROMPT_READY_MARKERS.len()),
+                escapes in prop::collection::vec(arb_well_formed_ansi_escape(), 0..=4),
+                positions in prop::collection::vec(0_usize..64, 4),
+                suffix in prop::collection::vec(arb_noise_block(), 0..=2),
+                chunk_sizes in arb_chunk_sizes(),
+            ) {
+                let mut stream = prefix.concat();
+                if let Some(idx) = marker_idx {
+                    stream.extend_from_slice(&interleave_ansi(
+                        AGY_PROMPT_READY_MARKERS[idx],
+                        &escapes,
+                        &positions,
+                    ));
+                    stream.extend_from_slice(b"\r\n");
+                }
+                stream.extend_from_slice(&suffix.concat());
+
+                let mut single = PromptReadyWatcher::default();
+                let single_fired = single.feed(&stream);
+
+                let mut chunked = PromptReadyWatcher::default();
+                let mut triggers = 0_usize;
+                for chunk in split_chunks(&stream, &chunk_sizes) {
+                    if chunked.feed(chunk) {
+                        triggers += 1;
+                    }
+                }
+                prop_assert_eq!(triggers, usize::from(single_fired));
+                prop_assert_eq!(chunked.is_triggered(), single.is_triggered());
+            }
+        }
+    }
 }
