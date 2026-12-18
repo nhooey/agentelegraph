@@ -3,6 +3,7 @@
 //! Uses immutable values, algebraic data types, and deterministic collections.
 
 pub mod display;
+pub mod env;
 pub mod filter;
 pub mod harness;
 pub mod model;
@@ -22,6 +23,7 @@ pub use display::{
     format_tool_result_card, format_utc_timestamp, inbound_display_capability, parse_columns_env,
     render_example_exchange, render_example_exchange_with_width,
 };
+pub use env::SCRUBBED_ROLE_ENV_VARS;
 pub use filter::{
     SendTarget, SessionFilter, check_recipient_count_guard, glob_match, resolve_send_target,
     validate_wait_reply_seconds,

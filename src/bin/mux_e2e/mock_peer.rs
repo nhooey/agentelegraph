@@ -69,6 +69,163 @@ pub(crate) enum PeerCommand {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopControl {
+    Continue,
+    Exit,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsonRpcResponseDto {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ServerInfoDto {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InitializeResultDto {
+    #[serde(default, rename = "serverInfo")]
+    server_info: Option<ServerInfoDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ToolInputSchemaDto {
+    #[serde(default, rename = "type")]
+    pub(crate) schema_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct McpToolDefinitionDto {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default, rename = "inputSchema")]
+    pub(crate) input_schema: Option<ToolInputSchemaDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ToolsListResultDto {
+    tools: Vec<McpToolDefinitionDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PeerSessionIdDto {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RegisterToolResultDto {
+    #[serde(default)]
+    session_secret: Option<String>,
+    #[serde(default)]
+    created: bool,
+    #[serde(default)]
+    active_peers: Vec<PeerSessionIdDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ListSessionsToolResultDto {
+    #[serde(default)]
+    sessions: Vec<PeerSessionIdDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MessageMetaDto {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct InboundMessageDto {
+    #[serde(default)]
+    pub(crate) id: Option<i64>,
+    #[serde(default)]
+    pub(crate) from_session: Option<String>,
+    #[serde(default)]
+    pub(crate) body: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SendMessageToolResultDto {
+    #[serde(default)]
+    message: Option<MessageMetaDto>,
+    #[serde(default)]
+    recipient_status: Option<String>,
+    #[serde(default)]
+    reply_timed_out: bool,
+    #[serde(default)]
+    reply: Option<InboundMessageDto>,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RevokeMessageToolResultDto {
+    #[serde(default)]
+    message: Option<MessageMetaDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WaitForMessageToolResultDto {
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    broker_restarting: bool,
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(default)]
+    messages: Vec<InboundMessageDto>,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterToolArgs<'a> {
+    session_id: &'a str,
+    vendor: &'a str,
+    workspace: &'a str,
+    mode: &'a str,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_secret: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct SendMessageToolArgs<'a> {
+    from_session: &'a str,
+    session_secret: &'a str,
+    to_session: &'a str,
+    body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_reply_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RevokeMessageToolArgs<'a> {
+    from_session: &'a str,
+    session_secret: &'a str,
+    message_id: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct WaitForMessageToolArgs<'a> {
+    session_id: &'a str,
+    session_secret: &'a str,
+    timeout_seconds: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MockPeerStateFile {
     session_id: String,
@@ -78,7 +235,7 @@ struct MockPeerStateFile {
 #[derive(Clone)]
 struct StdioProxyClient {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<JsonRpcResponseDto>>>>,
     next_id: Arc<AtomicU64>,
     _child: Arc<Mutex<Child>>,
 }
@@ -104,7 +261,7 @@ impl StdioProxyClient {
             .take()
             .ok_or_else(|| "mcp-proxy missing stdout pipe".to_owned())?;
 
-        let pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<Value>>>> =
+        let pending: Arc<Mutex<BTreeMap<u64, oneshot::Sender<JsonRpcResponseDto>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
@@ -114,13 +271,13 @@ impl StdioProxyClient {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                let Ok(envelope) = serde_json::from_str::<JsonRpcResponseDto>(trimmed) else {
                     continue;
                 };
-                if let Some(id) = val.get("id").and_then(Value::as_u64)
+                if let Some(id) = envelope.id
                     && let Some(tx) = reader_pending.lock().await.remove(&id)
                 {
-                    let _ = tx.send(val);
+                    let _ = tx.send(envelope);
                 }
             }
             reader_pending.lock().await.clear();
@@ -217,15 +374,14 @@ impl StdioProxyClient {
                 .map_err(|_| "mcp-proxy closed before responding".to_owned())?,
         };
 
-        if let Some(err) = envelope.get("error")
+        if let Some(err) = envelope.error
             && !err.is_null()
         {
             return Err(format!("JSON-RPC error: {err}"));
         }
         envelope
-            .get("result")
-            .cloned()
-            .ok_or_else(|| format!("missing result in JSON-RPC response: {envelope:?}"))
+            .result
+            .ok_or_else(|| "missing result in JSON-RPC response".to_owned())
     }
 
     async fn list_tools(&self) -> Result<Value, String> {
@@ -359,9 +515,20 @@ impl PeerTransport {
         }
     }
 
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        self.call_tool_with_timeout(name, arguments, Some(Duration::from_secs(15)))
-            .await
+    async fn call_tool_typed<Req, Resp>(
+        &self,
+        name: &str,
+        arguments: &Req,
+        timeout: Option<Duration>,
+    ) -> Result<Resp, String>
+    where
+        Req: Serialize,
+        Resp: for<'de> Deserialize<'de>,
+    {
+        let args_val = serde_json::to_value(arguments)
+            .map_err(|err| format!("serialize {name} arguments: {err}"))?;
+        let raw = self.call_tool_with_timeout(name, args_val, timeout).await?;
+        serde_json::from_value(raw).map_err(|err| format!("decode {name} payload: {err}"))
     }
 
     async fn shutdown(&self) {
@@ -372,17 +539,13 @@ impl PeerTransport {
     }
 }
 
-pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
-    let mut by_name: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
-    for tool in tools {
-        if let Some(obj) = tool.as_object()
-            && let Some(name) = obj.get("name").and_then(Value::as_str)
-        {
-            by_name.insert(name.to_owned(), obj);
-        }
-    }
+pub(crate) fn validate_tool_definitions(tools: &[McpToolDefinitionDto]) -> ToolValidation {
+    let by_name: BTreeMap<&str, &McpToolDefinitionDto> = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect();
 
-    let present: Vec<String> = by_name.keys().cloned().collect();
+    let present: Vec<String> = by_name.keys().map(|name| (*name).to_owned()).collect();
     let expected_set: BTreeSet<&str> = EXPECTED_MCP_TOOLS.into_iter().collect();
     let missing: Vec<String> = expected_set
         .iter()
@@ -410,14 +573,13 @@ pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
                 return true;
             };
             let schema_ok = tool
-                .get("inputSchema")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
+                .input_schema
+                .as_ref()
+                .and_then(|s| s.schema_type.as_deref())
                 == Some("object");
             let desc_ok = tool
-                .get("description")
-                .and_then(Value::as_str)
+                .description
+                .as_deref()
                 .is_some_and(|d| !d.trim().is_empty());
             !schema_ok || !desc_ok
         })
@@ -443,12 +605,10 @@ pub(crate) fn validate_tool_definitions(tools: &[Value]) -> ToolValidation {
     }
 }
 
-fn extract_tools_list(result: &Value) -> Result<Vec<Value>, String> {
-    result
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(|| format!("tools/list missing tools array: {result:?}"))
+fn extract_tools_list(result: Value) -> Result<Vec<McpToolDefinitionDto>, String> {
+    serde_json::from_value::<ToolsListResultDto>(result)
+        .map(|dto| dto.tools)
+        .map_err(|err| format!("tools/list missing tools array: {err}"))
 }
 
 pub(crate) async fn probe_mcp_endpoint(mcp_url: &str, timeout: Duration) -> ProbeOutcome {
@@ -469,19 +629,17 @@ pub(crate) async fn probe_mcp_endpoint(mcp_url: &str, timeout: Duration) -> Prob
             }
         };
 
-    let server_name = init_result
-        .get("serverInfo")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let server_name = serde_json::from_value::<InitializeResultDto>(init_result)
+        .ok()
+        .and_then(|dto| dto.server_info)
+        .map(|info| info.name)
+        .unwrap_or_default();
 
     let tools_res = mcp
         .list_tools()
         .await
         .map_err(|err| err.to_string())
-        .and_then(|res| extract_tools_list(&res));
+        .and_then(extract_tools_list);
     let tools = match tools_res {
         Ok(t) => t,
         Err(err) => {
@@ -593,19 +751,18 @@ pub(crate) fn resolve_revoke_message_id(arg: &str, last_sent_id: Option<i64>) ->
     arg.parse::<i64>().ok()
 }
 
-pub(crate) fn format_received_lines_with_prefix(prefix: &str, messages: &[Value]) -> Vec<String> {
+pub(crate) fn format_received_lines_with_prefix(
+    prefix: &str,
+    messages: &[InboundMessageDto],
+) -> Vec<String> {
     messages
         .iter()
-        .filter_map(Value::as_object)
         .map(|msg| {
             let id = msg
-                .get("id")
-                .map_or_else(|| "None".to_owned(), Value::to_string);
-            let from = msg
-                .get("from_session")
-                .and_then(Value::as_str)
-                .unwrap_or("None");
-            let body = msg.get("body").and_then(Value::as_str).unwrap_or("");
+                .id
+                .map_or_else(|| "None".to_owned(), |id| id.to_string());
+            let from = msg.from_session.as_deref().unwrap_or("None");
+            let body = msg.body.as_deref().unwrap_or("");
             format!("[{prefix}] id={id} from={from} body={body}")
         })
         .collect()
@@ -617,21 +774,16 @@ fn emit_line(text: &str) {
     let _ = stdout.flush();
 }
 
-fn emit_wait_payload(prefix: &str, session_id: &str, payload: &Map<String, Value>) {
-    if payload.get("cancelled").and_then(Value::as_bool) == Some(true) {
+fn emit_wait_payload(prefix: &str, session_id: &str, payload: &WaitForMessageToolResultDto) {
+    if payload.cancelled {
         emit_line(&format!("[{prefix}_CANCELLED] session_id={session_id}"));
         return;
     }
-    if payload.get("broker_restarting").and_then(Value::as_bool) == Some(true) {
+    if payload.broker_restarting {
         emit_line(&format!("[{prefix}_RESTARTING] session_id={session_id}"));
         return;
     }
-    let messages: Vec<Value> = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if payload.get("timed_out").and_then(Value::as_bool) == Some(true) && messages.is_empty() {
+    if payload.timed_out && payload.messages.is_empty() {
         emit_line(&format!("[{prefix}_TIMEOUT] session_id={session_id}"));
         return;
     }
@@ -640,12 +792,11 @@ fn emit_wait_payload(prefix: &str, session_id: &str, payload: &Map<String, Value
     } else {
         "RECV"
     };
-    let rendered = payload.get("rendered").and_then(Value::as_str);
-    for line in format_received_lines_with_prefix(recv_prefix, &messages) {
+    for line in format_received_lines_with_prefix(recv_prefix, &payload.messages) {
         emit_line(&line);
     }
-    if let Some(rendered_text) = rendered
-        && messages.iter().any(|m| m.get("body").is_none())
+    if let Some(rendered_text) = payload.rendered.as_deref()
+        && payload.messages.iter().any(|m| m.body.is_none())
     {
         for line in rendered_text.lines() {
             emit_line(line);
@@ -661,39 +812,36 @@ struct PeerState {
     bg_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, bool) {
+async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, LoopControl) {
     match cmd {
-        PeerCommand::Noop => (state, false),
+        PeerCommand::Noop => (state, LoopControl::Continue),
         PeerCommand::Quit => {
             for handle in state.bg_tasks.drain(..) {
                 handle.abort();
             }
             state.transport.shutdown().await;
             emit_line(&format!("[BYE] {}", state.session_id));
-            (state, true)
+            (state, LoopControl::Exit)
         }
         PeerCommand::Ping => {
             emit_line("[PONG]");
-            (state, false)
+            (state, LoopControl::Continue)
         }
         PeerCommand::Error(msg) => {
             emit_line(&format!("[ERR] {msg}"));
-            (state, false)
+            (state, LoopControl::Continue)
         }
         PeerCommand::List => {
-            let res = state.transport.call_tool("list_sessions", json!({})).await;
+            let res: Result<ListSessionsToolResultDto, String> = state
+                .transport
+                .call_tool_typed("list_sessions", &json!({}), Some(Duration::from_secs(15)))
+                .await;
             match res {
-                Ok(Value::Object(payload)) => {
+                Ok(payload) => {
                     let mut ids: Vec<String> = payload
-                        .get("sessions")
-                        .and_then(Value::as_array)
+                        .sessions
                         .into_iter()
-                        .flatten()
-                        .filter_map(|item| {
-                            item.get("session_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
+                        .filter_map(|item| item.session_id)
                         .collect();
                     ids.sort();
                     emit_line(&format!(
@@ -702,52 +850,40 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
                         ids.join(",")
                     ));
                 }
-                Ok(_) => emit_line("[ERR] list_sessions failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] list_sessions failed: {err}")),
             }
-            (state, false)
+            (state, LoopControl::Continue)
         }
         PeerCommand::Send { target, body } => {
-            let res = state
+            let args = SendMessageToolArgs {
+                from_session: &state.session_id,
+                session_secret: &state.session_secret,
+                to_session: &target,
+                body: &body,
+                wait_reply_seconds: None,
+            };
+            let res: Result<SendMessageToolResultDto, String> = state
                 .transport
-                .call_tool(
-                    "send_message",
-                    json!({
-                        "from_session": state.session_id,
-                        "session_secret": state.session_secret,
-                        "to_session": target,
-                        "body": body,
-                    }),
-                )
+                .call_tool_typed("send_message", &args, Some(Duration::from_secs(15)))
                 .await;
             match res {
-                Ok(Value::Object(payload)) => {
-                    let msg = payload.get("message").and_then(Value::as_object);
-                    let msg_id = msg.and_then(|m| m.get("id")).and_then(Value::as_i64);
-                    let msg_state = msg
-                        .and_then(|m| m.get("state"))
-                        .and_then(Value::as_str)
+                Ok(payload) => {
+                    let msg_id = payload.message.as_ref().and_then(|m| m.id);
+                    let msg_state = payload
+                        .message
+                        .as_ref()
+                        .and_then(|m| m.state.as_deref())
                         .unwrap_or("unknown");
-                    let recipient_status = payload
-                        .get("recipient_status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
+                    let recipient_status = payload.recipient_status.as_deref().unwrap_or("unknown");
                     let id_str = msg_id.map_or_else(|| "None".to_owned(), |id| id.to_string());
                     emit_line(&format!(
                         "[SENT] id={id_str} to={target} state={msg_state} status={recipient_status}"
                     ));
                     state.last_sent_id = msg_id.or(state.last_sent_id);
-                    (state, false)
                 }
-                Ok(_) => {
-                    emit_line("[ERR] send_message failed: unexpected payload");
-                    (state, false)
-                }
-                Err(err) => {
-                    emit_line(&format!("[ERR] send_message failed: {err}"));
-                    (state, false)
-                }
+                Err(err) => emit_line(&format!("[ERR] send_message failed: {err}")),
             }
+            (state, LoopControl::Continue)
         }
         PeerCommand::SendSync {
             target,
@@ -755,47 +891,37 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
             body,
         } => {
             let http_timeout = Duration::from_secs(wait_reply_seconds.saturating_add(15));
-            let res = state
+            let args = SendMessageToolArgs {
+                from_session: &state.session_id,
+                session_secret: &state.session_secret,
+                to_session: &target,
+                body: &body,
+                wait_reply_seconds: Some(wait_reply_seconds),
+            };
+            let res: Result<SendMessageToolResultDto, String> = state
                 .transport
-                .call_tool_with_timeout(
-                    "send_message",
-                    json!({
-                        "from_session": state.session_id,
-                        "session_secret": state.session_secret,
-                        "to_session": target,
-                        "body": body,
-                        "wait_reply_seconds": wait_reply_seconds,
-                    }),
-                    Some(http_timeout),
-                )
+                .call_tool_typed("send_message", &args, Some(http_timeout))
                 .await;
             match res {
-                Ok(Value::Object(payload)) => {
-                    let msg_id = payload
-                        .get("message")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get("id"))
-                        .and_then(Value::as_i64);
+                Ok(payload) => {
+                    let msg_id = payload.message.as_ref().and_then(|m| m.id);
                     state.last_sent_id = msg_id.or(state.last_sent_id);
 
-                    if payload.get("reply_timed_out").and_then(Value::as_bool) == Some(true) {
+                    if payload.reply_timed_out {
                         emit_line(&format!("[SYNC_TIMEOUT] to={target}"));
-                        return (state, false);
+                        return (state, LoopControl::Continue);
                     }
-                    if let Some(reply) = payload.get("reply").and_then(Value::as_object) {
+                    if let Some(reply) = payload.reply {
                         let reply_id = reply
-                            .get("id")
-                            .map_or_else(|| "None".to_owned(), Value::to_string);
-                        let reply_from = reply
-                            .get("from_session")
-                            .and_then(Value::as_str)
-                            .unwrap_or("None");
-                        let reply_body = reply.get("body").and_then(Value::as_str).unwrap_or("");
+                            .id
+                            .map_or_else(|| "None".to_owned(), |id| id.to_string());
+                        let reply_from = reply.from_session.as_deref().unwrap_or("None");
+                        let reply_body = reply.body.as_deref().unwrap_or("");
                         emit_line(&format!(
                             "[SYNC_REPLY] id={reply_id} from={reply_from} body={reply_body}"
                         ));
-                        if reply.get("body").is_none()
-                            && let Some(rendered) = payload.get("rendered").and_then(Value::as_str)
+                        if reply.body.is_none()
+                            && let Some(rendered) = payload.rendered.as_deref()
                         {
                             for line in rendered.lines() {
                                 emit_line(line);
@@ -804,53 +930,42 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
                     } else {
                         emit_line("[ERR] send-sync returned without reply or timeout");
                     }
-                    (state, false)
                 }
-                Ok(_) => {
-                    emit_line("[ERR] send-sync failed: unexpected payload");
-                    (state, false)
-                }
-                Err(err) => {
-                    emit_line(&format!("[ERR] send-sync failed: {err}"));
-                    (state, false)
-                }
+                Err(err) => emit_line(&format!("[ERR] send-sync failed: {err}")),
             }
+            (state, LoopControl::Continue)
         }
         PeerCommand::Revoke { arg } => {
             let Some(resolved_id) = resolve_revoke_message_id(&arg, state.last_sent_id) else {
                 emit_line(&format!("[ERR] invalid message id for revoke: {arg}"));
-                return (state, false);
+                return (state, LoopControl::Continue);
             };
-            let res = state
+            let args = RevokeMessageToolArgs {
+                from_session: &state.session_id,
+                session_secret: &state.session_secret,
+                message_id: resolved_id,
+            };
+            let res: Result<RevokeMessageToolResultDto, String> = state
                 .transport
-                .call_tool(
-                    "revoke_message",
-                    json!({
-                        "from_session": state.session_id,
-                        "session_secret": state.session_secret,
-                        "message_id": resolved_id,
-                    }),
-                )
+                .call_tool_typed("revoke_message", &args, Some(Duration::from_secs(15)))
                 .await;
             match res {
-                Ok(Value::Object(payload)) => {
+                Ok(payload) => {
                     let msg_state = payload
-                        .get("message")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get("state"))
-                        .and_then(Value::as_str)
+                        .message
+                        .as_ref()
+                        .and_then(|m| m.state.as_deref())
                         .unwrap_or("unknown");
                     emit_line(&format!("[REVOKED] id={resolved_id} state={msg_state}"));
                 }
-                Ok(_) => emit_line("[ERR] revoke_message failed: unexpected payload"),
                 Err(err) => emit_line(&format!("[ERR] revoke_message failed: {err}")),
             }
-            (state, false)
+            (state, LoopControl::Continue)
         }
         PeerCommand::Wait { timeout_arg, tag } => {
             let Ok(wait_seconds) = timeout_arg.parse::<i64>() else {
                 emit_line(&format!("[ERR] invalid wait timeout: {timeout_arg}"));
-                return (state, false);
+                return (state, LoopControl::Continue);
             };
             let tag_suffix = if tag.is_empty() {
                 String::new()
@@ -866,31 +981,25 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
             } else {
                 Duration::from_secs(u64::try_from(wait_seconds).unwrap_or(0) + 15)
             };
-            let res = state
+            let args = WaitForMessageToolArgs {
+                session_id: &state.session_id,
+                session_secret: &state.session_secret,
+                timeout_seconds: wait_seconds,
+            };
+            let res: Result<WaitForMessageToolResultDto, String> = state
                 .transport
-                .call_tool_with_timeout(
-                    "wait_for_message",
-                    json!({
-                        "session_id": state.session_id,
-                        "session_secret": state.session_secret,
-                        "timeout_seconds": wait_seconds,
-                    }),
-                    Some(http_timeout),
-                )
+                .call_tool_typed("wait_for_message", &args, Some(http_timeout))
                 .await;
             match res {
-                Ok(Value::Object(payload)) => {
-                    emit_wait_payload("WAIT", &state.session_id, &payload);
-                }
-                Ok(_) => emit_line("[ERR] wait_for_message failed: unexpected payload"),
+                Ok(payload) => emit_wait_payload("WAIT", &state.session_id, &payload),
                 Err(err) => emit_line(&format!("[ERR] wait_for_message failed: {err}")),
             }
-            (state, false)
+            (state, LoopControl::Continue)
         }
         PeerCommand::BgWait { timeout_arg, tag } => {
             let Ok(wait_seconds) = timeout_arg.parse::<i64>() else {
                 emit_line(&format!("[ERR] invalid bg-wait timeout: {timeout_arg}"));
-                return (state, false);
+                return (state, LoopControl::Continue);
             };
             let tag_suffix = if tag.is_empty() {
                 String::new()
@@ -910,27 +1019,21 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, b
             let session_id = state.session_id.clone();
             let session_secret = state.session_secret.clone();
             let handle = tokio::spawn(async move {
-                let res = transport
-                    .call_tool_with_timeout(
-                        "wait_for_message",
-                        json!({
-                            "session_id": session_id,
-                            "session_secret": session_secret,
-                            "timeout_seconds": wait_seconds,
-                        }),
-                        Some(http_timeout),
-                    )
+                let args = WaitForMessageToolArgs {
+                    session_id: &session_id,
+                    session_secret: &session_secret,
+                    timeout_seconds: wait_seconds,
+                };
+                let res: Result<WaitForMessageToolResultDto, String> = transport
+                    .call_tool_typed("wait_for_message", &args, Some(http_timeout))
                     .await;
                 match res {
-                    Ok(Value::Object(payload)) => {
-                        emit_wait_payload("BG_WAIT", &session_id, &payload);
-                    }
-                    Ok(_) => emit_line("[BG_ERR] wait_for_message failed: unexpected payload"),
+                    Ok(payload) => emit_wait_payload("BG_WAIT", &session_id, &payload),
                     Err(err) => emit_line(&format!("[BG_ERR] wait_for_message failed: {err}")),
                 }
             });
             state.bg_tasks.push(handle);
-            (state, false)
+            (state, LoopControl::Continue)
         }
     }
 }
@@ -995,10 +1098,7 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         }
     };
 
-    let tools_res = transport
-        .list_tools()
-        .await
-        .and_then(|res| extract_tools_list(&res));
+    let tools_res = transport.list_tools().await.and_then(extract_tools_list);
     let tools = match tools_res {
         Ok(t) => t,
         Err(err) => {
@@ -1017,46 +1117,26 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     }
     emit_line(&format!("[TOOLS] {}", validation.present.join(",")));
 
-    let mut reg_args = Map::new();
-    reg_args.insert(
-        "session_id".to_owned(),
-        Value::String(resolved_session_id.clone()),
-    );
-    reg_args.insert("vendor".to_owned(), Value::String(args.vendor.clone()));
-    reg_args.insert(
-        "workspace".to_owned(),
-        Value::String(args.workspace.clone()),
-    );
-    reg_args.insert("mode".to_owned(), Value::String("listen".to_owned()));
-    reg_args.insert(
-        "description".to_owned(),
-        Value::String(format!("agentelegraph-e2e {} {}", args.run_id, args.role)),
-    );
-    if let Some(secret) = cached_secret {
-        reg_args.insert("session_secret".to_owned(), Value::String(secret));
-    }
-
-    let reg_res = transport
-        .call_tool("register", Value::Object(reg_args))
-        .await;
-
-    let reg_payload = match reg_res {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
-            emit_line("[FATAL] register failed: unexpected payload");
-            return EXIT_FAIL;
-        }
+    let reg_args = RegisterToolArgs {
+        session_id: &resolved_session_id,
+        vendor: &args.vendor,
+        workspace: &args.workspace,
+        mode: "listen",
+        description: format!("agentelegraph-e2e {} {}", args.run_id, args.role),
+        session_secret: cached_secret.as_deref(),
+    };
+    let reg_payload: RegisterToolResultDto = match transport
+        .call_tool_typed("register", &reg_args, Some(Duration::from_secs(15)))
+        .await
+    {
+        Ok(dto) => dto,
         Err(err) => {
             emit_line(&format!("[FATAL] register failed: {err}"));
             return EXIT_FAIL;
         }
     };
 
-    let session_secret = reg_payload
-        .get("session_secret")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let session_secret = reg_payload.session_secret.unwrap_or_default();
     if session_secret.is_empty() {
         emit_line("[FATAL] register did not return session_secret");
         return EXIT_FAIL;
@@ -1076,21 +1156,12 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     }
 
     let mut peer_ids: Vec<String> = reg_payload
-        .get("active_peers")
-        .and_then(Value::as_array)
+        .active_peers
         .into_iter()
-        .flatten()
-        .filter_map(|p| {
-            p.get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .filter_map(|p| p.session_id)
         .collect();
     peer_ids.sort();
-    let created = reg_payload
-        .get("created")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let created = reg_payload.created;
 
     if args.resume {
         emit_line(&format!(
@@ -1180,10 +1251,11 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
         };
 
         let cmd = parse_peer_command(&raw_line);
-        let (next_state, should_quit) = handle_command(state, cmd).await;
+        let (next_state, control) = handle_command(state, cmd).await;
         state = next_state;
-        if should_quit {
-            return EXIT_OK;
+        match control {
+            LoopControl::Continue => {}
+            LoopControl::Exit => return EXIT_OK,
         }
     }
 }
@@ -1195,14 +1267,14 @@ mod tests {
 
     #[test]
     fn validate_tool_definitions_detects_missing_tools() {
-        let complete: Vec<Value> = EXPECTED_MCP_TOOLS
+        let complete: Vec<McpToolDefinitionDto> = EXPECTED_MCP_TOOLS
             .iter()
-            .map(|name| {
-                json!({
-                    "name": name,
-                    "description": format!("desc for {name}"),
-                    "inputSchema": { "type": "object" }
-                })
+            .map(|name| McpToolDefinitionDto {
+                name: (*name).to_owned(),
+                description: Some(format!("desc for {name}")),
+                input_schema: Some(ToolInputSchemaDto {
+                    schema_type: Some("object".to_owned()),
+                }),
             })
             .collect();
         let res = validate_tool_definitions(&complete);
@@ -1210,14 +1282,49 @@ mod tests {
         assert!(res.missing.is_empty());
         assert!(res.error.is_none());
 
-        let incomplete: Vec<Value> = complete
+        let incomplete: Vec<McpToolDefinitionDto> = complete
             .into_iter()
-            .filter(|t| t["name"] != "revoke_message")
+            .filter(|t| t.name != "revoke_message")
             .collect();
         let res2 = validate_tool_definitions(&incomplete);
         assert!(!res2.ok);
         assert_eq!(res2.missing, vec!["revoke_message"]);
         assert!(res2.error.unwrap().contains("revoke_message"));
+    }
+
+    #[test]
+    fn typed_mcp_dtos_deserialize_expected_broker_payloads() {
+        let tools = extract_tools_list(json!({
+            "tools": [{
+                "name": "register",
+                "description": "Register session",
+                "inputSchema": { "type": "object" }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "register");
+
+        let reg: RegisterToolResultDto = serde_json::from_value(json!({
+            "session_secret": "sec-1",
+            "created": true,
+            "active_peers": [{ "session_id": "peer-a" }]
+        }))
+        .unwrap();
+        assert_eq!(reg.session_secret.as_deref(), Some("sec-1"));
+        assert!(reg.created);
+        assert_eq!(reg.active_peers[0].session_id.as_deref(), Some("peer-a"));
+
+        let wait: WaitForMessageToolResultDto = serde_json::from_value(json!({
+            "cancelled": false,
+            "timed_out": false,
+            "messages": [{ "id": 7, "from_session": "peer-a", "body": "PING" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            format_received_lines_with_prefix("RECV", &wait.messages),
+            vec!["[RECV] id=7 from=peer-a body=PING"]
+        );
     }
 
     #[test]

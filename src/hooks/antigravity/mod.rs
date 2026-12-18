@@ -28,7 +28,8 @@ pub use post_register::{
     evaluate_post_register_with_surface,
 };
 pub use pre_register::{
-    AntigravityPreRegisterContext, PreRegisterOutcome, TitleSyncAction, decide_title_sync_action,
+    AntigravityPreRegisterContext, LiveTitleLookup, PreRegisterDecision, PreRegisterOutcome,
+    PreRegisterTitleEffect, TitleSyncAction, decide_pre_register, decide_title_sync_action,
     evaluate_payload, evaluate_pre_register, evaluate_pre_register_with_context,
     evaluate_pre_register_with_state, extract_payload_conversation_id,
 };
@@ -39,16 +40,18 @@ pub use prompt_submit::{
     parse_semver_triple, should_terminate_pre_invocation,
 };
 pub use session_start::{
-    AntigravitySessionStartEnv, AntigravitySessionStartPayload, SessionStartOutcome,
-    SessionStartTitleAction, decide_session_start_title_action, format_active_peers_summary,
-    format_pre_registered_inject_steps, format_pre_registered_inject_steps_with_options,
-    format_resumed_session_start_system_message, format_session_start_system_message,
-    handle_session_start, handle_session_start_at,
+    AntigravitySessionStartEnv, AntigravitySessionStartPayload, SessionStartMode,
+    SessionStartOutcome, SessionStartPlan, SessionStartTitleAction, SessionStartTitlePlan,
+    build_session_start_fallback_outcome, decide_session_start_title_action,
+    format_active_peers_summary, format_pre_registered_inject_steps,
+    format_pre_registered_inject_steps_with_options, format_resumed_session_start_system_message,
+    format_session_start_system_message, handle_session_start, handle_session_start_at,
+    plan_session_start,
 };
 pub use state_cache::{
-    AntigravityConversationState, AntigravityHostRuntime, AntigravitySurfaceState,
+    AntigravityConversationState, AntigravityHostRuntime, AntigravitySurfaceState, ConversationId,
     ConversationStateUpdate, ENV_ANTIGRAVITY_APP_DATA_DIR, PRE_INVOCATION_DEDUPE_WINDOW_MS,
-    TranscriptTail, antigravity_app_data_dir_from_env, canonicalize_workspace_path,
+    SurfaceKey, TranscriptTail, antigravity_app_data_dir_from_env, canonicalize_workspace_path,
     conversation_state_path, default_state_dir, detect_antigravity_host_runtime,
     detect_antigravity_host_runtime_from_env, detect_antigravity_host_runtime_with,
     display_queue_dir, drain_display_cards, enqueue_display_card,

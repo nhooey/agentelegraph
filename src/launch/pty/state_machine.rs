@@ -201,12 +201,21 @@ impl PromptPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelPhase {
     Armed,
-    Fired,
+    Triggered { recorded_surface: bool },
 }
 
 impl CancelPhase {
     pub(super) const fn is_armed(self) -> bool {
         matches!(self, Self::Armed)
+    }
+
+    pub(super) const fn has_recorded_surface(self) -> bool {
+        matches!(
+            self,
+            Self::Triggered {
+                recorded_surface: true
+            }
+        )
     }
 }
 
@@ -257,10 +266,11 @@ fn step_cancel(
     let (next_prompt, mut effects) = cancel_prompt_phase(prompt);
     let next_cancel = match cancel {
         CancelPhase::Armed => {
+            let recorded_surface = conversation_id.is_some();
             effects.push(PtyEffect::TriggerCancel { conversation_id });
-            CancelPhase::Fired
+            CancelPhase::Triggered { recorded_surface }
         }
-        CancelPhase::Fired => CancelPhase::Fired,
+        CancelPhase::Triggered { recorded_surface } => CancelPhase::Triggered { recorded_surface },
     };
     if let Some(sig) = forwarded_signal {
         effects.push(PtyEffect::ForwardSignal(sig));
@@ -304,10 +314,10 @@ pub(super) fn step_pty(
                 active @ (PromptPhase::WaitingBoth { .. }
                 | PromptPhase::WaitingMcp { .. }
                 | PromptPhase::WaitingTui { .. }),
-                CancelPhase::Fired,
+                triggered @ CancelPhase::Triggered { .. },
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, CancelPhase::Fired, effects)
+                (next_prompt, triggered, effects)
             }
             (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
             (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
@@ -336,10 +346,10 @@ pub(super) fn step_pty(
                 active @ (PromptPhase::WaitingBoth { .. }
                 | PromptPhase::WaitingMcp { .. }
                 | PromptPhase::WaitingTui { .. }),
-                CancelPhase::Fired,
+                triggered @ CancelPhase::Triggered { .. },
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, CancelPhase::Fired, effects)
+                (next_prompt, triggered, effects)
             }
             (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
             (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
@@ -358,10 +368,10 @@ pub(super) fn step_pty(
                 active @ (PromptPhase::WaitingBoth { .. }
                 | PromptPhase::WaitingMcp { .. }
                 | PromptPhase::WaitingTui { .. }),
-                CancelPhase::Fired,
+                triggered @ CancelPhase::Triggered { .. },
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, CancelPhase::Fired, effects)
+                (next_prompt, triggered, effects)
             }
             (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
                 PromptPhase::WaitingBoth { prompt },
@@ -709,13 +719,19 @@ mod tests {
                 proptest::prop_assert!(sm.cancel_conversation_ids.len() <= 1);
                 proptest::prop_assert_eq!(
                     sm.cancel_conversation_ids.len() == 1,
-                    sm.cancel_phase == CancelPhase::Fired
+                    matches!(sm.cancel_phase, CancelPhase::Triggered { .. })
+                );
+                proptest::prop_assert_eq!(
+                    sm.cancel_phase.has_recorded_surface(),
+                    sm.cancel_conversation_ids
+                        .first()
+                        .is_some_and(Option::is_some)
                 );
 
                 // Never inject after cancel has fired.
-                if prev_cancel == CancelPhase::Fired {
+                if matches!(prev_cancel, CancelPhase::Triggered { .. }) {
                     proptest::prop_assert_eq!(sm.injected_prompts.len(), prev_injections);
-                    proptest::prop_assert_eq!(sm.cancel_phase, CancelPhase::Fired);
+                    proptest::prop_assert_eq!(sm.cancel_phase, prev_cancel);
                 }
 
                 // Done is absorbing.
@@ -801,7 +817,7 @@ mod tests {
 
     #[test]
     fn step_pty_differential_active_prompt_with_cancel_already_fired_never_injects() {
-        // Defensive arms: even if constructed directly with CancelPhase::Fired,
+        // Defensive arms: even if constructed directly with CancelPhase::Triggered,
         // prompt events never emit InjectPrompt and always clean up into Done.
         let cases = [
             (
@@ -823,16 +839,19 @@ mod tests {
                 vec![],
             ),
         ];
-        for (phase, expected_fx) in cases {
-            for ev in [
-                PtyEvent::TuiReady,
-                PtyEvent::McpReady,
-                PtyEvent::FallbackExpired,
-            ] {
-                let (p, c, fx) = step_pty(phase.clone(), CancelPhase::Fired, ev);
-                assert_eq!(p, PromptPhase::Done);
-                assert_eq!(c, CancelPhase::Fired);
-                assert_eq!(fx, expected_fx);
+        for recorded_surface in [false, true] {
+            let triggered = CancelPhase::Triggered { recorded_surface };
+            for (phase, expected_fx) in &cases {
+                for ev in [
+                    PtyEvent::TuiReady,
+                    PtyEvent::McpReady,
+                    PtyEvent::FallbackExpired,
+                ] {
+                    let (p, c, fx) = step_pty(phase.clone(), triggered, ev);
+                    assert_eq!(p, PromptPhase::Done);
+                    assert_eq!(c, triggered);
+                    assert_eq!(&fx, expected_fx);
+                }
             }
         }
     }
@@ -847,7 +866,12 @@ mod tests {
             PtyEvent::SigTerm,
         );
         assert_eq!(p, PromptPhase::Done);
-        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            c,
+            CancelPhase::Triggered {
+                recorded_surface: false
+            }
+        );
         assert_eq!(
             fx,
             vec![
@@ -862,7 +886,12 @@ mod tests {
 
         let (p, c, fx) = step_pty(p, c, PtyEvent::SigHup);
         assert_eq!(p, PromptPhase::Done);
-        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            c,
+            CancelPhase::Triggered {
+                recorded_surface: false
+            }
+        );
         assert_eq!(fx, vec![PtyEffect::ForwardSignal(Signal::HUP)]);
 
         let (p, c, fx) = step_pty(
@@ -873,7 +902,12 @@ mod tests {
             },
         );
         assert_eq!(p, PromptPhase::Done);
-        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            c,
+            CancelPhase::Triggered {
+                recorded_surface: false
+            }
+        );
         assert!(fx.is_empty());
     }
 
@@ -887,7 +921,12 @@ mod tests {
             },
         );
         assert_eq!(p, PromptPhase::Done);
-        assert_eq!(c, CancelPhase::Fired);
+        assert_eq!(
+            c,
+            CancelPhase::Triggered {
+                recorded_surface: true
+            }
+        );
         assert_eq!(
             fx,
             vec![PtyEffect::TriggerCancel {

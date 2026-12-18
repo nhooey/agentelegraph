@@ -2,8 +2,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use agentelegraph::core::env::{ENV_TMUX, ENV_TMUX_PANE};
+
 use crate::cli::DriverError;
-use crate::state::{MuxObservedState, MuxPane, MuxWindow, find_on_path};
+use crate::state::{MuxObservedState, MuxPane, MuxWindow, PaneLiveness, find_on_path};
 
 pub(crate) fn socket_name(run_id: &str) -> String {
     format!("agentelegraph-e2e-{run_id}")
@@ -20,8 +22,8 @@ pub(crate) fn pane_title(run_id: &str, role: &str) -> String {
 fn tmux_cmd(run_id: &str) -> Command {
     let socket = socket_name(run_id);
     let mut cmd = Command::new("tmux");
-    cmd.env_remove("TMUX")
-        .env_remove("TMUX_PANE")
+    cmd.env_remove(ENV_TMUX)
+        .env_remove(ENV_TMUX_PANE)
         .args(["-L", &socket, "-f", "/dev/null"]);
     cmd
 }
@@ -84,11 +86,12 @@ pub(crate) fn parse_tmux_panes(raw: &str, prefix: &str) -> Vec<MuxPane> {
             let role = title
                 .strip_prefix(prefix)
                 .map_or_else(|| parts[1].to_owned(), str::to_owned);
-            let alive = parts[3] == "0";
-            let dead_status = if alive {
-                None
+            let liveness = if parts[3] == "0" {
+                PaneLiveness::Alive
             } else {
-                parts[4].parse::<i32>().ok()
+                PaneLiveness::Dead {
+                    exit_status: parts[4].parse::<i32>().ok(),
+                }
             };
             Some(MuxPane {
                 pane_id: parts[0].to_owned(),
@@ -96,8 +99,7 @@ pub(crate) fn parse_tmux_panes(raw: &str, prefix: &str) -> Vec<MuxPane> {
                 title,
                 role,
                 pid: parts[2].parse::<u32>().ok(),
-                alive,
-                dead_status,
+                liveness,
             })
         })
         .collect()
@@ -216,7 +218,7 @@ pub(crate) fn ensure_pane(
 
     let obs = observe(run_id);
     if let Some(existing) = obs.panes.iter().find(|p| p.window_name == role) {
-        if existing.title == expected_title && existing.alive {
+        if existing.title == expected_title && existing.liveness.is_alive() {
             return Ok(());
         }
         let mut args: Vec<String> = vec![
@@ -391,12 +393,12 @@ mod tests {
         );
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].role, "broker");
-        assert!(panes[0].alive);
+        assert!(panes[0].liveness.is_alive());
         assert_eq!(panes[0].pid, Some(1234));
-        assert_eq!(panes[0].dead_status, None);
+        assert_eq!(panes[0].liveness.dead_status(), None);
 
         assert_eq!(panes[1].role, "peer-alpha");
-        assert!(!panes[1].alive);
-        assert_eq!(panes[1].dead_status, Some(137));
+        assert!(!panes[1].liveness.is_alive());
+        assert_eq!(panes[1].liveness.dead_status(), Some(137));
     }
 }

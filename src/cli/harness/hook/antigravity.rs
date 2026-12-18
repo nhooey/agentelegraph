@@ -96,7 +96,7 @@ pub(super) fn run_post_register(
         &input,
         state_dir.as_deref(),
         env_conv_id.as_deref(),
-        surface_key.as_deref(),
+        surface_key.as_ref(),
         cwd.as_deref(),
         now_unix_ms(),
     ) {
@@ -138,7 +138,7 @@ pub(super) async fn run_stop() -> ExitCode {
         enabled,
         state_dir: state_dir.as_deref(),
         env_conversation_id: env_conv_id.as_deref(),
-        surface_key: surface_key.as_deref(),
+        surface_key: surface_key.as_ref(),
         cwd: cwd.as_deref(),
         launch_name: launch_name.as_deref(),
         broker_client: broker_client.as_ref(),

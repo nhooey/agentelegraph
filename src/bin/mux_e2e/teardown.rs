@@ -202,7 +202,10 @@ async fn wait_termination_signal() {
     }
 }
 
-pub(crate) async fn cmd_run(cfg: &RunConfig, resolved_broker_bin: &str) -> Result<u8, DriverError> {
+pub(crate) async fn cmd_run(
+    cfg: &RunConfig,
+    resolved_broker_bin: &Path,
+) -> Result<u8, DriverError> {
     if cfg.dry_run {
         let desired = compute_desired_spec(cfg, resolved_broker_bin);
         let obs = observe_state(cfg, &desired).await;

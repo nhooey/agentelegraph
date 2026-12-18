@@ -287,7 +287,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         inputs.filtered_extra_args = rewrite_agy_continue_arg(
             inputs.harness,
             &inputs.filtered_extra_args,
-            surface_conversation_id.as_deref(),
+            surface_conversation_id.as_ref().map(|id| id.as_str()),
         );
     }
     let tty_available = should_query_broker_for_prompt(

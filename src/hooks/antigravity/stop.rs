@@ -9,11 +9,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client::BrokerClient;
-use crate::core::{RecipientStatus, RegisterMode};
+use crate::core::{RecipientStatus, RegisterMode, SessionId};
 use crate::protocol::http::SessionSummaryDto;
 use crate::util::xdg::non_empty_trimmed;
 
-use super::state_cache::{load_conversation_state, load_surface_conversation_state};
+use super::state_cache::{SurfaceKey, load_conversation_state, load_surface_conversation_state};
 
 /// Continuation reason emitted when a `listen`-mode session stops without an active listener.
 pub const REPARK_CONTINUE_REASON: &str =
@@ -98,7 +98,7 @@ pub struct AntigravityStopContext<'a> {
     pub enabled: bool,
     pub state_dir: Option<&'a Path>,
     pub env_conversation_id: Option<&'a str>,
-    pub surface_key: Option<&'a str>,
+    pub surface_key: Option<&'a SurfaceKey>,
     pub cwd: Option<&'a Path>,
     pub launch_name: Option<&'a str>,
     pub broker_client: Option<&'a BrokerClient>,
@@ -146,7 +146,10 @@ fn resolve_stop_session_id(
 
     if let (Some(state_dir), Some(cid)) = (ctx.state_dir, conv_id)
         && let Some(state) = load_conversation_state(state_dir, cid)
-        && let Some(sid) = non_empty_trimmed(state.session_id.as_deref())
+        && let Some(sid) = state
+            .session_id
+            .as_ref()
+            .map(SessionId::as_str)
             .or_else(|| non_empty_trimmed(state.title.as_deref()))
     {
         return Some(sid.to_owned());
@@ -156,13 +159,16 @@ fn resolve_stop_session_id(
         (ctx.state_dir, ctx.surface_key, ctx.cwd)
         && let Some(surface) = load_surface_conversation_state(state_dir, surface_key, cwd)
     {
-        if let Some(state) = load_conversation_state(state_dir, &surface.conversation_id)
-            && let Some(sid) = non_empty_trimmed(state.session_id.as_deref())
+        if let Some(state) = load_conversation_state(state_dir, surface.conversation_id.as_str())
+            && let Some(sid) = state
+                .session_id
+                .as_ref()
+                .map(SessionId::as_str)
                 .or_else(|| non_empty_trimmed(state.title.as_deref()))
         {
             return Some(sid.to_owned());
         }
-        if let Some(sid) = non_empty_trimmed(surface.session_id.as_deref()) {
+        if let Some(sid) = surface.session_id.as_ref().map(SessionId::as_str) {
             return Some(sid.to_owned());
         }
     }

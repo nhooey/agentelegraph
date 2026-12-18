@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::{
-    Backend, CheckpointSpec, DriverError, RunConfig, Scenario, TransportArg, WorkflowKind,
-    canonicalize_missing,
+    Backend, CheckpointSpec, DriverError, PeerHarness, RunConfig, Scenario, TransportArg,
+    WorkflowKind, canonicalize_missing,
 };
 use crate::mux_tmux;
 
@@ -39,23 +39,23 @@ pub(crate) struct DesiredBrokerSpec {
     pub(crate) role: String,
     pub(crate) window_name: String,
     pub(crate) pane_title: String,
-    pub(crate) work_dir: String,
-    pub(crate) launcher_path: String,
-    pub(crate) pid_file: String,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) launcher_path: PathBuf,
+    pub(crate) pid_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DesiredPeerSpec {
     pub(crate) role: String,
-    pub(crate) harness: String,
+    pub(crate) harness: PeerHarness,
     pub(crate) vendor: String,
     pub(crate) session_id: String,
     pub(crate) window_name: String,
     pub(crate) pane_title: String,
-    pub(crate) work_dir: String,
-    pub(crate) launcher_path: String,
-    pub(crate) pid_file: String,
-    pub(crate) config_marker: String,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) launcher_path: PathBuf,
+    pub(crate) pid_file: PathBuf,
+    pub(crate) config_marker: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,12 +66,12 @@ pub(crate) struct DesiredSpec {
     pub(crate) scenario: Scenario,
     pub(crate) transport: TransportArg,
     pub(crate) workflows: Vec<WorkflowKind>,
-    pub(crate) run_dir: String,
-    pub(crate) db_path: String,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) db_path: PathBuf,
     pub(crate) host: String,
     pub(crate) timeout_seconds: u64,
     pub(crate) checkpoints: Vec<CheckpointSpec>,
-    pub(crate) broker_bin: String,
+    pub(crate) broker_bin: PathBuf,
     pub(crate) mux: DesiredMuxSpec,
     pub(crate) broker: DesiredBrokerSpec,
     pub(crate) peers: Vec<DesiredPeerSpec>,
@@ -80,7 +80,7 @@ pub(crate) struct DesiredSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PeerStartupTiming {
     pub(crate) role: String,
-    pub(crate) harness: String,
+    pub(crate) harness: PeerHarness,
     pub(crate) session_id: String,
     pub(crate) pane_spawn_ms: u64,
     pub(crate) registered_ms: u64,
@@ -102,6 +102,68 @@ pub(crate) struct MuxWindow {
     pub(crate) pane_count: u64,
 }
 
+/// Lifecycle state of a multiplexer pane (alive vs exited with optional exit code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneLiveness {
+    Alive,
+    Dead { exit_status: Option<i32> },
+}
+
+impl PaneLiveness {
+    pub(crate) const fn is_alive(self) -> bool {
+        matches!(self, Self::Alive)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn dead_status(self) -> Option<i32> {
+        match self {
+            Self::Alive => None,
+            Self::Dead { exit_status } => exit_status,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PaneLivenessWire {
+    alive: bool,
+    dead_status: Option<i32>,
+}
+
+impl Serialize for PaneLiveness {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = match *self {
+            Self::Alive => PaneLivenessWire {
+                alive: true,
+                dead_status: None,
+            },
+            Self::Dead { exit_status } => PaneLivenessWire {
+                alive: false,
+                dead_status: exit_status,
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PaneLiveness {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PaneLivenessWire::deserialize(deserializer)?;
+        Ok(if wire.alive {
+            Self::Alive
+        } else {
+            Self::Dead {
+                exit_status: wire.dead_status,
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MuxPane {
     pub(crate) pane_id: String,
@@ -109,8 +171,8 @@ pub(crate) struct MuxPane {
     pub(crate) title: String,
     pub(crate) role: String,
     pub(crate) pid: Option<u32>,
-    pub(crate) alive: bool,
-    pub(crate) dead_status: Option<i32>,
+    #[serde(flatten)]
+    pub(crate) liveness: PaneLiveness,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,20 +186,96 @@ pub(crate) struct MuxObservedState {
     pub(crate) panes: Vec<MuxPane>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PidState {
-    pub(crate) pid: Option<u32>,
-    pub(crate) alive: bool,
-    pub(crate) matches_run: bool,
-    pub(crate) command: Option<String>,
+/// Observed status of a PID-file-tracked process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProcessStatus {
+    /// No valid PID file exists.
+    Missing,
+    /// PID file recorded `pid`, but the process is no longer alive.
+    Exited { pid: u32 },
+    /// Process `pid` is alive with optional command line inspection.
+    Running {
+        pid: u32,
+        matches_run: bool,
+        command: Option<String>,
+    },
+}
+
+impl ProcessStatus {
+    pub(crate) const fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Missing => None,
+            Self::Exited { pid } | Self::Running { pid, .. } => Some(*pid),
+        }
+    }
+
+    pub(crate) const fn is_alive(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    pub(crate) const fn matches_run(&self) -> bool {
+        matches!(
+            self,
+            Self::Running {
+                matches_run: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn command(&self) -> Option<&str> {
+        match self {
+            Self::Missing | Self::Exited { .. } => None,
+            Self::Running { command, .. } => command.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct BrokerProcessWire {
+    pid: Option<u32>,
+    pid_alive: bool,
+    pid_matches_run: bool,
+    command: Option<String>,
+}
+
+impl Serialize for ProcessStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = BrokerProcessWire {
+            pid: self.pid(),
+            pid_alive: self.is_alive(),
+            pid_matches_run: self.matches_run(),
+            command: self.command().map(ToOwned::to_owned),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProcessStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BrokerProcessWire::deserialize(deserializer)?;
+        Ok(match (wire.pid, wire.pid_alive) {
+            (Some(pid), true) => Self::Running {
+                pid,
+                matches_run: wire.pid_matches_run,
+                command: wire.command,
+            },
+            (Some(pid), false) => Self::Exited { pid },
+            (None, _) => Self::Missing,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BrokerObserved {
-    pub(crate) pid: Option<u32>,
-    pub(crate) pid_alive: bool,
-    pub(crate) pid_matches_run: bool,
-    pub(crate) command: Option<String>,
+    #[serde(flatten)]
+    pub(crate) process: ProcessStatus,
     pub(crate) healthz_ok: bool,
     pub(crate) healthz: Option<HealthResponse>,
     pub(crate) sessions: Vec<SessionSummaryDto>,
@@ -165,20 +303,100 @@ pub(crate) struct SqliteSummary {
     pub(crate) message_counts: MessageCounts,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct PeerObserved {
     pub(crate) role: String,
     pub(crate) session_id: String,
     pub(crate) work_dir_exists: bool,
     pub(crate) config_ready: bool,
-    pub(crate) pane_exists: bool,
-    pub(crate) pane_alive: bool,
-    pub(crate) pid: Option<u32>,
-    pub(crate) pid_alive: bool,
-    pub(crate) pid_matches_run: bool,
+    pub(crate) pane: Option<PaneLiveness>,
+    pub(crate) process: ProcessStatus,
     pub(crate) registered_in_http: bool,
     pub(crate) listening_in_http: bool,
     pub(crate) registered_in_sqlite: bool,
+}
+
+impl PeerObserved {
+    pub(crate) const fn pane_alive(&self) -> bool {
+        matches!(self.pane, Some(PaneLiveness::Alive))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerObservedWire {
+    role: String,
+    session_id: String,
+    work_dir_exists: bool,
+    config_ready: bool,
+    pane_exists: bool,
+    pane_alive: bool,
+    pid: Option<u32>,
+    pid_alive: bool,
+    pid_matches_run: bool,
+    registered_in_http: bool,
+    listening_in_http: bool,
+    registered_in_sqlite: bool,
+}
+
+impl Serialize for PeerObserved {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = PeerObservedWire {
+            role: self.role.clone(),
+            session_id: self.session_id.clone(),
+            work_dir_exists: self.work_dir_exists,
+            config_ready: self.config_ready,
+            pane_exists: self.pane.is_some(),
+            pane_alive: self.pane_alive(),
+            pid: self.process.pid(),
+            pid_alive: self.process.is_alive(),
+            pid_matches_run: self.process.matches_run(),
+            registered_in_http: self.registered_in_http,
+            listening_in_http: self.listening_in_http,
+            registered_in_sqlite: self.registered_in_sqlite,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerObserved {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PeerObservedWire::deserialize(deserializer)?;
+        let pane = if wire.pane_exists {
+            Some(if wire.pane_alive {
+                PaneLiveness::Alive
+            } else {
+                PaneLiveness::Dead { exit_status: None }
+            })
+        } else {
+            None
+        };
+        let process = match (wire.pid, wire.pid_alive) {
+            (Some(pid), true) => ProcessStatus::Running {
+                pid,
+                matches_run: wire.pid_matches_run,
+                command: None,
+            },
+            (Some(pid), false) => ProcessStatus::Exited { pid },
+            (None, _) => ProcessStatus::Missing,
+        };
+        Ok(Self {
+            role: wire.role,
+            session_id: wire.session_id,
+            work_dir_exists: wire.work_dir_exists,
+            config_ready: wire.config_ready,
+            pane,
+            process,
+            registered_in_http: wire.registered_in_http,
+            listening_in_http: wire.listening_in_http,
+            registered_in_sqlite: wire.registered_in_sqlite,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,7 +404,7 @@ pub(crate) struct ObservedState {
     pub(crate) run_id: String,
     pub(crate) backend: Backend,
     pub(crate) scenario: Scenario,
-    pub(crate) run_dir: String,
+    pub(crate) run_dir: PathBuf,
     pub(crate) workspace: WorkspaceObserved,
     pub(crate) mux: MuxObservedState,
     pub(crate) broker: BrokerObserved,
@@ -266,9 +484,9 @@ pub(crate) fn pane_title_for(backend: Backend, _run_id: &str, prefix: &str, role
     }
 }
 
-pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> DesiredSpec {
+pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &Path) -> DesiredSpec {
     let prefix = cfg.prefix();
-    let run_dir = cfg.run_dir.display().to_string();
+    let run_dir = &cfg.run_dir;
     let mux = match cfg.backend {
         Backend::Tmux => DesiredMuxSpec::Tmux {
             socket_name: prefix.clone(),
@@ -281,9 +499,9 @@ pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> Desired
         role: "broker".to_owned(),
         window_name: "broker".to_owned(),
         pane_title: pane_title_for(cfg.backend, &cfg.run_id, &prefix, "broker"),
-        work_dir: format!("{run_dir}/work-{prefix}-broker"),
-        launcher_path: format!("{run_dir}/bin/{prefix}-broker"),
-        pid_file: format!("{run_dir}/pids/broker.pid"),
+        work_dir: run_dir.join(format!("work-{prefix}-broker")),
+        launcher_path: run_dir.join("bin").join(format!("{prefix}-broker")),
+        pid_file: run_dir.join("pids").join("broker.pid"),
     };
 
     let peers = cfg
@@ -291,15 +509,17 @@ pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> Desired
         .iter()
         .map(|p| DesiredPeerSpec {
             role: p.role.clone(),
-            harness: p.harness.clone(),
+            harness: p.harness,
             vendor: p.vendor.clone(),
             session_id: format!("{prefix}-{}", p.role),
             window_name: p.role.clone(),
             pane_title: pane_title_for(cfg.backend, &cfg.run_id, &prefix, &p.role),
-            work_dir: format!("{run_dir}/work-{prefix}-{}", p.role),
-            launcher_path: format!("{run_dir}/bin/{prefix}-{}", p.role),
-            pid_file: format!("{run_dir}/pids/{}.pid", p.role),
-            config_marker: format!("{run_dir}/config/ready-{}.json", p.role),
+            work_dir: run_dir.join(format!("work-{prefix}-{}", p.role)),
+            launcher_path: run_dir.join("bin").join(format!("{prefix}-{}", p.role)),
+            pid_file: run_dir.join("pids").join(format!("{}.pid", p.role)),
+            config_marker: run_dir
+                .join("config")
+                .join(format!("ready-{}.json", p.role)),
         })
         .collect();
 
@@ -311,11 +531,11 @@ pub(crate) fn compute_desired_spec(cfg: &RunConfig, broker_bin: &str) -> Desired
         transport: cfg.transport,
         workflows: cfg.workflows.kinds(),
         run_dir: run_dir.clone(),
-        db_path: format!("{run_dir}/broker.sqlite3"),
+        db_path: run_dir.join("broker.sqlite3"),
         host: "127.0.0.1".to_owned(),
         timeout_seconds: cfg.timeout_seconds,
         checkpoints: cfg.checkpoints.clone(),
-        broker_bin: broker_bin.to_owned(),
+        broker_bin: broker_bin.to_path_buf(),
         mux,
         broker,
         peers,
@@ -370,7 +590,9 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
     let mux_ok = obs.mux.session_exists;
     let broker_pane = obs.mux.panes.iter().find(|p| p.role == "broker");
     let broker_pane_ok = broker_pane.is_some_and(|pane| {
-        pane.title == desired.broker.pane_title && pane.alive && obs.broker.pid_alive
+        pane.title == desired.broker.pane_title
+            && pane.liveness.is_alive()
+            && obs.broker.process.is_alive()
     });
     let broker_ready_ok = obs.broker.healthz_ok && obs.workspace.db_exists;
 
@@ -382,7 +604,7 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
     let mut operations = vec![
         make_op(OpSpec {
             id: "ensure-workspace".to_owned(),
-            target: desired.run_dir.clone(),
+            target: desired.run_dir.display().to_string(),
             depends_on: Vec::new(),
             precondition: "Parent --state-dir is writable and broker binary resolves".to_owned(),
             postcondition: "Run workspace, subdirs, role symlinks, and broker.port exist"
@@ -390,7 +612,7 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
             satisfied: ws_ok,
             create_summary: format!(
                 "Create run workspace {} and allocate loopback port",
-                desired.run_dir
+                desired.run_dir.display()
             ),
             repair_needed: false,
         }),
@@ -426,7 +648,7 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
                 "Start agentelegraph broker in pane {}",
                 desired.broker.pane_title
             ),
-            repair_needed: broker_pane.is_some_and(|pane| !pane.alive),
+            repair_needed: broker_pane.is_some_and(|pane| !pane.liveness.is_alive()),
         }),
         make_op(OpSpec {
             id: "ensure-broker-ready".to_owned(),
@@ -435,7 +657,7 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
             precondition: "Broker process is running in broker pane".to_owned(),
             postcondition: format!(
                 "GET /healthz returns status=ok and SQLite database exists at {}",
-                desired.db_path
+                desired.db_path.display()
             ),
             satisfied: broker_ready_ok,
             create_summary: "Wait for broker /healthz status=ok and SQLite schema initialization"
@@ -449,14 +671,14 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
         let pane = obs.mux.panes.iter().find(|item| item.role == p.role);
 
         let cfg_ok = po.is_some_and(|item| item.work_dir_exists && item.config_ready);
-        let peer_ok = pane.is_some_and(|item| item.alive)
+        let peer_ok = pane.is_some_and(|item| item.liveness.is_alive())
             && po.is_some_and(|item| {
-                item.pid_alive && item.registered_in_http && item.registered_in_sqlite
+                item.process.is_alive() && item.registered_in_http && item.registered_in_sqlite
             });
 
         operations.push(make_op(OpSpec {
             id: format!("ensure-config-{}", p.role),
-            target: p.work_dir.clone(),
+            target: p.work_dir.display().to_string(),
             depends_on: vec!["ensure-broker-ready".to_owned()],
             precondition: "Broker port is allocated and GET /healthz returns ok".to_owned(),
             postcondition: format!(
@@ -487,7 +709,7 @@ pub(crate) fn build_plan(desired: &DesiredSpec, obs: &ObservedState) -> Reconcil
                 "Ensure mux pane and start interactive peer {}",
                 p.session_id
             ),
-            repair_needed: pane.is_some_and(|item| !item.alive),
+            repair_needed: pane.is_some_and(|item| !item.liveness.is_alive()),
         }));
     }
 
@@ -568,7 +790,8 @@ pub(crate) fn render_observe_human(obs: &ObservedState) -> String {
         .map_or_else(|| "none".to_owned(), |p| p.to_string());
     let broker_pid_display = obs
         .broker
-        .pid
+        .process
+        .pid()
         .map_or_else(|| "none".to_owned(), |p| p.to_string());
 
     out.push_str(&format!(
@@ -579,7 +802,8 @@ pub(crate) fn render_observe_human(obs: &ObservedState) -> String {
     ));
     out.push_str(&format!(
         "  run_dir:    {} (exists={})\n",
-        obs.run_dir, obs.workspace.run_dir_exists
+        obs.run_dir.display(),
+        obs.workspace.run_dir_exists
     ));
     out.push_str(&format!(
         "  mux:        {} (server_alive={}, session_exists={})\n",
@@ -587,17 +811,21 @@ pub(crate) fn render_observe_human(obs: &ObservedState) -> String {
     ));
     out.push_str(&format!(
         "  broker:     port={} healthz_ok={} pid={} alive={}\n",
-        port_display, obs.broker.healthz_ok, broker_pid_display, obs.broker.pid_alive
+        port_display,
+        obs.broker.healthz_ok,
+        broker_pid_display,
+        obs.broker.process.is_alive()
     ));
     for peer in &obs.peers {
         let pid_display = peer
-            .pid
+            .process
+            .pid()
             .map_or_else(|| "none".to_owned(), |p| p.to_string());
         out.push_str(&format!(
             "  peer {:<10} session={} pane_alive={} pid={} http={} sqlite={}\n",
             peer.role,
             peer.session_id,
-            peer.pane_alive,
+            peer.pane_alive(),
             pid_display,
             peer.registered_in_http,
             peer.registered_in_sqlite
@@ -637,19 +865,19 @@ pub(crate) fn find_on_path(binary: &str) -> Option<PathBuf> {
 
 pub(crate) fn resolve_broker_bin_optional(
     broker_bin_opt: Option<&str>,
-) -> Result<String, DriverError> {
+) -> Result<PathBuf, DriverError> {
     if let Some(raw) = broker_bin_opt {
         if raw.contains('/') {
             let p = Path::new(raw);
             if is_executable_file(p) {
-                return Ok(canonicalize_missing(p).display().to_string());
+                return Ok(canonicalize_missing(p));
             }
             return Err(DriverError::Runtime(format!(
                 "--broker-bin is not executable: {raw}"
             )));
         }
         if let Some(found) = find_on_path(raw) {
-            return Ok(canonicalize_missing(&found).display().to_string());
+            return Ok(canonicalize_missing(&found));
         }
         return Err(DriverError::Runtime(format!(
             "--broker-bin not found on PATH: {raw}"
@@ -657,14 +885,14 @@ pub(crate) fn resolve_broker_bin_optional(
     }
 
     if let Some(found) = find_on_path("agentelegraph") {
-        Ok(canonicalize_missing(&found).display().to_string())
+        Ok(canonicalize_missing(&found))
     } else {
-        Ok("agentelegraph".to_owned())
+        Ok(PathBuf::from("agentelegraph"))
     }
 }
 
-pub(crate) fn require_broker_bin_ready(resolved: &str) -> Result<PathBuf, DriverError> {
-    if resolved == "agentelegraph" {
+pub(crate) fn require_broker_bin_ready(resolved: &Path) -> Result<PathBuf, DriverError> {
+    if resolved == Path::new("agentelegraph") {
         let found = find_on_path("agentelegraph").ok_or_else(|| {
             DriverError::Runtime(
                 "agentelegraph binary not found on PATH (pass --broker-bin <path>)".to_owned(),
@@ -672,13 +900,13 @@ pub(crate) fn require_broker_bin_ready(resolved: &str) -> Result<PathBuf, Driver
         })?;
         return Ok(canonicalize_missing(&found));
     }
-    let path = Path::new(resolved);
-    if !is_executable_file(path) {
+    if !is_executable_file(resolved) {
         return Err(DriverError::Runtime(format!(
-            "broker binary is not executable: {resolved}"
+            "broker binary is not executable: {}",
+            resolved.display()
         )));
     }
-    Ok(canonicalize_missing(path))
+    Ok(canonicalize_missing(resolved))
 }
 
 pub(crate) fn elapsed_ms(since: tokio::time::Instant) -> u64 {
@@ -760,22 +988,18 @@ pub(crate) fn read_pid_file(pid_file: &Path) -> Option<u32> {
     trimmed.parse::<u32>().ok()
 }
 
-pub(crate) fn read_pid_state(pid_file: &Path, run_id: &str) -> PidState {
+pub(crate) fn read_pid_state(pid_file: &Path, run_id: &str) -> ProcessStatus {
     let Some(pid) = read_pid_file(pid_file) else {
-        return PidState {
-            pid: None,
-            alive: false,
-            matches_run: false,
-            command: None,
-        };
+        return ProcessStatus::Missing;
     };
-    let alive = pid_is_alive(pid);
+    if !pid_is_alive(pid) {
+        return ProcessStatus::Exited { pid };
+    }
     let command = read_process_cmdline(pid);
     let needle = format!("agentelegraph-e2e-{run_id}");
     let matches_run = command.as_deref().is_some_and(|cmd| cmd.contains(&needle));
-    PidState {
-        pid: Some(pid),
-        alive,
+    ProcessStatus::Running {
+        pid,
         matches_run,
         command,
     }
@@ -903,9 +1127,9 @@ pub(crate) fn mux_observe_for(cfg: &RunConfig) -> MuxObservedState {
 
 pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> ObservedState {
     let run_dir_exists = cfg.run_dir.is_dir();
-    let db_path = Path::new(&desired.db_path);
+    let db_path = desired.db_path.as_path();
     let db_exists = db_path.is_file();
-    let broker_launcher_path = Path::new(&desired.broker.launcher_path);
+    let broker_launcher_path = desired.broker.launcher_path.as_path();
     let broker_launcher_exists = broker_launcher_path.symlink_metadata().is_ok()
         && (broker_launcher_path.is_symlink() || is_executable_file(broker_launcher_path));
     let broker_port = read_broker_port(&cfg.run_dir);
@@ -918,7 +1142,7 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
     };
 
     let mux = mux_observe_for(cfg);
-    let broker_pid_state = read_pid_state(Path::new(&desired.broker.pid_file), &cfg.run_id);
+    let broker_process = read_pid_state(&desired.broker.pid_file, &cfg.run_id);
 
     let (healthz_ok, healthz, sessions_http) = if let Some(port) = broker_port {
         let base_url = format!("http://127.0.0.1:{port}");
@@ -941,10 +1165,7 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
     };
 
     let broker = BrokerObserved {
-        pid: broker_pid_state.pid,
-        pid_alive: broker_pid_state.alive,
-        pid_matches_run: broker_pid_state.matches_run,
-        command: broker_pid_state.command,
+        process: broker_process,
         healthz_ok,
         healthz,
         sessions: sessions_http,
@@ -956,12 +1177,14 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
         .peers
         .iter()
         .map(|p| {
-            let work_dir_exists = Path::new(&p.work_dir).is_dir();
-            let config_ready = Path::new(&p.config_marker).is_file();
-            let pid_state = read_pid_state(Path::new(&p.pid_file), &cfg.run_id);
-            let matching_pane = mux.panes.iter().find(|pane| pane.role == p.role);
-            let pane_exists = matching_pane.is_some();
-            let pane_alive = matching_pane.is_some_and(|pane| pane.alive);
+            let work_dir_exists = p.work_dir.is_dir();
+            let config_ready = p.config_marker.is_file();
+            let process = read_pid_state(&p.pid_file, &cfg.run_id);
+            let pane = mux
+                .panes
+                .iter()
+                .find(|pane| pane.role == p.role)
+                .map(|pane| pane.liveness);
             let registered_in_http = broker
                 .sessions
                 .iter()
@@ -974,11 +1197,8 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
                 session_id: p.session_id.clone(),
                 work_dir_exists,
                 config_ready,
-                pane_exists,
-                pane_alive,
-                pid: pid_state.pid,
-                pid_alive: pid_state.alive,
-                pid_matches_run: pid_state.matches_run,
+                pane,
+                process,
                 registered_in_http,
                 listening_in_http,
                 registered_in_sqlite,
@@ -1012,4 +1232,96 @@ pub(crate) fn to_compact_json<T: Serialize>(value: &T) -> Result<String, DriverE
 pub(crate) fn value_to_pretty_json(value: &Value) -> Result<String, DriverError> {
     serde_json::to_string_pretty(value)
         .map_err(|err| DriverError::Runtime(format!("JSON serialization failed: {err}")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use agentelegraph::core::Harness;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn pane_liveness_and_process_status_preserve_wire_json_contract() {
+        let alive_pane = MuxPane {
+            pane_id: "%0".to_owned(),
+            window_name: "broker".to_owned(),
+            title: "run:broker".to_owned(),
+            role: "broker".to_owned(),
+            pid: Some(42),
+            liveness: PaneLiveness::Alive,
+        };
+        let alive_val = serde_json::to_value(&alive_pane).unwrap();
+        assert_eq!(alive_val["alive"], true);
+        assert_eq!(alive_val["dead_status"], Value::Null);
+        let decoded_alive: MuxPane = serde_json::from_value(alive_val).unwrap();
+        assert_eq!(decoded_alive.liveness, PaneLiveness::Alive);
+
+        let dead_pane = MuxPane {
+            liveness: PaneLiveness::Dead {
+                exit_status: Some(137),
+            },
+            ..alive_pane
+        };
+        let dead_val = serde_json::to_value(&dead_pane).unwrap();
+        assert_eq!(dead_val["alive"], false);
+        assert_eq!(dead_val["dead_status"], 137);
+        let decoded_dead: MuxPane = serde_json::from_value(dead_val).unwrap();
+        assert_eq!(
+            decoded_dead.liveness,
+            PaneLiveness::Dead {
+                exit_status: Some(137)
+            }
+        );
+
+        let running = ProcessStatus::Running {
+            pid: 99,
+            matches_run: true,
+            command: Some("agentelegraph serve".to_owned()),
+        };
+        let running_val = serde_json::to_value(&running).unwrap();
+        assert_eq!(
+            running_val,
+            json!({
+                "pid": 99,
+                "pid_alive": true,
+                "pid_matches_run": true,
+                "command": "agentelegraph serve"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProcessStatus>(running_val).unwrap(),
+            running
+        );
+
+        let peer = PeerObserved {
+            role: "peer-alpha".to_owned(),
+            session_id: "run-peer-alpha".to_owned(),
+            work_dir_exists: true,
+            config_ready: true,
+            pane: Some(PaneLiveness::Alive),
+            process: ProcessStatus::Exited { pid: 55 },
+            registered_in_http: true,
+            listening_in_http: false,
+            registered_in_sqlite: true,
+        };
+        let peer_val = serde_json::to_value(&peer).unwrap();
+        assert_eq!(peer_val["pane_exists"], true);
+        assert_eq!(peer_val["pane_alive"], true);
+        assert_eq!(peer_val["pid"], 55);
+        assert_eq!(peer_val["pid_alive"], false);
+        assert_eq!(peer_val["pid_matches_run"], false);
+
+        // PeerHarness wire representation matches Harness binary names and "mock".
+        assert_eq!(serde_json::to_value(PeerHarness::Mock).unwrap(), "mock");
+        assert_eq!(
+            serde_json::to_value(PeerHarness::Live(Harness::Antigravity)).unwrap(),
+            "agy"
+        );
+        assert_eq!(
+            serde_json::from_value::<PeerHarness>(json!("claude")).unwrap(),
+            PeerHarness::Live(Harness::ClaudeCode)
+        );
+    }
 }

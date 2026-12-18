@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::core::SessionId;
 use crate::hooks::{
     is_register_tool_name, is_wait_for_message_tool_name, unwrap_tool_response_json_matching,
 };
@@ -12,7 +13,7 @@ use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
 use super::state_cache::{
-    antigravity_app_data_dir_from_env, detect_antigravity_host_runtime_from_env,
+    SurfaceKey, antigravity_app_data_dir_from_env, detect_antigravity_host_runtime_from_env,
     load_conversation_state, record_registration_credentials_with_provenance,
     record_surface_conversation_state,
 };
@@ -67,7 +68,7 @@ pub fn evaluate_post_register_with_surface(
     raw_json: &str,
     state_dir: Option<&Path>,
     fallback_conversation_id: Option<&str>,
-    surface_key: Option<&str>,
+    surface_key: Option<&SurfaceKey>,
     fallback_cwd: Option<&Path>,
     now_ms: i64,
 ) -> Option<AntigravityPostRegisterOutcome> {
@@ -244,7 +245,7 @@ fn resolve_registered_session_id(
     extract_registered_session_id(envelope)
         .or_else(|| extract_payload_tool_session_id(payload))
         .or_else(|| extract_first_message_to_session(envelope))
-        .or_else(|| cached.and_then(|s| non_empty_trimmed(s.session_id.as_deref())))
+        .or_else(|| cached.and_then(|s| s.session_id.as_ref().map(SessionId::as_str)))
         .or_else(|| cached.and_then(|s| non_empty_trimmed(s.title.as_deref())))
         .map(ToOwned::to_owned)
 }
@@ -307,8 +308,17 @@ mod tests {
 
         let cached = load_conversation_state(state_dir.path(), "conv-post").unwrap();
         assert_eq!(cached.title.as_deref(), Some("agy-worker"));
-        assert_eq!(cached.session_id.as_deref(), Some("agy-worker"));
-        assert_eq!(cached.session_secret.as_deref(), Some("sec-post-123"));
+        assert_eq!(
+            cached.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-worker")
+        );
+        assert_eq!(
+            cached
+                .session_secret
+                .as_ref()
+                .map(crate::core::SessionSecret::as_str),
+            Some("sec-post-123")
+        );
         assert_eq!(cached.updated_at_ms, 2_000);
 
         // Falls back to ANTIGRAVITY_CONVERSATION_ID when stdin omits conversationId.
@@ -332,7 +342,10 @@ mod tests {
         let cached_fallback =
             load_conversation_state(state_dir.path(), "conv-env-fallback").unwrap();
         assert_eq!(
-            cached_fallback.session_secret.as_deref(),
+            cached_fallback
+                .session_secret
+                .as_ref()
+                .map(crate::core::SessionSecret::as_str),
             Some("sec-fallback-456")
         );
 
@@ -375,11 +388,12 @@ mod tests {
         })
         .to_string();
 
+        let surface_key = SurfaceKey::Cmux("surface:99".to_owned());
         let outcome = evaluate_post_register_with_surface(
             &payload,
             Some(state_dir.path()),
             None,
-            Some("cmux:surface:99"),
+            Some(&surface_key),
             Some(ws.path()),
             5_000,
         )
@@ -388,10 +402,12 @@ mod tests {
         assert!(outcome.cached);
 
         let surface =
-            load_surface_conversation_state(state_dir.path(), "cmux:surface:99", ws.path())
-                .unwrap();
+            load_surface_conversation_state(state_dir.path(), &surface_key, ws.path()).unwrap();
         assert_eq!(surface.conversation_id, "conv-post-surf");
-        assert_eq!(surface.session_id.as_deref(), Some("agy-surf-peer"));
+        assert_eq!(
+            surface.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-surf-peer")
+        );
         assert_eq!(surface.updated_at_ms, 5_000);
     }
 
@@ -477,8 +493,17 @@ mod tests {
 
             let cached = load_conversation_state(state_dir.path(), "conv-alt").unwrap();
             assert_eq!(cached.title.as_deref(), Some("initial-title"));
-            assert_eq!(cached.session_id.as_deref(), Some("agy-alt-peer"));
-            assert_eq!(cached.session_secret.as_deref(), Some("sec-alt-999"));
+            assert_eq!(
+                cached.session_id.as_ref().map(SessionId::as_str),
+                Some("agy-alt-peer")
+            );
+            assert_eq!(
+                cached
+                    .session_secret
+                    .as_ref()
+                    .map(crate::core::SessionSecret::as_str),
+                Some("sec-alt-999")
+            );
             assert_eq!(cached.updated_at_ms, now_ms);
         }
 
@@ -539,8 +564,17 @@ mod tests {
 
         let cached = load_conversation_state(state_dir.path(), "conv-wait-auto").unwrap();
         assert_eq!(cached.title.as_deref(), Some("agy-wait-auto"));
-        assert_eq!(cached.session_id.as_deref(), Some("agy-wait-auto"));
-        assert_eq!(cached.session_secret.as_deref(), Some("sec-w1"));
+        assert_eq!(
+            cached.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-wait-auto")
+        );
+        assert_eq!(
+            cached
+                .session_secret
+                .as_ref()
+                .map(crate::core::SessionSecret::as_str),
+            Some("sec-w1")
+        );
         assert_eq!(cached.updated_at_ms, 2_000);
 
         // 2. Direct wait_for_message omitting tool_input resolves session_id from messages[0].to_session.
@@ -566,7 +600,13 @@ mod tests {
         assert_eq!(direct_out.registered_session_id, "agy-wait-direct");
         assert!(direct_out.cached);
         let cached_direct = load_conversation_state(state_dir.path(), "conv-wait-direct").unwrap();
-        assert_eq!(cached_direct.session_secret.as_deref(), Some("sec-w2"));
+        assert_eq!(
+            cached_direct
+                .session_secret
+                .as_ref()
+                .map(crate::core::SessionSecret::as_str),
+            Some("sec-w2")
+        );
 
         // 3. wait_for_message without session_secret is ignored cleanly.
         let wait_no_secret = json!({

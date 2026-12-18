@@ -7,11 +7,14 @@ use serde_json::{Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
+use crate::core::env::{
+    ENV_ANTIGRAVITY_CONVERSATION_ID, ENV_ANTIGRAVITY_CSRF_TOKEN, ENV_ANTIGRAVITY_LS_ADDRESS,
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME,
+};
 use crate::core::{
-    ProgrammaticRenderPolicy, RegisterMode, RenderTarget, format_registration_with_style,
+    ProgrammaticRenderPolicy, RegisterMode, RenderTarget, SessionId, format_registration_with_style,
 };
 use crate::hooks::timing::parse_register_prompt;
-use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -22,7 +25,7 @@ use super::client::{
 };
 use super::state_cache::{
     AntigravityConversationState, AntigravityHostRuntime, ConversationStateUpdate,
-    ENV_ANTIGRAVITY_APP_DATA_DIR, default_state_dir, detect_antigravity_host_runtime,
+    ENV_ANTIGRAVITY_APP_DATA_DIR, SurfaceKey, default_state_dir, detect_antigravity_host_runtime,
     detect_antigravity_host_runtime_with, inspect_transcript_tail,
     is_duplicate_pre_invocation_with_step_and_record, load_conversation_state,
     merge_conversation_state, record_conversation_title,
@@ -55,7 +58,7 @@ pub struct AntigravitySessionStartEnv {
     pub csrf_token: Option<String>,
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
-    pub surface_key: Option<String>,
+    pub surface_key: Option<SurfaceKey>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub agy_version: Option<String>,
@@ -82,9 +85,9 @@ impl AntigravitySessionStartEnv {
         Self {
             launch_name: clean(ENV_LAUNCH_NAME),
             launch_mode,
-            ls_address: clean("ANTIGRAVITY_LS_ADDRESS"),
-            csrf_token: clean("ANTIGRAVITY_CSRF_TOKEN"),
-            conversation_id: clean("ANTIGRAVITY_CONVERSATION_ID"),
+            ls_address: clean(ENV_ANTIGRAVITY_LS_ADDRESS),
+            csrf_token: clean(ENV_ANTIGRAVITY_CSRF_TOKEN),
+            conversation_id: clean(ENV_ANTIGRAVITY_CONVERSATION_ID),
             state_dir: None,
             surface_key,
             cwd: None,
@@ -299,8 +302,11 @@ pub(super) async fn attempt_http_pre_register(
     cached_state: Option<&AntigravityConversationState>,
 ) -> Option<RegisterResponse> {
     let matching_secret = cached_state.and_then(|state| {
-        if non_empty_trimmed(state.session_id.as_deref()) == Some(session_id) {
-            non_empty_trimmed(state.session_secret.as_deref()).map(ToOwned::to_owned)
+        if state.session_id.as_ref().map(SessionId::as_str) == Some(session_id) {
+            state
+                .session_secret
+                .as_ref()
+                .map(|secret| secret.as_str().to_owned())
         } else {
             None
         }
@@ -351,9 +357,9 @@ pub fn format_resumed_session_start_system_message(
     state: &AntigravityConversationState,
 ) -> Option<Value> {
     let title = non_empty_trimmed(state.title.as_deref());
-    let session_id = non_empty_trimmed(state.session_id.as_deref());
+    let session_id = state.session_id.as_ref().map(SessionId::as_str);
     let expected = title.or(session_id)?;
-    let has_secret = non_empty_trimmed(state.session_secret.as_deref()).is_some();
+    let has_secret = state.session_secret.is_some();
 
     let identity_summary = match (title, session_id) {
         (Some(t), Some(sid)) if t == sid => {
@@ -397,6 +403,141 @@ pub fn format_resumed_session_start_system_message(
     }))
 }
 
+/// Explicit lifecycle mode for an Antigravity `SessionStart` hook invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStartMode {
+    /// Fresh or named launch with an explicit `AGENTELEGRAPH_LAUNCH_NAME`.
+    NamedLaunch { launch_name: String },
+    /// Resumed session (`AGENTELEGRAPH_LAUNCH_NAME` absent) with a cached conversation title.
+    ResumedWithCachedTitle { title: String },
+    /// Resumed session without a cached conversation title (may query live `ConversationService`).
+    ResumedWithoutCachedTitle,
+}
+
+/// Planned interaction with Antigravity's local `ConversationService` during `SessionStart`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStartTitlePlan {
+    /// No `ConversationService` call needed.
+    Skip,
+    /// Query `GetConversation` for a live title on a resumed session without a cached title.
+    FetchLiveTitle(ConversationServiceEnv),
+    /// Query `GetConversation` and update `annotations.title` to `target` if unset or divergent.
+    SyncLaunchTitle {
+        conv_env: ConversationServiceEnv,
+        target: String,
+    },
+}
+
+/// Pure plan produced by [`plan_session_start`] before executing side effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStartPlan {
+    pub mode: SessionStartMode,
+    pub conversation_id: Option<String>,
+    pub workspace: Option<PathBuf>,
+    pub title_plan: SessionStartTitlePlan,
+    pub broker_base_url: Option<String>,
+}
+
+/// Purely classifies the `SessionStart` lifecycle mode and computes the initial effect plan
+/// from the parsed hook payload, environment snapshot, and optional cached conversation state.
+#[must_use]
+pub fn plan_session_start(
+    payload: &AntigravitySessionStartPayload,
+    env: &AntigravitySessionStartEnv,
+    cached_state: Option<&AntigravityConversationState>,
+) -> SessionStartPlan {
+    let conversation_id = env
+        .resolve_conversation_id(payload.conversation_id.as_deref())
+        .map(ToOwned::to_owned);
+    let workspace = resolve_hook_workspace(payload, env.cwd.as_deref()).map(Path::to_path_buf);
+    let conv_env = env.resolve_conversation_service_env(payload.conversation_id.as_deref());
+    let broker_base_url = non_empty_trimmed(env.broker_base_url.as_deref()).map(ToOwned::to_owned);
+
+    let mode = if let Some(launch_name) = non_empty_trimmed(env.launch_name.as_deref()) {
+        SessionStartMode::NamedLaunch {
+            launch_name: launch_name.to_owned(),
+        }
+    } else if let Some(title) =
+        cached_state.and_then(|state| non_empty_trimmed(state.title.as_deref()))
+    {
+        SessionStartMode::ResumedWithCachedTitle {
+            title: title.to_owned(),
+        }
+    } else {
+        SessionStartMode::ResumedWithoutCachedTitle
+    };
+
+    let title_plan = match (&mode, conv_env) {
+        (SessionStartMode::NamedLaunch { launch_name }, Some(conv_env)) => {
+            SessionStartTitlePlan::SyncLaunchTitle {
+                conv_env,
+                target: launch_name.clone(),
+            }
+        }
+        (SessionStartMode::ResumedWithoutCachedTitle, Some(conv_env)) => {
+            SessionStartTitlePlan::FetchLiveTitle(conv_env)
+        }
+        (
+            SessionStartMode::NamedLaunch { .. } | SessionStartMode::ResumedWithoutCachedTitle,
+            None,
+        )
+        | (SessionStartMode::ResumedWithCachedTitle { .. }, _) => SessionStartTitlePlan::Skip,
+    };
+
+    SessionStartPlan {
+        mode,
+        conversation_id,
+        workspace,
+        title_plan,
+        broker_base_url,
+    }
+}
+
+/// Purely resolves the fallback [`SessionStartOutcome`] when HTTP pre-registration did not run
+/// or did not succeed.
+#[must_use]
+pub fn build_session_start_fallback_outcome(
+    mode: &SessionStartMode,
+    state: Option<&AntigravityConversationState>,
+    title_synced: bool,
+    title_updated: bool,
+) -> SessionStartOutcome {
+    match mode {
+        SessionStartMode::NamedLaunch { launch_name } => {
+            let hook_output = if title_synced {
+                format_session_start_system_message(launch_name)
+            } else {
+                json!({})
+            };
+            SessionStartOutcome {
+                mux_title: Some(launch_name.clone()),
+                title_updated,
+                hook_output,
+            }
+        }
+        SessionStartMode::ResumedWithCachedTitle { .. }
+        | SessionStartMode::ResumedWithoutCachedTitle => {
+            if let Some(state) = state
+                && let Some(hook_output) = format_resumed_session_start_system_message(state)
+            {
+                let mux_title = non_empty_trimmed(state.title.as_deref())
+                    .or_else(|| state.session_id.as_ref().map(SessionId::as_str))
+                    .map(ToOwned::to_owned);
+                return SessionStartOutcome {
+                    mux_title,
+                    title_updated: false,
+                    hook_output,
+                };
+            }
+            SessionStartOutcome {
+                mux_title: None,
+                title_updated: false,
+                hook_output: json!({}),
+            }
+        }
+    }
+}
+
 /// Outcome of handling an Antigravity `SessionStart` hook invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStartOutcome {
@@ -409,19 +550,6 @@ pub struct SessionStartOutcome {
     pub hook_output: Value,
 }
 
-/// Handles an Antigravity `SessionStart` hook payload at a caller-supplied timestamp `now_ms`.
-///
-/// - When `AGENTELEGRAPH_LAUNCH_NAME` is absent or blank (e.g. resumed `agy --continue` sessions),
-///   checks the per-conversation state cache; if cached state exists, syncs `mux_title` and emits
-///   a concise `injectSteps` `systemMessage` without leaking raw `session_secret` values.
-/// - When `AGENTELEGRAPH_LAUNCH_NAME` is set, returns `mux_title = Some(name)` so the CLI
-///   shell immediately syncs the multiplexer tab title before Turn 1.
-/// - When `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and a conversation ID (stdin
-///   `conversationId`, falling back to `ANTIGRAVITY_CONVERSATION_ID`) are all present, queries
-///   `GetConversation`, calls `UpdateConversation` when needed, persists the confirmed title into
-///   the per-conversation state cache, and emits an `injectSteps` `systemMessage` telling the
-///   model to skip `agentelegraph session-title`.
-/// - Never fails or blocks startup; missing env vars or HTTP failures degrade cleanly to `{}`.
 fn resolve_hook_workspace<'a>(
     payload: &'a AntigravitySessionStartPayload,
     fallback_cwd: Option<&'a Path>,
@@ -439,15 +567,16 @@ fn resolve_hook_workspace<'a>(
 
 fn record_session_start_surface(
     env: &AntigravitySessionStartEnv,
-    payload: &AntigravitySessionStartPayload,
+    conv_id: Option<&str>,
+    workspace: Option<&Path>,
     session_id: Option<&str>,
     now_ms: i64,
 ) {
     let (Some(state_dir), Some(surface_key), Some(conv_id), Some(cwd)) = (
         env.state_dir.as_deref(),
-        env.surface_key.as_deref(),
-        env.resolve_conversation_id(payload.conversation_id.as_deref()),
-        resolve_hook_workspace(payload, env.cwd.as_deref()),
+        env.surface_key.as_ref(),
+        conv_id,
+        workspace,
     ) else {
         return;
     };
@@ -492,121 +621,13 @@ fn claim_turn_one_register_prompt(
     !is_duplicate_pre_invocation_with_step_and_record(dir, cid, prompt, user_step_index, now_ms)
 }
 
-async fn handle_resumed_session_start_at(
-    payload: &AntigravitySessionStartPayload,
-    env: &AntigravitySessionStartEnv,
-    now_ms: i64,
-) -> SessionStartOutcome {
-    let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
-    let mut state = env
-        .state_dir
-        .as_deref()
-        .zip(conv_id)
-        .and_then(|(dir, cid)| load_conversation_state(dir, cid));
-
-    let has_cached_title = state
-        .as_ref()
-        .and_then(|s| non_empty_trimmed(s.title.as_deref()))
-        .is_some();
-
-    if !has_cached_title
-        && let Some(conv_env) =
-            env.resolve_conversation_service_env(payload.conversation_id.as_deref())
-        && let Ok(client) = conversation_service_client()
-        && let Ok(Some(live_title)) = get_conversation_title(&client, &conv_env).await
-    {
-        let persisted = env.state_dir.as_deref().and_then(|dir| {
-            record_conversation_title(dir, &conv_env.conversation_id, &live_title, now_ms)
-                .ok()
-                .flatten()
-        });
-        state = persisted.or_else(|| {
-            merge_conversation_state(
-                state.take(),
-                &conv_env.conversation_id,
-                ConversationStateUpdate {
-                    title: Some(&live_title),
-                    ..ConversationStateUpdate::default()
-                },
-                now_ms,
-            )
-        });
-    }
-
-    let cached_session_id = state.as_ref().and_then(|s| {
-        non_empty_trimmed(s.title.as_deref()).or_else(|| non_empty_trimmed(s.session_id.as_deref()))
-    });
-    record_session_start_surface(env, payload, cached_session_id, now_ms);
-
-    let workspace = resolve_hook_workspace(payload, env.cwd.as_deref());
-    let title_synced = state
-        .as_ref()
-        .and_then(|s| non_empty_trimmed(s.title.as_deref()))
-        .is_some();
-
-    if let (Some(broker_url), Some(sid), Some(ws)) = (
-        non_empty_trimmed(env.broker_base_url.as_deref()),
-        cached_session_id,
-        workspace,
-    ) && let Some(reg_resp) =
-        attempt_http_pre_register(broker_url, sid, ws, env.launch_mode, state.as_ref()).await
-    {
-        let confirmed_sid = reg_resp.session.session_id.as_str();
-        let effective_host_runtime = resolve_session_start_host_runtime(env, payload);
-        if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
-            let _ = record_registration_credentials_with_provenance(
-                dir,
-                cid,
-                confirmed_sid,
-                &reg_resp.session_secret,
-                effective_host_runtime,
-                env.app_data_dir.as_deref(),
-                now_ms,
-            );
-        }
-        record_session_start_surface(env, payload, Some(confirmed_sid), now_ms);
-        let hook_output = if claim_turn_one_register_prompt(
-            env.state_dir.as_deref(),
-            conv_id,
-            payload.last_user_input.as_deref(),
-            payload.transcript_path.as_deref(),
-            now_ms,
-        ) {
-            format_pre_registered_inject_steps_with_options(
-                &reg_resp,
-                title_synced,
-                is_user_markdown_safe(env.agy_version.as_deref()),
-            )
-        } else {
-            json!({})
-        };
-        return SessionStartOutcome {
-            mux_title: Some(confirmed_sid.to_owned()),
-            title_updated: false,
-            hook_output,
-        };
-    }
-
-    if let Some(state) = state
-        && let Some(hook_output) = format_resumed_session_start_system_message(&state)
-    {
-        let mux_title = non_empty_trimmed(state.title.as_deref())
-            .or_else(|| non_empty_trimmed(state.session_id.as_deref()))
-            .map(ToOwned::to_owned);
-        return SessionStartOutcome {
-            mux_title,
-            title_updated: false,
-            hook_output,
-        };
-    }
-
-    SessionStartOutcome {
-        mux_title: None,
-        title_updated: false,
-        hook_output: json!({}),
-    }
-}
-
+/// Handles an Antigravity `SessionStart` hook payload at a caller-supplied timestamp `now_ms`.
+///
+/// - Classifies startup intent via [`plan_session_start`] into [`SessionStartMode`].
+/// - Synchronizes or queries live conversation titles via `ConversationService` when planned.
+/// - Pre-registers over loopback HTTP when broker URL, candidate session ID, and workspace are
+///   available, persisting credentials and emitting zero-echo `injectSteps`.
+/// - Never fails or blocks startup; missing env vars or HTTP failures degrade cleanly to `{}`.
 pub async fn handle_session_start_at(
     raw_json: &str,
     env: &AntigravitySessionStartEnv,
@@ -614,66 +635,105 @@ pub async fn handle_session_start_at(
 ) -> SessionStartOutcome {
     let payload =
         serde_json::from_str::<AntigravitySessionStartPayload>(raw_json).unwrap_or_default();
-
-    let Some(launch_name) = non_empty_trimmed(env.launch_name.as_deref()) else {
-        return handle_resumed_session_start_at(&payload, env, now_ms).await;
-    };
-
     let conv_id = env.resolve_conversation_id(payload.conversation_id.as_deref());
-    let cached_state = env
+    let mut state = env
         .state_dir
         .as_deref()
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
 
-    record_session_start_surface(env, &payload, Some(launch_name), now_ms);
+    let plan = plan_session_start(&payload, env, state.as_ref());
+    let plan_conv_id = plan.conversation_id.as_deref();
+    let plan_workspace = plan.workspace.as_deref();
 
     let mut title_updated = false;
-    let mut title_synced = false;
+    let mut title_synced = matches!(plan.mode, SessionStartMode::ResumedWithCachedTitle { .. });
 
-    if let Some(conv_env) = env.resolve_conversation_service_env(payload.conversation_id.as_deref())
-        && let Ok(client) = conversation_service_client()
-        && let Ok(current_title) = get_conversation_title(&client, &conv_env).await
-    {
-        match decide_session_start_title_action(current_title.as_deref(), launch_name) {
-            SessionStartTitleAction::AlreadyMatches => {
-                title_synced = true;
-            }
-            SessionStartTitleAction::UpdateTitle(target) => {
-                if update_conversation_title(&client, &conv_env, &target)
-                    .await
-                    .is_ok()
-                {
-                    title_updated = true;
-                    title_synced = true;
+    match &plan.title_plan {
+        SessionStartTitlePlan::Skip => {}
+        SessionStartTitlePlan::SyncLaunchTitle { conv_env, target } => {
+            if let Ok(client) = conversation_service_client()
+                && let Ok(current_title) = get_conversation_title(&client, conv_env).await
+            {
+                match decide_session_start_title_action(current_title.as_deref(), target) {
+                    SessionStartTitleAction::AlreadyMatches => {
+                        title_synced = true;
+                    }
+                    SessionStartTitleAction::UpdateTitle(new_title) => {
+                        if update_conversation_title(&client, conv_env, &new_title)
+                            .await
+                            .is_ok()
+                        {
+                            title_updated = true;
+                            title_synced = true;
+                        }
+                    }
+                }
+                if title_synced && let Some(state_dir) = env.state_dir.as_deref() {
+                    let _ = record_conversation_title(
+                        state_dir,
+                        &conv_env.conversation_id,
+                        target,
+                        now_ms,
+                    );
                 }
             }
         }
-        if title_synced && let Some(state_dir) = env.state_dir.as_deref() {
-            let _ = record_conversation_title(
-                state_dir,
-                &conv_env.conversation_id,
-                launch_name,
-                now_ms,
-            );
+        SessionStartTitlePlan::FetchLiveTitle(conv_env) => {
+            if let Ok(client) = conversation_service_client()
+                && let Ok(Some(live_title)) = get_conversation_title(&client, conv_env).await
+            {
+                let persisted = env.state_dir.as_deref().and_then(|dir| {
+                    record_conversation_title(dir, &conv_env.conversation_id, &live_title, now_ms)
+                        .ok()
+                        .flatten()
+                });
+                state = persisted.or_else(|| {
+                    merge_conversation_state(
+                        state.take(),
+                        &conv_env.conversation_id,
+                        ConversationStateUpdate {
+                            title: Some(&live_title),
+                            ..ConversationStateUpdate::default()
+                        },
+                        now_ms,
+                    )
+                });
+                title_synced = state
+                    .as_ref()
+                    .and_then(|s| non_empty_trimmed(s.title.as_deref()))
+                    .is_some();
+            }
         }
     }
 
-    if let (Some(broker_url), Some(ws)) = (
-        non_empty_trimmed(env.broker_base_url.as_deref()),
-        resolve_hook_workspace(&payload, env.cwd.as_deref()),
-    ) && let Some(reg_resp) = attempt_http_pre_register(
-        broker_url,
-        launch_name,
-        ws,
-        env.launch_mode,
-        cached_state.as_ref(),
-    )
-    .await
+    let candidate_session_id = match &plan.mode {
+        SessionStartMode::NamedLaunch { launch_name } => Some(launch_name.as_str()),
+        SessionStartMode::ResumedWithCachedTitle { title } => Some(title.as_str()),
+        SessionStartMode::ResumedWithoutCachedTitle => state.as_ref().and_then(|s| {
+            non_empty_trimmed(s.title.as_deref())
+                .or_else(|| s.session_id.as_ref().map(SessionId::as_str))
+        }),
+    };
+
+    record_session_start_surface(
+        env,
+        plan_conv_id,
+        plan_workspace,
+        candidate_session_id,
+        now_ms,
+    );
+
+    if let (Some(broker_url), Some(sid), Some(ws)) = (
+        plan.broker_base_url.as_deref(),
+        candidate_session_id,
+        plan_workspace,
+    ) && let Some(reg_resp) =
+        attempt_http_pre_register(broker_url, sid, ws, env.launch_mode, state.as_ref()).await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str();
         let effective_host_runtime = resolve_session_start_host_runtime(env, &payload);
-        if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
+        if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), plan_conv_id) {
             let _ = record_registration_credentials_with_provenance(
                 dir,
                 cid,
@@ -684,10 +744,16 @@ pub async fn handle_session_start_at(
                 now_ms,
             );
         }
-        record_session_start_surface(env, &payload, Some(confirmed_sid), now_ms);
+        record_session_start_surface(
+            env,
+            plan_conv_id,
+            plan_workspace,
+            Some(confirmed_sid),
+            now_ms,
+        );
         let hook_output = if claim_turn_one_register_prompt(
             env.state_dir.as_deref(),
-            conv_id,
+            plan_conv_id,
             payload.last_user_input.as_deref(),
             payload.transcript_path.as_deref(),
             now_ms,
@@ -707,17 +773,7 @@ pub async fn handle_session_start_at(
         };
     }
 
-    let hook_output = if title_synced {
-        format_session_start_system_message(launch_name)
-    } else {
-        json!({})
-    };
-
-    SessionStartOutcome {
-        mux_title: Some(launch_name.to_owned()),
-        title_updated,
-        hook_output,
-    }
+    build_session_start_fallback_outcome(&plan.mode, state.as_ref(), title_synced, title_updated)
 }
 
 /// Handles an Antigravity `SessionStart` hook payload using the current wall-clock timestamp.
@@ -740,6 +796,7 @@ mod tests {
 
     use super::super::state_cache::record_registration_credentials;
     use super::*;
+    use crate::core::SessionSecret;
 
     #[test]
     fn session_start_env_prefers_stdin_conversation_id_and_falls_back_to_env() {
@@ -1166,9 +1223,12 @@ mod tests {
 
         let persisted = load_conversation_state(state_dir.path(), "conv-creds-only").unwrap();
         assert_eq!(persisted.title.as_deref(), Some("agy-backfilled"));
-        assert_eq!(persisted.session_id.as_deref(), Some("agy-backfilled"));
         assert_eq!(
-            persisted.session_secret.as_deref(),
+            persisted.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-backfilled")
+        );
+        assert_eq!(
+            persisted.session_secret.as_ref().map(SessionSecret::as_str),
             Some("sec-keep-private")
         );
 
@@ -1186,9 +1246,10 @@ mod tests {
 
         // 3. Cached session_id without a known title keeps the --ensure fallback hint.
         let sid_only_state = AntigravityConversationState {
-            conversation_id: "conv-sid-only".to_owned(),
+            conversation_id: super::super::state_cache::ConversationId::parse("conv-sid-only")
+                .unwrap(),
             title: None,
-            session_id: Some("agy-sid-only".to_owned()),
+            session_id: Some(SessionId::parse("agy-sid-only").unwrap()),
             session_secret: None,
             last_resume_token: None,
             host_runtime: None,
@@ -1216,11 +1277,14 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
 
+        let cmux_11 = SurfaceKey::Cmux("surface:11".to_owned());
+        let tmux_22 = SurfaceKey::Tmux("%22".to_owned());
+
         // Fresh launch with payload cwd and CMUX surface key.
         let fresh_env = AntigravitySessionStartEnv {
             launch_name: Some("agy-tab-1".to_owned()),
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: Some("cmux:surface:11".to_owned()),
+            surface_key: Some(cmux_11.clone()),
             ..Default::default()
         };
         let fresh_stdin = json!({
@@ -1230,10 +1294,12 @@ mod tests {
         .to_string();
         let _ = handle_session_start_at(&fresh_stdin, &fresh_env, 10_000).await;
         let fresh_surface =
-            load_surface_conversation_state(state_dir.path(), "cmux:surface:11", ws.path())
-                .unwrap();
+            load_surface_conversation_state(state_dir.path(), &cmux_11, ws.path()).unwrap();
         assert_eq!(fresh_surface.conversation_id, "conv-fresh-11");
-        assert_eq!(fresh_surface.session_id.as_deref(), Some("agy-tab-1"));
+        assert_eq!(
+            fresh_surface.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-tab-1")
+        );
         assert_eq!(fresh_surface.updated_at_ms, 10_000);
 
         // Resumed launch (no launch_name) with fallback env.cwd and cached session_id.
@@ -1248,16 +1314,16 @@ mod tests {
         let resumed_env = AntigravitySessionStartEnv {
             conversation_id: Some("conv-resumed-22".to_owned()),
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: Some("tmux:%22".to_owned()),
+            surface_key: Some(tmux_22.clone()),
             cwd: Some(ws.path().to_path_buf()),
             ..Default::default()
         };
         let _ = handle_session_start_at("{}", &resumed_env, 12_000).await;
         let resumed_surface =
-            load_surface_conversation_state(state_dir.path(), "tmux:%22", ws.path()).unwrap();
+            load_surface_conversation_state(state_dir.path(), &tmux_22, ws.path()).unwrap();
         assert_eq!(resumed_surface.conversation_id, "conv-resumed-22");
         assert_eq!(
-            resumed_surface.session_id.as_deref(),
+            resumed_surface.session_id.as_ref().map(SessionId::as_str),
             Some("agy-resumed-22")
         );
         assert_eq!(resumed_surface.updated_at_ms, 12_000);
@@ -1322,7 +1388,7 @@ mod tests {
             launch_name: Some("agy-pre-1".to_owned()),
             launch_mode: Some(RegisterMode::OnDemand),
             state_dir: Some(state_dir.path().to_path_buf()),
-            surface_key: Some("cmux:surface:99".to_owned()),
+            surface_key: Some(SurfaceKey::Cmux("surface:99".to_owned())),
             broker_base_url: Some(format!("http://{broker_addr}")),
             agy_version: Some("cli-1.5.29".to_owned()),
             ..Default::default()
@@ -1330,8 +1396,11 @@ mod tests {
         let fresh = handle_session_start_at(&stdin_json, &fresh_env, 50_000).await;
         assert_eq!(fresh.mux_title.as_deref(), Some("agy-pre-1"));
         let cached = load_conversation_state(state_dir.path(), "conv-http-1").unwrap();
-        assert_eq!(cached.session_id.as_deref(), Some("agy-pre-1"));
-        let secret = cached.session_secret.as_deref().unwrap().to_owned();
+        assert_eq!(
+            cached.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-pre-1")
+        );
+        let secret = cached.session_secret.as_ref().unwrap().as_str().to_owned();
         assert!(!secret.is_empty());
 
         let msg = fresh.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -1459,5 +1528,69 @@ mod tests {
         assert_eq!(down.mux_title.as_deref(), Some("agy-down"));
         assert!(!down.title_updated);
         assert_eq!(down.hook_output, json!({}));
+    }
+
+    #[test]
+    fn plan_session_start_classifies_modes_and_title_plans_purely() {
+        let payload = AntigravitySessionStartPayload {
+            conversation_id: Some("conv-plan-1".to_owned()),
+            cwd: Some("/work/repo".to_owned()),
+            ..Default::default()
+        };
+        let base_env = AntigravitySessionStartEnv {
+            ls_address: Some("127.0.0.1:4321".to_owned()),
+            csrf_token: Some("tok-plan".to_owned()),
+            broker_base_url: Some("http://127.0.0.1:7337".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. Named launch plans SyncLaunchTitle.
+        let named_env = AntigravitySessionStartEnv {
+            launch_name: Some("agy-alpha".to_owned()),
+            ..base_env.clone()
+        };
+        let named_plan = plan_session_start(&payload, &named_env, None);
+        assert_eq!(
+            named_plan.mode,
+            SessionStartMode::NamedLaunch {
+                launch_name: "agy-alpha".to_owned()
+            }
+        );
+        assert!(matches!(
+            named_plan.title_plan,
+            SessionStartTitlePlan::SyncLaunchTitle { ref target, .. } if target == "agy-alpha"
+        ));
+
+        // 2. Resumed launch with cached title skips ConversationService lookup.
+        let cached_with_title = AntigravityConversationState {
+            conversation_id: super::super::state_cache::ConversationId::parse("conv-plan-1")
+                .unwrap(),
+            title: Some("agy-resumed".to_owned()),
+            session_id: Some(SessionId::parse("agy-resumed").unwrap()),
+            session_secret: None,
+            last_resume_token: None,
+            host_runtime: None,
+            app_data_dir: None,
+            updated_at_ms: 1_000,
+        };
+        let cached_plan = plan_session_start(&payload, &base_env, Some(&cached_with_title));
+        assert_eq!(
+            cached_plan.mode,
+            SessionStartMode::ResumedWithCachedTitle {
+                title: "agy-resumed".to_owned()
+            }
+        );
+        assert_eq!(cached_plan.title_plan, SessionStartTitlePlan::Skip);
+
+        // 3. Resumed launch without cached title plans FetchLiveTitle when LS env exists.
+        let uncached_plan = plan_session_start(&payload, &base_env, None);
+        assert_eq!(
+            uncached_plan.mode,
+            SessionStartMode::ResumedWithoutCachedTitle
+        );
+        assert!(matches!(
+            uncached_plan.title_plan,
+            SessionStartTitlePlan::FetchLiveTitle(_)
+        ));
     }
 }

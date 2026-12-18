@@ -3,14 +3,17 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentelegraph::client::BrokerClient;
+use agentelegraph::core::Harness;
 use agentelegraph::util::now_unix_ms;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::cli::{Backend, DriverError, EXIT_OK, RunConfig, Scenario, TransportArg, WorkflowKind};
-use crate::live_verify::{check_ack_tools_screen, check_sentinel_on_screen};
+use crate::cli::{
+    Backend, DriverError, EXIT_OK, PeerHarness, RunConfig, Scenario, TransportArg, WorkflowKind,
+};
+use crate::live_verify::{AckToolsCheck, check_ack_tools_screen, check_sentinel_on_screen};
 use crate::mock_peer::{EXPECTED_MCP_TOOLS, probe_mcp_endpoint};
 use crate::reconcile::{
     LivePromptState, build_peer_command, load_apply_timings, maybe_handle_live_startup_prompts,
@@ -57,7 +60,7 @@ pub(crate) struct BrokerRestartTiming {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContinueResumeTiming {
     pub(crate) role: String,
-    pub(crate) harness: String,
+    pub(crate) harness: PeerHarness,
     pub(crate) session_id: String,
     pub(crate) skipped_reason: Option<String>,
     pub(crate) exit_ms: Option<u64>,
@@ -111,16 +114,94 @@ pub(crate) struct VerifyPassReport {
     pub(crate) timings: VerifyTimings,
 }
 
-pub(crate) const fn continue_support_reason(harness: &str) -> Result<(), &'static str> {
-    if matches!(
-        harness.as_bytes(),
-        b"mock" | b"agy" | b"claude" | b"opencode"
-    ) {
-        Ok(())
-    } else if matches!(harness.as_bytes(), b"codex") {
-        Err("codex CLI does not support --continue resume flag")
-    } else {
-        Err("harness does not support --continue resume flag")
+pub(crate) const fn continue_support_reason(harness: PeerHarness) -> Result<(), &'static str> {
+    match harness {
+        PeerHarness::Mock
+        | PeerHarness::Live(Harness::Antigravity | Harness::ClaudeCode | Harness::OpenCode) => {
+            Ok(())
+        }
+        PeerHarness::Live(Harness::Codex) => {
+            Err("codex CLI does not support --continue resume flag")
+        }
+    }
+}
+
+/// Classification of a live peer's captured PTY screen while awaiting `ACK_TOOLS=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AckScreenState {
+    Complete,
+    MissingPrefix,
+    Incomplete { error: String },
+}
+
+impl AckScreenState {
+    pub(crate) fn from_check(check: &AckToolsCheck) -> Self {
+        if check.ok {
+            Self::Complete
+        } else if check.matched.is_empty()
+            && check
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.starts_with("missing ACK_TOOLS="))
+        {
+            Self::MissingPrefix
+        } else {
+            Self::Incomplete {
+                error: check.error.clone().unwrap_or_else(|| {
+                    format!(
+                        "ACK_TOOLS= output missing required tools: {}",
+                        check.missing.join(", ")
+                    )
+                }),
+            }
+        }
+    }
+}
+
+/// Lifecycle phase of waiting for a live peer's `ACK_TOOLS=` audit line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AckWaitPhase {
+    WaitingForAck,
+    GracePeriod { grace_deadline: Instant },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AckWaitStep {
+    Continue(AckWaitPhase),
+    Verified,
+    Failed(String),
+    TimedOut,
+}
+
+const ACK_INCOMPLETE_GRACE_WINDOW: Duration = Duration::from_secs(8);
+
+pub(crate) fn step_ack_wait(
+    phase: AckWaitPhase,
+    screen_state: AckScreenState,
+    now: Instant,
+    overall_deadline: Instant,
+    grace_window: Duration,
+) -> AckWaitStep {
+    match screen_state {
+        AckScreenState::Complete => AckWaitStep::Verified,
+        AckScreenState::Incomplete { error } => {
+            let grace_deadline = match phase {
+                AckWaitPhase::WaitingForAck => now + grace_window,
+                AckWaitPhase::GracePeriod { grace_deadline } => grace_deadline,
+            };
+            if now >= grace_deadline || now >= overall_deadline {
+                AckWaitStep::Failed(error)
+            } else {
+                AckWaitStep::Continue(AckWaitPhase::GracePeriod { grace_deadline })
+            }
+        }
+        AckScreenState::MissingPrefix => {
+            if now >= overall_deadline {
+                AckWaitStep::TimedOut
+            } else {
+                AckWaitStep::Continue(phase)
+            }
+        }
     }
 }
 
@@ -236,38 +317,34 @@ async fn wait_live_tools_ack(
     deadline: Instant,
     desired: &DesiredSpec,
 ) -> Result<(), DriverError> {
-    let mut saw_ack_deadline: Option<Instant> = None;
+    let mut phase = AckWaitPhase::WaitingForAck;
 
     loop {
         let screen = mux_capture_screen(cfg, role).unwrap_or_default();
-        let check = check_ack_tools_screen(&screen);
-        if check.ok {
-            return Ok(());
-        }
-        if let Some(ref err_msg) = check.error
-            && !err_msg.starts_with("missing ACK_TOOLS=")
-        {
-            let grace =
-                *saw_ack_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
-            if Instant::now() >= grace {
+        let screen_state = AckScreenState::from_check(&check_ack_tools_screen(&screen));
+        match step_ack_wait(
+            phase,
+            screen_state,
+            Instant::now(),
+            deadline,
+            ACK_INCOMPLETE_GRACE_WINDOW,
+        ) {
+            AckWaitStep::Verified => return Ok(()),
+            AckWaitStep::Failed(err_msg) => {
                 dump_failure_diagnostics(cfg, desired).await;
                 return Err(DriverError::Runtime(format!("live peer {role}: {err_msg}")));
             }
-        }
-
-        if Instant::now() >= deadline {
-            if let Some(err_msg) = check.error
-                && !err_msg.starts_with("missing ACK_TOOLS=")
-            {
+            AckWaitStep::TimedOut => {
                 dump_failure_diagnostics(cfg, desired).await;
-                return Err(DriverError::Runtime(format!("live peer {role}: {err_msg}")));
+                return Err(DriverError::Timeout(format!(
+                    "timed out waiting for live tool audit output in pane {role}"
+                )));
             }
-            dump_failure_diagnostics(cfg, desired).await;
-            return Err(DriverError::Timeout(format!(
-                "timed out waiting for live tool audit output in pane {role}"
-            )));
+            AckWaitStep::Continue(next_phase) => {
+                phase = next_phase;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -933,7 +1010,7 @@ async fn run_broker_restart_workflow(
         wait_session_listening(client, &beta.session_id, deadline).await?;
     }
 
-    let broker_pid_path = Path::new(&desired.broker.pid_file);
+    let broker_pid_path = desired.broker.pid_file.as_path();
     let old_pid = read_pid_file(broker_pid_path).ok_or_else(|| {
         DriverError::Runtime(format!(
             "broker PID file missing before restart: {}",
@@ -954,7 +1031,7 @@ async fn run_broker_restart_workflow(
             .panes
             .iter()
             .find(|p| p.role == "broker")
-            .is_none_or(|p| !p.alive);
+            .is_none_or(|p| !p.liveness.is_alive());
         if !pid_is_alive(old_pid) && broker_pane_dead {
             break;
         }
@@ -1066,10 +1143,10 @@ async fn run_continue_resume_workflow(
     let mut results = Vec::with_capacity(peer_count);
 
     for (idx, peer) in desired.peers.iter().enumerate() {
-        if let Err(reason) = continue_support_reason(&peer.harness) {
+        if let Err(reason) = continue_support_reason(peer.harness) {
             results.push(ContinueResumeTiming {
                 role: peer.role.clone(),
-                harness: peer.harness.clone(),
+                harness: peer.harness,
                 session_id: peer.session_id.clone(),
                 skipped_reason: Some(reason.to_owned()),
                 exit_ms: None,
@@ -1085,7 +1162,7 @@ async fn run_continue_resume_workflow(
 
         let partner = &desired.peers[(idx + 1) % peer_count];
         let resume_nonce = format!("{nonce}-cont-{idx}");
-        let pid_path = Path::new(&peer.pid_file);
+        let pid_path = peer.pid_file.as_path();
         let old_pid = read_pid_file(pid_path);
 
         cfg.log_info(&format!(
@@ -1108,7 +1185,7 @@ async fn run_continue_resume_workflow(
                 .panes
                 .iter()
                 .find(|p| p.role == peer.role)
-                .is_none_or(|p| !p.alive);
+                .is_none_or(|p| !p.liveness.is_alive());
             let pid_gone = old_pid.is_none_or(|pid| !pid_is_alive(pid));
             if pane_dead && pid_gone {
                 break;
@@ -1139,7 +1216,7 @@ async fn run_continue_resume_workflow(
         // 2. Relaunch in the SAME pane with --continue (no --name).
         let relaunch_cmd = build_peer_command(cfg, peer, &desired.broker_bin, port, true)?;
         let relaunch_started = Instant::now();
-        mux_ensure_pane(cfg, &peer.role, Path::new(&peer.work_dir), &relaunch_cmd).await?;
+        mux_ensure_pane(cfg, &peer.role, &peer.work_dir, &relaunch_cmd).await?;
 
         // 3. Measure relaunch_registered_ms and relaunch_listener_ms, verifying original session_id.
         let mut prompt_state = LivePromptState::default();
@@ -1151,7 +1228,11 @@ async fn run_continue_resume_workflow(
 
         loop {
             let mux = mux_observe_for(cfg);
-            if mux.panes.iter().any(|p| p.role == peer.role && !p.alive) {
+            if mux
+                .panes
+                .iter()
+                .any(|p| p.role == peer.role && !p.liveness.is_alive())
+            {
                 dump_failure_diagnostics(cfg, desired).await;
                 return Err(DriverError::Runtime(format!(
                     "resumed peer pane {} ({}) exited unexpectedly",
@@ -1165,9 +1246,10 @@ async fn run_continue_resume_workflow(
                 .is_some_and(|pid| pid_is_alive(pid) && old_pid != Some(pid));
 
             if new_pid_ready {
+                let peer_work_dir_str = peer.work_dir.display().to_string();
                 if let Some(unexpected) = find_unexpected_workspace_session(
                     db_path,
-                    &peer.work_dir,
+                    &peer_work_dir_str,
                     &peer.session_id,
                     relaunch_epoch_ms,
                 ) {
@@ -1303,7 +1385,7 @@ async fn run_continue_resume_workflow(
 
         results.push(ContinueResumeTiming {
             role: peer.role.clone(),
-            harness: peer.harness.clone(),
+            harness: peer.harness,
             session_id: peer.session_id.clone(),
             skipped_reason: None,
             exit_ms: Some(exit_ms),
@@ -1324,8 +1406,8 @@ async fn check_soak_liveness(
     desired: &DesiredSpec,
     checkpoint_label: &str,
 ) -> Result<(), DriverError> {
-    let broker_pid = read_pid_state(Path::new(&desired.broker.pid_file), &cfg.run_id);
-    if !broker_pid.alive {
+    let broker_pid = read_pid_state(&desired.broker.pid_file, &cfg.run_id);
+    if !broker_pid.is_alive() {
         dump_failure_diagnostics(cfg, desired).await;
         return Err(DriverError::Runtime(format!(
             "broker process exited early before checkpoint t+{checkpoint_label}"
@@ -1354,7 +1436,11 @@ async fn check_soak_liveness(
     }
 
     let mux = mux_observe_for(cfg);
-    if !mux.panes.iter().any(|p| p.role == "broker" && p.alive) {
+    if !mux
+        .panes
+        .iter()
+        .any(|p| p.role == "broker" && p.liveness.is_alive())
+    {
         dump_failure_diagnostics(cfg, desired).await;
         return Err(DriverError::Runtime(format!(
             "broker pane died early before checkpoint t+{checkpoint_label}"
@@ -1362,15 +1448,19 @@ async fn check_soak_liveness(
     }
 
     for peer in &desired.peers {
-        let peer_pid = read_pid_state(Path::new(&peer.pid_file), &cfg.run_id);
-        if !peer_pid.alive {
+        let peer_pid = read_pid_state(&peer.pid_file, &cfg.run_id);
+        if !peer_pid.is_alive() {
             dump_failure_diagnostics(cfg, desired).await;
             return Err(DriverError::Runtime(format!(
                 "peer process {} exited early before checkpoint t+{checkpoint_label}",
                 peer.role
             )));
         }
-        if !mux.panes.iter().any(|p| p.role == peer.role && p.alive) {
+        if !mux
+            .panes
+            .iter()
+            .any(|p| p.role == peer.role && p.liveness.is_alive())
+        {
             dump_failure_diagnostics(cfg, desired).await;
             return Err(DriverError::Runtime(format!(
                 "peer pane {} died early before checkpoint t+{checkpoint_label}",
@@ -1416,7 +1506,7 @@ pub(crate) async fn verify_checkpoint_pass(
     let verify_started = Instant::now();
     let obs = observe_state(cfg, desired).await;
     let port = read_broker_port(&cfg.run_dir);
-    let db_path = Path::new(&desired.db_path);
+    let db_path = desired.db_path.as_path();
     let nonce = format!(
         "e2e-nonce-{}-cp{checkpoint_index}-{}-{}",
         cfg.run_id,
@@ -1463,7 +1553,7 @@ pub(crate) async fn verify_checkpoint_pass(
         if !obs
             .peers
             .iter()
-            .any(|p| p.role == peer.role && p.pane_alive)
+            .any(|p| p.role == peer.role && p.pane_alive())
         {
             dump_failure_diagnostics(cfg, desired).await;
             return Err(DriverError::Runtime(format!(
@@ -1701,7 +1791,7 @@ pub(crate) fn format_benchmark_summary(
             .map(|p| {
                 vec![
                     p.role.clone(),
-                    p.harness.clone(),
+                    p.harness.as_str().to_owned(),
                     p.session_id.clone(),
                     format_ms_u64(p.pane_spawn_ms),
                     format_ms_u64(p.registered_ms),
@@ -1827,7 +1917,7 @@ pub(crate) fn format_benchmark_summary(
                 };
                 vec![
                     row.role.clone(),
-                    row.harness.clone(),
+                    row.harness.as_str().to_owned(),
                     status,
                     format_opt_ms_u64(row.exit_ms),
                     format_opt_ms_u64(row.relaunch_registered_ms),
@@ -1991,7 +2081,7 @@ pub(crate) fn emit_soak_summary(
 
 pub(crate) async fn execute_verify_single(
     cfg: &RunConfig,
-    resolved_broker_bin: &str,
+    resolved_broker_bin: &Path,
 ) -> Result<VerifyPassReport, DriverError> {
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
     verify_checkpoint_pass(cfg, &desired, "0s", 0, 0, Duration::ZERO).await
@@ -2029,7 +2119,7 @@ pub(crate) fn print_verify_human_report(
 
 pub(crate) async fn cmd_verify(
     cfg: &RunConfig,
-    resolved_broker_bin: &str,
+    resolved_broker_bin: &Path,
 ) -> Result<u8, DriverError> {
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
 
@@ -2150,12 +2240,105 @@ mod tests {
 
     #[test]
     fn continue_support_classifies_all_harnesses() {
-        for supported in ["mock", "agy", "claude", "opencode"] {
+        for supported in [
+            PeerHarness::Mock,
+            PeerHarness::Live(Harness::Antigravity),
+            PeerHarness::Live(Harness::ClaudeCode),
+            PeerHarness::Live(Harness::OpenCode),
+        ] {
             assert!(continue_support_reason(supported).is_ok());
         }
-        let codex_err = continue_support_reason("codex").unwrap_err();
+        let codex_err = continue_support_reason(PeerHarness::Live(Harness::Codex)).unwrap_err();
         assert!(codex_err.contains("codex"));
         assert!(codex_err.contains("--continue"));
+    }
+
+    #[test]
+    fn ack_wait_state_machine_handles_complete_grace_timeout_and_missing_prefix() {
+        let t0 = Instant::now();
+        let overall = t0 + Duration::from_secs(30);
+        let grace = Duration::from_secs(8);
+
+        // 1. Missing prefix stays in WaitingForAck until overall deadline.
+        assert_eq!(
+            step_ack_wait(
+                AckWaitPhase::WaitingForAck,
+                AckScreenState::MissingPrefix,
+                t0,
+                overall,
+                grace,
+            ),
+            AckWaitStep::Continue(AckWaitPhase::WaitingForAck)
+        );
+        assert_eq!(
+            step_ack_wait(
+                AckWaitPhase::WaitingForAck,
+                AckScreenState::MissingPrefix,
+                overall,
+                overall,
+                grace,
+            ),
+            AckWaitStep::TimedOut
+        );
+
+        // 2. Incomplete ACK_TOOLS enters GracePeriod and fails once grace elapses.
+        let step1 = step_ack_wait(
+            AckWaitPhase::WaitingForAck,
+            AckScreenState::Incomplete {
+                error: "missing revoke_message".to_owned(),
+            },
+            t0,
+            overall,
+            grace,
+        );
+        let phase_grace = match step1 {
+            AckWaitStep::Continue(p @ AckWaitPhase::GracePeriod { .. }) => p,
+            AckWaitStep::Continue(AckWaitPhase::WaitingForAck)
+            | AckWaitStep::Verified
+            | AckWaitStep::Failed(_)
+            | AckWaitStep::TimedOut => panic!("expected GracePeriod, got {step1:?}"),
+        };
+        assert_eq!(
+            step_ack_wait(
+                phase_grace,
+                AckScreenState::Complete,
+                t0 + Duration::from_secs(2),
+                overall,
+                grace,
+            ),
+            AckWaitStep::Verified
+        );
+        assert_eq!(
+            step_ack_wait(
+                phase_grace,
+                AckScreenState::Incomplete {
+                    error: "missing revoke_message".to_owned(),
+                },
+                t0 + Duration::from_secs(9),
+                overall,
+                grace,
+            ),
+            AckWaitStep::Failed("missing revoke_message".to_owned())
+        );
+
+        // 3. AckScreenState::from_check classifies live_verify output accurately.
+        let missing_check = check_ack_tools_screen("no ack here");
+        assert_eq!(
+            AckScreenState::from_check(&missing_check),
+            AckScreenState::MissingPrefix
+        );
+        let partial_check = check_ack_tools_screen("ACK_TOOLS=register, list_sessions\n");
+        assert!(matches!(
+            AckScreenState::from_check(&partial_check),
+            AckScreenState::Incomplete { .. }
+        ));
+        let ok_check = check_ack_tools_screen(
+            "ACK_TOOLS=register, list_sessions, send_message, revoke_message, wait_for_message\n",
+        );
+        assert_eq!(
+            AckScreenState::from_check(&ok_check),
+            AckScreenState::Complete
+        );
     }
 
     #[test]
@@ -2215,7 +2398,7 @@ mod tests {
                 continue_resume: vec![
                     ContinueResumeTiming {
                         role: "peer-alpha".to_owned(),
-                        harness: "agy".to_owned(),
+                        harness: PeerHarness::Live(Harness::Antigravity),
                         session_id: "agentelegraph-e2e-bench-01-peer-alpha".to_owned(),
                         skipped_reason: None,
                         exit_ms: Some(120),
@@ -2228,7 +2411,7 @@ mod tests {
                     },
                     ContinueResumeTiming {
                         role: "peer-beta".to_owned(),
-                        harness: "codex".to_owned(),
+                        harness: PeerHarness::Live(Harness::Codex),
                         session_id: "agentelegraph-e2e-bench-01-peer-beta".to_owned(),
                         skipped_reason: Some(
                             "codex CLI does not support --continue resume flag".to_owned(),
@@ -2247,7 +2430,7 @@ mod tests {
         };
         let startup = vec![PeerStartupTiming {
             role: "peer-alpha".to_owned(),
-            harness: "agy".to_owned(),
+            harness: PeerHarness::Live(Harness::Antigravity),
             session_id: "agentelegraph-e2e-bench-01-peer-alpha".to_owned(),
             pane_spawn_ms: 30,
             registered_ms: 200,

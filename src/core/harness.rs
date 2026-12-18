@@ -4,14 +4,18 @@
 //! Claude channel defaults, inbound display capabilities, and agent-context detection.
 
 use crate::core::display::DisplayCapability;
+use crate::core::env::{
+    ENV_ANTIGRAVITY_CONVERSATION_ID, ENV_ANTIGRAVITY_LS_ADDRESS, ENV_CLAUDECODE, ENV_CODEX_CI,
+    ENV_OPENCODE,
+};
 
 /// Environment variables set inside interactive AI coding agent sessions.
 pub const AGENT_CONTEXT_ENV_VARS: &[&str] = &[
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "ANTIGRAVITY_LS_ADDRESS",
-    "CLAUDECODE",
-    "CODEX_CI",
-    "OPENCODE",
+    ENV_ANTIGRAVITY_CONVERSATION_ID,
+    ENV_ANTIGRAVITY_LS_ADDRESS,
+    ENV_CLAUDECODE,
+    ENV_CODEX_CI,
+    ENV_OPENCODE,
 ];
 
 /// Supported interactive AI coding agent CLI harnesses.

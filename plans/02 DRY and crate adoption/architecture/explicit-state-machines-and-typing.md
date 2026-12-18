@@ -1,21 +1,36 @@
 ---
-state: proposed
+state: implemented
 needs:
   - atomic-fs-and-path-helpers
   - shared-mcp-http-client
 touches:
   - src/launch/pty/io.rs
   - src/launch/pty/state_machine.rs
+  - src/hooks/antigravity/mod.rs
   - src/hooks/antigravity/session_start.rs
   - src/hooks/antigravity/pre_register.rs
+  - src/hooks/antigravity/post_register.rs
+  - src/hooks/antigravity/prompt_submit.rs
   - src/hooks/antigravity/state_cache.rs
+  - src/hooks/antigravity/stop.rs
+  - src/core/mod.rs
   - src/core/env.rs
   - src/core/harness.rs
   - src/setup/mod.rs
-  - src/bin/mux_e2e/verify.rs
-  - src/bin/mux_e2e/state.rs
+  - src/cli/config/setup.rs
+  - src/cli/broker/credentials.rs
+  - src/cli/daemon/push_bridge.rs
+  - src/cli/harness/hook/antigravity.rs
+  - src/cli/harness/launch/mod.rs
+  - src/cli/harness/session_title.rs
+  - src/bin/mux_e2e/cli.rs
+  - src/bin/mux_e2e/main.rs
   - src/bin/mux_e2e/mock_peer.rs
-observed-commit: 9c9f6b6
+  - src/bin/mux_e2e/mux_tmux.rs
+  - src/bin/mux_e2e/reconcile.rs
+  - src/bin/mux_e2e/state.rs
+  - src/bin/mux_e2e/teardown.rs
+  - src/bin/mux_e2e/verify.rs
 ---
 
 # Explicit state machines and domain typing

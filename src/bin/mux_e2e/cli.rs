@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentelegraph::core::Harness;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
@@ -156,10 +158,60 @@ impl CheckpointSpec {
     }
 }
 
+/// Typed harness identifier for a mux e2e peer (either deterministic `mock` or a real [`Harness`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PeerHarness {
+    Mock,
+    Live(Harness),
+}
+
+impl PeerHarness {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Live(harness) => harness.binary_name(),
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("mock") {
+            return Some(Self::Mock);
+        }
+        Harness::parse(trimmed).map(Self::Live)
+    }
+}
+
+impl fmt::Display for PeerHarness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for PeerHarness {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerHarness {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unsupported peer harness: {raw}")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PeerInput {
     pub(crate) role: String,
-    pub(crate) harness: String,
+    pub(crate) harness: PeerHarness,
     pub(crate) vendor: String,
 }
 
@@ -539,14 +591,8 @@ pub(crate) fn parse_positive_timeout(raw: &str) -> Result<u64, DriverError> {
     )))
 }
 
-pub(crate) fn canonical_live_harness(raw: &str) -> Option<(&'static str, &'static str)> {
-    match raw.to_ascii_lowercase().as_str() {
-        "agy" | "antigravity" | "antigravity-cli" => Some(("agy", "antigravity")),
-        "claude" | "claude-code" | "claudecode" => Some(("claude", "claude-code")),
-        "codex" | "codex-cli" => Some(("codex", "codex")),
-        "opencode" | "open-code" => Some(("opencode", "opencode")),
-        _ => None,
-    }
+pub(crate) fn canonical_live_harness(raw: &str) -> Option<Harness> {
+    Harness::parse(raw)
 }
 
 pub(crate) fn role_slot_name(index: usize) -> String {
@@ -607,15 +653,19 @@ pub(crate) fn parse_peers_spec(
                 } else {
                     format!("peer-{lower}")
                 };
-                (role, "mock".to_owned(), "mock".to_owned())
+                (role, PeerHarness::Mock, "mock".to_owned())
             }
             Scenario::Live => {
-                let Some((harness, vendor)) = canonical_live_harness(item) else {
+                let Some(harness) = canonical_live_harness(item) else {
                     return Err(DriverError::Usage(format!(
                         "unsupported live agent '{item}' (expected: agy, claude, codex, opencode)"
                     )));
                 };
-                (role_slot_name(idx), harness.to_owned(), vendor.to_owned())
+                (
+                    role_slot_name(idx),
+                    PeerHarness::Live(harness),
+                    harness.canonical_vendor_label().to_owned(),
+                )
             }
         };
 

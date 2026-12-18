@@ -31,7 +31,7 @@ use super::session_start::{
     resolve_registration_markdown,
 };
 use super::state_cache::{
-    AntigravityHostRuntime, ENV_ANTIGRAVITY_APP_DATA_DIR, default_state_dir,
+    AntigravityHostRuntime, ENV_ANTIGRAVITY_APP_DATA_DIR, SurfaceKey, default_state_dir,
     detect_antigravity_host_runtime, detect_antigravity_host_runtime_with, drain_display_cards,
     inspect_transcript_tail, is_duplicate_pre_invocation_with_step_and_record, is_non_user_wakeup,
     load_conversation_state, record_conversation_title,
@@ -75,7 +75,7 @@ pub struct AntigravityPromptSubmitEnv {
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub timing_dir: Option<PathBuf>,
-    pub surface_key: Option<String>,
+    pub surface_key: Option<SurfaceKey>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub allow_terminate: bool,
@@ -342,7 +342,7 @@ pub async fn handle_prompt_submit_at(
         cached_state.as_ref().is_some_and(|state| {
             state.last_resume_token.as_deref() != Some(tok)
                 && (non_empty_trimmed(state.title.as_deref()).is_some()
-                    || non_empty_trimmed(state.session_id.as_deref()).is_some())
+                    || state.session_id.is_some())
         })
     });
 
@@ -459,7 +459,7 @@ pub async fn handle_prompt_submit_at(
             .as_ref()
             .and_then(|s| {
                 non_empty_trimmed(s.title.as_deref())
-                    .or_else(|| non_empty_trimmed(s.session_id.as_deref()))
+                    .or_else(|| s.session_id.as_ref().map(SessionId::as_str))
                     .map(ToOwned::to_owned)
             })
             .or(fallback_basename);
@@ -483,7 +483,7 @@ pub async fn handle_prompt_submit_at(
 
     if let (Some(state_dir), Some(surface_key), Some(cid), Some(ws)) = (
         env.state_dir.as_deref(),
-        env.surface_key.as_deref(),
+        env.surface_key.as_ref(),
         conv_id,
         workspace,
     ) {
@@ -507,13 +507,12 @@ pub async fn handle_prompt_submit_at(
         attempt_http_pre_register(broker_url, sid, ws, effective_mode, cached_state.as_ref()).await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str().to_owned();
-        if let Some(prev_sid_raw) = cached_state
+        if let Some(prev_sid) = cached_state
             .as_ref()
-            .and_then(|s| non_empty_trimmed(s.session_id.as_deref()))
-            && prev_sid_raw != confirmed_sid.as_str()
-            && let Ok(prev_sid) = SessionId::parse(prev_sid_raw)
+            .and_then(|s| s.session_id.as_ref())
+            .filter(|prev| prev.as_str() != confirmed_sid.as_str())
         {
-            attempt_retire_previous_session(broker_url, &prev_sid).await;
+            attempt_retire_previous_session(broker_url, prev_sid).await;
             reg_resp
                 .active_peers
                 .retain(|peer| peer.session_id.as_str() != prev_sid.as_str());
@@ -541,11 +540,9 @@ pub async fn handle_prompt_submit_at(
                 )
             };
         }
-        if let (Some(state_dir), Some(surface_key), Some(cid)) = (
-            env.state_dir.as_deref(),
-            env.surface_key.as_deref(),
-            conv_id,
-        ) {
+        if let (Some(state_dir), Some(surface_key), Some(cid)) =
+            (env.state_dir.as_deref(), env.surface_key.as_ref(), conv_id)
+        {
             let _ = record_surface_conversation_state(
                 state_dir,
                 surface_key,
@@ -832,7 +829,7 @@ mod tests {
             conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
             timing_dir: Some(timing_dir.path().to_path_buf()),
-            surface_key: Some("cmux:surface:5".to_owned()),
+            surface_key: Some(SurfaceKey::Cmux("surface:5".to_owned())),
             cwd: None,
             broker_base_url: Some(format!("http://{broker_addr}")),
             allow_terminate: false,
@@ -873,8 +870,11 @@ mod tests {
 
         let cached = load_conversation_state(state_dir.path(), "conv-pre").unwrap();
         assert_eq!(cached.title.as_deref(), Some("agy-manual"));
-        assert_eq!(cached.session_id.as_deref(), Some("agy-manual"));
-        let secret = cached.session_secret.as_deref().unwrap();
+        assert_eq!(
+            cached.session_id.as_ref().map(SessionId::as_str),
+            Some("agy-manual")
+        );
+        let secret = cached.session_secret.as_ref().unwrap().as_str();
         assert!(!secret.is_empty());
 
         let msg = outcome.hook_output["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -1208,7 +1208,13 @@ mod tests {
         );
         let cached_after_rename = load_conversation_state(state_dir.path(), "conv-cont").unwrap();
         assert_eq!(cached_after_rename.title, None);
-        assert_eq!(cached_after_rename.session_id.as_deref(), Some("opt-beta"));
+        assert_eq!(
+            cached_after_rename
+                .session_id
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("opt-beta")
+        );
 
         // 3. Stale prior-turn lastUserInput on `agy --continue` still pre-registers ONCE
         // via AGENTELEGRAPH_LAUNCH_RESUME_TOKEN, and subsequent turns with the same token are no-ops.

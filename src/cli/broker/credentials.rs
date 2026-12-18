@@ -97,13 +97,15 @@ where
         && let Some(state) = load_conversation_state(agy_dir, &conv_id)
     {
         if session_id.is_none() {
-            session_id = non_empty_trimmed(state.session_id.as_deref())
+            session_id = state
+                .session_id
+                .as_ref()
+                .map(agentelegraph::core::SessionId::as_str)
                 .or_else(|| non_empty_trimmed(state.title.as_deref()))
                 .map(ToOwned::to_owned);
         }
         if session_secret.is_none() {
-            session_secret =
-                non_empty_trimmed(state.session_secret.as_deref()).map(ToOwned::to_owned);
+            session_secret = state.session_secret.as_ref().map(|s| s.as_str().to_owned());
         }
     }
 
@@ -113,12 +115,21 @@ where
         && let Some(surface_key) = resolve_surface_key_with(&env_lookup)
         && let Some(surface) = load_surface_conversation_state(agy_dir, &surface_key, cwd)
     {
-        let conv_state = load_conversation_state(agy_dir, &surface.conversation_id);
+        let conv_state = load_conversation_state(agy_dir, surface.conversation_id.as_str());
         if session_id.is_none() {
             session_id = conv_state
                 .as_ref()
-                .and_then(|s| non_empty_trimmed(s.session_id.as_deref()))
-                .or_else(|| non_empty_trimmed(surface.session_id.as_deref()))
+                .and_then(|s| {
+                    s.session_id
+                        .as_ref()
+                        .map(agentelegraph::core::SessionId::as_str)
+                })
+                .or_else(|| {
+                    surface
+                        .session_id
+                        .as_ref()
+                        .map(agentelegraph::core::SessionId::as_str)
+                })
                 .or_else(|| {
                     conv_state
                         .as_ref()
@@ -129,8 +140,7 @@ where
         if session_secret.is_none() {
             session_secret = conv_state
                 .as_ref()
-                .and_then(|s| non_empty_trimmed(s.session_secret.as_deref()))
-                .map(ToOwned::to_owned);
+                .and_then(|s| s.session_secret.as_ref().map(|sec| sec.as_str().to_owned()));
         }
     }
 
@@ -162,8 +172,10 @@ where
         if let Some(agy_dir) = ctx.antigravity_state_dir
             && let Some(state) = find_conversation_state_by_session_id(agy_dir, sid)
         {
-            session_secret =
-                non_empty_trimmed(state.session_secret.as_deref()).map(ToOwned::to_owned);
+            session_secret = state
+                .session_secret
+                .as_ref()
+                .map(|sec| sec.as_str().to_owned());
         }
         if session_secret.is_none()
             && let Some(claude_dir) = ctx.claude_secrets_dir
@@ -186,7 +198,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use agentelegraph::hooks::antigravity::{
-        record_registration_credentials, record_surface_conversation_state,
+        SurfaceKey, record_registration_credentials, record_surface_conversation_state,
     };
     use tempfile::TempDir;
 
@@ -229,7 +241,7 @@ mod tests {
         record_registration_credentials(&agy_dir, "conv-42", "agy-main", "sec-agy", 1_000).unwrap();
         record_surface_conversation_state(
             &agy_dir,
-            "cmux:surface-9",
+            &SurfaceKey::Cmux("surface-9".to_owned()),
             &cwd,
             "conv-42",
             Some("agy-main"),

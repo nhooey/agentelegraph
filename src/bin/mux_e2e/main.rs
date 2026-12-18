@@ -9,6 +9,7 @@ mod state;
 mod teardown;
 mod verify;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -23,7 +24,7 @@ use crate::state::{
 use crate::teardown::{cmd_run, cmd_teardown};
 use crate::verify::cmd_verify;
 
-async fn cmd_observe(cfg: &RunConfig, resolved_broker_bin: &str) -> Result<u8, DriverError> {
+async fn cmd_observe(cfg: &RunConfig, resolved_broker_bin: &Path) -> Result<u8, DriverError> {
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
     let obs = observe_state(cfg, &desired).await;
     if cfg.json {
@@ -34,7 +35,7 @@ async fn cmd_observe(cfg: &RunConfig, resolved_broker_bin: &str) -> Result<u8, D
     Ok(EXIT_OK)
 }
 
-async fn cmd_plan(cfg: &RunConfig, resolved_broker_bin: &str) -> Result<u8, DriverError> {
+async fn cmd_plan(cfg: &RunConfig, resolved_broker_bin: &Path) -> Result<u8, DriverError> {
     let desired = compute_desired_spec(cfg, resolved_broker_bin);
     let obs = observe_state(cfg, &desired).await;
     let plan = build_plan(&desired, &obs);
