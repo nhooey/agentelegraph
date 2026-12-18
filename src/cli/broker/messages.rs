@@ -50,7 +50,7 @@ pub fn format_messages_response(
                 (&display.inbound_prefix, msg.from_session.as_str())
             };
             let sent_age = now.map(|ts| format_relative_age(ts, msg.created_at));
-            format_message_card(
+            let mut card = format_message_card(
                 &MessageCard {
                     prefix,
                     peer_session,
@@ -64,10 +64,30 @@ pub fn format_messages_response(
                     target,
                     terminal_width: None,
                 },
-            )
+            );
+            if let Some(lease_line) = format_message_lease_summary(msg) {
+                card.push('\n');
+                card.push_str(&lease_line);
+            }
+            card
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn format_message_lease_summary(msg: &agentelegraph::core::MessageRecord) -> Option<String> {
+    if !msg.require_ack && !msg.ack_expired {
+        return None;
+    }
+    let mut parts = vec![
+        format!("ack_state: {}", msg.ack_state),
+        format!("delivery_attempts: {}", msg.delivery_attempts),
+    ];
+    if let Some(deadline) = msg.ack_deadline_at_ms {
+        parts.push(format!("ack_deadline_at_ms: {}", deadline.as_i64()));
+    }
+    parts.push(format!("ack_expired: {}", msg.ack_expired));
+    Some(parts.join(" | "))
 }
 
 pub async fn run(
@@ -217,6 +237,11 @@ mod tests {
                     ack_state: AckState::Unacked,
                     ack_updated_at_ms: None,
                     ack_note: None,
+                    require_ack: true,
+                    ack_timeout_seconds: Some(30),
+                    ack_deadline_at_ms: Some(TimestampMs::new(1_700_000_009_000).unwrap()),
+                    delivery_attempts: 1,
+                    ack_expired: true,
                 },
                 MessageRecord {
                     id: MessageId::new(2).unwrap(),
@@ -231,6 +256,11 @@ mod tests {
                     ack_state: AckState::Unacked,
                     ack_updated_at_ms: None,
                     ack_note: None,
+                    require_ack: false,
+                    ack_timeout_seconds: None,
+                    ack_deadline_at_ms: None,
+                    delivery_attempts: 1,
+                    ack_expired: false,
                 },
             ],
         };
@@ -246,5 +276,8 @@ mod tests {
         assert!(rendered.contains("agnes"));
         assert!(rendered.contains("checking release"));
         assert!(rendered.contains("looks green"));
+        assert!(rendered.contains("ack_expired: true"));
+        assert!(rendered.contains("delivery_attempts: 1"));
+        assert!(rendered.contains("ack_deadline_at_ms: 1700000009000"));
     }
 }

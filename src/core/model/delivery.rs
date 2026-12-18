@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use super::DomainError;
 use super::ids::{MessageId, TimestampMs};
+use super::message::MessageRecord;
 
 /// Hard upper bound on optional recipient acknowledgment notes (in UTF-8 bytes).
 pub const MAX_ACK_NOTE_BYTES: usize = 500;
+
+/// Maximum allowed acknowledgment timeout in seconds (`i64::MAX`, ensuring safe SQLite INTEGER storage).
+pub const MAX_ACK_TIMEOUT_SECONDS: u64 = i64::MAX as u64;
 
 /// Delivery lifecycle for a queued peer message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -92,6 +96,16 @@ impl DeliveryStatus {
         match self {
             Self::Pending => Ok(Self::Revoked { at }),
             Self::Delivered { .. } => Err(DeliveryState::Delivered),
+            Self::Revoked { .. } => Err(DeliveryState::Revoked),
+        }
+    }
+
+    /// Transitions a delivered message whose acknowledgment lease expired back to `Pending`,
+    /// rejecting non-delivered states.
+    pub const fn requeue_expired(self) -> Result<Self, DeliveryState> {
+        match self {
+            Self::Delivered { .. } => Ok(Self::Pending),
+            Self::Pending => Err(DeliveryState::Pending),
             Self::Revoked { .. } => Err(DeliveryState::Revoked),
         }
     }
@@ -326,5 +340,115 @@ pub fn validate_ack_parts(
             }
             validate_ack_note(ack_note)
         }
+    }
+}
+
+/// Policy controlling optional pre-drain re-queueing of expired unacknowledged `require_ack`
+/// messages inside `drain_unread` and `drain_matching_reply`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RedeliveryPolicy {
+    pub redeliver_on_ack_timeout: bool,
+    pub max_delivery_attempts: u32,
+}
+
+impl RedeliveryPolicy {
+    /// Default disabled redelivery policy: expired leases stay `delivered` with `ack_expired: true`
+    /// surfaced on reads and are never re-queued.
+    pub const DISABLED: Self = Self {
+        redeliver_on_ack_timeout: false,
+        max_delivery_attempts: 0,
+    };
+
+    /// Enables bounded redelivery up to `max_delivery_attempts` total delivery attempts.
+    #[must_use]
+    pub const fn enabled(max_delivery_attempts: u32) -> Self {
+        Self {
+            redeliver_on_ack_timeout: true,
+            max_delivery_attempts,
+        }
+    }
+
+    /// Returns `true` when `msg` is an expired, unacknowledged `require_ack` delivered message
+    /// still below `max_delivery_attempts` and eligible for atomic pre-drain re-queueing at `now`.
+    #[must_use]
+    pub const fn should_requeue(&self, msg: &MessageRecord, now: TimestampMs) -> bool {
+        self.redeliver_on_ack_timeout
+            && matches!(msg.status, DeliveryStatus::Delivered { .. })
+            && msg.is_ack_expired(now)
+            && msg.delivery_attempts < self.max_delivery_attempts
+    }
+}
+
+/// Validates an optional acknowledgment lease timeout (`>= 1` and `<= MAX_ACK_TIMEOUT_SECONDS`).
+pub fn validate_ack_timeout_seconds(timeout: Option<u64>) -> Result<Option<u64>, DomainError> {
+    match timeout {
+        None => Ok(None),
+        Some(0) => Err(DomainError::InvalidAckTimeout {
+            reason: "ack_timeout_seconds must be >= 1".to_owned(),
+        }),
+        Some(secs) if secs > MAX_ACK_TIMEOUT_SECONDS => Err(DomainError::InvalidAckTimeout {
+            reason: format!("ack_timeout_seconds must be <= {MAX_ACK_TIMEOUT_SECONDS}"),
+        }),
+        Some(secs) => Ok(Some(secs)),
+    }
+}
+
+/// Resolves wire `(require_ack, ack_timeout_seconds)` against the configured default lease timeout.
+///
+/// Rejects `ack_timeout_seconds: Some(0)`, rejects passing `ack_timeout_seconds` when
+/// `require_ack` is `false`, and resolves `None` to `default_ack_timeout_seconds` when
+/// `require_ack` is `true`.
+pub fn resolve_ack_lease(
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+    default_ack_timeout_seconds: u64,
+) -> Result<(bool, Option<u64>), DomainError> {
+    let validated = validate_ack_timeout_seconds(ack_timeout_seconds)?;
+    if !require_ack {
+        if validated.is_some() {
+            return Err(DomainError::InvalidAckTimeout {
+                reason: "`ack_timeout_seconds` requires `require_ack: true`".to_owned(),
+            });
+        }
+        return Ok((false, None));
+    }
+    let effective = validated.unwrap_or(default_ack_timeout_seconds);
+    validate_ack_timeout_seconds(Some(effective))?;
+    Ok((true, Some(effective)))
+}
+
+/// Validates storage-layer `(require_ack, ack_timeout_seconds)` invariants on [`super::SendMessageInput`].
+pub fn validate_send_ack_lease(
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+) -> Result<Option<u64>, DomainError> {
+    let validated = validate_ack_timeout_seconds(ack_timeout_seconds)?;
+    if require_ack {
+        match validated {
+            Some(secs) => Ok(Some(secs)),
+            None => Err(DomainError::InvalidAckTimeout {
+                reason: "`ack_timeout_seconds` is required when `require_ack` is true".to_owned(),
+            }),
+        }
+    } else if validated.is_some() {
+        Err(DomainError::InvalidAckTimeout {
+            reason: "`ack_timeout_seconds` requires `require_ack: true`".to_owned(),
+        })
+    } else {
+        Ok(None)
+    }
+}
+
+/// Computes `delivered_at + ack_timeout_seconds * 1000` (saturating) when `require_ack` is enabled.
+#[must_use]
+pub fn compute_ack_deadline(
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+    delivered_at: TimestampMs,
+) -> Option<TimestampMs> {
+    if require_ack {
+        ack_timeout_seconds.map(|secs| delivered_at.saturating_add_secs(secs))
+    } else {
+        None
     }
 }

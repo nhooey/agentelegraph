@@ -37,6 +37,8 @@ pub struct SendCliArgs {
     pub min_recipients: Option<usize>,
     pub thread: Option<String>,
     pub idempotency_key: Option<String>,
+    pub require_ack: bool,
+    pub ack_timeout_seconds: Option<u64>,
     pub wait_reply: Option<u64>,
     pub from: Option<String>,
     pub secret: Option<String>,
@@ -114,6 +116,8 @@ pub fn build_send_params(
         metadata: BTreeMap::new(),
         session_secret,
         wait_reply_seconds: args.wait_reply,
+        require_ack: args.require_ack.then_some(true),
+        ack_timeout_seconds: args.ack_timeout_seconds,
     })
 }
 
@@ -391,6 +395,8 @@ mod tests {
             body_positional: Some("hello peer".to_owned()),
             thread: Some("Greeting".to_owned()),
             idempotency_key: Some("req-001".to_owned()),
+            require_ack: true,
+            ack_timeout_seconds: Some(45),
             wait_reply: Some(10),
             ..SendCliArgs::default()
         };
@@ -401,6 +407,8 @@ mod tests {
         assert_eq!(params.body, "hello peer");
         assert_eq!(params.thread_id.as_deref(), Some("Greeting"));
         assert_eq!(params.idempotency_key.as_deref(), Some("req-001"));
+        assert_eq!(params.require_ack, Some(true));
+        assert_eq!(params.ack_timeout_seconds, Some(45));
         assert_eq!(params.wait_reply_seconds, Some(10));
         assert_eq!(params.from_session.as_deref(), Some("me"));
         assert_eq!(params.session_secret.as_deref(), Some("sec"));
@@ -454,6 +462,8 @@ mod tests {
             metadata: BTreeMap::new(),
             status: DeliveryStatus::Pending,
             created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
+            require_ack: false,
+            ack_timeout_seconds: None,
         };
         let reply = WaitMessageItem {
             id: MessageId::new(11).unwrap(),
@@ -464,6 +474,9 @@ mod tests {
             metadata: BTreeMap::new(),
             status: DeliveryStatus::Delivered { at: now },
             created_at: TimestampMs::new(1_700_000_002_000).unwrap(),
+            require_ack: false,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 1,
         };
         let resp = SendMessageResponse {
             message: Some(sent),

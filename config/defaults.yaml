@@ -27,6 +27,14 @@ sessions:
   # Permanent named bot identities keyed by session_id with pre-provisioned secret sources.
   identities: {}
 
+messages:
+  # Default acknowledgment lease timeout in seconds applied when require_ack is true and ack_timeout_seconds is omitted (>= 1).
+  default_ack_timeout_seconds: 60
+  # Opt-in flag to atomically re-queue expired unacknowledged require_ack messages ahead of draining on wait_for_message.
+  redeliver_on_ack_timeout: false
+  # Maximum total delivery attempts before opt-in ack-timeout redelivery stops and ack_expired stays surfaced (>= 1).
+  max_delivery_attempts: 3
+
 logging:
   # Tracing filter level for broker logs written to stderr.
   level: info

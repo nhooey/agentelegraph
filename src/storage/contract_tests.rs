@@ -10,8 +10,8 @@ use crate::config::SqliteSynchronous;
 use crate::core::{
     AckMessageInput, AckState, AckStatus, ClientVendor, DeliveryState, DeliveryStatus, DomainError,
     Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId,
-    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy,
-    TimestampMs,
+    RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret,
+    StaticIdentityPolicy, TimestampMs,
 };
 
 use super::sqlite::SqliteStore;
@@ -65,6 +65,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_send_message_idempotency_keys(make_store);
     contract_list_messages_history_scoping_filters_and_non_destructive(make_store);
     contract_ack_message_and_get_message_parity(make_store);
+    contract_ack_lease_expiry_and_bounded_redelivery_parity(make_store);
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
     contract_prune_expired(make_store);
@@ -170,6 +171,8 @@ fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn()
             idempotency_key: None,
             body: "survives reclaim".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -265,7 +268,9 @@ fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn()
     );
 
     // Pending messages queued before expiry remain drainable after reclaim.
-    let drained = store.drain_unread(&sid("worker"), ts(63_500)).unwrap();
+    let drained = store
+        .drain_unread(&sid("worker"), ts(63_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].body, "survives reclaim");
 }
@@ -331,6 +336,8 @@ fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_s
             idempotency_key: None,
             body: "queued across vendor switch".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -394,7 +401,9 @@ fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_s
     ));
 
     // Queued message remains intact and drainable.
-    let drained = store.drain_unread(&sid("hank"), ts(2_600)).unwrap();
+    let drained = store
+        .drain_unread(&sid("hank"), ts(2_600), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].body, "queued across vendor switch");
 }
@@ -431,6 +440,8 @@ fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> 
             idempotency_key: None,
             body: "queued before exit".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_100),
         })
         .unwrap();
@@ -490,7 +501,9 @@ fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> 
             .unwrap()
     );
 
-    let drained = store.drain_unread(&sid("worker"), ts(1_500)).unwrap();
+    let drained = store
+        .drain_unread(&sid("worker"), ts(1_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].body, "queued before exit");
 }
@@ -536,6 +549,8 @@ fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_st
             idempotency_key: None,
             body: "revoke me".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(10_100),
         })
         .unwrap()
@@ -548,6 +563,8 @@ fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_st
             idempotency_key: None,
             body: "keep me".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(10_200),
         })
         .unwrap();
@@ -611,6 +628,8 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         idempotency_key: None,
         body: "   \n\t ".to_owned(),
         metadata: BTreeMap::new(),
+        require_ack: false,
+        ack_timeout_seconds: None,
         now: ts(1_100),
     });
     assert!(matches!(
@@ -625,6 +644,8 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         idempotency_key: None,
         body: "hello".to_owned(),
         metadata: BTreeMap::new(),
+        require_ack: false,
+        ack_timeout_seconds: None,
         now: ts(1_100),
     });
     assert!(matches!(
@@ -642,6 +663,8 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "  first line  ".to_owned(),
             metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -655,6 +678,8 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "second".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_300),
         })
         .unwrap();
@@ -668,6 +693,8 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "for bystander".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_350),
         })
         .unwrap()
@@ -686,7 +713,9 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             .unwrap()
     );
 
-    let drained = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+    let drained = store
+        .drain_unread(&sid("receiver"), ts(1_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].id, m1.id);
     assert_eq!(drained[0].body, "  first line  ");
@@ -706,7 +735,9 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
     assert_eq!(receiver_record.exited_at, None);
 
     // Subsequent drain with an earlier timestamp does not regress last_seen_at and returns empty.
-    let second_drain = store.drain_unread(&sid("receiver"), ts(1_450)).unwrap();
+    let second_drain = store
+        .drain_unread(&sid("receiver"), ts(1_450), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert!(second_drain.is_empty());
     assert_eq!(
         store
@@ -718,7 +749,9 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
     );
 
     // Bystander's message remains untouched.
-    let bystander_msgs = store.drain_unread(&sid("bystander"), ts(1_600)).unwrap();
+    let bystander_msgs = store
+        .drain_unread(&sid("bystander"), ts(1_600), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(bystander_msgs.len(), 1);
     assert_eq!(bystander_msgs[0].id, other.id);
 }
@@ -753,6 +786,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(key.clone()),
             body: "hello idempotent".to_owned(),
             metadata: BTreeMap::from([("attempt".to_owned(), "1".to_owned())]),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_100),
         })
         .unwrap();
@@ -769,6 +804,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(key.clone()),
             body: "hello idempotent".to_owned(),
             metadata: BTreeMap::from([("attempt".to_owned(), "2".to_owned())]),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -790,6 +827,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
                 idempotency_key: Some(key.clone()),
                 body: body.to_owned(),
                 metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
                 now: ts(1_300),
             })
             .unwrap_err();
@@ -811,6 +850,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(key.clone()),
             body: "independent sender".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_400),
         })
         .unwrap();
@@ -827,6 +868,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: None,
             body: "repeatable".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -838,6 +881,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: None,
             body: "repeatable".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_501),
         })
         .unwrap();
@@ -847,7 +892,9 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
 
     // 6. After delivery, draining yields only 1 row for peer-1 and preserves idempotency_key;
     // retrying the delivered keyed message still deduplicates without inserting a new row.
-    let drained = store.drain_unread(&sid("peer-1"), ts(1_600)).unwrap();
+    let drained = store
+        .drain_unread(&sid("peer-1"), ts(1_600), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].id, first.message.id);
     assert_eq!(drained[0].idempotency_key.as_ref(), Some(&key));
@@ -860,6 +907,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(key.clone()),
             body: "hello idempotent".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_700),
         })
         .unwrap();
@@ -871,7 +920,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
     );
     assert!(
         store
-            .drain_unread(&sid("peer-1"), ts(1_800))
+            .drain_unread(&sid("peer-1"), ts(1_800), RedeliveryPolicy::DISABLED)
             .unwrap()
             .is_empty()
     );
@@ -886,6 +935,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(revoke_key.clone()),
             body: "revoke keyed".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_900),
         })
         .unwrap();
@@ -902,6 +953,8 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             idempotency_key: Some(revoke_key),
             body: "revoke keyed".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(2_000),
         })
         .unwrap();
@@ -937,6 +990,8 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "too old".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -949,6 +1004,8 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "wrong peer".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_600),
         })
         .unwrap();
@@ -961,6 +1018,8 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "other thread".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_700),
         })
         .unwrap();
@@ -973,6 +1032,8 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "first match".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_800),
         })
         .unwrap()
@@ -985,6 +1046,8 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "second match".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_900),
         })
         .unwrap()
@@ -1004,6 +1067,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             Some("t1"),
             ts(1_500),
             ts(2_000),
+            RedeliveryPolicy::DISABLED,
         )
         .unwrap()
         .expect("earliest matching reply must be claimed");
@@ -1016,7 +1080,14 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
 
     // Unthreaded (None) matches earliest remaining from target >= since ("other thread").
     let unthreaded = store
-        .drain_matching_reply(&sid("sender"), &sid("target"), None, ts(1_500), ts(2_100))
+        .drain_matching_reply(
+            &sid("sender"),
+            &sid("target"),
+            None,
+            ts(1_500),
+            ts(2_100),
+            RedeliveryPolicy::DISABLED,
+        )
         .unwrap()
         .expect("unthreaded claim must pick earliest remaining message from target >= since");
     assert_eq!(unthreaded.body, "other thread");
@@ -1029,6 +1100,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             Some("t1"),
             ts(1_500),
             ts(2_200),
+            RedeliveryPolicy::DISABLED,
         )
         .unwrap()
         .expect("second matching reply must be claimed");
@@ -1043,13 +1115,16 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
                 Some("t1"),
                 ts(1_500),
                 ts(2_300),
+                RedeliveryPolicy::DISABLED,
             )
             .unwrap()
             .is_none()
     );
 
     // Unmatched messages remain intact for drain_unread.
-    let remaining = store.drain_unread(&sid("sender"), ts(2_400)).unwrap();
+    let remaining = store
+        .drain_unread(&sid("sender"), ts(2_400), RedeliveryPolicy::DISABLED)
+        .unwrap();
     let bodies: Vec<&str> = remaining.iter().map(|m| m.body.as_str()).collect();
     assert_eq!(bodies, vec!["too old", "wrong peer"]);
 }
@@ -1093,6 +1168,8 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "withdraw".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -1105,6 +1182,8 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "keep".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_200),
         })
         .unwrap()
@@ -1147,11 +1226,14 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
                 Some("revoke"),
                 ts(1_000),
                 ts(1_400),
+                RedeliveryPolicy::DISABLED,
             )
             .unwrap()
             .is_none()
     );
-    let delivered = store.drain_unread(&sid("receiver"), ts(1_500)).unwrap();
+    let delivered = store
+        .drain_unread(&sid("receiver"), ts(1_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].id, delivered_target.id);
 
@@ -1208,6 +1290,8 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "to stale".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(50_100),
         })
         .unwrap();
@@ -1219,6 +1303,8 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             idempotency_key: None,
             body: "from stale to active".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(50_200),
         })
         .unwrap();
@@ -1238,11 +1324,15 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
     assert!(store.get_session(&sid("active")).unwrap().is_some());
 
     // Message to active survives; message to pruned stale was dropped.
-    let active_msgs = store.drain_unread(&sid("active"), ts(60_100)).unwrap();
+    let active_msgs = store
+        .drain_unread(&sid("active"), ts(60_100), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(active_msgs.len(), 1);
     assert_eq!(active_msgs[0].body, "from stale to active");
 
-    let stale_msgs = store.drain_unread(&sid("stale"), ts(60_200)).unwrap();
+    let stale_msgs = store
+        .drain_unread(&sid("stale"), ts(60_200), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert!(stale_msgs.is_empty());
 }
 
@@ -1321,6 +1411,8 @@ fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerS
                 idempotency_key: None,
                 body: body.to_owned(),
                 metadata: BTreeMap::from([("tag".to_owned(), body.to_owned())]),
+                require_ack: false,
+                ack_timeout_seconds: None,
                 now: ts(at),
             })
             .unwrap()
@@ -1357,7 +1449,9 @@ fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerS
     let m7 = send(&mut store, "hank", "agnes", Some("Other"), "m7 h->a", 1_700);
 
     // Deliver m2 and m6 to hank, revoke m4 from hank, leave m1 & m7 pending for agnes.
-    let drained_hank = store.drain_unread(&sid("hank"), ts(1_800)).unwrap();
+    let drained_hank = store
+        .drain_unread(&sid("hank"), ts(1_800), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained_hank.len(), 3); // m2, m5, m6
     store
         .revoke_message(&sid("hank"), m4.id, ts(1_850))
@@ -1512,7 +1606,9 @@ fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerS
         .unwrap()
         .unread_count;
     assert_eq!(agnes_unread, 2);
-    let agnes_drained = store.drain_unread(&sid("agnes"), ts(1_950)).unwrap();
+    let agnes_drained = store
+        .drain_unread(&sid("agnes"), ts(1_950), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(
         agnes_drained.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m1.id, m7.id]
@@ -1535,6 +1631,8 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             idempotency_key: None,
             body: "ship release".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -1547,6 +1645,8 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             idempotency_key: None,
             body: "verify smoke".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_110),
         })
         .unwrap()
@@ -1559,6 +1659,8 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             idempotency_key: None,
             body: "cancel".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_120),
         })
         .unwrap()
@@ -1571,6 +1673,8 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             idempotency_key: None,
             body: "ack before drain".to_owned(),
             metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
             now: ts(1_130),
         })
         .unwrap()
@@ -1599,7 +1703,9 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
     assert_eq!(pre_acked.status, DeliveryStatus::Pending);
     assert_eq!(pre_acked.ack_state, AckState::Accepted);
 
-    let drained = store.drain_unread(&sid("agnes"), ts(1_200)).unwrap();
+    let drained = store
+        .drain_unread(&sid("agnes"), ts(1_200), RedeliveryPolicy::DISABLED)
+        .unwrap();
     assert_eq!(drained.len(), 3);
     let drained_pre = drained.iter().find(|m| m.id == m_pending_ack.id).unwrap();
     assert_eq!(drained_pre.ack_state, AckState::Accepted);
@@ -1761,6 +1867,271 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
         .unwrap();
     let hist_walk = history.iter().find(|m| m.id == m_walk.id).unwrap();
     assert_eq!(*hist_walk, finished);
+}
+
+fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    for (id, secret) in [("hank", "sec-h"), ("agnes", "sec-a")] {
+        store
+            .register(register_input(id, Harness::Codex, secret, 1_000, 3_600))
+            .unwrap();
+    }
+
+    // 1. Storage rejects invalid ack lease inputs symmetrically.
+    assert!(matches!(
+        store.send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "bad zero timeout".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(0),
+            now: ts(1_050),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
+    ));
+    assert!(matches!(
+        store.send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "missing timeout".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: None,
+            now: ts(1_050),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
+    ));
+    assert!(matches!(
+        store.send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "timeout without require_ack".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: Some(30),
+            now: ts(1_050),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
+    ));
+
+    // 2. Idempotency key participates in (require_ack, ack_timeout_seconds) fingerprinting.
+    let idem_key = IdempotencyKey::parse("lease-idem-1").unwrap();
+    let leased = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: Some(idem_key.clone()),
+            body: "run deploy".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            now: ts(2_000),
+        })
+        .unwrap();
+    assert!(!leased.deduplicated);
+    assert!(leased.message.require_ack);
+    assert_eq!(leased.message.ack_timeout_seconds, Some(10));
+    assert_eq!(leased.message.ack_deadline_at_ms, None);
+    assert_eq!(leased.message.delivery_attempts, 0);
+
+    let dedup = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: Some(idem_key.clone()),
+            body: "run deploy".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            now: ts(2_100),
+        })
+        .unwrap();
+    assert!(dedup.deduplicated);
+    assert_eq!(dedup.message, leased.message);
+
+    assert!(matches!(
+        store.send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: Some(idem_key),
+            body: "run deploy".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(20),
+            now: ts(2_200),
+        }),
+        Err(StorageError::Domain(
+            DomainError::IdempotencyConflict { .. }
+        ))
+    ));
+
+    // 3. Draining a require_ack message sets ack_deadline_at_ms = delivered_at + timeout*1000
+    //    and increments delivery_attempts = 1.
+    let first_drain = store
+        .drain_unread(&sid("agnes"), ts(5_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(first_drain.len(), 1);
+    assert_eq!(first_drain[0].id, leased.message.id);
+    assert_eq!(first_drain[0].delivery_attempts, 1);
+    assert_eq!(first_drain[0].ack_deadline_at_ms, Some(ts(15_000)));
+    assert!(!first_drain[0].is_ack_expired(ts(14_999)));
+    assert!(first_drain[0].is_ack_expired(ts(15_000)));
+
+    // 4. With redelivery disabled, draining past expiry returns empty and keeps attempt = 1.
+    let disabled_drain = store
+        .drain_unread(&sid("agnes"), ts(16_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert!(disabled_drain.is_empty());
+    let stored_after_disabled = store.get_message(&sid("hank"), leased.message.id).unwrap();
+    assert_eq!(stored_after_disabled.delivery_attempts, 1);
+    assert!(stored_after_disabled.is_ack_expired(ts(16_000)));
+
+    // 5. With redelivery enabled (max_delivery_attempts = 3), draining before expiry does not redeliver.
+    let before_expiry = store
+        .drain_unread(&sid("agnes"), ts(14_999), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert!(before_expiry.is_empty());
+
+    // 6. Draining at/after expiry re-queues and redelivers (attempt 2, fresh deadline).
+    let attempt2 = store
+        .drain_unread(&sid("agnes"), ts(15_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert_eq!(attempt2.len(), 1);
+    assert_eq!(attempt2[0].id, leased.message.id);
+    assert_eq!(attempt2[0].delivery_attempts, 2);
+    assert_eq!(attempt2[0].ack_deadline_at_ms, Some(ts(25_000)));
+    assert!(!attempt2[0].is_ack_expired(ts(24_999)));
+
+    // 7. Attempt 3 reaches max_delivery_attempts; a 4th drain past expiry stops redelivery.
+    let attempt3 = store
+        .drain_unread(&sid("agnes"), ts(26_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert_eq!(attempt3.len(), 1);
+    assert_eq!(attempt3[0].delivery_attempts, 3);
+    assert_eq!(attempt3[0].ack_deadline_at_ms, Some(ts(36_000)));
+
+    let exhausted = store
+        .drain_unread(&sid("agnes"), ts(40_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert!(exhausted.is_empty());
+    let final_record = store.get_message(&sid("hank"), leased.message.id).unwrap();
+    assert_eq!(final_record.delivery_attempts, 3);
+    assert!(final_record.is_ack_expired(ts(40_000)));
+
+    // 8. Acknowledging a require_ack message prevents expiry and prevents redelivery.
+    let acked_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("ReplyLease".to_owned()),
+            idempotency_key: None,
+            body: "ack before expiry".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            now: ts(50_000),
+        })
+        .unwrap()
+        .message;
+    let claimed = store
+        .drain_matching_reply(
+            &sid("agnes"),
+            &sid("hank"),
+            Some("ReplyLease"),
+            ts(50_000),
+            ts(51_000),
+            RedeliveryPolicy::enabled(3),
+        )
+        .unwrap()
+        .expect("reply must be claimed");
+    assert_eq!(claimed.id, acked_msg.id);
+    assert_eq!(claimed.delivery_attempts, 1);
+    assert_eq!(claimed.ack_deadline_at_ms, Some(ts(56_000)));
+
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: acked_msg.id,
+            status: AckStatus::Accepted,
+            note: Some("working".to_owned()),
+            now: ts(52_000),
+        })
+        .unwrap();
+    let after_ack_drain = store
+        .drain_unread(&sid("agnes"), ts(60_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert!(after_ack_drain.is_empty());
+    let loaded_acked = store.get_message(&sid("hank"), acked_msg.id).unwrap();
+    assert!(!loaded_acked.is_ack_expired(ts(60_000)));
+
+    // 9. drain_matching_reply redelivers only the matching expired message, leaving unrelated expired messages untouched.
+    let other_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("OtherThread".to_owned()),
+            idempotency_key: None,
+            body: "other expired".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            now: ts(70_000),
+        })
+        .unwrap()
+        .message;
+    let target_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("TargetThread".to_owned()),
+            idempotency_key: None,
+            body: "target expired".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            now: ts(70_100),
+        })
+        .unwrap()
+        .message;
+    let both_drained = store
+        .drain_unread(&sid("agnes"), ts(71_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert_eq!(both_drained.len(), 2);
+
+    // At t = 77_000 both are expired; drain_matching_reply on TargetThread redelivers ONLY target_msg.
+    let re_claimed = store
+        .drain_matching_reply(
+            &sid("agnes"),
+            &sid("hank"),
+            Some("TargetThread"),
+            ts(70_000),
+            ts(77_000),
+            RedeliveryPolicy::enabled(3),
+        )
+        .unwrap()
+        .expect("expired TargetThread message must be redelivered");
+    assert_eq!(re_claimed.id, target_msg.id);
+    assert_eq!(re_claimed.delivery_attempts, 2);
+    assert_eq!(re_claimed.ack_deadline_at_ms, Some(ts(82_000)));
+
+    // OtherThread remains untouched at attempt 1, delivered at 71_000.
+    let untouched = store.get_message(&sid("hank"), other_msg.id).unwrap();
+    assert_eq!(untouched.delivery_attempts, 1);
+    assert_eq!(
+        untouched.status,
+        DeliveryStatus::Delivered { at: ts(71_000) }
+    );
+    assert_eq!(untouched.ack_deadline_at_ms, Some(ts(76_000)));
 }
 
 fn make_in_memory_store() -> InMemoryStore {

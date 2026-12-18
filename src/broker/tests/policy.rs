@@ -111,6 +111,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&a),
         )
@@ -144,6 +145,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&la),
         )
@@ -171,6 +173,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&la),
         )
@@ -248,6 +251,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&hank),
         )
@@ -268,6 +272,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&hank),
         )
@@ -297,6 +302,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     metadata: BTreeMap::new(),
                     wait_reply_seconds: None,
                     idempotency_key: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&hank),
             )
@@ -339,6 +345,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     metadata: BTreeMap::new(),
                     wait_reply_seconds: None,
                     idempotency_key: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&agnes),
             )
@@ -375,6 +382,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     metadata: BTreeMap::new(),
                     wait_reply_seconds: None,
                     idempotency_key: None,
+                    ..SendMessageParams::default()
                 },
                 Some(&hank),
             )
@@ -413,6 +421,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&hank),
         )
@@ -447,6 +456,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
                 idempotency_key: None,
+                ..SendMessageParams::default()
             },
             Some(&hank),
         )

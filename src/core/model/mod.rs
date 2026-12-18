@@ -15,8 +15,10 @@ mod tests;
 use std::fmt;
 
 pub use delivery::{
-    AckState, AckStatus, DeliveryState, DeliveryStatus, MAX_ACK_NOTE_BYTES, validate_ack_note,
-    validate_ack_parts, validate_ack_transition,
+    AckState, AckStatus, DeliveryState, DeliveryStatus, MAX_ACK_NOTE_BYTES,
+    MAX_ACK_TIMEOUT_SECONDS, RedeliveryPolicy, compute_ack_deadline, resolve_ack_lease,
+    validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
+    validate_send_ack_lease,
 };
 pub use ids::{
     IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,
@@ -76,6 +78,9 @@ pub enum DomainError {
         value: String,
     },
     InvalidAckNote {
+        reason: String,
+    },
+    InvalidAckTimeout {
         reason: String,
     },
     InvalidAckTransition {
@@ -164,6 +169,7 @@ impl fmt::Display for DomainError {
                 )
             }
             Self::InvalidAckNote { reason } => write!(f, "invalid ack_note: {reason}"),
+            Self::InvalidAckTimeout { reason } => write!(f, "invalid ack_timeout_seconds: {reason}"),
             Self::InvalidAckTransition {
                 message_id,
                 delivery_state,

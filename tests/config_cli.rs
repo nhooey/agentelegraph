@@ -608,3 +608,93 @@ policy:
         String::from_utf8_lossy(&deny_to.stderr)
     );
 }
+
+#[test]
+fn config_check_and_show_validate_messages_ack_lease_settings() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let valid_path = dir.path().join("messages-valid.yaml");
+    write_fixture(
+        &valid_path,
+        r#"
+messages:
+  default_ack_timeout_seconds: 120
+  redeliver_on_ack_timeout: true
+  max_delivery_attempts: 5
+"#,
+    );
+
+    let ok_check = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(
+        ok_check.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    let ok_show = isolated_cmd(dir.path())
+        .args(["config", "show", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(ok_show.status.success());
+    let parsed: AppConfig = serde_yaml_ng::from_slice(&ok_show.stdout).unwrap();
+    assert_eq!(parsed.messages.default_ack_timeout_seconds, 120);
+    assert!(parsed.messages.redeliver_on_ack_timeout);
+    assert_eq!(parsed.messages.max_delivery_attempts, 5);
+
+    // Reject default_ack_timeout_seconds == 0.
+    let zero_timeout_path = dir.path().join("messages-zero-timeout.yaml");
+    write_fixture(
+        &zero_timeout_path,
+        "messages:\n  default_ack_timeout_seconds: 0\n",
+    );
+    let zero_timeout = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&zero_timeout_path)
+        .output()
+        .unwrap();
+    assert_eq!(zero_timeout.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&zero_timeout.stderr)
+            .contains("messages.default_ack_timeout_seconds"),
+        "stderr: {}",
+        String::from_utf8_lossy(&zero_timeout.stderr)
+    );
+
+    // Reject max_delivery_attempts == 0.
+    let zero_attempts_path = dir.path().join("messages-zero-attempts.yaml");
+    write_fixture(
+        &zero_attempts_path,
+        "messages:\n  max_delivery_attempts: 0\n",
+    );
+    let zero_attempts = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&zero_attempts_path)
+        .output()
+        .unwrap();
+    assert_eq!(zero_attempts.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&zero_attempts.stderr).contains("messages.max_delivery_attempts"),
+        "stderr: {}",
+        String::from_utf8_lossy(&zero_attempts.stderr)
+    );
+
+    // Reject unknown field under `messages:` via `deny_unknown_fields`.
+    let unknown_path = dir.path().join("messages-unknown.yaml");
+    write_fixture(&unknown_path, "messages:\n  bogus_flag: true\n");
+    let unknown = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&unknown_path)
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("bogus_flag"),
+        "stderr: {}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+}

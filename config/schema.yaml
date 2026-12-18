@@ -15,6 +15,9 @@ properties:
   logging:
     description: Broker logging settings.
     $ref: '#/$defs/LoggingConfig'
+  messages:
+    description: Message delivery, acknowledgment lease, and redelivery settings.
+    $ref: '#/$defs/MessagesConfig'
   plugins:
     description: Unified plugin configuration for storage backends and multiplexer integrations.
     $ref: '#/$defs/PluginsConfig'
@@ -38,6 +41,7 @@ required:
 - server
 - storage
 - sessions
+- messages
 - logging
 - display
 - launch
@@ -194,6 +198,28 @@ $defs:
     additionalProperties: false
     required:
     - level
+  MessagesConfig:
+    description: Message delivery, acknowledgment lease, and redelivery configuration under `messages`.
+    type: object
+    properties:
+      default_ack_timeout_seconds:
+        description: 'Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).'
+        type: integer
+        format: uint64
+        minimum: 1
+      max_delivery_attempts:
+        description: 'Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).'
+        type: integer
+        format: uint32
+        minimum: 1
+      redeliver_on_ack_timeout:
+        description: Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait_for_message` (capped by `max_delivery_attempts`).
+        type: boolean
+    additionalProperties: false
+    required:
+    - default_ack_timeout_seconds
+    - redeliver_on_ack_timeout
+    - max_delivery_attempts
   MultiplexerFallback:
     description: Fallback terminal title mechanism used when no multiplexer plugin matches `detect`.
     oneOf:

@@ -2,7 +2,9 @@
 
 use std::net::IpAddr;
 
-use crate::core::{SessionId, validate_policy_selector, validate_role_name};
+use crate::core::{
+    MAX_ACK_TIMEOUT_SECONDS, SessionId, validate_policy_selector, validate_role_name,
+};
 
 use super::model::{
     AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MultiplexerPluginConfig,
@@ -59,6 +61,27 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
         });
     }
     validate_static_identities(&config.sessions.identities)?;
+    if config.messages.default_ack_timeout_seconds == 0 {
+        return Err(invalid_value(
+            "messages.default_ack_timeout_seconds",
+            "0",
+            "must be >= 1",
+        ));
+    }
+    if config.messages.default_ack_timeout_seconds > MAX_ACK_TIMEOUT_SECONDS {
+        return Err(invalid_value(
+            "messages.default_ack_timeout_seconds",
+            config.messages.default_ack_timeout_seconds.to_string(),
+            format!("must be <= {MAX_ACK_TIMEOUT_SECONDS}"),
+        ));
+    }
+    if config.messages.max_delivery_attempts == 0 {
+        return Err(invalid_value(
+            "messages.max_delivery_attempts",
+            "0",
+            "must be >= 1",
+        ));
+    }
     for (key, value) in [
         ("display.register_prefix", &config.display.register_prefix),
         ("display.inbound_prefix", &config.display.inbound_prefix),

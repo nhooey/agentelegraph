@@ -185,6 +185,16 @@ pub struct SendCommandArgs {
     /// Optional idempotency key (`<= 128` UTF-8 bytes) for deduplicating single-recipient retries.
     #[arg(long = "idempotency-key", value_name = "KEY")]
     idempotency_key: Option<String>,
+    /// Require explicit recipient acknowledgment with an expiry lease.
+    #[arg(long = "require-ack")]
+    require_ack: bool,
+    /// Optional acknowledgment timeout in seconds (`>= 1`; requires `--require-ack`).
+    #[arg(
+        long = "ack-timeout-seconds",
+        value_name = "SECONDS",
+        requires = "require_ack"
+    )]
+    ack_timeout_seconds: Option<u64>,
     /// Wait up to `<SECONDS>` for a correlated reply on a single-recipient send.
     #[arg(long = "wait-reply", value_name = "SECONDS")]
     wait_reply: Option<u64>,
@@ -753,6 +763,8 @@ pub async fn run(cli: Cli) -> ExitCode {
                 min_recipients,
                 thread,
                 idempotency_key,
+                require_ack,
+                ack_timeout_seconds,
                 wait_reply,
                 from,
                 secret,
@@ -777,6 +789,8 @@ pub async fn run(cli: Cli) -> ExitCode {
                 min_recipients,
                 thread,
                 idempotency_key,
+                require_ack,
+                ack_timeout_seconds,
                 wait_reply,
                 from,
                 secret,

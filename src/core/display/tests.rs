@@ -30,6 +30,11 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         ack_state: AckState::Unacked,
         ack_updated_at_ms: None,
         ack_note: None,
+        require_ack: false,
+        ack_timeout_seconds: None,
+        ack_deadline_at_ms: None,
+        delivery_attempts: 0,
+        ack_expired: false,
     }
 }
 

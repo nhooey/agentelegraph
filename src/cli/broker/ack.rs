@@ -141,6 +141,11 @@ mod tests {
             ack_state: AckState::Started,
             ack_updated_at_ms: Some(now),
             ack_note: None,
+            require_ack: false,
+            ack_timeout_seconds: None,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 1,
+            ack_expired: false,
         };
         assert_eq!(
             format_ack_response(&AckMessageResponse {

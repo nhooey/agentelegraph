@@ -8,8 +8,8 @@ mod oracle;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy,
+    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::{
     BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
@@ -139,8 +139,9 @@ impl BrokerStore for FaultyExitStore {
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        self.0.drain_unread(session_id, now)
+        self.0.drain_unread(session_id, now, redelivery)
     }
 
     fn drain_matching_reply(
@@ -150,9 +151,10 @@ impl BrokerStore for FaultyExitStore {
         thread_id: Option<&str>,
         since: TimestampMs,
         now: TimestampMs,
+        redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
         self.0
-            .drain_matching_reply(to_session, from_session, thread_id, since, now)
+            .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
     }
 
     fn revoke_message(

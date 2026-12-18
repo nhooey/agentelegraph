@@ -420,6 +420,7 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidAckState { .. }
         | DomainError::InvalidAckStatus { .. }
         | DomainError::InvalidAckNote { .. }
+        | DomainError::InvalidAckTimeout { .. }
         | DomainError::InvalidRegisterMode { .. }
         | DomainError::EmptyWorkspace
         | DomainError::NixStoreWorkspace { .. }

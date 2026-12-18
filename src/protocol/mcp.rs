@@ -114,6 +114,14 @@ pub struct SendMessageParams {
     pub session_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_reply_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_ack: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_timeout_seconds: Option<u64>,
+}
+
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Lean delivery metadata for an outbound message in [`SendMessageResponse`].
@@ -129,6 +137,8 @@ pub struct SentMessageSummary {
     pub metadata: BTreeMap<String, String>,
     pub status: DeliveryStatus,
     pub created_at: TimestampMs,
+    pub require_ack: bool,
+    pub ack_timeout_seconds: Option<u64>,
 }
 
 impl From<MessageRecord> for SentMessageSummary {
@@ -142,6 +152,8 @@ impl From<MessageRecord> for SentMessageSummary {
             metadata: msg.metadata,
             status: msg.status,
             created_at: msg.created_at,
+            require_ack: msg.require_ack,
+            ack_timeout_seconds: msg.ack_timeout_seconds,
         }
     }
 }
@@ -163,6 +175,10 @@ struct SentMessageSummaryWireRef<'a> {
     delivered_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revoked_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    require_ack: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_timeout_seconds: Option<u64>,
 }
 
 impl Serialize for SentMessageSummary {
@@ -179,6 +195,8 @@ impl Serialize for SentMessageSummary {
             created_at: self.created_at,
             delivered_at,
             revoked_at,
+            require_ack: self.require_ack,
+            ack_timeout_seconds: self.ack_timeout_seconds,
         }
         .serialize(serializer)
     }
@@ -201,6 +219,10 @@ struct SentMessageSummaryWire {
     delivered_at: Option<TimestampMs>,
     #[serde(default)]
     revoked_at: Option<TimestampMs>,
+    #[serde(default)]
+    require_ack: bool,
+    #[serde(default)]
+    ack_timeout_seconds: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for SentMessageSummary {
@@ -217,6 +239,8 @@ impl<'de> Deserialize<'de> for SentMessageSummary {
             metadata: wire.metadata,
             status,
             created_at: wire.created_at,
+            require_ack: wire.require_ack,
+            ack_timeout_seconds: wire.ack_timeout_seconds,
         })
     }
 }
@@ -334,6 +358,9 @@ pub struct WaitMessageItem {
     pub metadata: BTreeMap<String, String>,
     pub status: DeliveryStatus,
     pub created_at: TimestampMs,
+    pub require_ack: bool,
+    pub ack_deadline_at_ms: Option<TimestampMs>,
+    pub delivery_attempts: u32,
 }
 
 impl WaitMessageItem {
@@ -348,6 +375,9 @@ impl WaitMessageItem {
             metadata: msg.metadata,
             status: msg.status,
             created_at: msg.created_at,
+            require_ack: msg.require_ack,
+            ack_deadline_at_ms: msg.ack_deadline_at_ms,
+            delivery_attempts: msg.delivery_attempts,
         }
     }
 
@@ -362,6 +392,9 @@ impl WaitMessageItem {
             metadata: msg.metadata,
             status: msg.status,
             created_at: msg.created_at,
+            require_ack: msg.require_ack,
+            ack_deadline_at_ms: msg.ack_deadline_at_ms,
+            delivery_attempts: msg.delivery_attempts,
         }
     }
 }
@@ -383,6 +416,12 @@ struct WaitMessageItemWireRef<'a> {
     delivered_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revoked_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    require_ack: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_deadline_at_ms: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    delivery_attempts: u32,
 }
 
 impl Serialize for WaitMessageItem {
@@ -399,6 +438,9 @@ impl Serialize for WaitMessageItem {
             created_at: self.created_at,
             delivered_at,
             revoked_at,
+            require_ack: self.require_ack,
+            ack_deadline_at_ms: self.ack_deadline_at_ms,
+            delivery_attempts: self.delivery_attempts,
         }
         .serialize(serializer)
     }
@@ -421,6 +463,12 @@ struct WaitMessageItemWire {
     delivered_at: Option<TimestampMs>,
     #[serde(default)]
     revoked_at: Option<TimestampMs>,
+    #[serde(default)]
+    require_ack: bool,
+    #[serde(default)]
+    ack_deadline_at_ms: Option<TimestampMs>,
+    #[serde(default)]
+    delivery_attempts: u32,
 }
 
 impl<'de> Deserialize<'de> for WaitMessageItem {
@@ -437,6 +485,9 @@ impl<'de> Deserialize<'de> for WaitMessageItem {
             metadata: wire.metadata,
             status,
             created_at: wire.created_at,
+            require_ack: wire.require_ack,
+            ack_deadline_at_ms: wire.ack_deadline_at_ms,
+            delivery_attempts: wire.delivery_attempts,
         })
     }
 }
@@ -721,6 +772,14 @@ mod tests {
             send.input_schema["properties"]["idempotency_key"],
             json!({ "type": ["string", "null"] })
         );
+        assert_eq!(
+            send.input_schema["properties"]["require_ack"],
+            json!({ "type": ["boolean", "null"] })
+        );
+        assert_eq!(
+            send.input_schema["properties"]["ack_timeout_seconds"],
+            json!({ "type": ["integer", "null"] })
+        );
         assert!(
             list.input_schema["properties"]["filter"]
                 .get("required")
@@ -887,10 +946,24 @@ mod tests {
             "body": "question?",
             "wait_reply_seconds": 15,
             "idempotency_key": "req-42",
+            "require_ack": true,
+            "ack_timeout_seconds": 30,
         }))
         .unwrap();
         assert_eq!(send_wait_reply.wait_reply_seconds, Some(15));
         assert_eq!(send_wait_reply.idempotency_key.as_deref(), Some("req-42"));
+        assert_eq!(send_wait_reply.require_ack, Some(true));
+        assert_eq!(send_wait_reply.ack_timeout_seconds, Some(30));
+
+        let send_null_lease: SendMessageParams = serde_json::from_value(json!({
+            "to_session": "peer",
+            "body": "hello",
+            "require_ack": null,
+            "ack_timeout_seconds": null,
+        }))
+        .unwrap();
+        assert_eq!(send_null_lease.require_ack, None);
+        assert_eq!(send_null_lease.ack_timeout_seconds, None);
 
         let revoke_min: RevokeMessageParams = serde_json::from_value(json!({
             "message_id": 42,
@@ -957,7 +1030,7 @@ mod tests {
             sizes["revoke_message"]
         );
         assert!(
-            sizes["send_message"] <= 1_320,
+            sizes["send_message"] <= 1_410,
             "send_message={} all={sizes:?} total={total}",
             sizes["send_message"]
         );

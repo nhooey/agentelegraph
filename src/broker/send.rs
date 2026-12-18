@@ -11,7 +11,7 @@ use crate::core::{
     TimestampMs, check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
     format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
-    resolve_send_target, validate_idempotency_key, validate_wait_reply_seconds,
+    resolve_ack_lease, resolve_send_target, validate_idempotency_key, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -34,6 +34,8 @@ struct SendSingleRequest {
     idempotency_key: Option<IdempotencyKey>,
     body: String,
     metadata: std::collections::BTreeMap<String, String>,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
     wait_reply_duration: Option<Duration>,
     now: TimestampMs,
 }
@@ -66,6 +68,8 @@ struct SendFilteredRequest {
     thread_id: Option<String>,
     body: String,
     metadata: std::collections::BTreeMap<String, String>,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
     now: TimestampMs,
 }
 
@@ -104,6 +108,11 @@ impl BrokerService {
         let idempotency_key = validate_idempotency_key(params.idempotency_key.as_deref(), &target)?;
         let wait_reply_seconds =
             validate_wait_reply_seconds(params.wait_reply_seconds, &target, params.dry_run)?;
+        let (require_ack, ack_timeout_seconds) = resolve_ack_lease(
+            params.require_ack.unwrap_or(false),
+            params.ack_timeout_seconds,
+            self.messages_config.default_ack_timeout_seconds,
+        )?;
         let now = self.clock.now_ms()?;
 
         match target {
@@ -119,6 +128,8 @@ impl BrokerService {
                         idempotency_key,
                         body: params.body,
                         metadata: params.metadata,
+                        require_ack,
+                        ack_timeout_seconds,
                         wait_reply_duration,
                         now,
                     },
@@ -141,6 +152,8 @@ impl BrokerService {
                     thread_id: params.thread_id,
                     body: params.body,
                     metadata: params.metadata,
+                    require_ack,
+                    ack_timeout_seconds,
                     now,
                 })
                 .await
@@ -160,6 +173,8 @@ impl BrokerService {
             idempotency_key,
             body,
             metadata,
+            require_ack,
+            ack_timeout_seconds,
             wait_reply_duration,
             now,
         } = request;
@@ -182,6 +197,8 @@ impl BrokerService {
                 idempotency_key,
                 body,
                 metadata,
+                require_ack,
+                ack_timeout_seconds,
                 now,
             }) {
                 Ok(stored) => stored,
@@ -312,6 +329,7 @@ impl BrokerService {
                             message.thread_id.as_deref(),
                             message.created_at,
                             drain_now,
+                            self.redelivery_policy(),
                         )?
                     };
 
@@ -410,6 +428,8 @@ impl BrokerService {
             thread_id,
             body,
             metadata,
+            require_ack,
+            ack_timeout_seconds,
             now,
         } = request;
         let validated_body = MessageBody::parse(&body)?;
@@ -463,6 +483,8 @@ impl BrokerService {
                         idempotency_key: None,
                         body: validated_body.as_str().to_owned(),
                         metadata: metadata.clone(),
+                        require_ack,
+                        ack_timeout_seconds,
                         now,
                     })?;
                     enqueued.push((stored.message, last_seen_at));

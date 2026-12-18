@@ -39,12 +39,14 @@ pub use harness::{
 pub use model::{
     AckMessageInput, AckState, AckStatus, ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState,
     DeliveryStatus, DomainError, ExistingSession, IdempotencyKey, MAX_ACK_NOTE_BYTES,
-    MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, RecipientStatus, RegisterInput, RegisterMode, RegistrationDecision,
-    RegistrationResolution, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    StaticIdentityPolicy, TimestampMs, Workspace, authorize_registration, decide_registration,
-    is_session_reclaimable, normalize_optional_text, resolve_registration, validate_ack_note,
-    validate_ack_parts, validate_ack_transition,
+    MAX_ACK_TIMEOUT_SECONDS, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RecipientStatus, RedeliveryPolicy,
+    RegisterInput, RegisterMode, RegistrationDecision, RegistrationResolution, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, StaticIdentityPolicy, TimestampMs, Workspace,
+    authorize_registration, compute_ack_deadline, decide_registration, is_session_reclaimable,
+    normalize_optional_text, resolve_ack_lease, resolve_registration, validate_ack_note,
+    validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
+    validate_send_ack_lease,
 };
 pub use policy::{
     PolicyConfig, PolicyGrant, ROLE_SELECTOR_PREFIX, RoleBindings, evaluate_broadcast_send,

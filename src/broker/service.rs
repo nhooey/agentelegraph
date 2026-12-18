@@ -9,11 +9,11 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushChannelRegistry;
-use crate::config::{PolicyConfig, SessionsConfig};
+use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
     ClientVendor, DEFAULT_HISTORY_LIMIT, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT,
-    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, RecipientStatus, RenderTarget,
-    RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
+    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, RecipientStatus, RedeliveryPolicy,
+    RenderTarget, RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
     normalize_optional_text,
 };
 use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
@@ -92,6 +92,7 @@ pub struct BrokerService {
     pub(super) hub: WakeupHub,
     pub(super) channels: PushChannelRegistry,
     pub(super) sessions_config: SessionsConfig,
+    pub(super) messages_config: MessagesConfig,
     pub(super) static_identities: Arc<BTreeMap<SessionId, ResolvedStaticIdentity>>,
     pub(super) identity_roles: Arc<RoleBindings>,
     pub(super) policy: Arc<PolicyConfig>,
@@ -108,6 +109,7 @@ impl BrokerService {
     pub fn with_options(store: Box<dyn BrokerStore>, options: BrokerOptions) -> Self {
         let BrokerOptions {
             sessions_config,
+            messages_config,
             display,
             clock,
             timing_dir,
@@ -125,6 +127,7 @@ impl BrokerService {
             hub: WakeupHub::new(),
             channels: PushChannelRegistry::with_display_format(display.clone()),
             sessions_config,
+            messages_config,
             static_identities: Arc::new(static_identities),
             identity_roles: Arc::new(identity_roles),
             policy: Arc::new(policy),
@@ -188,6 +191,20 @@ impl BrokerService {
     /// Returns the effective [`PolicyConfig`] enforced on outbound sends.
     pub fn policy(&self) -> &PolicyConfig {
         &self.policy
+    }
+
+    /// Returns the effective [`MessagesConfig`] governing acknowledgment leases and redelivery.
+    pub const fn messages_config(&self) -> &MessagesConfig {
+        &self.messages_config
+    }
+
+    /// Projects the configured [`RedeliveryPolicy`] passed into storage drain operations.
+    pub(super) const fn redelivery_policy(&self) -> RedeliveryPolicy {
+        if self.messages_config.redeliver_on_ack_timeout {
+            RedeliveryPolicy::enabled(self.messages_config.max_delivery_attempts)
+        } else {
+            RedeliveryPolicy::DISABLED
+        }
     }
 
     /// Returns the effective [`DisplayFormat`] configured on this broker.
@@ -357,10 +374,14 @@ impl BrokerService {
             since_id,
             limit,
         };
+        let now = self.clock.now_ms()?;
         let messages = {
             let store = self.store.lock().await;
             store.list_messages(&query)?
-        };
+        }
+        .into_iter()
+        .map(|msg| msg.with_ack_expired(now))
+        .collect();
         Ok(MessageHistoryResponse { messages })
     }
 

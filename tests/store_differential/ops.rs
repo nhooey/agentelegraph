@@ -9,7 +9,7 @@ use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
     AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT,
-    RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
+    RedeliveryPolicy, RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
 };
 use proptest::prelude::*;
 
@@ -138,10 +138,13 @@ pub enum StoreOp {
         idempotency_key: Option<String>,
         body: String,
         metadata: BTreeMap<String, String>,
+        require_ack: bool,
+        ack_timeout_seconds: Option<u64>,
     },
     DrainUnread {
         session_idx: usize,
         backdate_ms: i64,
+        redelivery: RedeliveryPolicy,
         verify_immediate_redrain_empty: bool,
     },
     DrainMatchingReply {
@@ -150,6 +153,7 @@ pub enum StoreOp {
         thread_id: Option<String>,
         since_back_ms: i64,
         backdate_ms: i64,
+        redelivery: RedeliveryPolicy,
     },
     ListMessages {
         caller_idx: usize,
@@ -389,25 +393,45 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_idempotency_key(),
         arb_body(),
         arb_metadata(),
+        arb_ack_lease_choice(),
     )
         .prop_map(
-            |(from_idx, to, thread_id, idempotency_key, body, metadata)| StoreOp::SendMessage {
+            |(
                 from_idx,
                 to,
                 thread_id,
                 idempotency_key,
                 body,
                 metadata,
+                (require_ack, ack_timeout_seconds),
+            )| StoreOp::SendMessage {
+                from_idx,
+                to,
+                thread_id,
+                idempotency_key,
+                body,
+                metadata,
+                require_ack,
+                ack_timeout_seconds,
             },
         );
 
-    let drain_unread = (arb_session_idx(), arb_backdate_ms(), any::<bool>()).prop_map(
-        |(session_idx, backdate_ms, verify_immediate_redrain_empty)| StoreOp::DrainUnread {
-            session_idx,
-            backdate_ms,
-            verify_immediate_redrain_empty,
-        },
-    );
+    let drain_unread = (
+        arb_session_idx(),
+        arb_backdate_ms(),
+        arb_redelivery_policy(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(session_idx, backdate_ms, redelivery, verify_immediate_redrain_empty)| {
+                StoreOp::DrainUnread {
+                    session_idx,
+                    backdate_ms,
+                    redelivery,
+                    verify_immediate_redrain_empty,
+                }
+            },
+        );
 
     let drain_matching = (
         arb_session_idx(),
@@ -415,15 +439,17 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_thread_id(),
         arb_since_back_ms(),
         arb_backdate_ms(),
+        arb_redelivery_policy(),
     )
         .prop_map(
-            |(to_idx, from_idx, thread_id, since_back_ms, backdate_ms)| {
+            |(to_idx, from_idx, thread_id, since_back_ms, backdate_ms, redelivery)| {
                 StoreOp::DrainMatchingReply {
                     to_idx,
                     from_idx,
                     thread_id,
                     since_back_ms,
                     backdate_ms,
+                    redelivery,
                 }
             },
         );
@@ -527,4 +553,24 @@ pub fn arb_store_ops(
     include_restart: bool,
 ) -> impl Strategy<Value = Vec<StoreOp>> {
     prop::collection::vec(arb_store_op(include_restart), len)
+}
+
+fn arb_ack_lease_choice() -> impl Strategy<Value = (bool, Option<u64>)> {
+    prop_oneof![
+        6 => Just((false, None)),
+        5 => Just((true, Some(5))),
+        3 => Just((true, Some(10))),
+        1 => Just((true, Some(0))),
+        1 => Just((true, None)),
+        1 => Just((false, Some(5))),
+    ]
+}
+
+fn arb_redelivery_policy() -> impl Strategy<Value = RedeliveryPolicy> {
+    prop_oneof![
+        4 => Just(RedeliveryPolicy::DISABLED),
+        2 => Just(RedeliveryPolicy::enabled(1)),
+        4 => Just(RedeliveryPolicy::enabled(2)),
+        4 => Just(RedeliveryPolicy::enabled(3)),
+    ]
 }

@@ -236,6 +236,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 body: "keep".to_owned(),
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
+                ..SendMessageParams::default()
             },
             Some(&beta_id),
         )
@@ -262,6 +263,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 body: "withdraw".to_owned(),
                 metadata: BTreeMap::new(),
                 wait_reply_seconds: None,
+                ..SendMessageParams::default()
             },
             Some(&beta_id),
         )

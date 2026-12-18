@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - explicit-ack-and-message-status
 touches:
@@ -7,23 +7,28 @@ touches:
   - config/schema.yaml
   - migrations/0010_ack_leases.sql
   - src/broker/
+  - src/cli/broker/messages.rs
   - src/cli/broker/send.rs
+  - src/cli/broker/status.rs
   - src/cli/daemon/serve.rs
   - src/cli/mod.rs
   - src/config/
   - src/core/model/delivery.rs
   - src/core/model/message.rs
+  - src/core/model/mod.rs
   - src/core/state.rs
   - src/protocol/http.rs
   - src/protocol/mcp.rs
+  - src/server/http.rs
   - src/storage/contract_tests.rs
   - src/storage/mod.rs
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs
   - src/storage/sqlite/mod.rs
+  - src/storage/sqlite/tests.rs
   - tests/config_cli.rs
   - tests/e2e_broker/
-observed-commit: 9c9f6b6
+  - tests/store_differential/
 ---
 
 # Ack lease expiry and crash visibility
