@@ -315,6 +315,8 @@ impl MuxTitleSink for SystemMuxTitleSink {
             }
 
             let remaining = self.command_timeout.saturating_sub(elapsed);
+            // Synchronous child-process wait loop outside Tokio; blocks only this short poll step.
+            #[allow(clippy::disallowed_methods)]
             std::thread::sleep(MUX_COMMAND_POLL_INTERVAL.min(remaining));
         }
     }

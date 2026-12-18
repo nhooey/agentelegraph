@@ -169,7 +169,7 @@ pub(crate) fn op_ensure_config_peer(
                     }
                 }))?,
             };
-            std::fs::write(&staged.destination, content)
+            agentelegraph::util::fs::write_atomic(&staged.destination, content.as_bytes())
                 .map_err(|err| DriverError::Runtime(err.to_string()))?;
         }
     }
@@ -182,12 +182,9 @@ pub(crate) fn op_ensure_config_peer(
         "mcp_url": mcp_url,
         "work_dir": peer.work_dir,
     });
-    std::fs::write(
-        &peer.config_marker,
-        format!("{}\n", to_pretty_json(&marker)?),
-    )
-    .map_err(|err| {
-        DriverError::Runtime(format!("write {}: {err}", peer.config_marker.display()))
-    })?;
+    let marker_payload = format!("{}\n", to_pretty_json(&marker)?);
+    agentelegraph::util::fs::write_atomic(&peer.config_marker, marker_payload.as_bytes()).map_err(
+        |err| DriverError::Runtime(format!("write {}: {err}", peer.config_marker.display())),
+    )?;
     Ok(())
 }

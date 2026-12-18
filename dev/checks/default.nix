@@ -1,5 +1,6 @@
 {
   pkgs,
+  craneLib,
   craneBuild,
   agentelegraph,
   muxE2eApp,
@@ -11,7 +12,7 @@
 }:
 let
   rustChecks = import ./rust.nix {
-    inherit craneBuild;
+    inherit pkgs craneLib craneBuild;
   };
   shellChecks = import ./shell.nix {
     inherit

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -15,7 +15,7 @@ use agentelegraph::broker::{BrokerOptions, resolve_static_identities_with};
 use agentelegraph::config::{FlagOverrides, PolicyConfig, load_config};
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
-use crate::support::{McpHttpClient, TestServer};
+use crate::support::{McpHttpClient, TestServer, localhost_http_client};
 
 fn sqlite_message_count(db_path: &Path) -> i64 {
     let conn = Connection::open(db_path).unwrap();
@@ -134,7 +134,7 @@ async fn zero_config_open_mode_and_explicit_enforce_lockdown_over_http_mcp_and_s
         )
         .await;
 
-    let http = Client::new();
+    let http = localhost_http_client();
     let http_denied = http
         .post(format!("{}/messages/send", locked_server.base_url))
         .json(&json!({
@@ -325,7 +325,7 @@ policy:
         .await;
     let audit_secret = audit_reg["session_secret"].as_str().unwrap().to_owned();
 
-    let http = Client::new();
+    let http = localhost_http_client();
     assert_eq!(sqlite_message_count(&db_path), 0);
 
     // 1. Unauthorized direct sends (`hank` -> `team-vault`, `team-agnes` -> `team-codex`,

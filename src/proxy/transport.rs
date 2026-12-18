@@ -833,19 +833,19 @@ mod tests {
     #[test]
     fn scan_dir_for_session_secret_picks_latest_matching_entry() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("old.json"),
-            r#"{"session_id":"agy-1","session_secret":"sec-old","updated_at_ms":100}"#,
+        crate::util::fs::write_atomic(
+            &dir.path().join("old.json"),
+            br#"{"session_id":"agy-1","session_secret":"sec-old","updated_at_ms":100}"#,
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("new.json"),
-            r#"{"session_id":"agy-1","session_secret":"sec-new","updated_at_ms":200}"#,
+        crate::util::fs::write_atomic(
+            &dir.path().join("new.json"),
+            br#"{"session_id":"agy-1","session_secret":"sec-new","updated_at_ms":200}"#,
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("other.json"),
-            r#"{"session_id":"agy-2","session_secret":"sec-other","updated_at_ms":300}"#,
+        crate::util::fs::write_atomic(
+            &dir.path().join("other.json"),
+            br#"{"session_id":"agy-2","session_secret":"sec-other","updated_at_ms":300}"#,
         )
         .unwrap();
 

@@ -444,7 +444,8 @@ fn load_state_file(path: &Path) -> Result<MockPeerStateFile, String> {
 
 fn save_state_file(path: &Path, state: &MockPeerStateFile) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(state).map_err(|err| err.to_string())?;
-    std::fs::write(path, format!("{serialized}\n"))
+    let payload = format!("{serialized}\n");
+    agentelegraph::util::fs::write_owner_only_atomic(path, payload.as_bytes())
         .map_err(|err| format!("write mock state {}: {err}", path.display()))
 }
 
@@ -452,7 +453,9 @@ pub(crate) async fn run_interactive_peer(args: MockPeerArgs) -> u8 {
     if let Ok(pid_path) = std::env::var("AGENTELEGRAPH_E2E_PID_FILE") {
         let trimmed = pid_path.trim();
         if !trimmed.is_empty() {
-            let _ = std::fs::write(Path::new(trimmed), format!("{}\n", std::process::id()));
+            let pid_payload = format!("{}\n", std::process::id());
+            let _ =
+                agentelegraph::util::fs::write_atomic(Path::new(trimmed), pid_payload.as_bytes());
         }
     }
 

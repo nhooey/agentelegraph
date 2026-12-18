@@ -47,7 +47,7 @@ mod tests {
     use super::*;
 
     fn write_file_with_mode(path: &Path, executable: bool) {
-        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        crate::util::fs::write_atomic(path, b"#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

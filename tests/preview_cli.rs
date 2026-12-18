@@ -11,7 +11,7 @@ fn bin_path() -> &'static str {
 fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
     let temp = tempfile::tempdir().unwrap();
     let empty_config = temp.path().join("config.yaml");
-    std::fs::write(&empty_config, "{}\n").unwrap();
+    agentelegraph::util::fs::write_atomic(&empty_config, b"{}\n").unwrap();
 
     let run_preview = |columns: Option<&str>| {
         let mut cmd = Command::new(bin_path());

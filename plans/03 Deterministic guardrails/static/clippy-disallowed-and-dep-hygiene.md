@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - 02 DRY and crate adoption/goal
 touches:
@@ -9,11 +9,37 @@ touches:
   - dev/checks/rust.nix
   - dev/flake-module.nix
   - nix/crane.nix
-  - src/client/mcp.rs
-  - src/client/mod.rs
+  - src/bin/live_agents_test/runner.rs
+  - src/bin/mux_e2e/mock_peer/mod.rs
+  - src/bin/mux_e2e/reconcile/config.rs
+  - src/bin/mux_e2e/reconcile/mod.rs
+  - src/bin/mux_e2e/reconcile/tests.rs
+  - src/bin/mux_e2e/verify/mod.rs
+  - src/cli/broker/credentials.rs
+  - src/cli/daemon/push_bridge.rs
+  - src/cli/harness/launch/mod.rs
+  - src/config/tests/mod.rs
+  - src/hooks/antigravity/prompt_submit.rs
+  - src/hooks/antigravity/state_cache.rs
+  - src/launch/mux_title.rs
+  - src/proxy/transport.rs
+  - src/setup/mod.rs
   - src/util/fs.rs
   - src/util/mod.rs
-observed-commit: 9c9f6b6
+  - src/util/path.rs
+  - tests/config_cli.rs
+  - tests/e2e_broker/cancellation.rs
+  - tests/e2e_broker/delivery.rs
+  - tests/e2e_broker/display.rs
+  - tests/e2e_broker/lifecycle.rs
+  - tests/e2e_broker/policy.rs
+  - tests/e2e_broker/sessions.rs
+  - tests/e2e_broker/support.rs
+  - tests/launch_cli.rs
+  - tests/mux_e2e_driver/regressions.rs
+  - tests/preview_cli.rs
+  - workarounds/harness/antigravity/src/canaries/mock_server.rs
+  - workarounds/harness/antigravity/src/canaries/runtime.rs
 ---
 
 # Clippy disallowed APIs and dependency hygiene

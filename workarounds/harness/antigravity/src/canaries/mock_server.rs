@@ -568,13 +568,17 @@ mod tests {
 
     use super::*;
 
+    fn localhost_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
     #[tokio::test]
     async fn mock_exit_hang_server_unblocks_on_delete_mcp() {
         let server = RunningMockServer::start(ProbeKind::ExitHang, 0)
             .await
             .expect("start mock server");
         let base = format!("http://127.0.0.1:{}", server.port);
-        let client = reqwest::Client::new();
+        let client = localhost_client();
 
         let init: Value = client
             .post(format!("{base}/mcp"))
@@ -645,7 +649,7 @@ mod tests {
             .await
             .expect("start mock server");
         let base = format!("http://127.0.0.1:{}", server.port);
-        let client = reqwest::Client::new();
+        let client = localhost_client();
 
         let started = Instant::now();
         let list: Value = client
@@ -692,7 +696,7 @@ mod tests {
             .await
             .expect("start mock server");
         let base = format!("http://127.0.0.1:{}", server.port);
-        let client = reqwest::Client::new();
+        let client = localhost_client();
 
         let init: Value = client
             .post(format!("{base}/mcp"))

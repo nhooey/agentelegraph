@@ -8,8 +8,6 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use futures_util::StreamExt;
 #[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 #[allow(unused_imports)]
 use tempfile::tempdir;
@@ -29,7 +27,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer};
+use crate::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
@@ -39,7 +37,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let server = TestServer::start(&db_path).await;
 
     // 1. Verify /healthz endpoint.
-    let health: Value = Client::new()
+    let health: Value = localhost_http_client()
         .get(format!("{}/healthz", server.base_url))
         .send()
         .await
@@ -253,7 +251,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     )
     .await;
 
-    let health_loaded: Value = Client::new()
+    let health_loaded: Value = localhost_http_client()
         .get(format!("{}/healthz", server.base_url))
         .send()
         .await
@@ -266,7 +264,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     assert_eq!(health_loaded["pending_messages"], 2);
     assert_eq!(health_loaded["channel_subscribers"], 1);
 
-    let sessions_resp: Value = Client::new()
+    let sessions_resp: Value = localhost_http_client()
         .get(format!("{}/sessions", server.base_url))
         .send()
         .await

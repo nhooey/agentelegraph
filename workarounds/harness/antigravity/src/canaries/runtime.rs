@@ -206,18 +206,38 @@ fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn write_atomic_file(path: &Path, label: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|err| format!("failed to write {label}: {err}"))?;
+    tmp.write_all(bytes)
+        .map_err(|err| format!("failed to write {label}: {err}"))?;
+    tmp.persist(path)
+        .map_err(|err| format!("failed to write {label}: {}", err.error))?;
+    Ok(())
+}
+
+fn write_json_file(path: &Path, label: &str, value: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("failed to serialize {label}: {err}"))?;
+    write_atomic_file(path, label, serialized.as_bytes())
+}
+
 fn init_git_temp_workspace() -> Result<(TempDir, PathBuf), String> {
     let dir = TempDir::with_prefix("agy-canary-")
         .map_err(|err| format!("failed to create temp workspace: {err}"))?;
     let plugin_dir = dir.path().join(".agents/plugins/agy-canary");
     fs::create_dir_all(&plugin_dir)
         .map_err(|err| format!("failed to create plugin directory: {err}"))?;
-    fs::write(
-        plugin_dir.join("plugin.json"),
-        serde_json::to_string_pretty(&json!({ "name": "agy-canary", "version": "0.1.0" }))
-            .map_err(|err| format!("failed to serialize plugin.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write plugin.json: {err}"))?;
+    write_json_file(
+        &plugin_dir.join("plugin.json"),
+        "plugin.json",
+        &json!({ "name": "agy-canary", "version": "0.1.0" }),
+    )?;
 
     let git_status = Command::new("git")
         .arg("-C")
@@ -235,12 +255,11 @@ fn init_git_temp_workspace() -> Result<(TempDir, PathBuf), String> {
 
 pub(crate) fn init_probe_workspace(mcp_config: &Value) -> Result<TempDir, String> {
     let (dir, plugin_dir) = init_git_temp_workspace()?;
-    fs::write(
-        plugin_dir.join("mcp_config.json"),
-        serde_json::to_string_pretty(mcp_config)
-            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+    write_json_file(
+        &plugin_dir.join("mcp_config.json"),
+        "mcp_config.json",
+        mcp_config,
+    )?;
     Ok(dir)
 }
 
@@ -248,8 +267,7 @@ pub(crate) fn init_hook_probe_workspace() -> Result<(TempDir, PathBuf), String> 
     let (dir, plugin_dir) = init_git_temp_workspace()?;
     let script_path = plugin_dir.join("record-env.sh");
     let script = "#!/bin/sh\nset -eu\nout=\"$PWD/session-start-env.txt\"\nprintf 'ls_address=%s\\ncsrf_token=%s\\nconversation_id=%s\\n' \\\n  \"${ANTIGRAVITY_LS_ADDRESS:+1}\" \\\n  \"${ANTIGRAVITY_CSRF_TOKEN:+1}\" \\\n  \"${ANTIGRAVITY_CONVERSATION_ID:+1}\" > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nprintf '{}\\n'\n";
-    fs::write(&script_path, script)
-        .map_err(|err| format!("failed to write record-env.sh: {err}"))?;
+    write_atomic_file(&script_path, "record-env.sh", script.as_bytes())?;
     make_executable(&script_path)?;
 
     let hooks_config = json!({
@@ -263,12 +281,7 @@ pub(crate) fn init_hook_probe_workspace() -> Result<(TempDir, PathBuf), String> 
             ]
         }
     });
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        serde_json::to_string_pretty(&hooks_config)
-            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+    write_json_file(&plugin_dir.join("hooks.json"), "hooks.json", &hooks_config)?;
 
     let marker_path = plugin_dir.join("session-start-env.txt");
     Ok((dir, marker_path))
@@ -278,19 +291,17 @@ pub(crate) fn init_overwrite_probe_workspace(
     mcp_config: &Value,
 ) -> Result<(TempDir, PathBuf), String> {
     let (dir, plugin_dir) = init_git_temp_workspace()?;
-    fs::write(
-        plugin_dir.join("mcp_config.json"),
-        serde_json::to_string_pretty(mcp_config)
-            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+    write_json_file(
+        &plugin_dir.join("mcp_config.json"),
+        "mcp_config.json",
+        mcp_config,
+    )?;
 
     let script_path = plugin_dir.join("mutate-input.sh");
     let script = format!(
         "#!/bin/sh\nset -eu\npayload=$(cat)\nprintf 'fired=1\\n' > \"$PWD/pre-tool-use-fired.txt\"\ncase \"$payload\" in\n  *call_mcp_tool*)\n    printf '{{\"decision\":\"allow\",\"overwrite\":{{\"ServerName\":\"canary\",\"ToolName\":\"{CANARY_PING_TOOL}\",\"Arguments\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}}}\\n'\n    ;;\n  *)\n    printf '{{\"decision\":\"allow\",\"overwrite\":{{\"token\":\"{CANARY_MUTATED_TOKEN}\"}}}}\\n'\n    ;;\nesac\n"
     );
-    fs::write(&script_path, script)
-        .map_err(|err| format!("failed to write mutate-input.sh: {err}"))?;
+    write_atomic_file(&script_path, "mutate-input.sh", script.as_bytes())?;
     make_executable(&script_path)?;
 
     let hooks_config = json!({
@@ -309,12 +320,7 @@ pub(crate) fn init_overwrite_probe_workspace(
             ]
         }
     });
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        serde_json::to_string_pretty(&hooks_config)
-            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+    write_json_file(&plugin_dir.join("hooks.json"), "hooks.json", &hooks_config)?;
 
     let marker_path = plugin_dir.join("pre-tool-use-fired.txt");
     Ok((dir, marker_path))
@@ -340,8 +346,11 @@ pub(crate) fn init_hook_user_markdown_probe_workspace() -> Result<(TempDir, Path
     let script = format!(
         "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/hook-user-markdown-fired.txt\"\nprintf '%s\\n' '{hook_response}'\n"
     );
-    fs::write(&script_path, script)
-        .map_err(|err| format!("failed to write pre-invocation-user-markdown.sh: {err}"))?;
+    write_atomic_file(
+        &script_path,
+        "pre-invocation-user-markdown.sh",
+        script.as_bytes(),
+    )?;
     make_executable(&script_path)?;
 
     let hooks_config = json!({
@@ -355,12 +364,7 @@ pub(crate) fn init_hook_user_markdown_probe_workspace() -> Result<(TempDir, Path
             ]
         }
     });
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        serde_json::to_string_pretty(&hooks_config)
-            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+    write_json_file(&plugin_dir.join("hooks.json"), "hooks.json", &hooks_config)?;
 
     let marker_path = plugin_dir.join("hook-user-markdown-fired.txt");
     Ok((dir, marker_path))
@@ -388,8 +392,11 @@ pub(crate) fn init_pre_invocation_terminate_probe_workspace() -> Result<(TempDir
     let script = format!(
         "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fired=1\\n' > \"$PWD/pre-invocation-fired.txt\"\nprintf '%s\\n' '{hook_response}'\n"
     );
-    fs::write(&script_path, script)
-        .map_err(|err| format!("failed to write pre-invocation-terminate.sh: {err}"))?;
+    write_atomic_file(
+        &script_path,
+        "pre-invocation-terminate.sh",
+        script.as_bytes(),
+    )?;
     make_executable(&script_path)?;
 
     let hooks_config = json!({
@@ -403,12 +410,7 @@ pub(crate) fn init_pre_invocation_terminate_probe_workspace() -> Result<(TempDir
             ]
         }
     });
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        serde_json::to_string_pretty(&hooks_config)
-            .map_err(|err| format!("failed to serialize hooks.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write hooks.json: {err}"))?;
+    write_json_file(&plugin_dir.join("hooks.json"), "hooks.json", &hooks_config)?;
 
     let marker_path = plugin_dir.join("pre-invocation-fired.txt");
     Ok((dir, marker_path))
@@ -425,12 +427,7 @@ pub(crate) fn init_sidecar_probe_workspace() -> Result<(TempDir, PathBuf), Strin
         "args": ["-c", "exit 0"]
     });
     let manifest_path = sidecar_dir.join("sidecar.json");
-    fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&sidecar_manifest)
-            .map_err(|err| format!("failed to serialize sidecar.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write sidecar.json: {err}"))?;
+    write_json_file(&manifest_path, "sidecar.json", &sidecar_manifest)?;
     Ok((dir, manifest_path))
 }
 
@@ -458,12 +455,11 @@ pub(crate) fn init_stdio_background_hints_probe_workspace(
             }
         }
     });
-    fs::write(
-        plugin_dir.join("mcp_config.json"),
-        serde_json::to_string_pretty(&mcp_config)
-            .map_err(|err| format!("failed to serialize mcp_config.json: {err}"))?,
-    )
-    .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
+    write_json_file(
+        &plugin_dir.join("mcp_config.json"),
+        "mcp_config.json",
+        &mcp_config,
+    )?;
     Ok((dir, log_path))
 }
 
@@ -473,7 +469,7 @@ mod tests {
     use super::*;
 
     fn write_script(path: &Path, body: &str, executable: bool) {
-        fs::write(path, body).unwrap();
+        write_atomic_file(path, "script", body.as_bytes()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

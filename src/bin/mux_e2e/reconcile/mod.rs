@@ -70,7 +70,9 @@ pub(crate) fn run_role_launch(args: RoleLaunchArgs) -> u8 {
         return EXIT_USAGE;
     };
 
-    if let Err(err) = std::fs::write(&args.pid_file, format!("{}\n", std::process::id())) {
+    let pid_payload = format!("{}\n", std::process::id());
+    if let Err(err) = agentelegraph::util::fs::write_atomic(&args.pid_file, pid_payload.as_bytes())
+    {
         eprintln!(
             "_role-launch: failed to write pid file {}: {err}",
             args.pid_file.display()
@@ -231,14 +233,18 @@ fn op_ensure_workspace(
         let port = pick_ephemeral_loopback_port().map_err(|err| {
             DriverError::Runtime(format!("allocate ephemeral loopback port: {err}"))
         })?;
-        std::fs::write(cfg.run_dir.join("broker.port"), format!("{port}\n"))
-            .map_err(|err| DriverError::Runtime(format!("write broker.port: {err}")))?;
+        let port_payload = format!("{port}\n");
+        agentelegraph::util::fs::write_atomic(
+            &cfg.run_dir.join("broker.port"),
+            port_payload.as_bytes(),
+        )
+        .map_err(|err| DriverError::Runtime(format!("write broker.port: {err}")))?;
     }
 
-    let desired_json = to_pretty_json(desired)?;
-    std::fs::write(
-        cfg.run_dir.join("desired.json"),
-        format!("{desired_json}\n"),
+    let desired_json = format!("{}\n", to_pretty_json(desired)?);
+    agentelegraph::util::fs::write_atomic(
+        &cfg.run_dir.join("desired.json"),
+        desired_json.as_bytes(),
     )
     .map_err(|err| DriverError::Runtime(format!("write desired.json: {err}")))?;
     Ok(())
@@ -521,9 +527,10 @@ pub(crate) async fn execute_apply(
             peer_startup: peer_startup.clone(),
         };
         if let Ok(json_str) = to_pretty_json(&persisted) {
-            let _ = std::fs::write(
-                cfg.run_dir.join("apply-timings.json"),
-                format!("{json_str}\n"),
+            let payload = format!("{json_str}\n");
+            let _ = agentelegraph::util::fs::write_atomic(
+                &cfg.run_dir.join("apply-timings.json"),
+                payload.as_bytes(),
             );
         }
     }

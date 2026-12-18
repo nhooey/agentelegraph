@@ -8,8 +8,6 @@ use std::time::Duration;
 #[allow(unused_imports)]
 use futures_util::StreamExt;
 #[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 #[allow(unused_imports)]
 use tempfile::tempdir;
@@ -29,7 +27,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer};
+use crate::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_wait_for_message_cancellation_and_superseding() {
@@ -294,7 +292,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     let db_path = dir.path().join("e2e-http-cancel.sqlite3");
 
     let server = TestServer::start(&db_path).await;
-    let http = Client::new();
+    let http = localhost_http_client();
 
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
     let mut peer = McpHttpClient::connect(&server.base_url, "codex").await;

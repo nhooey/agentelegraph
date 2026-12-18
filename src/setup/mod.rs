@@ -534,9 +534,11 @@ pub fn apply_plan(files: &[PlannedFile], dry_run: bool) -> Result<(), SetupError
                 message: err.to_string(),
             })?;
         }
-        std::fs::write(&file.path, &file.contents).map_err(|err| SetupError::Io {
-            path: file.path.display().to_string(),
-            message: err.to_string(),
+        crate::util::fs::write_atomic(&file.path, file.contents.as_bytes()).map_err(|err| {
+            SetupError::Io {
+                path: file.path.display().to_string(),
+                message: err.to_string(),
+            }
         })?;
     }
     Ok(())
@@ -961,7 +963,7 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
 
         // Invalid UTF-8 bytes must return SetupError::ReadIo instead of clobbering the file.
-        std::fs::write(&config_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        crate::util::fs::write_atomic(&config_path, &[0xff_u8, 0xfe, 0xfd]).unwrap();
         let err = plan_setup_from_disk(&SetupPlanInput {
             clients: &[SetupClient::Harness(Harness::OpenCode)],
             install_service: false,
@@ -1146,7 +1148,7 @@ mod tests {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
 
         // Invalid UTF-8 bytes propagate SetupError::ReadIo.
-        std::fs::write(&config_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        crate::util::fs::write_atomic(&config_path, &[0xff_u8, 0xfe, 0xfd]).unwrap();
         let read_err = plan_setup_from_disk(&SetupPlanInput {
             clients: &[SetupClient::ClaudeDesktop],
             install_service: false,
@@ -1162,7 +1164,7 @@ mod tests {
         // A /nix/store symlink is refused by apply_plan.
         std::fs::remove_file(&config_path).unwrap();
         let nix_dummy = home.path().join("nix_target.json");
-        std::fs::write(&nix_dummy, "{}").unwrap();
+        crate::util::fs::write_atomic(&nix_dummy, b"{}").unwrap();
         std::os::unix::fs::symlink(
             "/nix/store/fake-hash-claude-desktop/claude_desktop_config.json",
             &config_path,

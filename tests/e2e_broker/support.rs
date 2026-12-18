@@ -110,6 +110,10 @@ impl TestServer {
     }
 }
 
+pub(crate) fn localhost_http_client() -> Client {
+    Client::builder().no_proxy().build().unwrap()
+}
+
 /// Thin panic-on-error test wrapper around [`agentelegraph::client::mcp::McpHttpClient`].
 #[derive(Clone)]
 pub(crate) struct McpHttpClient {
