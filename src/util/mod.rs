@@ -1,5 +1,6 @@
-//! Shared low-level utilities (ANSI stripping, atomic filesystem writes, `PATH` executable
-//! lookup, wall-clock timestamps, `shlex`-backed POSIX shell quoting, and XDG paths).
+//! Shared low-level utilities (ANSI stripping, atomic filesystem writes, ephemeral
+//! loopback port allocation, `PATH` executable lookup, wall-clock timestamps,
+//! `shlex`-backed POSIX shell quoting, and XDG paths).
 
 pub mod ansi;
 pub mod fs;
@@ -43,6 +44,16 @@ pub fn detect_terminal_width(allow_stderr_fallback: bool) -> Option<u16> {
     None
 }
 
+/// Binds an ephemeral TCP listener on loopback (`127.0.0.1:0`) and returns the
+/// OS-assigned port number.
+///
+/// The listener is dropped before returning, so callers should bind the returned
+/// port promptly; this matches standard local test harness port allocation.
+pub fn pick_ephemeral_loopback_port() -> Result<u16, std::io::Error> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,5 +61,12 @@ mod tests {
     #[test]
     fn now_unix_ms_is_non_negative() {
         assert!(now_unix_ms() >= 0);
+    }
+
+    #[test]
+    fn pick_ephemeral_loopback_port_returns_non_zero_port() -> Result<(), std::io::Error> {
+        let port = pick_ephemeral_loopback_port()?;
+        assert_ne!(port, 0);
+        Ok(())
     }
 }

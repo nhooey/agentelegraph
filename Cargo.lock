@@ -54,6 +54,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "which",
 ]
 
 [[package]]

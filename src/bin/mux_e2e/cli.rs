@@ -591,10 +591,6 @@ pub(crate) fn parse_positive_timeout(raw: &str) -> Result<u64, DriverError> {
     )))
 }
 
-pub(crate) fn canonical_live_harness(raw: &str) -> Option<Harness> {
-    Harness::parse(raw)
-}
-
 pub(crate) fn role_slot_name(index: usize) -> String {
     match index {
         0 => "peer-alpha".to_owned(),
@@ -656,7 +652,7 @@ pub(crate) fn parse_peers_spec(
                 (role, PeerHarness::Mock, "mock".to_owned())
             }
             Scenario::Live => {
-                let Some(harness) = canonical_live_harness(item) else {
+                let Some(harness) = Harness::parse(item) else {
                     return Err(DriverError::Usage(format!(
                         "unsupported live agent '{item}' (expected: agy, claude, codex, opencode)"
                     )));

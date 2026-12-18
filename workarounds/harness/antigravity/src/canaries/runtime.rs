@@ -46,22 +46,34 @@ pub(crate) fn resolve_bare_agy_bin(explicit: Option<&Path>) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     let path_var = env::var_os("PATH").unwrap_or_default();
-    let dirs =
-        env::split_paths(&path_var).chain(std::iter::once(PathBuf::from("/opt/homebrew/bin")));
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_bare_agy_bin_in(
+        Some(path_var.as_os_str()),
+        &cwd,
+        Some(Path::new("/opt/homebrew/bin")),
+    )
+}
 
-    let mut first_fallback: Option<PathBuf> = None;
-    for dir in dirs {
-        let candidate = dir.join("agy");
-        if is_executable(&candidate) {
-            if first_fallback.is_none() {
-                first_fallback = Some(candidate.clone());
-            }
-            if !is_wrapper_script(&candidate) {
-                return Some(candidate);
-            }
-        }
+fn resolve_bare_agy_bin_in(
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    fallback_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path_var
+        .map(|raw| env::split_paths(raw).collect())
+        .unwrap_or_default();
+    if let Some(extra) = fallback_dir {
+        dirs.push(extra.to_path_buf());
     }
-    first_fallback
+    let search_path = env::join_paths(dirs).ok()?;
+    let mut candidates = which::which_in_all("agy", Some(search_path), cwd).ok()?;
+    let first = candidates.next()?;
+    if !is_wrapper_script(&first) {
+        return Some(first);
+    }
+    candidates
+        .find(|candidate| !is_wrapper_script(candidate))
+        .or(Some(first))
 }
 
 pub(crate) fn read_agy_version(agy_bin: Option<&Path>) -> String {
@@ -88,10 +100,7 @@ pub(crate) fn binary_on_path(name: &str) -> bool {
 }
 
 pub(crate) fn resolve_binary_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
+    which::which(name).ok()
 }
 
 pub(crate) fn read_command_output(bin: &Path, args: &[&str]) -> Option<String> {
@@ -456,4 +465,50 @@ pub(crate) fn init_stdio_background_hints_probe_workspace(
     )
     .map_err(|err| format!("failed to write mcp_config.json: {err}"))?;
     Ok((dir, log_path))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn write_script(path: &Path, body: &str, executable: bool) {
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_bare_agy_bin_in_skips_wrapper_and_falls_back_when_only_wrapper_exists() {
+        let root = TempDir::new().unwrap();
+        let wrapper_dir = root.path().join("wrapper");
+        let real_dir = root.path().join("real");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let wrapper = wrapper_dir.join("agy");
+        write_script(
+            &wrapper,
+            "#!/bin/sh\nexec agentelegraph launch agy \"$@\"\n",
+            true,
+        );
+        let real = real_dir.join("agy");
+        write_script(&real, "#!/bin/sh\necho real-agy\n", true);
+
+        let both = env::join_paths([&wrapper_dir, &real_dir]).unwrap();
+        assert_eq!(
+            resolve_bare_agy_bin_in(Some(both.as_os_str()), root.path(), None),
+            Some(real)
+        );
+
+        let wrapper_only = env::join_paths([&wrapper_dir]).unwrap();
+        assert_eq!(
+            resolve_bare_agy_bin_in(Some(wrapper_only.as_os_str()), root.path(), None),
+            Some(wrapper)
+        );
+    }
 }

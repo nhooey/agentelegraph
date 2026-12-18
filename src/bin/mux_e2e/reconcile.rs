@@ -1,4 +1,3 @@
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -9,6 +8,9 @@ use agentelegraph::core::env::{
     ENV_AGY_WRAPPED, ENV_LAUNCH_SYNC_MUX_TITLE, ENV_REGISTER_TIMING_DIR, ENV_SERVER_PORT_OVERRIDE,
     ENV_URL, SCRUBBED_ROLE_ENV_VARS,
 };
+use agentelegraph::util::fs::ensure_owner_only_dir;
+use agentelegraph::util::path::find_on_path;
+use agentelegraph::util::{format_shell_command, pick_ephemeral_loopback_port};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +27,7 @@ use crate::live_verify::{
 use crate::mux_tmux;
 use crate::state::{
     DesiredPeerSpec, DesiredSpec, OpStatus, PeerStartupTiming, PlanSummary, build_plan,
-    compute_desired_spec, elapsed_ms, find_on_path, mux_observe_for, observe_state, pid_is_alive,
+    compute_desired_spec, elapsed_ms, mux_observe_for, observe_state, pid_is_alive,
     read_broker_port, read_pid_file, render_plan_human, require_broker_bin_ready,
     session_is_listening, to_pretty_json,
 };
@@ -166,25 +168,12 @@ pub(crate) fn rewrite_hooks_json(value: Value, prefix: &str) -> Value {
     }
 }
 
-fn shell_quote_one(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "'\\''"))
-}
-
 fn rewrite_hooks_str(raw_json: &str, broker_bin: &str) -> Result<String, DriverError> {
     let parsed: Value = serde_json::from_str(raw_json)
         .map_err(|err| DriverError::Runtime(format!("parse hooks JSON template: {err}")))?;
-    let quoted_bin = shell_quote_one(broker_bin);
-    let rewritten = rewrite_hooks_json(parsed, &format!("{quoted_bin} hook"));
+    let hook_prefix = format_shell_command(broker_bin, &["hook".to_owned()]);
+    let rewritten = rewrite_hooks_json(parsed, &hook_prefix);
     to_pretty_json(&rewritten)
-}
-
-fn pick_free_loopback_port() -> Result<u16, DriverError> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|err| DriverError::Runtime(format!("bind ephemeral loopback port: {err}")))?;
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .map_err(|err| DriverError::Runtime(format!("read ephemeral port: {err}")))
 }
 
 fn create_symlink_force(target: &Path, link_path: &Path) -> Result<(), DriverError> {
@@ -274,8 +263,8 @@ fn op_ensure_workspace(
     desired: &DesiredSpec,
     broker_bin_path: &Path,
 ) -> Result<(), DriverError> {
+    create_private_dir(&cfg.run_dir)?;
     for dir in [
-        cfg.run_dir.clone(),
         cfg.run_dir.join("bin"),
         cfg.run_dir.join("pids"),
         cfg.run_dir.join("logs"),
@@ -286,19 +275,14 @@ fn op_ensure_workspace(
         std::fs::create_dir_all(&dir)
             .map_err(|err| DriverError::Runtime(format!("create dir {}: {err}", dir.display())))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cfg.run_dir, std::fs::Permissions::from_mode(0o700)).map_err(
-            |err| DriverError::Runtime(format!("chmod 0700 {}: {err}", cfg.run_dir.display())),
-        )?;
-    }
 
     create_symlink_force(broker_bin_path, &desired.broker.launcher_path)?;
     create_symlink_force(broker_bin_path, &cfg.run_dir.join("bin/agentelegraph"))?;
 
     if read_broker_port(&cfg.run_dir).is_none() {
-        let port = pick_free_loopback_port()?;
+        let port = pick_ephemeral_loopback_port().map_err(|err| {
+            DriverError::Runtime(format!("allocate ephemeral loopback port: {err}"))
+        })?;
         std::fs::write(cfg.run_dir.join("broker.port"), format!("{port}\n"))
             .map_err(|err| DriverError::Runtime(format!("write broker.port: {err}")))?;
     }
@@ -409,15 +393,9 @@ pub(crate) async fn op_ensure_broker_ready(
 }
 
 fn create_private_dir(path: &Path) -> Result<(), DriverError> {
-    std::fs::create_dir_all(path)
-        .map_err(|err| DriverError::Runtime(format!("create dir {}: {err}", path.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|err| DriverError::Runtime(format!("chmod 0700 {}: {err}", path.display())))?;
-    }
-    Ok(())
+    ensure_owner_only_dir(path).map_err(|err| {
+        DriverError::Runtime(format!("create owner-only dir {}: {err}", path.display()))
+    })
 }
 
 pub(crate) fn peer_xdg_state_dir(run_dir: &Path, role: &str) -> std::path::PathBuf {
@@ -1448,6 +1426,34 @@ mod tests {
         assert_eq!(
             out["hooks"]["SessionStart"][0]["hooks"][1]["command"],
             "other-tool run"
+        );
+    }
+
+    #[test]
+    fn rewrite_hooks_str_quotes_broker_bin_via_format_shell_command() {
+        let raw = r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"agentelegraph hook claude-session-start"}]}]}}"#;
+        let plain: Value =
+            serde_json::from_str(&rewrite_hooks_str(raw, "/opt/bin/agentelegraph").unwrap())
+                .unwrap();
+        assert_eq!(
+            plain["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "/opt/bin/agentelegraph hook claude-session-start"
+        );
+
+        let spaced: Value = serde_json::from_str(
+            &rewrite_hooks_str(raw, "/opt/my bin/ag's/agentelegraph").unwrap(),
+        )
+        .unwrap();
+        let cmd = spaced["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            shlex::split(cmd),
+            Some(vec![
+                "/opt/my bin/ag's/agentelegraph".to_owned(),
+                "hook".to_owned(),
+                "claude-session-start".to_owned(),
+            ])
         );
     }
 

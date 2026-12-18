@@ -6,6 +6,7 @@ use std::time::Duration;
 use agentelegraph::client::BrokerClient;
 use agentelegraph::core::RecipientStatus;
 use agentelegraph::protocol::http::{HealthResponse, SessionSummaryDto};
+use agentelegraph::util::path::{find_on_path, is_executable_file};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -832,35 +833,6 @@ pub(crate) fn render_observe_human(obs: &ObservedState) -> String {
         ));
     }
     out
-}
-
-pub(crate) fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-pub(crate) fn find_on_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 pub(crate) fn resolve_broker_bin_optional(
