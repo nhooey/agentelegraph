@@ -4,57 +4,315 @@
   darwinModule,
 }:
 let
-  evalModuleCheck =
-    name: module: stubOption: getPackages:
-    let
-      evaluated = pkgs.lib.evalModules {
-        modules = [
-          {
-            config._module.args.pkgs = pkgs;
-            options = stubOption;
-          }
-          module
-          {
-            services.agentelegraph = {
-              enable = true;
-              port = 7337;
-              logLevel = "debug";
+  inherit (pkgs) lib;
+
+  yamlFormat = pkgs.formats.yaml { };
+
+  dummyPlugin = pkgs.writeShellScriptBin "agentelegraph-mux-demo" "exit 0";
+
+  common = import ../../nix/modules/common-options.nix {
+    inherit lib pkgs;
+    defaultPackage = dummyPlugin;
+  };
+
+  userOverrideFile = yamlFormat.generate "agentelegraph-user-override.yaml" {
+    plugins.multiplexer.plugins.demo.timeout_ms = 4000;
+  };
+
+  assertionOption = lib.mkOption {
+    type = lib.types.listOf (
+      lib.types.submodule {
+        options = {
+          assertion = lib.mkOption { type = lib.types.bool; };
+          message = lib.mkOption { type = lib.types.str; };
+        };
+      }
+    );
+    default = [ ];
+  };
+
+  testPluginDomainsModule = {
+    options.services.agentelegraph.plugins = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          multiplexer = {
+            syncTitle = lib.mkOption {
+              type = lib.types.nullOr lib.types.bool;
+              default = null;
             };
-          }
-        ];
+            order = lib.mkOption {
+              type = lib.types.nullOr (lib.types.listOf lib.types.str);
+              default = null;
+            };
+            plugins = lib.mkOption {
+              type = lib.types.attrsOf (common.mkExternalPluginSubmodule { });
+              default = { };
+            };
+          };
+          storage = {
+            backends = lib.mkOption {
+              type = lib.types.attrsOf (
+                common.mkExternalPluginSubmodule {
+                  extraOptions.kind = lib.mkOption {
+                    type = lib.types.enum [
+                      "sqlite"
+                      "external"
+                    ];
+                    default = "external";
+                  };
+                }
+              );
+              default = { };
+            };
+          };
+        };
       };
-      serialized = builtins.toJSON evaluated.config.launchd;
-      packages = getPackages evaluated.config;
-      expectedPackage = evaluated.config.services.agentelegraph.package;
+    };
+  };
+
+  indexOf =
+    needle: list:
+    let
+      len = builtins.length list;
+      go =
+        idx:
+        if idx >= len then
+          null
+        else if builtins.elemAt list idx == needle then
+          idx
+        else
+          go (idx + 1);
     in
-    assert pkgs.lib.assertMsg (builtins.elem expectedPackage packages)
+    go 0;
+
+  evalWith =
+    module: stubOption: extraModules:
+    lib.evalModules {
+      modules = [
+        {
+          config._module.args.pkgs = pkgs;
+          options = stubOption // {
+            assertions = assertionOption;
+          };
+        }
+        module
+      ]
+      ++ extraModules;
+    };
+
+  evalModuleCheck =
+    name: module: stubOption: getPackages: getProgramArguments:
+    let
+      baseEval = evalWith module stubOption [
+        {
+          services.agentelegraph = {
+            enable = true;
+            port = 7337;
+            logLevel = "debug";
+          };
+        }
+      ];
+
+      pluginEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            port = 7337;
+            logLevel = "debug";
+            configFile = userOverrideFile;
+            plugins.multiplexer = {
+              syncTitle = false;
+              order = [
+                "demo"
+                "cmux"
+                "tmux"
+              ];
+              plugins.demo = {
+                package = dummyPlugin;
+                args = [ "--stdio" ];
+                env.DEMO_FLAG = "1";
+                timeoutMs = 2500;
+                startup = "lazy";
+                restartPolicy = "never";
+                options.customCamel = true;
+              };
+            };
+          };
+        }
+      ];
+
+      explicitCommandEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            plugins.multiplexer.plugins.custom.command = "custom-mux";
+          };
+        }
+      ];
+
+      missingCommandEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            plugins.multiplexer.plugins.broken = { };
+          };
+        }
+      ];
+
+      blankCommandEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            plugins.multiplexer.plugins.blank.command = "   ";
+          };
+        }
+      ];
+
+      conflictingCommandEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            plugins.multiplexer.plugins.conflict = {
+              package = dummyPlugin;
+              command = "/usr/bin/other-mux";
+            };
+          };
+        }
+      ];
+
+      invalidSqliteEval = evalWith module stubOption [
+        testPluginDomainsModule
+        {
+          services.agentelegraph = {
+            enable = true;
+            plugins.storage.backends.sqlite = {
+              kind = "sqlite";
+              package = dummyPlugin;
+            };
+          };
+        }
+      ];
+
+      basePackages = getPackages baseEval.config;
+      baseArgs = getProgramArguments baseEval.config;
+      expectedPackage = baseEval.config.services.agentelegraph.package;
+
+      pluginPackages = getPackages pluginEval.config;
+      pluginArgs = getProgramArguments pluginEval.config;
+      systemConfigIdx = indexOf "--system-config" pluginArgs;
+      configIdx = indexOf "--config" pluginArgs;
+      systemConfigArg = builtins.elemAt pluginArgs (systemConfigIdx + 1);
+      configArg = builtins.elemAt pluginArgs (configIdx + 1);
+      resolvedDemoCommand =
+        pluginEval.config.services.agentelegraph.plugins.multiplexer.plugins.demo.command;
+
+      serialized = builtins.toJSON baseEval.config.launchd;
+    in
+    assert lib.assertMsg (builtins.elem expectedPackage basePackages)
       "${name} must include services.agentelegraph.package in its packages list";
+    assert lib.assertMsg (
+      baseEval.config.assertions == [ ]
+    ) "${name} base evaluation must not emit assertions when no plugins are configured";
+    assert lib.assertMsg (
+      indexOf "--system-config" baseArgs == null
+    ) "${name} must omit --system-config when services.agentelegraph.plugins is empty";
+    assert lib.assertMsg (
+      resolvedDemoCommand == lib.getExe dummyPlugin
+    ) "${name} must auto-resolve external plugin command via lib.getExe when package is set";
+    assert lib.assertMsg (
+      builtins.elem expectedPackage pluginPackages && builtins.elem dummyPlugin pluginPackages
+    ) "${name} must include both services.agentelegraph.package and declared plugin packages";
+    assert lib.assertMsg (builtins.all (a: a.assertion)
+      pluginEval.config.assertions
+    ) "${name} valid external plugin configuration must satisfy all assertions";
+    assert lib.assertMsg (
+      systemConfigIdx != null && configIdx != null && systemConfigIdx < configIdx
+    ) "${name} must thread --system-config before --config in ProgramArguments";
+    assert lib.assertMsg (builtins.hasContext systemConfigArg)
+      "${name} --system-config argument must preserve Nix string context";
+    assert lib.assertMsg (builtins.hasContext configArg)
+      "${name} --config argument must preserve Nix string context for store paths";
+    assert lib.assertMsg (builtins.all (a: a.assertion)
+      explicitCommandEval.config.assertions
+    ) "${name} explicit command without package must satisfy all assertions";
+    assert lib.assertMsg (
+      getPackages explicitCommandEval.config == [ expectedPackage ]
+    ) "${name} explicit command without package must not add extra packages";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      missingCommandEval.config.assertions
+    ) "${name} must fail assertion when an external plugin sets neither package nor command";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      blankCommandEval.config.assertions
+    ) "${name} must fail assertion when an external plugin sets a blank command";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      conflictingCommandEval.config.assertions
+    ) "${name} must fail assertion when an external plugin sets conflicting package and command";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      invalidSqliteEval.config.assertions
+    ) "${name} must fail assertion when a non-external backend sets external plugin fields";
     pkgs.runCommand "check-${name}" { } ''
-      printf '%s\n' ${pkgs.lib.escapeShellArg serialized} > "$out"
+      printf '%s\n' ${lib.escapeShellArg serialized} > "$out"
       grep --quiet "io.github.nhooey.agentelegraph" "$out"
       grep --quiet -- "--port" "$out"
+
+      grep --quiet "sync_title: false" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "timeout_ms: 2500" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "restart_policy: never" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "kind: external" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "customCamel: true" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "syncTitle" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "timeoutMs" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "restartPolicy" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "_isExternalPlugin" ${lib.escapeShellArg systemConfigArg}
+
+      HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+        ${lib.getExe expectedPackage} config check \
+        --system-config ${lib.escapeShellArg systemConfigArg}
+
+      HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+        ${lib.getExe expectedPackage} config check \
+        --system-config ${lib.escapeShellArg systemConfigArg} \
+        --config ${lib.escapeShellArg configArg}
+
+      merged_yaml="$(
+        HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \
+          ${lib.getExe expectedPackage} config show \
+          --system-config ${lib.escapeShellArg systemConfigArg} \
+          --config ${lib.escapeShellArg configArg}
+      )"
+      printf '%s\n' "$merged_yaml" | grep --quiet "timeout_ms: 4000"
+      printf '%s\n' "$merged_yaml" | grep --quiet ${lib.escapeShellArg (lib.getExe dummyPlugin)}
     '';
 in
 {
   home-manager-module-eval = evalModuleCheck "home-manager-module" homeManagerModule {
-    home.packages = pkgs.lib.mkOption {
-      type = pkgs.lib.types.listOf pkgs.lib.types.package;
+    home.packages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
       default = [ ];
     };
-    launchd.agents = pkgs.lib.mkOption {
-      type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
+    launchd.agents = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
       default = { };
     };
-  } (cfg: cfg.home.packages);
+  } (cfg: cfg.home.packages) (cfg: cfg.launchd.agents.agentelegraph.config.ProgramArguments);
 
-  darwin-module-eval = evalModuleCheck "darwin-module" darwinModule {
-    environment.systemPackages = pkgs.lib.mkOption {
-      type = pkgs.lib.types.listOf pkgs.lib.types.package;
-      default = [ ];
-    };
-    launchd.user.agents = pkgs.lib.mkOption {
-      type = pkgs.lib.types.attrsOf pkgs.lib.types.anything;
-      default = { };
-    };
-  } (cfg: cfg.environment.systemPackages);
+  darwin-module-eval =
+    evalModuleCheck "darwin-module" darwinModule
+      {
+        environment.systemPackages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [ ];
+        };
+        launchd.user.agents = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+        };
+      }
+      (cfg: cfg.environment.systemPackages)
+      (cfg: cfg.launchd.user.agents.agentelegraph.serviceConfig.ProgramArguments);
 }

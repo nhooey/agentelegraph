@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - layered-merge-validation
 touches:
@@ -7,7 +7,6 @@ touches:
   - nix/modules/common-options.nix
   - nix/modules/darwin.nix
   - nix/modules/home-manager.nix
-observed-commit: 9c9f6b6
 ---
 
 # Base Nix module plugin wiring
