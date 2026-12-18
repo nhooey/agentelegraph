@@ -319,6 +319,7 @@ pub(super) async fn attempt_http_pre_register(
         supports_claude_channel: Some(false),
         session_secret: matching_secret,
         mode,
+        include_recent_messages: None,
     };
     let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let resp = client.register_session(&params).await.ok()?;
@@ -1359,6 +1360,7 @@ mod tests {
                     supports_claude_channel: Some(false),
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
+                    include_recent_messages: None,
                 },
                 None,
                 None,

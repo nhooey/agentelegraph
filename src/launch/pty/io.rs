@@ -627,6 +627,7 @@ mod tests {
                     supports_claude_channel: Some(false),
                     session_secret: None,
                     mode: None,
+                    include_recent_messages: None,
                 },
                 None,
                 None,

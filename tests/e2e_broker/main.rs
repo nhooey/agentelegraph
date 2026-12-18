@@ -4,6 +4,7 @@ mod cancellation;
 mod clock;
 mod delivery;
 mod display;
+mod history;
 mod idempotency;
 mod lifecycle;
 mod policy;

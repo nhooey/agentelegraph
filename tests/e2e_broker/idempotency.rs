@@ -32,6 +32,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
             supports_claude_channel: Some(false),
             session_secret: None,
             mode: None,
+            include_recent_messages: None,
         })
         .await
         .unwrap()
@@ -46,6 +47,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
             supports_claude_channel: Some(false),
             session_secret: None,
             mode: None,
+            include_recent_messages: None,
         })
         .await
         .unwrap()

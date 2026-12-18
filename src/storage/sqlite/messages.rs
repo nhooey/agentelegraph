@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
-    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageId,
-    MessageRecord, SendMessageInput, SessionId, TimestampMs, normalize_optional_text,
+    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery,
+    MessageId, MessageRecord, SendMessageInput, SessionId, TimestampMs, normalize_optional_text,
 };
 use crate::storage::{StorageError, StoredMessage};
 
@@ -129,7 +129,185 @@ impl RawFullMessageRow {
     }
 }
 
+pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = "
+SELECT
+    id, from_session, to_session, thread_id, idempotency_key,
+    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+FROM (
+    SELECT * FROM (
+        SELECT
+            id, from_session, to_session, thread_id, idempotency_key,
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        FROM messages
+        WHERE from_session = ?1
+          AND (?2 IS NULL OR thread_id = ?2)
+        ORDER BY id DESC
+        LIMIT ?3
+    )
+    UNION
+    SELECT * FROM (
+        SELECT
+            id, from_session, to_session, thread_id, idempotency_key,
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        FROM messages
+        WHERE to_session = ?1
+          AND (?2 IS NULL OR thread_id = ?2)
+        ORDER BY id DESC
+        LIMIT ?3
+    )
+    ORDER BY id DESC
+    LIMIT ?3
+)
+ORDER BY id ASC";
+
+pub(super) const SQL_LIST_HISTORY_CALLER_SINCE: &str = "
+SELECT * FROM (
+    SELECT
+        id, from_session, to_session, thread_id, idempotency_key,
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    FROM messages
+    WHERE from_session = ?1
+      AND id > ?2
+      AND (?3 IS NULL OR thread_id = ?3)
+    ORDER BY id ASC
+    LIMIT ?4
+)
+UNION
+SELECT * FROM (
+    SELECT
+        id, from_session, to_session, thread_id, idempotency_key,
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    FROM messages
+    WHERE to_session = ?1
+      AND id > ?2
+      AND (?3 IS NULL OR thread_id = ?3)
+    ORDER BY id ASC
+    LIMIT ?4
+)
+ORDER BY id ASC
+LIMIT ?4";
+
+pub(super) const SQL_LIST_HISTORY_PEER_RECENT: &str = "
+SELECT
+    id, from_session, to_session, thread_id, idempotency_key,
+    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+FROM (
+    SELECT * FROM (
+        SELECT
+            id, from_session, to_session, thread_id, idempotency_key,
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        FROM messages
+        WHERE from_session = ?1
+          AND to_session = ?2
+          AND (?3 IS NULL OR thread_id = ?3)
+        ORDER BY id DESC
+        LIMIT ?4
+    )
+    UNION
+    SELECT * FROM (
+        SELECT
+            id, from_session, to_session, thread_id, idempotency_key,
+            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+        FROM messages
+        WHERE from_session = ?2
+          AND to_session = ?1
+          AND (?3 IS NULL OR thread_id = ?3)
+        ORDER BY id DESC
+        LIMIT ?4
+    )
+    ORDER BY id DESC
+    LIMIT ?4
+)
+ORDER BY id ASC";
+
+pub(super) const SQL_LIST_HISTORY_PEER_SINCE: &str = "
+SELECT * FROM (
+    SELECT
+        id, from_session, to_session, thread_id, idempotency_key,
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    FROM messages
+    WHERE from_session = ?1
+      AND to_session = ?2
+      AND id > ?3
+      AND (?4 IS NULL OR thread_id = ?4)
+    ORDER BY id ASC
+    LIMIT ?5
+)
+UNION
+SELECT * FROM (
+    SELECT
+        id, from_session, to_session, thread_id, idempotency_key,
+        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms
+    FROM messages
+    WHERE from_session = ?2
+      AND to_session = ?1
+      AND id > ?3
+      AND (?4 IS NULL OR thread_id = ?4)
+    ORDER BY id ASC
+    LIMIT ?5
+)
+ORDER BY id ASC
+LIMIT ?5";
+
 impl SqliteStore {
+    pub(super) fn list_messages_sql(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let limit = query.effective_limit();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let thread = query.normalized_thread_id();
+        let caller = query.caller_session.as_str();
+
+        let rows: Vec<RawFullMessageRow> = match (&query.peer, query.since_id) {
+            (None, None) => {
+                let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_CALLER_RECENT)?;
+                let mapped = stmt.query_map(
+                    params![caller, thread.as_deref(), limit_i64],
+                    RawFullMessageRow::from_row,
+                )?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            (None, Some(since_id)) => {
+                let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_CALLER_SINCE)?;
+                let mapped = stmt.query_map(
+                    params![caller, since_id.as_i64(), thread.as_deref(), limit_i64],
+                    RawFullMessageRow::from_row,
+                )?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            (Some(peer), None) => {
+                let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_PEER_RECENT)?;
+                let mapped = stmt.query_map(
+                    params![caller, peer.as_str(), thread.as_deref(), limit_i64],
+                    RawFullMessageRow::from_row,
+                )?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+            (Some(peer), Some(since_id)) => {
+                let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_PEER_SINCE)?;
+                let mapped = stmt.query_map(
+                    params![
+                        caller,
+                        peer.as_str(),
+                        since_id.as_i64(),
+                        thread.as_deref(),
+                        limit_i64
+                    ],
+                    RawFullMessageRow::from_row,
+                )?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+
+        rows.into_iter()
+            .map(RawFullMessageRow::into_record)
+            .collect()
+    }
+
     pub(super) fn send_message_sql(
         &mut self,
         input: SendMessageInput,

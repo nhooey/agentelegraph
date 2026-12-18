@@ -13,7 +13,7 @@ use crate::core::{
     TimestampMs,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RegisterParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -30,6 +30,8 @@ pub struct RegisterParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_recent_messages: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub struct RegisterResponse {
     pub active_peers: Vec<PeerSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_messages: Option<Vec<MessageRecord>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -662,6 +666,10 @@ mod tests {
                 "type": ["string", "null"],
             })
         );
+        assert_eq!(
+            register.input_schema["properties"]["include_recent_messages"],
+            json!({ "type": ["integer", "null"] })
+        );
 
         let list = tools.iter().find(|t| t.name == "list_sessions").unwrap();
         assert!(list.input_schema.get("required").is_none());
@@ -751,6 +759,15 @@ mod tests {
         assert_eq!(reg_omitted.session_id, None);
         assert_eq!(reg_omitted.supports_claude_channel, None);
         assert_eq!(reg_omitted.session_secret, None);
+        assert_eq!(reg_omitted.include_recent_messages, None);
+
+        let reg_recent: RegisterParams = serde_json::from_value(json!({
+            "vendor": "codex",
+            "workspace": "agentelegraph",
+            "include_recent_messages": 15,
+        }))
+        .unwrap();
+        assert_eq!(reg_recent.include_recent_messages, Some(15));
 
         let reg_null: RegisterParams = serde_json::from_value(json!({
             "vendor": "antigravity",
@@ -873,7 +890,7 @@ mod tests {
             sizes["send_message"]
         );
         assert!(
-            sizes["register"] <= 630,
+            sizes["register"] <= 690,
             "register={} all={sizes:?} total={total}",
             sizes["register"]
         );
@@ -882,7 +899,7 @@ mod tests {
             "wait_for_message={} all={sizes:?} total={total}",
             sizes["wait_for_message"]
         );
-        assert!(total <= 3_800, "total={total} all={sizes:?}");
+        assert!(total <= 3_860, "total={total} all={sizes:?}");
         assert!(total <= 4_500, "catalog must stay <= 4500B: total={total}");
     }
 

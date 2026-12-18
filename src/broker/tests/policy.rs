@@ -58,6 +58,7 @@ async fn register_peer(
                 supports_claude_channel: Some(false),
                 session_secret: session_secret.map(ToOwned::to_owned),
                 mode: Some(RegisterMode::Listen),
+                include_recent_messages: None,
             },
             None,
             None,

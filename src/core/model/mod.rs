@@ -18,7 +18,10 @@ pub use delivery::{DeliveryState, DeliveryStatus};
 pub use ids::{
     IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,
 };
-pub use message::{MessageRecord, SendMessageInput};
+pub use message::{
+    DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
+    MessageRecord, SendMessageInput,
+};
 pub use session::{
     ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
     RegistrationDecision, RegistrationResolution, SessionRecord, StaticIdentityPolicy,

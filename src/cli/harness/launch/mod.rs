@@ -164,6 +164,7 @@ async fn pre_register_codex_session(
         supports_claude_channel: Some(false),
         session_secret: cached_secret,
         mode: Some(mode),
+        include_recent_messages: None,
     };
     let Ok(resp) = client.register_session(&params).await else {
         return false;

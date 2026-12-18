@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
-    ClientVendor, RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
-    format_registration_with_style, normalize_optional_text,
+    ClientVendor, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery, RegisterInput, RenderTarget,
+    SessionId, SessionSecret, Workspace, format_registration_with_style, normalize_optional_text,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
@@ -44,9 +44,13 @@ impl BrokerService {
         let description = normalize_optional_text(params.description.as_deref())
             .or_else(|| resolved_identity.and_then(|identity| identity.description.clone()));
 
+        let include_recent_limit = params
+            .include_recent_messages
+            .filter(|&count| count > 0)
+            .map(|count| count.min(MAX_REGISTER_RECENT_MESSAGES));
         let mode = params.mode.unwrap_or_default();
         let now = self.clock.now_ms()?;
-        let (stored, active_peers) = {
+        let (stored, active_peers, recent_messages) = {
             let mut store = self.store.lock().await;
             let has_active_listener = self.has_active_listener(&session_id);
             let stored = store.register(RegisterInput {
@@ -69,7 +73,17 @@ impl BrokerService {
                 self.channels.unregister(&session_id);
             }
             let active_peers = store.list_sessions(now, self.sessions_config.ttl_seconds)?;
-            (stored, active_peers)
+            let recent_messages = match include_recent_limit {
+                Some(limit) => Some(store.list_messages(&MessageHistoryQuery {
+                    caller_session: stored.session.session_id.clone(),
+                    peer: None,
+                    thread_id: None,
+                    since_id: None,
+                    limit,
+                })?),
+                None => None,
+            };
+            (stored, active_peers, recent_messages)
         };
 
         if supports_claude_channel {
@@ -115,6 +129,7 @@ impl BrokerService {
             unread_count,
             active_peers,
             duration_ms,
+            recent_messages,
         })
     }
 }

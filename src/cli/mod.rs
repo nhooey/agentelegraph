@@ -266,6 +266,32 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Retrieve conversation history scoped to the caller session over loopback HTTP.
+    Messages {
+        #[command(flatten)]
+        broker: BrokerEndpointArgs,
+        /// Filter to messages exchanged with a specific peer session (either direction).
+        #[arg(long, value_name = "SESSION_ID")]
+        peer: Option<String>,
+        /// Filter to messages matching an exact thread subject.
+        #[arg(long, value_name = "SUBJECT")]
+        thread: Option<String>,
+        /// Return messages with ID strictly greater than `<ID>` for forward pagination.
+        #[arg(long = "since-id", value_name = "ID")]
+        since_id: Option<i64>,
+        /// Maximum number of messages to return (default 50, capped at 200).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Caller session ID (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SESSION_ID")]
+        from: Option<String>,
+        /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+        #[arg(long, value_name = "SECRET")]
+        secret: Option<String>,
+        /// Output raw JSON from the broker's `GET /messages` endpoint.
+        #[arg(long)]
+        json: bool,
+    },
     /// Cancel parked `wait_for_message` listeners on the local broker.
     CancelWaiter {
         #[command(flatten)]
@@ -733,6 +759,28 @@ pub async fn run(cli: Cli) -> ExitCode {
             )
             .await
         }
+        Some(Command::Messages {
+            broker,
+            peer,
+            thread,
+            since_id,
+            limit,
+            from,
+            secret,
+            json,
+        }) => {
+            let flags = FlagOverrides::from(&broker);
+            let args = broker::messages::MessagesCliArgs {
+                peer,
+                thread,
+                since_id,
+                limit,
+                from,
+                secret,
+                json,
+            };
+            broker::messages::run(broker.config.as_deref(), &flags, &args).await
+        }
         Some(Command::CancelWaiter {
             broker,
             session_id,
@@ -1146,5 +1194,28 @@ mod tests {
             Cli::try_parse_from(["agentelegraph", "push-bridge", "--poll-interval-ms", "5"])
                 .is_err()
         );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "messages",
+                "--peer",
+                "agnes",
+                "--thread",
+                "Deploy",
+                "--since-id",
+                "12",
+                "--limit",
+                "25",
+                "--from",
+                "hank",
+                "--secret",
+                "sec-hank",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "messages"]).is_ok());
     }
 }

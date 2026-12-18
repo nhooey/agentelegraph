@@ -1,5 +1,5 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages/send`, `/messages/wait`,
+//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages`, `/messages/send`, `/messages/wait`,
 //! `/messages/revoke`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
@@ -13,7 +13,8 @@ use tokio::time::Instant;
 
 use crate::core::SessionId;
 use crate::protocol::http::{
-    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
+    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
+    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, MessageHistoryResponse,
     RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
     SendMessageParams, SendMessageResponse, SessionsResponse, WaitForMessageParams,
     WaitForMessageResponse,
@@ -229,6 +230,46 @@ impl BrokerClient {
             .await
             .map_err(|err| map_send_error(&url, request_timeout, &err))?;
         decode_broker_response(url, request_timeout, resp).await
+    }
+
+    /// Fetches `GET /messages` authenticated via `X-Agentelegraph-Session-Id` and
+    /// `X-Agentelegraph-Session-Secret` HTTP headers.
+    pub async fn list_messages(
+        &self,
+        session_id: Option<&str>,
+        session_secret: Option<&str>,
+        params: &ListMessagesQueryParams,
+    ) -> Result<BrokerResponse<MessageHistoryResponse>, BrokerClientError> {
+        let url = format!("{}/messages", self.base_url);
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(ref peer) = params.peer {
+            query_pairs.push(("peer", peer.clone()));
+        }
+        if let Some(ref thread_id) = params.thread_id {
+            query_pairs.push(("thread_id", thread_id.clone()));
+        }
+        if let Some(since_id) = params.since_id {
+            query_pairs.push(("since_id", since_id.to_string()));
+        }
+        if let Some(limit) = params.limit {
+            query_pairs.push(("limit", limit.to_string()));
+        }
+        let mut req = self
+            .client
+            .get(&url)
+            .timeout(self.timeout)
+            .query(&query_pairs);
+        if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(HEADER_SESSION_ID, id);
+        }
+        if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(HEADER_SESSION_SECRET, secret);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
     }
 
     /// Sends `POST /messages/send` (supporting single-recipient, `to_filter`, `dry_run`,
@@ -462,6 +503,7 @@ mod tests {
                     supports_claude_channel: Some(false),
                     session_secret: None,
                     mode: None,
+                    include_recent_messages: None,
                 },
                 None,
                 None,
@@ -764,6 +806,7 @@ mod tests {
             supports_claude_channel: Some(false),
             session_secret: None,
             mode: Some(RegisterMode::OnDemand),
+            include_recent_messages: None,
         };
         let created_resp = client.register_session(&create_params).await.unwrap();
         assert_eq!(created_resp.status_code, 200);
@@ -819,6 +862,7 @@ mod tests {
             supports_claude_channel: None,
             session_secret: None,
             mode: None,
+            include_recent_messages: None,
         };
         let bad_resp = client.register_session(&invalid_params).await.unwrap();
         assert_eq!(bad_resp.status_code, 400);
@@ -846,6 +890,7 @@ mod tests {
             supports_claude_channel: None,
             session_secret: None,
             mode: None,
+            include_recent_messages: None,
         };
 
         // 1. Closed port returns Unreachable immediately.
@@ -926,6 +971,7 @@ mod tests {
                 supports_claude_channel: Some(false),
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
+                include_recent_messages: None,
             })
             .await
             .unwrap()
@@ -940,6 +986,7 @@ mod tests {
                 supports_claude_channel: Some(false),
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
+                include_recent_messages: None,
             })
             .await
             .unwrap()
@@ -1112,6 +1159,188 @@ mod tests {
             !broker.has_active_listener(&alice_id),
             "dropping HTTP /messages/wait request must cancel the parked waiter"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_messages_http_enforces_header_auth_scoping_and_filters() {
+        use crate::core::RegisterMode;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+        let reg = |id: &str| {
+            let client = client.clone();
+            let id = id.to_owned();
+            async move {
+                client
+                    .register_session(&RegisterParams {
+                        session_id: Some(id),
+                        vendor: "codex".to_owned(),
+                        workspace: "/repo".to_owned(),
+                        description: None,
+                        supports_claude_channel: Some(false),
+                        session_secret: None,
+                        mode: Some(RegisterMode::Listen),
+                        include_recent_messages: None,
+                    })
+                    .await
+                    .unwrap()
+                    .body
+                    .unwrap()
+            }
+        };
+
+        let hank = reg("hank").await;
+        let agnes = reg("agnes").await;
+        let eve = reg("eve").await;
+
+        let m1 = client
+            .send_message(&SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                thread_id: Some("Deploy".to_owned()),
+                body: "hello agnes".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+        let m2 = client
+            .send_message(&SendMessageParams {
+                from_session: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+                to_session: Some("hank".to_owned()),
+                thread_id: Some("Deploy".to_owned()),
+                body: "hi hank".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+
+        // 1. Missing headers -> 401 Unauthorized.
+        let no_headers = client
+            .list_messages(None, None, &ListMessagesQueryParams::default())
+            .await
+            .unwrap();
+        assert_eq!(no_headers.status_code, 401);
+
+        let missing_secret = client
+            .list_messages(Some("hank"), None, &ListMessagesQueryParams::default())
+            .await
+            .unwrap();
+        assert_eq!(missing_secret.status_code, 401);
+
+        // 2. Wrong secret -> 403 Forbidden.
+        let wrong_secret = client
+            .list_messages(
+                Some("hank"),
+                Some("wrong-secret"),
+                &ListMessagesQueryParams::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_secret.status_code, 403);
+
+        // 3. Query-string secret without headers -> 401; with headers -> 400.
+        let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let qs_no_hdr = raw_http
+            .get(format!(
+                "http://{addr}/messages?session_id=hank&session_secret={}",
+                hank.session_secret
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qs_no_hdr.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let qs_with_hdr = raw_http
+            .get(format!(
+                "http://{addr}/messages?session_secret={}",
+                hank.session_secret
+            ))
+            .header(HEADER_SESSION_ID, "hank")
+            .header(HEADER_SESSION_SECRET, &hank.session_secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qs_with_hdr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 4. Authorized hank query returns both messages ordered id ASC.
+        let hank_hist = client
+            .list_messages(
+                Some("hank"),
+                Some(&hank.session_secret),
+                &ListMessagesQueryParams {
+                    peer: Some("agnes".to_owned()),
+                    thread_id: Some("Deploy".to_owned()),
+                    since_id: None,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hank_hist.status_code, 200);
+        let msgs = hank_hist.body.unwrap().messages;
+        assert_eq!(
+            msgs.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m1.id, m2.id]
+        );
+
+        // 5. since_id pagination returns only m2.
+        let since_resp = client
+            .list_messages(
+                Some("hank"),
+                Some(&hank.session_secret),
+                &ListMessagesQueryParams {
+                    since_id: Some(m1.id.as_i64()),
+                    ..ListMessagesQueryParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(since_resp.status_code, 200);
+        let since_msgs = since_resp.body.unwrap().messages;
+        assert_eq!(since_msgs.len(), 1);
+        assert_eq!(since_msgs[0].id, m2.id);
+
+        // 6. Third-party eve cannot see hank <-> agnes messages.
+        let eve_resp = client
+            .list_messages(
+                Some("eve"),
+                Some(&eve.session_secret),
+                &ListMessagesQueryParams {
+                    peer: Some("agnes".to_owned()),
+                    ..ListMessagesQueryParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eve_resp.status_code, 200);
+        assert!(eve_resp.body.unwrap().messages.is_empty());
 
         server.abort();
     }

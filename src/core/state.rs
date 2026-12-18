@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    DeliveryStatus, DomainError, ExistingSession, MessageBody, MessageId, MessageRecord,
-    PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs, Workspace, normalize_optional_text, resolve_registration,
+    DeliveryStatus, DomainError, ExistingSession, MessageBody, MessageHistoryQuery, MessageId,
+    MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord,
+    SessionSecret, TimestampMs, Workspace, normalize_optional_text, resolve_registration,
 };
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
@@ -434,6 +434,48 @@ impl BrokerState {
             },
             message: revoked,
         })
+    }
+
+    /// Non-destructively retrieves conversation history strictly scoped to `query.caller_session`.
+    ///
+    /// Returns matching messages across all delivery states (`pending`, `delivered`, `revoked`)
+    /// ordered deterministically by `id ASC`. When `query.since_id` is `Some(cursor)`, returns
+    /// up to `query.effective_limit()` earliest matches with `id > cursor`. When `query.since_id`
+    /// is `None`, returns up to `query.effective_limit()` most recent matches (still ordered `id ASC`).
+    #[must_use]
+    pub fn list_messages(&self, query: &MessageHistoryQuery) -> Vec<MessageRecord> {
+        let limit = query.effective_limit();
+        if limit == 0 {
+            return Vec::new();
+        }
+        let normalized_thread = query.normalized_thread_id();
+        match query.since_id {
+            Some(cursor) => self
+                .messages
+                .range((
+                    std::ops::Bound::Excluded(cursor),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, msg)| msg)
+                .filter(|msg| query.matches_scope_and_filters(msg, normalized_thread.as_deref()))
+                .take(limit)
+                .cloned()
+                .collect(),
+            None => {
+                let mut recent: Vec<MessageRecord> = self
+                    .messages
+                    .values()
+                    .rev()
+                    .filter(|msg| {
+                        query.matches_scope_and_filters(msg, normalized_thread.as_deref())
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                recent.reverse();
+                recent
+            }
+        }
     }
 
     /// Prunes sessions whose heartbeat is older than `ttl_seconds`, keeping active sessions and their messages intact.
@@ -1389,5 +1431,191 @@ mod tests {
         assert!(!other_sender.deduplicated);
         assert_ne!(other_sender.message.id, first.message.id);
         assert_eq!(other_sender.state.messages.len(), 2);
+    }
+
+    #[test]
+    fn list_messages_enforces_caller_scope_filters_pagination_and_non_destructive_reads() {
+        let mut state = BrokerState::new();
+        for name in ["hank", "agnes", "bystander"] {
+            state = state
+                .register(RegisterInput {
+                    session_id: sid(name),
+                    vendor: ClientVendor::Known(Harness::ClaudeCode),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: sec(&format!("sec-{name}")),
+                    has_active_listener: false,
+                    session_ttl_seconds: 3_600,
+                    static_identity: None,
+                    now: ts(100),
+                })
+                .unwrap()
+                .state;
+        }
+
+        let send = |state: BrokerState,
+                    from: &str,
+                    to: &str,
+                    thread: Option<&str>,
+                    body: &str,
+                    at: i64| {
+            state
+                .send_message(SendMessageInput {
+                    from_session: sid(from),
+                    to_session: sid(to),
+                    thread_id: thread.map(ToOwned::to_owned),
+                    idempotency_key: None,
+                    body: body.to_owned(),
+                    metadata: BTreeMap::new(),
+                    now: ts(at),
+                })
+                .unwrap()
+        };
+
+        let m1 = send(state, "hank", "agnes", Some("Deploy"), "h->a 1", 200);
+        let m2 = send(m1.state, "agnes", "hank", Some("Deploy"), "a->h 2", 201);
+        let m3 = send(
+            m2.state,
+            "agnes",
+            "bystander",
+            Some("Deploy"),
+            "a->b 3",
+            202,
+        );
+        let m4 = send(m3.state, "hank", "bystander", Some("Other"), "h->b 4", 203);
+        let m5 = send(m4.state, "hank", "hank", None, "self 5", 204);
+        let m6 = send(m5.state, "agnes", "hank", Some("Deploy"), "a->h 6", 205);
+
+        // Deliver m2 and m6 to hank, revoke m4 from hank, leave m1 pending.
+        let drained = m6.state.drain_unread(&sid("hank"), ts(300));
+        let revoked = drained
+            .state
+            .revoke_message(&sid("hank"), m4.message.id, ts(301))
+            .unwrap();
+        let state = revoked.state;
+
+        // 1. Unfiltered hank query includes all messages involving hank in id ASC, excludes a->b.
+        let all_hank = state.list_messages(&MessageHistoryQuery::new(sid("hank")));
+        let all_bodies: Vec<&str> = all_hank.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(
+            all_bodies,
+            vec!["h->a 1", "a->h 2", "h->b 4", "self 5", "a->h 6"]
+        );
+        assert_eq!(all_hank[0].status, DeliveryStatus::Pending);
+        assert_eq!(
+            all_hank[1].status,
+            DeliveryStatus::Delivered { at: ts(300) }
+        );
+        assert_eq!(all_hank[2].status, DeliveryStatus::Revoked { at: ts(301) });
+
+        // 2. Peer filter matches both directions between hank and agnes only.
+        let hank_agnes = state.list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            hank_agnes
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h->a 1", "a->h 2", "a->h 6"]
+        );
+
+        // 3. Peer == caller matches self-messages only.
+        let self_only = state.list_messages(&MessageHistoryQuery {
+            peer: Some(sid("hank")),
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            self_only
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["self 5"]
+        );
+
+        // 4. Thread filter trims whitespace and collapses blank strings to unfiltered (including NULL threads).
+        let deploy_only = state.list_messages(&MessageHistoryQuery {
+            thread_id: Some("  Deploy  ".to_owned()),
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            deploy_only
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h->a 1", "a->h 2", "a->h 6"]
+        );
+        let blank_thread = state.list_messages(&MessageHistoryQuery {
+            thread_id: Some("   ".to_owned()),
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            blank_thread
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h->a 1", "a->h 2", "h->b 4", "self 5", "a->h 6"]
+        );
+
+        // 5. since_id=None with small limit returns the latest N messages ordered id ASC.
+        let latest_two = state.list_messages(&MessageHistoryQuery {
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            latest_two
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["self 5", "a->h 6"]
+        );
+
+        // 6. since_id=Some(cursor) paginates forward deterministically by id ASC.
+        let page1 = state.list_messages(&MessageHistoryQuery {
+            since_id: Some(m1.message.id),
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            page1.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            vec!["a->h 2", "h->b 4"]
+        );
+        let page2 = state.list_messages(&MessageHistoryQuery {
+            since_id: Some(page1.last().unwrap().id),
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        });
+        assert_eq!(
+            page2.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            vec!["self 5", "a->h 6"]
+        );
+
+        // 7. Third-party caller cannot see hank <-> agnes messages.
+        let bystander_agnes = state.list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            ..MessageHistoryQuery::new(sid("bystander"))
+        });
+        assert_eq!(
+            bystander_agnes
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a->b 3"]
+        );
+
+        // 8. limit == 0 returns empty.
+        assert!(
+            state
+                .list_messages(&MessageHistoryQuery {
+                    limit: 0,
+                    ..MessageHistoryQuery::new(sid("hank"))
+                })
+                .is_empty()
+        );
     }
 }

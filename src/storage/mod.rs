@@ -8,8 +8,8 @@ mod contract_tests;
 use std::collections::BTreeMap;
 
 use crate::core::{
-    BrokerState, DomainError, MessageId, MessageRecord, PeerSummary, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
+    RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -70,6 +70,11 @@ pub trait BrokerStore: Send {
         session_id: &SessionId,
         secret: &SessionSecret,
     ) -> Result<bool, StorageError>;
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError>;
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError>;
 
@@ -161,6 +166,13 @@ impl BrokerStore for InMemoryStore {
         secret: &SessionSecret,
     ) -> Result<bool, StorageError> {
         Ok(self.state.verify_session_secret(session_id, secret))
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        Ok(self.state.list_messages(query))
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {

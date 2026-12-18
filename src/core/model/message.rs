@@ -6,6 +6,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::delivery::{DeliveryState, DeliveryStatus};
 use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
+use super::normalize_optional_text;
+
+/// Default maximum number of messages returned by conversation history queries.
+pub const DEFAULT_HISTORY_LIMIT: usize = 50;
+
+/// Hard upper bound on messages returned by a single conversation history query.
+pub const MAX_HISTORY_LIMIT: usize = 200;
+
+/// Hard upper bound on recent messages attached to a `register` response.
+pub const MAX_REGISTER_RECENT_MESSAGES: usize = 50;
 
 /// Durable peer-to-peer message record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,4 +129,69 @@ pub struct SendMessageInput {
     pub body: String,
     pub metadata: BTreeMap<String, String>,
     pub now: TimestampMs,
+}
+
+/// Non-destructive conversation history query scoped strictly to `caller_session`.
+///
+/// Results are always ordered deterministically by `id ASC`:
+/// - When `since_id` is `Some(cursor)`, returns up to `effective_limit()` earliest
+///   matching messages with `id > cursor` for gapless forward pagination.
+/// - When `since_id` is `None`, returns up to `effective_limit()` most recent matching
+///   messages (still ordered `id ASC`) so harness takeovers recover the latest context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageHistoryQuery {
+    pub caller_session: SessionId,
+    pub peer: Option<SessionId>,
+    pub thread_id: Option<String>,
+    pub since_id: Option<MessageId>,
+    pub limit: usize,
+}
+
+impl MessageHistoryQuery {
+    /// Creates an unfiltered query for `caller_session` using [`DEFAULT_HISTORY_LIMIT`].
+    #[must_use]
+    pub const fn new(caller_session: SessionId) -> Self {
+        Self {
+            caller_session,
+            peer: None,
+            thread_id: None,
+            since_id: None,
+            limit: DEFAULT_HISTORY_LIMIT,
+        }
+    }
+
+    /// Returns `limit` clamped to [`MAX_HISTORY_LIMIT`].
+    #[must_use]
+    pub fn effective_limit(&self) -> usize {
+        self.limit.min(MAX_HISTORY_LIMIT)
+    }
+
+    /// Returns the trimmed optional `thread_id`, collapsing blank strings to `None`.
+    #[must_use]
+    pub fn normalized_thread_id(&self) -> Option<String> {
+        normalize_optional_text(self.thread_id.as_deref())
+    }
+
+    /// Returns `true` when `msg` belongs to `caller_session` and matches optional `peer`
+    /// (in either direction) and `normalized_thread` filters.
+    #[must_use]
+    pub fn matches_scope_and_filters(
+        &self,
+        msg: &MessageRecord,
+        normalized_thread: Option<&str>,
+    ) -> bool {
+        let involves_caller_and_peer = match &self.peer {
+            Some(peer) => {
+                (msg.from_session == self.caller_session && msg.to_session == *peer)
+                    || (msg.from_session == *peer && msg.to_session == self.caller_session)
+            }
+            None => {
+                msg.from_session == self.caller_session || msg.to_session == self.caller_session
+            }
+        };
+        if !involves_caller_and_peer {
+            return false;
+        }
+        normalized_thread.is_none_or(|expected| msg.thread_id.as_deref() == Some(expected))
+    }
 }

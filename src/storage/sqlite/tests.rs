@@ -450,8 +450,8 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
     assert_eq!(drained[0].body, "survives upgrade");
     assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
 
-    // 3. Legacy v2, v3, and v6 databases upgrade cleanly without re-running earlier DDL.
-    for stop_at in [2_usize, 3_usize, 6_usize] {
+    // 3. Legacy v2, v3, v6, and v7 databases upgrade cleanly without re-running earlier DDL.
+    for stop_at in [2_usize, 3_usize, 6_usize, 7_usize] {
         let path = dir.path().join(format!("legacy_v{stop_at}.sqlite3"));
         {
             let conn = Connection::open(&path).unwrap();
@@ -867,4 +867,106 @@ fn sqlite_open_applies_configured_synchronous_pragma() {
         normal_pragma, 1,
         "override `normal` must set PRAGMA synchronous = NORMAL (1)"
     );
+}
+
+#[test]
+fn sqlite_migration_0008_creates_history_indexes_and_avoids_table_scans() {
+    use super::messages::{
+        SQL_LIST_HISTORY_CALLER_RECENT, SQL_LIST_HISTORY_CALLER_SINCE,
+        SQL_LIST_HISTORY_PEER_RECENT, SQL_LIST_HISTORY_PEER_SINCE,
+    };
+
+    let store = SqliteStore::open(
+        std::path::Path::new(":memory:"),
+        5_000,
+        SqliteSynchronous::Full,
+    )
+    .unwrap();
+
+    // 1. Verify all three composite/timestamp indexes exist in sqlite_master.
+    let mut index_stmt = store
+        .conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'")
+        .unwrap();
+    let index_names: Vec<String> = index_stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for expected in [
+        "idx_messages_from_id",
+        "idx_messages_to_id",
+        "idx_messages_created_at",
+    ] {
+        assert!(
+            index_names.iter().any(|name| name == expected),
+            "missing expected migration 0008 index {expected}; found {index_names:?}"
+        );
+    }
+
+    // 2. Verify EXPLAIN QUERY PLAN for all four history SQL variants uses index searches
+    //    and never falls back to a full-table `SCAN messages`.
+    let explain = |label: &str, sql: &str| -> Vec<String> {
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+        match label {
+            "caller_recent" => stmt
+                .query_map(params!["hank", Option::<&str>::None, 50_i64], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            "caller_since" => stmt
+                .query_map(
+                    params!["hank", 10_i64, Option::<&str>::None, 50_i64],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            "peer_recent" => stmt
+                .query_map(
+                    params!["hank", "agnes", Option::<&str>::None, 50_i64],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            "peer_since" => stmt
+                .query_map(
+                    params!["hank", "agnes", 10_i64, Some("Deploy"), 50_i64],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            _ => unreachable!("unexpected label"),
+        }
+    };
+
+    for (label, sql) in [
+        ("caller_recent", SQL_LIST_HISTORY_CALLER_RECENT),
+        ("caller_since", SQL_LIST_HISTORY_CALLER_SINCE),
+        ("peer_recent", SQL_LIST_HISTORY_PEER_RECENT),
+        ("peer_since", SQL_LIST_HISTORY_PEER_SINCE),
+    ] {
+        let plan = explain(label, sql);
+        let joined = plan.join("\n");
+        assert!(
+            !joined.contains("SCAN messages"),
+            "{label} must not full-table SCAN messages; plan:\n{joined}"
+        );
+        if matches!(label, "caller_recent" | "caller_since") {
+            assert!(
+                joined.contains("idx_messages_from_id") && joined.contains("idx_messages_to_id"),
+                "{label} must use both idx_messages_from_id and idx_messages_to_id; plan:\n{joined}"
+            );
+        } else {
+            assert!(
+                joined.contains("idx_messages_from_id") || joined.contains("idx_messages_to_id"),
+                "{label} must use idx_messages_from_id or idx_messages_to_id; plan:\n{joined}"
+            );
+        }
+    }
 }
