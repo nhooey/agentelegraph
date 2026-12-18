@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - idempotency-keys
   - permanent-bot-identities
@@ -8,10 +8,13 @@ touches:
   - nix/harness-permissions.nix
   - src/broker/register.rs
   - src/broker/service.rs
+  - src/broker/tests/
   - src/cli/broker/
   - src/cli/mod.rs
   - src/client/mod.rs
+  - src/core/mod.rs
   - src/core/model/message.rs
+  - src/core/model/mod.rs
   - src/core/state.rs
   - src/protocol/http.rs
   - src/protocol/mcp.rs
@@ -21,8 +24,8 @@ touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs
   - src/storage/sqlite/mod.rs
+  - src/storage/sqlite/tests.rs
   - tests/e2e_broker/
-observed-commit: 9c9f6b6
 ---
 
 # Conversation history retrieval across harness switches

@@ -302,6 +302,7 @@ mod tests {
                     supports_claude_channel: Some(false),
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
+                    include_recent_messages: None,
                 },
                 None,
                 None,

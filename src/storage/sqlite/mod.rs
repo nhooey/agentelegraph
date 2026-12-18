@@ -21,8 +21,8 @@ use rusqlite::Connection;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
     BrokerStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
@@ -100,6 +100,13 @@ impl BrokerStore for SqliteStore {
         secret: &SessionSecret,
     ) -> Result<bool, StorageError> {
         self.verify_session_secret_sql(session_id, secret)
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.list_messages_sql(query)
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {

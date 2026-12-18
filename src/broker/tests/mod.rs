@@ -4,6 +4,7 @@
 
 mod auth;
 mod clock;
+mod history;
 mod identities;
 mod policy;
 mod register;

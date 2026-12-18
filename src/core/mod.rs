@@ -31,8 +31,9 @@ pub use filter::{
 };
 pub use harness::{AGENT_CONTEXT_ENV_VARS, Harness};
 pub use model::{
-    ClientVendor, DeliveryState, DeliveryStatus, DomainError, ExistingSession, IdempotencyKey,
-    MessageBody, MessageId, MessageRecord, PeerSummary, RecipientStatus, RegisterInput,
+    ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState, DeliveryStatus, DomainError,
+    ExistingSession, IdempotencyKey, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RecipientStatus, RegisterInput,
     RegisterMode, RegistrationDecision, RegistrationResolution, SendMessageInput, SessionId,
     SessionRecord, SessionSecret, StaticIdentityPolicy, TimestampMs, Workspace,
     authorize_registration, decide_registration, is_session_reclaimable, normalize_optional_text,

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    DomainError, PeerSummary, RecipientStatus, RegisterMode, SessionId, TimestampMs,
+    DomainError, MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionId, TimestampMs,
 };
 pub use crate::protocol::mcp::{
     RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
@@ -24,6 +24,31 @@ pub type WaitForMessageRequest = WaitForMessageParams;
 
 /// Request payload for `POST /messages/revoke`.
 pub type RevokeMessageRequest = RevokeMessageParams;
+
+/// HTTP header carrying the calling session ID for authenticated read endpoints (`GET /messages`).
+pub const HEADER_SESSION_ID: &str = "x-agentelegraph-session-id";
+
+/// HTTP header carrying the calling session secret for authenticated read endpoints (`GET /messages`).
+pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
+
+/// Query parameters accepted by `GET /messages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMessagesQueryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `GET /messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageHistoryResponse {
+    pub messages: Vec<MessageRecord>,
+}
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,10 +388,12 @@ mod tests {
             supports_claude_channel: Some(false),
             session_secret: None,
             mode: Some(RegisterMode::OnDemand),
+            include_recent_messages: Some(10),
         };
         let req_json = serde_json::to_value(&request).unwrap();
         assert_eq!(req_json["session_id"], "agy-http");
         assert_eq!(req_json["mode"], "on-demand");
+        assert_eq!(req_json["include_recent_messages"], 10);
         assert!(req_json.get("session_secret").is_none());
         assert_eq!(
             serde_json::from_value::<RegisterSessionRequest>(req_json).unwrap(),
@@ -407,6 +434,7 @@ mod tests {
             unread_count: 2,
             active_peers: vec![peer],
             duration_ms: Some(42),
+            recent_messages: None,
         };
         let resp_json = serde_json::to_value(&response).unwrap();
         assert_eq!(resp_json["session_secret"], "sec-123");
@@ -414,8 +442,48 @@ mod tests {
         assert_eq!(resp_json["mode"], "on-demand");
         assert_eq!(resp_json["unread_count"], 2);
         assert_eq!(resp_json["duration_ms"], 42);
+        assert!(resp_json.get("recent_messages").is_none());
         assert_eq!(
             serde_json::from_value::<RegisterSessionResponse>(resp_json).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn message_history_dtos_round_trip_json() {
+        use std::collections::BTreeMap;
+
+        use crate::core::{DeliveryStatus, MessageId};
+
+        let query = ListMessagesQueryParams {
+            peer: Some("agnes".to_owned()),
+            thread_id: Some("Deploy".to_owned()),
+            since_id: Some(7),
+            limit: Some(25),
+        };
+        let query_json = serde_json::to_value(&query).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ListMessagesQueryParams>(query_json).unwrap(),
+            query
+        );
+
+        let now = TimestampMs::new(1_700_000_000_000).unwrap();
+        let response = MessageHistoryResponse {
+            messages: vec![MessageRecord {
+                id: MessageId::new(8).unwrap(),
+                from_session: SessionId::parse("agnes").unwrap(),
+                to_session: SessionId::parse("hank").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                idempotency_key: None,
+                body: "status check".to_owned(),
+                metadata: BTreeMap::new(),
+                status: DeliveryStatus::Delivered { at: now },
+                created_at: now,
+            }],
+        };
+        let resp_json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MessageHistoryResponse>(resp_json).unwrap(),
             response
         );
     }

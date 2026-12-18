@@ -26,6 +26,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         7,
         include_str!("../../../migrations/0007_idempotency_keys.sql"),
     ),
+    (
+        8,
+        include_str!("../../../migrations/0008_message_history_indexes.sql"),
+    ),
 ];
 
 impl SqliteStore {

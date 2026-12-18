@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, RawQuery, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,9 +26,10 @@ use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
 use crate::core::{DomainError, RecipientStatus, TimestampMs};
 use crate::protocol::http::{
-    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HealthResponse,
-    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, SessionSummaryDto,
-    SessionsResponse, WaitForMessageRequest,
+    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
+    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, RegisterSessionRequest,
+    RevokeMessageRequest, SendMessageRequest, SessionSummaryDto, SessionsResponse,
+    WaitForMessageRequest,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
@@ -209,6 +211,7 @@ fn build_router_with_shutdown(
         .route("/healthz", get(healthz_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
+        .route("/messages", get(list_messages_handler))
         .route("/messages/send", post(send_message_handler))
         .route("/messages/wait", post(wait_for_message_handler))
         .route("/messages/revoke", post(revoke_message_handler))
@@ -481,6 +484,105 @@ async fn register_session_handler(State(broker): State<BrokerService>, body: Byt
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = register_error_status(&err, provided_secret);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+fn query_contains_forbidden_secret_param(raw_query: Option<&str>) -> bool {
+    raw_query.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            key.eq_ignore_ascii_case("session_secret") || key.eq_ignore_ascii_case("secret")
+        })
+    })
+}
+
+fn extract_auth_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, String> {
+    let Some(raw) = headers.get(name) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| format!("invalid UTF-8 in {name} header"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
+async fn list_messages_handler(
+    State(broker): State<BrokerService>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    query: Result<Query<ListMessagesQueryParams>, QueryRejection>,
+) -> Response {
+    let session_id = match extract_auth_header(&headers, HEADER_SESSION_ID) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Id header",
+                )),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
+        }
+    };
+    let session_secret = match extract_auth_header(&headers, HEADER_SESSION_SECRET) {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Secret header",
+                )),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
+        }
+    };
+
+    if query_contains_forbidden_secret_param(raw_query.as_deref()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "session secrets must be passed via the X-Agentelegraph-Session-Secret header, never in query parameters",
+            )),
+        )
+            .into_response();
+    }
+
+    let Query(params) = match query {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid query parameters: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    match broker
+        .list_messages(Some(session_id), Some(session_secret), &params, None)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, true);
             (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
         }
     }

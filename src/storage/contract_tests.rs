@@ -8,9 +8,9 @@ use std::path::Path;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, IdempotencyKey, MessageId,
-    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy,
-    TimestampMs,
+    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, IdempotencyKey,
+    MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, RegisterInput, RegisterMode,
+    SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy, TimestampMs,
 };
 
 use super::sqlite::SqliteStore;
@@ -62,6 +62,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_list_sessions_ordering_ttl_and_unread_counts(make_store);
     contract_send_and_drain_unread_fifo(make_store);
     contract_send_message_idempotency_keys(make_store);
+    contract_list_messages_history_scoping_filters_and_non_destructive(make_store);
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
     contract_prune_expired(make_store);
@@ -1287,6 +1288,233 @@ fn contract_mcp_sessions_round_trip<S: BrokerStore>(make_store: fn() -> S) {
 
     store.delete_mcp_session(mcp_id).unwrap();
     assert!(store.load_mcp_session(mcp_id).unwrap().is_none());
+}
+
+fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerStore>(
+    make_store: fn() -> S,
+) {
+    let mut store = make_store();
+    for (name, secret) in [
+        ("hank", "sec-hank"),
+        ("agnes", "sec-agnes"),
+        ("eve", "sec-eve"),
+    ] {
+        store
+            .register(register_input(
+                name,
+                Harness::ClaudeCode,
+                secret,
+                1_000,
+                3_600,
+            ))
+            .unwrap();
+    }
+
+    let send = |store: &mut S, from: &str, to: &str, thread: Option<&str>, body: &str, at: i64| {
+        store
+            .send_message(SendMessageInput {
+                from_session: sid(from),
+                to_session: sid(to),
+                thread_id: thread.map(ToOwned::to_owned),
+                idempotency_key: None,
+                body: body.to_owned(),
+                metadata: BTreeMap::from([("tag".to_owned(), body.to_owned())]),
+                now: ts(at),
+            })
+            .unwrap()
+            .message
+    };
+
+    let m1 = send(
+        &mut store,
+        "hank",
+        "agnes",
+        Some("Deploy"),
+        "m1 h->a",
+        1_100,
+    );
+    let m2 = send(
+        &mut store,
+        "agnes",
+        "hank",
+        Some("Deploy"),
+        "m2 a->h",
+        1_200,
+    );
+    let m3 = send(&mut store, "agnes", "eve", Some("Deploy"), "m3 a->e", 1_300);
+    let m4 = send(&mut store, "hank", "eve", Some("Side"), "m4 h->e", 1_400);
+    let m5 = send(&mut store, "hank", "hank", None, "m5 self", 1_500);
+    let m6 = send(
+        &mut store,
+        "agnes",
+        "hank",
+        Some("Deploy"),
+        "m6 a->h",
+        1_600,
+    );
+    let m7 = send(&mut store, "hank", "agnes", Some("Other"), "m7 h->a", 1_700);
+
+    // Deliver m2 and m6 to hank, revoke m4 from hank, leave m1 & m7 pending for agnes.
+    let drained_hank = store.drain_unread(&sid("hank"), ts(1_800)).unwrap();
+    assert_eq!(drained_hank.len(), 3); // m2, m5, m6
+    store
+        .revoke_message(&sid("hank"), m4.id, ts(1_850))
+        .unwrap();
+
+    // 1. Unfiltered caller history includes all states in id ASC, excludes third-party m3.
+    let all_hank = store
+        .list_messages(&MessageHistoryQuery::new(sid("hank")))
+        .unwrap();
+    assert_eq!(
+        all_hank.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m1.id, m2.id, m4.id, m5.id, m6.id, m7.id]
+    );
+    assert_eq!(all_hank[0].status, DeliveryStatus::Pending);
+    assert_eq!(
+        all_hank[1].status,
+        DeliveryStatus::Delivered { at: ts(1_800) }
+    );
+    assert_eq!(
+        all_hank[2].status,
+        DeliveryStatus::Revoked { at: ts(1_850) }
+    );
+
+    // 2. Peer filter returns bidirectional messages between hank and agnes only.
+    let hank_agnes = store
+        .list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        hank_agnes.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m1.id, m2.id, m6.id, m7.id]
+    );
+
+    // 3. Peer == caller returns self-messages deduplicated once.
+    let self_only = store
+        .list_messages(&MessageHistoryQuery {
+            peer: Some(sid("hank")),
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        self_only.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m5.id]
+    );
+
+    // 4. Combined peer + thread filter (with whitespace normalization) and blank thread collapsing to unfiltered.
+    let peer_thread = store
+        .list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            thread_id: Some("  Deploy  ".to_owned()),
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        peer_thread.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m1.id, m2.id, m6.id]
+    );
+    let blank_thread = store
+        .list_messages(&MessageHistoryQuery {
+            thread_id: Some("   ".to_owned()),
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        blank_thread.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m1.id, m2.id, m4.id, m5.id, m6.id, m7.id]
+    );
+
+    // 5. since_id=None with limit=2 returns latest 2 matching messages ordered id ASC.
+    let latest_two = store
+        .list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        latest_two.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m6.id, m7.id]
+    );
+
+    // 6. since_id=Some(cursor) paginates forward deterministically by id ASC.
+    let page1 = store
+        .list_messages(&MessageHistoryQuery {
+            since_id: Some(m1.id),
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        page1.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m2.id, m4.id]
+    );
+    let page2 = store
+        .list_messages(&MessageHistoryQuery {
+            since_id: Some(m4.id),
+            limit: 2,
+            ..MessageHistoryQuery::new(sid("hank"))
+        })
+        .unwrap();
+    assert_eq!(
+        page2.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m5.id, m6.id]
+    );
+
+    // 7. Third-party caller eve cannot see hank <-> agnes messages.
+    let eve_agnes = store
+        .list_messages(&MessageHistoryQuery {
+            peer: Some(sid("agnes")),
+            ..MessageHistoryQuery::new(sid("eve"))
+        })
+        .unwrap();
+    assert_eq!(
+        eve_agnes.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m3.id]
+    );
+    let eve_all = store
+        .list_messages(&MessageHistoryQuery::new(sid("eve")))
+        .unwrap();
+    assert_eq!(
+        eve_all.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m3.id, m4.id]
+    );
+
+    // 8. Limit == 0 returns empty; limit > MAX_HISTORY_LIMIT clamps to MAX_HISTORY_LIMIT.
+    assert!(
+        store
+            .list_messages(&MessageHistoryQuery {
+                limit: 0,
+                ..MessageHistoryQuery::new(sid("hank"))
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        MessageHistoryQuery {
+            limit: MAX_HISTORY_LIMIT + 50,
+            ..MessageHistoryQuery::new(sid("hank"))
+        }
+        .effective_limit(),
+        MAX_HISTORY_LIMIT
+    );
+
+    // 9. Reads are non-destructive: agnes's pending messages (m1, m7) remain pending and drainable.
+    let agnes_unread = store
+        .list_sessions(ts(1_900), 3_600)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.session_id == sid("agnes"))
+        .unwrap()
+        .unread_count;
+    assert_eq!(agnes_unread, 2);
+    let agnes_drained = store.drain_unread(&sid("agnes"), ts(1_950)).unwrap();
+    assert_eq!(
+        agnes_drained.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![m1.id, m7.id]
+    );
 }
 
 fn make_in_memory_store() -> InMemoryStore {

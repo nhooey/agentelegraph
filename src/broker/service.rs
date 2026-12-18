@@ -11,9 +11,12 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::{PolicyConfig, SessionsConfig};
 use crate::core::{
-    ClientVendor, DisplayFormat, DomainError, Harness, ProgrammaticRenderPolicy, RecipientStatus,
-    RenderTarget, RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
+    ClientVendor, DEFAULT_HISTORY_LIMIT, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT,
+    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, RecipientStatus, RenderTarget,
+    RoleBindings, SessionFilter, SessionId, SessionRow, format_sessions_with_style,
+    normalize_optional_text,
 };
+use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
 use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
 
@@ -321,6 +324,44 @@ impl BrokerService {
             echo_rendered,
             rendered,
         })
+    }
+
+    /// Non-destructively lists conversation history scoped strictly to the authenticated session.
+    ///
+    /// Never modifies `delivery_state`, updates `last_seen_at`, or wakes parked listeners.
+    pub async fn list_messages(
+        &self,
+        caller_session: Option<&str>,
+        session_secret: Option<&str>,
+        filter: &ListMessagesQueryParams,
+        bound_session: Option<&SessionId>,
+    ) -> Result<MessageHistoryResponse, BrokerError> {
+        let caller_session = self
+            .resolve_authorized_session(bound_session, caller_session, session_secret)
+            .await?;
+        let peer = normalize_optional_text(filter.peer.as_deref())
+            .as_deref()
+            .map(SessionId::parse)
+            .transpose()?;
+        let thread_id = normalize_optional_text(filter.thread_id.as_deref());
+        let since_id = filter.since_id.map(MessageId::new).transpose()?;
+        let limit = filter
+            .limit
+            .unwrap_or(DEFAULT_HISTORY_LIMIT)
+            .min(MAX_HISTORY_LIMIT);
+
+        let query = MessageHistoryQuery {
+            caller_session,
+            peer,
+            thread_id,
+            since_id,
+            limit,
+        };
+        let messages = {
+            let store = self.store.lock().await;
+            store.list_messages(&query)?
+        };
+        Ok(MessageHistoryResponse { messages })
     }
 
     pub const fn session_ttl_seconds(&self) -> u64 {
