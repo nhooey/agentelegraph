@@ -3,9 +3,11 @@
 use std::path::Path;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::hooks::{is_register_tool_name, is_wait_for_message_tool_name};
+use crate::hooks::{
+    is_register_tool_name, is_wait_for_message_tool_name, unwrap_tool_response_json_matching,
+};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
@@ -83,7 +85,7 @@ pub fn evaluate_post_register_with_surface(
         &payload.response,
     ]
     .into_iter()
-    .find_map(|candidate| unwrap_credential_response_json(candidate, 0))?;
+    .find_map(|candidate| unwrap_tool_response_json_matching(candidate, has_session_secret))?;
     let session_secret = extract_session_secret(&envelope)?;
 
     let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
@@ -190,27 +192,6 @@ fn is_post_register_or_wait_tool(payload: &AntigravityPostToolUsePayload) -> boo
         || is_wait_for_message_tool_name(&payload.tool_name)
 }
 
-const MAX_UNWRAP_DEPTH: u8 = 6;
-const RESPONSE_WRAPPER_KEYS: &[&str] = &[
-    "structuredContent",
-    "structured_content",
-    "content",
-    "result",
-    "output",
-    "toolOutput",
-    "tool_output",
-    "toolResponse",
-    "tool_response",
-    "toolResult",
-    "tool_result",
-    "response",
-    "data",
-    "payload",
-    "text",
-    "value",
-    "body",
-];
-
 fn extract_registered_session_id(value: &Value) -> Option<&str> {
     value
         .get("session")
@@ -268,40 +249,18 @@ fn resolve_registered_session_id(
         .map(ToOwned::to_owned)
 }
 
+fn has_session_secret(map: &Map<String, Value>) -> bool {
+    map.get("session_secret")
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+        .is_some()
+}
+
 fn extract_session_secret(value: &Value) -> Option<&str> {
     value
         .get("session_secret")
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)))
-}
-
-fn unwrap_credential_response_json(value: &Value, depth: u8) -> Option<Value> {
-    if depth > MAX_UNWRAP_DEPTH {
-        return None;
-    }
-    match value {
-        Value::Object(map) => {
-            if extract_session_secret(value).is_some() {
-                return Some(value.clone());
-            }
-            for key in RESPONSE_WRAPPER_KEYS {
-                if let Some(inner) = map.get(*key)
-                    && let Some(found) = unwrap_credential_response_json(inner, depth + 1)
-                {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(blocks) => blocks
-            .iter()
-            .find_map(|block| unwrap_credential_response_json(block, depth + 1)),
-        Value::String(raw) => {
-            let parsed = serde_json::from_str::<Value>(raw).ok()?;
-            unwrap_credential_response_json(&parsed, depth + 1)
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => None,
-    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::core::RegisterMode;
-use crate::hooks::timing::{RegisterTimingRecord, parse_register_prompt, record_register_timing};
+use crate::hooks::timing::{parse_register_prompt, record_prompt_submit_timing};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::pre_register::read_transcript_title;
@@ -47,28 +47,17 @@ pub fn handle_prompt_submit_with_dir(
     timing_dir: Option<&Path>,
     now_ms: i64,
 ) -> bool {
-    let Some(dir) = timing_dir else {
-        return false;
-    };
     let Ok(payload) = serde_json::from_str::<ClaudePromptSubmitPayload>(raw_json) else {
         return false;
     };
-    let Some(prompt) = payload.prompt.as_deref() else {
-        return false;
-    };
-    let Some(matched) = parse_register_prompt(prompt) else {
-        return false;
-    };
-    let Some(workspace) = non_empty_trimmed(payload.cwd.as_deref()) else {
-        return false;
-    };
-    let record = RegisterTimingRecord {
-        started_at_ms: now_ms,
-        workspace: workspace.to_owned(),
-        session_id: matched.session_id,
-        conversation_id: payload.session_id,
-    };
-    record_register_timing(dir, &record, false).unwrap_or(false)
+    record_prompt_submit_timing(
+        timing_dir,
+        payload.prompt.as_deref(),
+        payload.cwd.as_deref(),
+        payload.session_id,
+        now_ms,
+        false,
+    )
 }
 
 /// Handles a Claude Code `UserPromptSubmit` hook payload asynchronously.
@@ -122,15 +111,14 @@ pub async fn handle_prompt_submit_with_env(
         };
     };
 
-    let timing_recorded = timing_dir.is_some_and(|dir| {
-        let record = RegisterTimingRecord {
-            started_at_ms: now_ms,
-            workspace: workspace.to_owned(),
-            session_id: matched.session_id.clone(),
-            conversation_id: payload.session_id.clone(),
-        };
-        record_register_timing(dir, &record, false).unwrap_or(false)
-    });
+    let timing_recorded = record_prompt_submit_timing(
+        timing_dir,
+        Some(prompt),
+        Some(workspace),
+        payload.session_id.clone(),
+        now_ms,
+        false,
+    );
 
     let transcript_title = payload
         .transcript_path
@@ -144,10 +132,7 @@ pub async fn handle_prompt_submit_with_env(
         .or(transcript_title)
         .or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
 
-    let mode = extract_prompt_mode(prompt).or_else(|| {
-        env.normalized_launch_mode()
-            .and_then(|m| RegisterMode::parse(m).ok())
-    });
+    let mode = extract_prompt_mode(prompt).or_else(|| env.parsed_launch_mode());
 
     if let Some(sid) = session_id.as_deref()
         && let Some(reg) =

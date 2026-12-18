@@ -10,7 +10,7 @@ use crate::config::{FlagOverrides, load_from_environment};
 use crate::core::{RegisterMode, SessionId};
 use crate::hooks::timing::{
     RegisterPromptMatch, RegisterTimingRecord, default_register_timing_dir, parse_register_prompt,
-    record_register_timing,
+    record_prompt_submit_timing, record_register_timing,
 };
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_RESUME_TOKEN, default_session_name};
 use crate::protocol::http::RegisterResponse;
@@ -616,32 +616,23 @@ pub fn handle_prompt_submit_with_dir(
     timing_dir: Option<&Path>,
     now_ms: i64,
 ) -> bool {
-    let Some(dir) = timing_dir else {
-        return false;
-    };
     let Ok(payload) = serde_json::from_str::<AntigravityPreInvocationPayload>(raw_json) else {
         return false;
     };
-    let Some(prompt) = payload
+    let workspace =
+        resolve_prompt_workspace(&payload, None).map(|p| p.to_string_lossy().into_owned());
+    let prompt = payload
         .last_user_input
         .as_deref()
-        .or(payload.prompt.as_deref())
-    else {
-        return false;
-    };
-    let Some(matched) = parse_register_prompt(prompt) else {
-        return false;
-    };
-    let Some(workspace) = resolve_prompt_workspace(&payload, None) else {
-        return false;
-    };
-    let record = RegisterTimingRecord {
-        started_at_ms: now_ms,
-        workspace: workspace.to_string_lossy().into_owned(),
-        session_id: matched.session_id,
-        conversation_id: payload.conversation_id,
-    };
-    record_register_timing(dir, &record, true).unwrap_or(false)
+        .or(payload.prompt.as_deref());
+    record_prompt_submit_timing(
+        timing_dir,
+        prompt,
+        workspace.as_deref(),
+        payload.conversation_id,
+        now_ms,
+        true,
+    )
 }
 
 #[cfg(test)]
