@@ -7,11 +7,11 @@
 //! end-to-end wall-clock registration duration without adding MCP tool schema parameters.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::RegisterMode;
+use crate::util::fs::write_atomic;
 use crate::util::xdg::{app_cache_dir, read_non_empty_env};
 
 /// Maximum age in milliseconds for a recorded registration start timestamp (5 minutes).
@@ -19,8 +19,6 @@ pub const MAX_REGISTER_TIMING_AGE_MS: i64 = 5 * 60 * 1_000;
 
 /// Optional environment variable overriding the register-timing cache directory.
 pub const ENV_REGISTER_TIMING_DIR: &str = "AGENTELEGRAPH_REGISTER_TIMING_DIR";
-
-static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Parsed result of a `/agentelegraph register` prompt invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,14 +264,13 @@ pub fn record_register_timing(
     let payload = serde_json::to_vec(&normalized)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-    let seq = FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let stem = format!("timing-{}-{pid}-{seq}", normalized.started_at_ms);
-    let tmp_path = timing_dir.join(format!(".{stem}.tmp"));
-    let final_path = timing_dir.join(format!("{stem}.json"));
+    let final_path = timing_dir.join(format!(
+        "timing-{}-{}.json",
+        normalized.started_at_ms,
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    std::fs::write(&tmp_path, payload)?;
-    std::fs::rename(&tmp_path, &final_path)?;
+    write_atomic(&final_path, &payload)?;
     Ok(true)
 }
 

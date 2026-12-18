@@ -1,5 +1,5 @@
-//! Shared low-level utilities (ANSI stripping, wall-clock timestamps, POSIX shell quoting,
-//! and XDG paths).
+//! Shared low-level utilities (ANSI stripping, atomic filesystem writes, `PATH` executable
+//! lookup, wall-clock timestamps, POSIX shell quoting, and XDG paths).
 //!
 //! # Library boundary
 //!
@@ -7,6 +7,8 @@
 //! rather than adding an external shell-escaping crate.
 
 pub mod ansi;
+pub mod fs;
+pub mod path;
 pub mod xdg;
 
 use std::time::{SystemTime, UNIX_EPOCH};
