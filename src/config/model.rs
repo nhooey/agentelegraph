@@ -433,9 +433,11 @@ impl ExternalPluginConfig {
 /// Sparse CLI flag overrides applied as the highest-precedence layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlagOverrides {
+    pub system_config: Option<PathBuf>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub mcp_path: Option<String>,
+    pub storage_backend: Option<String>,
     pub db_path: Option<String>,
     pub ttl_seconds: Option<u64>,
     pub log_level: Option<String>,
@@ -443,10 +445,33 @@ pub struct FlagOverrides {
     pub reconnect_timeout_seconds: Option<u64>,
 }
 
-/// Validated effective configuration loaded from defaults, user YAML, env vars, and CLI flags.
+/// Non-fatal deprecation or compatibility warning produced during config loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigWarning {
+    /// Deprecated configuration key path that was encountered.
+    pub legacy_key: String,
+    /// Canonical `plugins.*` key path that replaces `legacy_key`.
+    pub canonical_key: String,
+    /// Provenance label of the layer that supplied `legacy_key`.
+    pub source: String,
+}
+
+impl fmt::Display for ConfigWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "deprecated config key `{}` (from {}); use `{}` instead",
+            self.legacy_key, self.source, self.canonical_key
+        )
+    }
+}
+
+/// Validated effective configuration loaded from defaults, system YAML, user YAML,
+/// env vars, and CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
     pub config: AppConfig,
+    pub warnings: Vec<ConfigWarning>,
 }
 
 impl EffectiveConfig {

@@ -127,14 +127,54 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn invalid_value(
+    key: impl Into<String>,
+    value: impl Into<String>,
+    reason: impl Into<String>,
+) -> ConfigError {
+    ConfigError::InvalidValue {
+        key: key.into(),
+        value: value.into(),
+        reason: reason.into(),
+        source: None,
+    }
+}
+
+fn unknown_alias_reason<'a>(map_path: &str, aliases: impl Iterator<Item = &'a String>) -> String {
+    let available: Vec<&str> = aliases.map(String::as_str).collect();
+    if available.is_empty() {
+        format!("unknown alias; no aliases are defined in `{map_path}`")
+    } else {
+        format!(
+            "unknown alias; available aliases in `{map_path}`: {}",
+            available.join(", ")
+        )
+    }
+}
+
 fn validate_plugins_config(config: &AppConfig) -> Result<(), ConfigError> {
-    if config.plugins.storage.backend.trim().is_empty() {
-        return Err(ConfigError::InvalidValue {
-            key: "plugins.storage.backend".to_owned(),
-            value: config.plugins.storage.backend.clone(),
-            reason: "must not be empty".to_owned(),
-            source: None,
-        });
+    let storage_backend = &config.plugins.storage.backend;
+    if storage_backend.trim().is_empty() {
+        return Err(invalid_value(
+            "plugins.storage.backend",
+            storage_backend.clone(),
+            "must not be empty",
+        ));
+    }
+    if !config
+        .plugins
+        .storage
+        .backends
+        .contains_key(storage_backend)
+    {
+        return Err(invalid_value(
+            "plugins.storage.backend",
+            storage_backend.clone(),
+            unknown_alias_reason(
+                "plugins.storage.backends",
+                config.plugins.storage.backends.keys(),
+            ),
+        ));
     }
 
     for (alias, backend) in &config.plugins.storage.backends {
@@ -142,25 +182,40 @@ fn validate_plugins_config(config: &AppConfig) -> Result<(), ConfigError> {
         match backend {
             StorageBackendConfig::Sqlite { options } => {
                 if options.db_path.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue {
-                        key: format!("{prefix}.options.db_path"),
-                        value: options.db_path.clone(),
-                        reason: "must not be empty".to_owned(),
-                        source: None,
-                    });
+                    return Err(invalid_value(
+                        format!("{prefix}.options.db_path"),
+                        options.db_path.clone(),
+                        "must not be empty",
+                    ));
                 }
                 if options.busy_timeout_ms == 0 {
-                    return Err(ConfigError::InvalidValue {
-                        key: format!("{prefix}.options.busy_timeout_ms"),
-                        value: options.busy_timeout_ms.to_string(),
-                        reason: "must be >= 1".to_owned(),
-                        source: None,
-                    });
+                    return Err(invalid_value(
+                        format!("{prefix}.options.busy_timeout_ms"),
+                        options.busy_timeout_ms.to_string(),
+                        "must be >= 1",
+                    ));
                 }
             }
             StorageBackendConfig::External(ext) => {
                 validate_external_plugin_values(ext, &prefix)?;
             }
+        }
+    }
+
+    for (idx, alias) in config.plugins.multiplexer.order.iter().enumerate() {
+        let key = format!("plugins.multiplexer.order[{idx}]");
+        if alias.trim().is_empty() {
+            return Err(invalid_value(key, alias.clone(), "must not be empty"));
+        }
+        if !config.plugins.multiplexer.plugins.contains_key(alias) {
+            return Err(invalid_value(
+                key,
+                alias.clone(),
+                unknown_alias_reason(
+                    "plugins.multiplexer.plugins",
+                    config.plugins.multiplexer.plugins.keys(),
+                ),
+            ));
         }
     }
 

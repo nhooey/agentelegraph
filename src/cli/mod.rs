@@ -27,6 +27,10 @@ pub struct Cli {
 
 #[derive(Debug, Args, Default)]
 pub struct ServeOverrides {
+    /// Path to an optional system YAML config file (defaults to $AGENTELEGRAPH_SYSTEM_CONFIG or /etc/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub system_config: Option<PathBuf>,
+
     /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -43,7 +47,11 @@ pub struct ServeOverrides {
     #[arg(long)]
     pub mcp_path: Option<String>,
 
-    /// SQLite database path or ":memory:" (overrides storage.db_path).
+    /// Storage backend alias to activate (overrides plugins.storage.backend).
+    #[arg(long)]
+    pub storage_backend: Option<String>,
+
+    /// SQLite database path or ":memory:" (overrides plugins.storage.backends.sqlite.options.db_path).
     #[arg(long)]
     pub db_path: Option<String>,
 
@@ -59,9 +67,11 @@ pub struct ServeOverrides {
 impl From<&ServeOverrides> for FlagOverrides {
     fn from(value: &ServeOverrides) -> Self {
         Self {
+            system_config: value.system_config.clone(),
             host: value.host.clone(),
             port: value.port,
             mcp_path: value.mcp_path.clone(),
+            storage_backend: value.storage_backend.clone(),
             db_path: value.db_path.clone(),
             ttl_seconds: value.ttl_seconds,
             log_level: value.log_level.clone(),
@@ -995,8 +1005,14 @@ mod tests {
                 "agentelegraph",
                 "config",
                 "show",
+                "--system-config",
+                "/etc/agentelegraph/config.yaml",
                 "--config",
-                "/tmp/config.yaml"
+                "/tmp/config.yaml",
+                "--storage-backend",
+                "sqlite",
+                "--db-path",
+                ":memory:"
             ])
             .is_ok()
         );
@@ -1006,10 +1022,35 @@ mod tests {
                 "agentelegraph",
                 "config",
                 "check",
+                "--system-config",
+                "/etc/agentelegraph/config.yaml",
                 "--config",
-                "/tmp/config.yaml"
+                "/tmp/config.yaml",
+                "--storage-backend",
+                "datalevin"
             ])
             .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "serve",
+                "--system-config",
+                "/etc/agentelegraph/config.yaml",
+                "--storage-backend",
+                "sqlite"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "launch",
+                "agy",
+                "--storage-backend",
+                "sqlite"
+            ])
+            .is_err()
         );
         assert!(Cli::try_parse_from(["agentelegraph", "config", "print-default"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "config", "schema"]).is_ok());
