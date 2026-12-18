@@ -15,7 +15,7 @@ touches:
   - src/bin/mux_e2e/verify.rs
   - src/bin/mux_e2e/state.rs
   - src/bin/mux_e2e/mock_peer.rs
-observed-commit: d98b8ae
+observed-commit: 9c9f6b6
 ---
 
 # Explicit state machines and domain typing

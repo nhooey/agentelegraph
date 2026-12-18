@@ -27,7 +27,6 @@ touches:
   - plugins/harnesses/claude/hooks/hooks.json
   - plugins/harnesses/opencode/agentelegraph.ts
   - skills/agentelegraph/SKILL.md
-observed-commit: dfa6202
 ---
 
 # Zero-echo programmatic rendering across harnesses

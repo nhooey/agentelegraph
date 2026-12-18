@@ -10,7 +10,6 @@ touches:
   - plugins/harnesses/opencode/agentelegraph.ts
   - src/launch/mod.rs
   - src/cli/launch/mod.rs
-observed-commit: dfa6202
 ---
 
 # Cross-harness programmatic pre-registration parity

@@ -12,7 +12,6 @@ touches:
   - src/cli/push_bridge.rs
   - plugins/harnesses/antigravity/sidecars/agentelegraph-push/sidecar.json
   - flake.nix
-observed-commit: dfa6202
 ---
 
 # Multi-driver PushChannelRegistry and opt-in Antigravity App sidecar bridge

@@ -13,7 +13,6 @@ touches:
   - plugins/harnesses/antigravity/hooks.json
   - plugins/harnesses/claude/hooks/hooks.json
   - skills/agentelegraph/SKILL.md
-observed-commit: dfa6202
 ---
 
 # Single-call wait_for_message auto-register hooks and skill contract

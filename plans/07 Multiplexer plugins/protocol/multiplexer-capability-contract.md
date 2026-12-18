@@ -6,14 +6,14 @@ touches:
   - docs/plugin-protocol.md
   - src/plugins/multiplexer.rs
   - src/plugins/mod.rs
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Multiplexer capability wire contract
 
 ## Observed state
 
-Multiplexer interaction in `agentelegraph` is one-way and hardcoded: `src/launch/mux_title.rs` inspects `CMUX_SURFACE_ID` and `TMUX` directly to shell out to `cmux` or `tmux` for tab/window renaming, and `plugins/harnesses/opencode/agentelegraph.ts` duplicates those invocations.
+Multiplexer interaction in `agentelegraph` is one-way and hardcoded: `src/launch/mux_title.rs` inspects `CMUX_SURFACE_ID` and `TMUX` directly to shell out to `cmux` or `tmux` for tab/window renaming, and `plugins/opencode/agentelegraph.ts` duplicates those invocations.
 No protocol exists for querying live multiplexer coordinates (`workspace`, `group`, `surface`, `title`, `metadata`) to enrich broker session metadata, nor for optional multiplexer notifications or status badges.
 
 ## Desired state

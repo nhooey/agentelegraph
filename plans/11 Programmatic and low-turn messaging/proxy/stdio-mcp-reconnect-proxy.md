@@ -12,7 +12,6 @@ touches:
   - src/config/model.rs
   - config/defaults.yaml
   - config/schema.yaml
-observed-commit: dfa6202
 ---
 
 # Zero-LLM stdio MCP reconnect proxy

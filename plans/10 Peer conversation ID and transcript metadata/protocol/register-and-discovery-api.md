@@ -9,9 +9,10 @@ touches:
   - src/server/mcp.rs
   - src/server/http.rs
   - src/client/
-  - src/cli/
+  - src/cli/mod.rs
+  - src/cli/broker/
   - src/core/display/
-observed-commit: 43aa540
+observed-commit: 9c9f6b6
 ---
 
 # Register and session discovery API across MCP, HTTP, and CLI
@@ -27,7 +28,7 @@ observed-commit: 43aa540
   - `RegisterParams` in `src/protocol/mcp.rs` accepts optional `conversation_id: Option<String>` and optional `metadata: BTreeMap<String, String>` (`#[serde(default)]`).
   - `CompactSessionFilterSchema` adds optional `conversation_id: Option<String>` so `list_sessions` (and `send_message` `to_filter`) can target or look up peers by harness conversation ID.
   - `RegisterResponse` (`session` and `active_peers`) and `ListSessionsResponse` (`sessions`) serialize `conversation_id` and `metadata` whenever present, omitting both keys when empty/unset so existing compact payloads stay lean.
-  - All MCP tool schemas remain flat Draft 2020-12 (zero `$defs`, `$ref`, `oneOf`, or `anyOf`) and stay strictly within the serialized catalog byte cap (`<= 3,700 B` on the current five-tool catalog, `<= 4,500 B` once [Uniform query and outbound status](../../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) consolidates `list_sessions` into `query`).
+  - All MCP tool schemas remain flat Draft 2020-12 (zero `$defs`, `$ref`, `oneOf`, or `anyOf`) and stay strictly within the serialized catalog byte cap (`<= 4,500 B` across Plans `04`, `10`, and `12`).
 - **HTTP, broker, and client parity:**
   - `POST /sessions/register` accepts optional `conversation_id` and `metadata` and returns them on the stored session record.
   - `GET /sessions` accepts an optional `conversation_id` query parameter (and mirrors `conversation_id` and `metadata` on each returned peer JSON object).
@@ -40,5 +41,5 @@ observed-commit: 43aa540
 
 - Add optional `conversation_id` and `metadata` to `RegisterParams` and optional `conversation_id` to `CompactSessionFilterSchema` in `src/protocol/mcp.rs`, verifying `tool_schemas_are_flat_draft_2020_12_without_defs_or_polymorphic_refs` and `serialized_tool_catalog_stays_within_compact_byte_caps`.
 - Mirror `conversation_id` and `metadata` in `src/protocol/http.rs`, `src/server/mcp.rs`, `src/server/http.rs`, `src/broker/`, and `src/client/`.
-- Wire `--conversation-id` filtering and JSON/verbose output in `src/cli/` and `src/core/display/`.
+- Wire `--conversation-id` filtering and JSON/verbose output in `src/cli/mod.rs`, `src/cli/broker/`, and `src/core/display/`.
 - Add MCP, HTTP, and CLI integration tests covering `register` with and without `conversation_id` / `metadata`, reconnect preservation, `list_sessions` filtering by `conversation_id`, and catalog byte-cap enforcement.

@@ -5,7 +5,6 @@ touches:
   - Cargo.toml
   - src/core/display/format.rs
   - src/bin/mux_e2e/cli.rs
-observed-commit: b784864
 ---
 
 # Promote chrono for UTC timestamps

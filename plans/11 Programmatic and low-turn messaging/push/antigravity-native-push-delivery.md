@@ -8,9 +8,10 @@ touches:
   - src/server/mcp.rs
   - src/launch/exit_banner.rs
   - src/launch/pty/mod.rs
-  - plugins/harnesses/antigravity/mcp_config.json
+  - plugins/antigravity/mcp_config.json
+  - workarounds/harness/antigravity/
   - skills/agentelegraph/SKILL.md
-observed-commit: dfa6202
+observed-commit: 9c9f6b6
 ---
 
 # Native event-driven push delivery for Antigravity CLI
@@ -40,13 +41,13 @@ All other workstreams in [Programmatic and low-turn messaging](../_0-overview.md
 ## Desired state
 
 - When upstream Antigravity CLI ships a documented push capability (detected by `check-agy-workarounds --check mcp-push-channel-capability` or `sidecar-agentapi-availability` returning exit code `1`), `PushChannelRegistry` (`src/channels/mod.rs`) and `BrokerMcpHandler` (`src/server/mcp.rs`) enable native Antigravity CLI push delivery automatically on `register(mode: "listen")`.
-- `plugins/harnesses/antigravity/mcp_config.json` removes `"background": "always"` from `wait_for_message`, keeping `wait_for_message(timeout_seconds: 0)` solely for explicit inbox drains (matching Claude Code's push architecture).
-- `ExitBannerWatcher` (`src/launch/exit_banner.rs`) and its PTY cancel-waiter hook (`src/launch/pty/mod.rs`) are retired once neither parked listeners nor the upstream `agy` `/exit` hang remain active, and the corresponding canary probes are retired in the same change.
+- `plugins/antigravity/mcp_config.json` removes `"background": "always"` from `wait_for_message`, keeping `wait_for_message(timeout_seconds: 0)` solely for explicit inbox drains (matching Claude Code's push architecture).
+- `ExitBannerWatcher` (`src/launch/exit_banner.rs`) and its PTY cancel-waiter hook (`src/launch/pty/mod.rs`) are retired once neither parked listeners nor the upstream `agy` `/exit` hang remain active, and the corresponding canary probes in `workarounds/harness/antigravity/` are retired in the same change.
 - `skills/agentelegraph/SKILL.md` updates Antigravity CLI `listen` mode to zero parked background tasks and zero per-message re-parking turns.
 
 ## Transition
 
 - Wait for `nix run .#check-agy-workarounds -- --check mcp-push-channel-capability` or `--check sidecar-agentapi-availability` to report `fixed` against an installed `agy` CLI release documenting the upstream push interface.
 - Implement the `AntigravityMcpChannel` (or documented CLI push) driver in `src/channels/mod.rs` and advertise its documented capability in `src/server/mcp.rs`.
-- Remove `"background": "always"` from `plugins/harnesses/antigravity/mcp_config.json`, retire `ExitBannerWatcher` / PTY cancel hooks in `src/launch/exit_banner.rs` and `src/launch/pty/mod.rs` (when `exit-hang` is also retired or no parked tool remains), update `skills/agentelegraph/SKILL.md`, and remove the retired canary probe in the same change.
+- Remove `"background": "always"` from `plugins/antigravity/mcp_config.json`, retire `ExitBannerWatcher` / PTY cancel hooks in `src/launch/exit_banner.rs` and `src/launch/pty/mod.rs` (when `exit-hang` is also retired or no parked tool remains), update `skills/agentelegraph/SKILL.md`, and remove the retired canary probe from `workarounds/harness/antigravity/` in the same change.
 - Verify live end-to-end delivery into an idle `agy` CLI session with zero parked `wait_for_message` calls via `nix run .#mux-integration-test`.

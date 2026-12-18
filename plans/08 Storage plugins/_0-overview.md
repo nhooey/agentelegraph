@@ -10,7 +10,7 @@ needs:
   - broker-backend-selection
   - storage-conformance-and-verify
   - nix-module-and-plugin-guide
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Storage plugins
@@ -18,13 +18,13 @@ observed-commit: b784864
 ## Observed state
 
 Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/storage/sqlite/`) and test-only `InMemoryStore` (`src/storage/mod.rs`), while `StorageError` embeds `rusqlite::Error` directly and `BrokerStore` methods are synchronous under a `tokio::sync::Mutex` in `BrokerService` (`src/broker/`).
-`BrokerStore` already includes `revoke_message` and `mcp_sessions` persistence (`load_mcp_session`, `save_mcp_session`, `bind_mcp_session`, `delete_mcp_session`), and upstream plans add `query`, `caller_awareness`, and `claim_due_unread_alerts`, but no `storage/*` JSON-RPC wire contract, async `StorageBackend` boundary, supervised `ExternalPluginStore`, or black-box storage conformance suite exists.
+`BrokerStore` already includes `mark_session_exited`, `drain_matching_reply`, `revoke_message`, and `mcp_sessions` persistence (`load_mcp_session`, `save_mcp_session`, `bind_mcp_session`, `delete_mcp_session`), while upstream plans add `query`, `caller_awareness`, `claim_due_unread_alerts`, and Plan `12`'s reliability/observability operations (idempotent sends, message history, acknowledgments, leases, and `activity_snapshot`), yet no `storage/*` JSON-RPC wire contract, async `StorageBackend` boundary, supervised `ExternalPluginStore`, or black-box storage conformance suite exists.
 
 ## Non-goals
 
 - General stdio JSON-RPC 2.0 framing, `SupervisedPluginClient`, unified `plugins:` YAML config parsing, and base Nix module scaffolding belong to [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md).
 - Multiplexer plugins and `cmux`/`tmux` extraction belong to [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md).
-- Multi-broker shared clustering or distributed `WakeupHub` synchronization across multiple `agentelegraph serve` processes remains out of scope because wakeups and `ChannelRegistry` streams live in-process in `BrokerService`.
+- Multi-broker shared clustering or distributed `WakeupHub` synchronization across multiple `agentelegraph serve` processes remains out of scope because wakeups and `PushChannelRegistry` streams live in-process in `BrokerService`.
 - Embedding external database engines or non-Rust runtimes (JVM, GraalVM, Go, or SWI-Prolog) into the Rust `agentelegraph` binary or its `Cargo.toml` is out of scope; external storage backends run out of process over stdio NDJSON.
 
 ## Rabbit holes
@@ -40,10 +40,10 @@ Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/
 
 This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md), and [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md) so the external storage RPC wire contract and conformance suite are defined once against the final `BrokerStore` surface:
 
-- **Protocol:** v1 `storage/*` JSON-RPC 2.0 wire contract covering `health_metrics`, `register` (with `mode`), `verify_session_secret`, `get_session`, `query`, `caller_awareness`, `send_message` (with `unread_alert_at`), `drain_unread`, `revoke_message`, `claim_due_unread_alerts`, `prune_expired`, and `mcp_sessions` persistence.
+- **Protocol:** v1 `storage/*` JSON-RPC 2.0 wire contract covering `health_metrics`, `register` (with `mode` and any optional Plan `10` session metadata), `mark_session_exited`, `verify_session_secret`, `get_session`, `query`, `caller_awareness`, `send_message` (with `unread_alert_at` and any Plan `12` idempotency/ack fields), `drain_unread`, `drain_matching_reply`, `revoke_message`, `claim_due_unread_alerts`, `prune_expired`, `mcp_sessions` persistence, and any landed Plan `12` operations (`list_messages`, `ack_message`, `get_message`, ack leases, `activity_snapshot`).
 - **Runtime:** backend-agnostic `StorageError` and async `StorageBackend` boundary keeping built-in SQLite at zero IPC via `spawn_blocking`, plus `ExternalPluginStore` adapting `SupervisedPluginClient` to `StorageBackend`.
 - **Broker:** active backend resolution in `run_server` (`plugins.storage.backend`), `/healthz` `503` degraded reporting, `--storage-backend` CLI wiring, graceful child shutdown, and end-to-end Streamable HTTP MCP testing with a subprocess storage plugin.
-- **Conformance:** reusable black-box storage contract, concurrency, restart/SIGKILL durability, and `proptest` differential suite (`src/storage/conformance.rs`), plus `--domain storage` and `--persistent-dir` support in `agentelegraph plugin verify`.
+- **Conformance:** reusable black-box storage contract, concurrency, restart/SIGKILL durability, and `proptest` differential suite (`src/storage/conformance.rs`, building on Plan `12`'s `src/storage/contract_tests.rs` when landed), plus `--domain storage` and `--persistent-dir` support in `agentelegraph plugin verify`.
 - **Packaging:** `services.agentelegraph.plugins.storage.*` Nix module wiring (`lib.getExe`), Datalevin GraalVM `native-image` walkthrough, storage backend landscape matrix, language-agnostic plugin skeleton checklist, and `docs/host-architecture.md`.
 
 ```mermaid
@@ -79,7 +79,7 @@ flowchart LR
 
 ### Check
 
-- `cargo test` passes the storage conformance and differential `proptest` suite against `InMemoryStore`, `SqliteStore`, and a reference external storage plugin fixture, plus end-to-end Streamable HTTP MCP tests in `tests/e2e_broker.rs`.
+- `cargo test` passes the storage conformance and differential `proptest` suite against `InMemoryStore`, `SqliteStore`, and a reference external storage plugin fixture, plus end-to-end Streamable HTTP MCP tests in `tests/e2e_broker/`.
 - `agentelegraph plugin verify --domain storage` verifies standalone external storage plugin binaries including persistence across restart.
 - `docs/plugin-protocol.md`, `docs/host-architecture.md`, and `README.md` document the `storage/*` protocol, Datalevin walkthrough, storage backend trade-off matrix, and Rust-versus-Clojure/Babashka dual-path guidance.
 - `nix flake check` passes all Rust tests, Clippy lints, formatting checks, and Darwin/Home Manager storage module evaluation checks.

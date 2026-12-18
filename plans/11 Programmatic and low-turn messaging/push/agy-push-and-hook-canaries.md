@@ -6,7 +6,6 @@ touches:
   - src/bin/check_agy_workarounds/probes.rs
   - src/bin/check_agy_workarounds/report.rs
   - src/bin/check_agy_workarounds/runtime.rs
-observed-commit: dfa6202
 ---
 
 # Antigravity hook and push-delivery capability canaries

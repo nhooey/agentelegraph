@@ -1,12 +1,10 @@
 ---
 state: implemented
-needs:
-  - wire-contract
+needs: []
 touches:
   - config/defaults.yaml
   - config/schema.yaml
   - src/config/
-observed-commit: b784864
 ---
 
 # Unified plugin definitions in YAML config

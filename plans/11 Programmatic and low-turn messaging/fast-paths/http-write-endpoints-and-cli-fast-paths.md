@@ -16,7 +16,6 @@ touches:
   - plugins/harnesses/antigravity/hooks.json
   - nix/harness-permissions.nix
   - skills/agentelegraph/SKILL.md
-observed-commit: dfa6202
 ---
 
 # Loopback HTTP write endpoints, CLI fast-paths, and batched re-park guardrails

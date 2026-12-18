@@ -6,29 +6,29 @@ needs:
   - bundled-cmux-and-tmux-plugins
   - multiplexer-conformance-and-verify
   - nix-module-multiplexer-plugins
-observed-commit: b784864
+observed-commit: 9c9f6b6
 ---
 
 # Multiplexer plugins
 
 ## Observed state
 
-Multiplexer integration in `agentelegraph` is hardcoded in two separate places: `src/launch/mux_title.rs` shells out directly to `cmux rename-tab`, `cmux rename-workspace`, and `tmux rename-window`, and `plugins/harnesses/opencode/agentelegraph.ts` duplicates those `cmux` and `tmux` invocations.
+Multiplexer integration in `agentelegraph` is hardcoded in two separate places: `src/launch/mux_title.rs` shells out directly to `cmux rename-tab`, `cmux rename-workspace`, and `tmux rename-window`, and `plugins/opencode/agentelegraph.ts` duplicates those `cmux` and `tmux` invocations.
 Neither path can query live multiplexer coordinates (`workspace`, `group`, `surface`, `title`, `metadata`) to enrich broker session metadata, nor dispatch optional multiplexer notifications or status badges.
 
 ## Non-goals
 
 - General stdio JSON-RPC 2.0 framing, `OneShotPluginClient` / `SupervisedPluginClient`, unified `plugins:` YAML config parsing, and base Nix module scaffolding belong to [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md).
 - Storage plugin RPCs, async `StorageBackend` refactoring, and external storage engines belong to [Storage plugins](../08%20Storage%20plugins/_0-overview.md).
-- Replacing the `tmux` or `cmux` test harness inside `src/bin/check_agy_workarounds/` or `src/bin/mux_e2e/` is out of scope because those developer test drivers intentionally orchestrate isolated multiplexer servers.
-- Existing harness plugins already live under `plugins/harnesses/`; this plan adds `plugins/multiplexers/` alongside them without reorganizing existing harness directories.
+- Replacing the `tmux` test harness inside `workarounds/harness/antigravity/` or `src/bin/mux_e2e/` is out of scope because those developer test drivers intentionally orchestrate isolated multiplexer servers.
+- Harness plugins live under `plugins/{antigravity,claude,codex,opencode}/`; this plan adds `plugins/multiplexers/` alongside them without reorganizing harness directories.
 
 ## Rabbit holes
 
 > [!WARNING]
 > Do not block `agentelegraph launch`, `agentelegraph session-title`, or agent hooks when a multiplexer plugin is missing, slow, or fails; multiplexer calls stay strictly best-effort under tight one-shot timeouts with clean OSC 2 `/dev/tty` fallback.
 
-- Do not leave hardcoded `cmux` or `tmux` binary names, subcommands, or env-var checks (`CMUX_SURFACE_ID`, `TMUX`) in core Rust (`src/launch/`, `src/hooks/`, `src/cli/`, `src/config/`) or in `plugins/harnesses/opencode/agentelegraph.ts` after extraction.
+- Do not leave hardcoded `cmux` or `tmux` binary names, subcommands, or env-var checks (`CMUX_SURFACE_ID`, `TMUX`) in core Rust (`src/launch/`, `src/hooks/`, `src/cli/`, `src/config/`) or in `plugins/opencode/agentelegraph.ts` after extraction.
 - Do not let `multiplexer/set_title` rename a workspace unless `options.sync_workspace: true` or workspace scope is explicitly requested.
 
 ## Architecture and domain split
@@ -36,9 +36,9 @@ Neither path can query live multiplexer coordinates (`workspace`, `group`, `surf
 This plan depends solely on [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) and runs completely in parallel with [Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) and [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md):
 
 - **Protocol:** bidirectional `multiplexer/*` capability contract (`detect`, `set_title`, optional `notify` and `status_badge`) and `MultiplexerDispatcher` with built-in OSC 2 `/dev/tty` fallback in `src/plugins/multiplexer.rs`.
-- **Bundled plugins:** `plugins/multiplexers/cmux/` and `plugins/multiplexers/tmux/` packaged in `flake.nix`, removing hardcoded `cmux`/`tmux` invocations from `src/launch/mux_title.rs` and `plugins/harnesses/opencode/agentelegraph.ts` and attaching detected coordinates to session metadata.
-- **Conformance:** reusable black-box conformance runner in `src/plugins/conformance.rs` and `agentelegraph plugin verify` CLI (`src/cli/plugin.rs`) covering core protocol and multiplexer checks against bundled `cmux`/`tmux` fixtures.
-- **Packaging:** `services.agentelegraph.plugins.multiplexer.*` Nix module options, alias assertions, Darwin/Home Manager eval checks in `nix/checks/modules.nix`, and custom multiplexer plugin walkthrough in `README.md`.
+- **Bundled plugins:** `plugins/multiplexers/cmux/` and `plugins/multiplexers/tmux/` packaged in `flake.nix`, removing hardcoded `cmux`/`tmux` invocations from `src/launch/mux_title.rs` and `plugins/opencode/agentelegraph.ts` and attaching detected coordinates to session metadata.
+- **Conformance:** reusable black-box conformance runner in `src/plugins/conformance.rs` and `agentelegraph plugin verify` CLI (`src/cli/config/plugin.rs`) covering core protocol and multiplexer checks against bundled `cmux`/`tmux` fixtures.
+- **Packaging:** `services.agentelegraph.plugins.multiplexer.*` Nix module options, alias assertions, Darwin/Home Manager eval checks in `dev/checks/modules.nix`, and custom multiplexer plugin walkthrough in `README.md`.
 
 ```mermaid
 flowchart LR
@@ -65,5 +65,5 @@ flowchart LR
 
 - `cargo test` passes `MultiplexerDispatcher` tests, fake-`cmux`/`tmux` fixture tests, and `tests/plugin_conformance.rs` against bundled `cmux` and `tmux` plugins.
 - `agentelegraph plugin verify --domain multiplexer` verifies bundled and mock multiplexer plugin binaries end to end.
-- No hardcoded `cmux` or `tmux` CLI invocations remain in `src/launch/`, `src/hooks/`, `src/cli/`, or `plugins/harnesses/opencode/agentelegraph.ts`.
+- No hardcoded `cmux` or `tmux` CLI invocations remain in `src/launch/`, `src/hooks/`, `src/cli/`, or `plugins/opencode/agentelegraph.ts`.
 - `nix flake check` passes all Rust tests, Clippy lints, formatting checks, and Darwin/Home Manager multiplexer module evaluation checks.

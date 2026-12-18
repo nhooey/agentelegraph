@@ -3,7 +3,6 @@ state: implemented
 needs: []
 touches:
   - src/storage/sqlite/sessions.rs
-observed-commit: d98b8ae
 ---
 
 # Deduplicate SQLite session row mapping
