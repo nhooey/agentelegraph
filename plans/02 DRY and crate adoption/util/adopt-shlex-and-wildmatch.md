@@ -1,12 +1,13 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - Cargo.toml
   - Cargo.lock
   - src/util/mod.rs
+  - src/util/shell.rs
   - src/core/filter.rs
-observed-commit: 9c9f6b6
+  - tests/launch_cli.rs
 ---
 
 # Adopt shlex and wildmatch

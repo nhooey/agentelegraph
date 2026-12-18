@@ -25,6 +25,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "shlex",
  "tempfile",
  "terminal_size",
  "thiserror 2.0.21",
@@ -35,6 +36,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "which",
+ "wildmatch",
 ]
 
 [[package]]
@@ -2151,6 +2153,12 @@ checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "wildmatch"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18219fbd41a807dec044965d4106bb4fdb1d3a4b70aac4e5510aacc80a9f140"
 
 [[package]]
 name = "winapi"
