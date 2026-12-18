@@ -5,7 +5,9 @@ use crate::config::load_shipped_defaults;
 use crate::core::harness::Harness;
 use crate::core::model::{DeliveryStatus, MessageId, PeerSummary, SessionId, TimestampMs};
 
-use super::wrap::{display_width_str, strip_ansi_and_backticks_width, visible_width_ansi};
+use super::wrap::{
+    display_width_str, strip_ansi_and_backticks_width, visible_width_ansi, wrap_ansi_line_to_width,
+};
 use super::*;
 
 fn shipped_display_format() -> DisplayFormat {
@@ -1254,4 +1256,195 @@ fn ansi_width_helpers_strip_csi_and_osc_sequences_consistently() {
         strip_ansi_and_backticks_width(with_csi_and_osc),
         display_width_str("peer ✅ 中文 cafe\u{0301} ⚠️ ⏳ ✨")
     );
+}
+
+#[test]
+fn format_sessions_aligns_unicode_cjk_emoji_and_styles_color_targets() {
+    let fmt = shipped_display_format();
+    let rows = [
+        SessionRow {
+            session_id: "peer-日本語",
+            vendor: "antigravity",
+            unread_count: 0,
+            workspace: "🚀/repo-✨",
+        },
+        SessionRow {
+            session_id: "cafe\u{0301}-ops",
+            vendor: "claude-code",
+            unread_count: 42,
+            workspace: "中文/workspace",
+        },
+        SessionRow {
+            session_id: "plain-ascii",
+            vendor: "codex",
+            unread_count: 3,
+            workspace: "agentelegraph",
+        },
+    ];
+
+    for target in [
+        RenderTarget::Plain,
+        RenderTarget::Terminal { color: false },
+        RenderTarget::Terminal { color: true },
+    ] {
+        let rendered = format_sessions_with_style(&rows, &fmt, target);
+        let all_lines: Vec<&str> = rendered.lines().collect();
+        assert!(
+            all_lines.len() >= 8,
+            "expected full UTF8_FULL table: {rendered:?}"
+        );
+        let table_lines = &all_lines[2..];
+        assert!(table_lines[0].starts_with('┌') && table_lines[0].ends_with('┐'));
+        assert!(table_lines[2].starts_with('╞') && table_lines[2].ends_with('╡'));
+        assert!(
+            table_lines
+                .last()
+                .is_some_and(|line| line.starts_with('└') && line.ends_with('┘'))
+        );
+
+        let expected_width = visible_width_ansi(table_lines[0]);
+        for row in table_lines {
+            assert_eq!(
+                visible_width_ansi(row),
+                expected_width,
+                "misaligned session table row for {target:?}: {row:?}"
+            );
+        }
+
+        let unread_row = table_lines
+            .iter()
+            .find(|line| line.contains("cafe\u{0301}-ops"))
+            .expect("missing cafe-ops row");
+        assert!(
+            unread_row.contains(" 42 "),
+            "expected right-aligned unread value in row: {unread_row:?}"
+        );
+        let zero_row = table_lines
+            .iter()
+            .find(|line| line.contains("peer-日本語"))
+            .expect("missing CJK row");
+        assert!(
+            zero_row.contains("      0 "),
+            "expected right-aligned zero unread value in row: {zero_row:?}"
+        );
+
+        match target {
+            RenderTarget::Terminal { color: true } => {
+                assert!(
+                    table_lines[1].contains("\x1b[1m"),
+                    "expected bold header styling: {:?}",
+                    table_lines[1]
+                );
+                assert!(
+                    zero_row.contains("\x1b[38;5;14m") || zero_row.contains("\x1b[36m"),
+                    "expected cyan session styling: {zero_row:?}"
+                );
+            }
+            RenderTarget::Plain | RenderTarget::Terminal { color: false } => {
+                assert!(
+                    !rendered.contains('\x1b'),
+                    "non-color target {target:?} must not emit ANSI escapes: {rendered:?}"
+                );
+            }
+            RenderTarget::Markdown => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn wrap_ansi_line_preserves_sgr_carryover_breaks_long_words_and_aligns_vs16_boundaries() {
+    // Compound SGR sequences reset cleanly before card borders and reopen on continuation lines.
+    let styled = "\x1b[1m\x1b[36malpha beta gamma delta epsilon\x1b[0m tail";
+    let wrapped = wrap_ansi_line_to_width(styled, 14);
+    assert!(wrapped.len() >= 3, "expected multi-line wrap: {wrapped:?}");
+    assert!(
+        wrapped[0].ends_with("\x1b[0m"),
+        "first line must reset active SGR: {:?}",
+        wrapped[0]
+    );
+    assert!(
+        wrapped[1].starts_with("\x1b[1m\x1b[36m"),
+        "continuation line must reopen active SGR: {:?}",
+        wrapped[1]
+    );
+    for line in &wrapped {
+        assert!(
+            visible_width_ansi(line) <= 14,
+            "wrapped ANSI line exceeded width 14: {line:?}"
+        );
+    }
+
+    // Long unbroken colored word breaks cleanly with SGR carryover and zero character loss.
+    let long_colored = "\x1b[36mabcdefghijklmnopqrstuvwxyz0123456789\x1b[0m";
+    let broken = wrap_ansi_line_to_width(long_colored, 10);
+    assert_eq!(broken.len(), 4, "expected 4 broken chunks: {broken:?}");
+    for chunk in &broken {
+        assert!(visible_width_ansi(chunk) <= 10);
+        assert!(chunk.starts_with("\x1b[36m"));
+        assert!(chunk.ends_with("\x1b[0m"));
+    }
+    let reassembled: String = broken
+        .iter()
+        .map(|s| crate::util::ansi::strip_ansi(s))
+        .collect();
+    assert_eq!(reassembled, "abcdefghijklmnopqrstuvwxyz0123456789");
+
+    // VS16 emoji right at the line boundary must not overflow card inner width.
+    let vs16_boundary = format!("{} ⚠️", "a".repeat(38));
+    let vs16_wrapped = wrap_ansi_line_to_width(&vs16_boundary, 40);
+    for line in &vs16_wrapped {
+        assert!(
+            visible_width_ansi(line) <= 40,
+            "VS16 boundary line overflowed width 40: {line:?}"
+        );
+    }
+
+    // Dense VS16 sequences stay within max_width as well.
+    let dense_vs16 = "⚠️".repeat(30);
+    let dense_wrapped = wrap_ansi_line_to_width(&dense_vs16, 20);
+    for line in &dense_wrapped {
+        assert!(
+            visible_width_ansi(line) <= 20,
+            "dense VS16 line overflowed width 20: {line:?}"
+        );
+    }
+
+    // Clustered VS16 followed by ASCII (both spaced and unbroken) must converge within max_width.
+    let clustered_spaced = format!("{} {}", "⚠️".repeat(11), "a".repeat(8));
+    let clustered_spaced_wrapped = wrap_ansi_line_to_width(&clustered_spaced, 20);
+    for line in &clustered_spaced_wrapped {
+        assert!(
+            visible_width_ansi(line) <= 20,
+            "clustered spaced VS16+ASCII line overflowed width 20: {line:?}"
+        );
+    }
+    assert_eq!(
+        clustered_spaced_wrapped.join(""),
+        format!("{}{}", "⚠️".repeat(11), "a".repeat(8))
+    );
+
+    let clustered_unbroken = format!("{}{}", "⚠️".repeat(11), "a".repeat(9));
+    let clustered_unbroken_wrapped = wrap_ansi_line_to_width(&clustered_unbroken, 20);
+    for line in &clustered_unbroken_wrapped {
+        assert!(
+            visible_width_ansi(line) <= 20,
+            "clustered unbroken VS16+ASCII line overflowed width 20: {line:?}"
+        );
+    }
+    assert_eq!(clustered_unbroken_wrapped.join(""), clustered_unbroken);
+
+    // Zero max_width clamps to 1, and ANSI-only / unclosed-SGR short lines close cleanly.
+    assert_eq!(wrap_ansi_line_to_width("abc", 0), vec!["a", "b", "c"]);
+    assert_eq!(
+        wrap_ansi_line_to_width("\x1b[36m", 20),
+        vec!["\x1b[36m\x1b[0m"]
+    );
+    assert_eq!(
+        wrap_ansi_line_to_width("\x1b[36mshort", 20),
+        vec!["\x1b[36mshort\x1b[0m"]
+    );
+
+    // Blank lines and tab expansion behave consistently.
+    assert_eq!(wrap_ansi_line_to_width("   \t  ", 20), vec![String::new()]);
+    assert_eq!(wrap_ansi_line_to_width("\thello", 20), vec!["    hello"]);
 }

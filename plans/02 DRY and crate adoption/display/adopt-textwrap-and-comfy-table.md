@@ -1,13 +1,13 @@
 ---
-state: proposed
+state: implemented
 needs: []
 touches:
   - Cargo.toml
   - Cargo.lock
+  - src/core/display/mod.rs
   - src/core/display/wrap.rs
   - src/core/display/table.rs
   - src/core/display/tests.rs
-observed-commit: 9c9f6b6
 ---
 
 # Adopt textwrap and comfy-table for display rendering

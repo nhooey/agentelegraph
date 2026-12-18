@@ -7,8 +7,9 @@
 //! # Library boundary
 //!
 //! - Terminal column widths use `unicode-width` (`UnicodeWidthChar` / `UnicodeWidthStr`),
-//!   and plain ANSI stripping uses [`crate::util::ansi::strip_ansi`], while the
-//!   SGR-preserving terminal card wrapper stays tailored in this module.
+//!   plain ANSI stripping uses [`crate::util::ansi::strip_ansi`], terminal card line
+//!   wrapping delegates to `textwrap` with a small SGR-carryover pass, and terminal
+//!   session tables render via `comfy-table` (`presets::UTF8_FULL`).
 //! - UTC timestamp formatting ([`format_utc_timestamp`]) uses `chrono`, compact
 //!   duration formatting ([`format_humantime_ms`]) uses `humantime`, and relative
 //!   age formatting ([`format_relative_age`]) remains a small `std`-only helper.
