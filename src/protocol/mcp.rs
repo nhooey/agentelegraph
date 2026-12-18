@@ -1056,6 +1056,14 @@ mod tests {
     }
 
     #[test]
+    fn tool_catalog_matches_golden_json_snapshot() {
+        let tools = tool_definitions(&shipped_display_format());
+        insta::with_settings!({ sort_maps => true }, {
+            insta::assert_json_snapshot!("mcp_tool_catalog", tools);
+        });
+    }
+
+    #[test]
     fn tool_descriptions_reflect_custom_display_prefixes() {
         let display = DisplayFormat {
             register_prefix: "REG >".to_owned(),

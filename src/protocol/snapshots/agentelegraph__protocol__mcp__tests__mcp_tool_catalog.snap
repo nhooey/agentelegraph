@@ -1,0 +1,402 @@
+---
+source: src/protocol/mcp.rs
+expression: tools
+---
+[
+  {
+    "name": "register",
+    "description": "Register session. toolSummary: \"📡 ❯ agentelegraph: Registering session\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "include_recent_messages": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "description": "listen|on-demand|send-only",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supports_claude_channel": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "vendor": {
+          "description": "antigravity|claude-code|codex|opencode",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor",
+        "workspace"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_sessions",
+    "description": "List active peers (optional glob/facet filter). toolSummary: \"📋 ❯ agentelegraph: Listing active sessions\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "filter": {
+          "properties": {
+            "exclude_self": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exclude_sessions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "description": "listen|on-demand|send-only",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "listening|idle|stale",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ttl_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "vendor": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "ttl_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "send_message",
+    "description": "Send peer message (to_session or to_filter+max_recipients). toolSummary: \"📤 ❯❯❯ agentelegraph: Sending message\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ack_timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "from_session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idempotency_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_recipients": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "min_recipients": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "require_ack": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "session_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "description": "Subject.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_filter": {
+          "properties": {
+            "exclude_self": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exclude_sessions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "description": "listen|on-demand|send-only",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "listening|idle|stale",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ttl_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "vendor": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "to_session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wait_reply_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "revoke_message",
+    "description": "Revoke unread message. toolSummary: \"↩️ ❯ agentelegraph: Revoking message\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "from_session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_id": {
+          "type": "integer"
+        },
+        "session_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "message_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "wait_for_message",
+    "description": "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: \"📡 ❯ agentelegraph: Listening for inbound messages\" / \"📩 ❮❮❮ agentelegraph: Checking inbox\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "description": "listen|on-demand|send-only",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "ack_message",
+    "description": "Update message status. toolSummary: \"✅ ❯ agentelegraph: Acknowledging message\"",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "message_id": {
+          "type": "integer"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "accepted|started|finished|failed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "status"
+      ],
+      "type": "object"
+    }
+  }
+]

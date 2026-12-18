@@ -1,4 +1,4 @@
-//! Pure canonical formatter for broker MCP tool response JSON envelopes.
+//! Pure canonical view builder and renderer for broker MCP tool response JSON envelopes.
 //!
 //! Shared by `agentelegraph mcp-proxy` (rendering Markdown cards into Antigravity's
 //! pending-display queue) and Claude Code `PostToolUse` hooks (rendering plain-text
@@ -9,16 +9,72 @@ use serde_json::Value;
 
 use crate::core::model::{RegisterMode, TimestampMs};
 
+use super::InboundMessageSummary;
 use super::card::{
-    CardRenderContext, MessageCard, MultiRecipientItem, format_message_card,
-    format_multi_message_with_style, format_outbound_confirmation_with_style,
+    CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
+    build_multi_message_card, build_outbound_confirmation_card, build_registration_card,
+    build_revoke_card, render_card,
 };
 use super::format::{DisplayFormat, RenderTarget, format_relative_age};
-use super::table::{SessionRow, format_sessions_with_style};
-use super::{
-    InboundMessageSummary, format_inbound_batch_plain_summaries_with_style,
-    format_registration_with_style, format_revoke_with_style,
-};
+use super::ir::{DisplayCard, DisplayView};
+use super::table::{SessionRow, build_sessions_table, render_table};
+
+/// Builds a pure [`DisplayView`] IR from a broker MCP tool response JSON envelope.
+///
+/// `tool_name` may be either the bare tool name (`"send_message"`) or a harness-prefixed
+/// name (`"mcp__agentelegraph__send_message"`). Returns `None` for empty `wait_for_message`
+/// timeouts/cancellations, unknown tools, or malformed envelopes.
+#[must_use]
+pub fn build_tool_result_view(
+    tool_name: &str,
+    envelope: &Value,
+    fmt: &DisplayFormat,
+    fallback_now_ms: Option<i64>,
+) -> Option<DisplayView> {
+    let canonical = canonical_tool_name(tool_name)?;
+    match canonical {
+        "register" => build_register_view(envelope, fmt),
+        "list_sessions" => build_list_sessions_view(envelope, fmt),
+        "send_message" => build_send_message_view(envelope, fmt, fallback_now_ms),
+        "revoke_message" => build_revoke_message_view(envelope, fmt),
+        "wait_for_message" => build_wait_for_message_view(envelope, fmt, fallback_now_ms),
+        _ => None,
+    }
+}
+
+/// Projects a [`DisplayView`] IR to a formatted string for `target`.
+#[must_use]
+pub fn render_view(
+    view: &DisplayView,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    let ctx = CardRenderContext {
+        fmt,
+        target,
+        terminal_width,
+    };
+    match view {
+        DisplayView::Card(card) => render_card(card, &ctx),
+        DisplayView::CardBatch {
+            cards,
+            plain_compact,
+        } => {
+            let sep = if *plain_compact && matches!(target, RenderTarget::Plain) {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            cards
+                .iter()
+                .map(|card| render_card(card, &ctx))
+                .collect::<Vec<_>>()
+                .join(sep)
+        }
+        DisplayView::Table(table) => render_table(table, fmt, target),
+    }
+}
 
 /// Formats a structured broker MCP tool response JSON envelope into a human-readable
 /// card for `target` using `fmt`.
@@ -34,15 +90,15 @@ pub fn format_tool_result_card(
     target: RenderTarget,
     now_ms: i64,
 ) -> Option<String> {
-    let canonical = canonical_tool_name(tool_name)?;
-    match canonical {
-        "register" => format_register_envelope(envelope, fmt, target),
-        "list_sessions" => format_list_sessions_envelope(envelope, fmt, target),
-        "send_message" => format_send_message_envelope(envelope, fmt, target, now_ms),
-        "revoke_message" => format_revoke_message_envelope(envelope, fmt, target),
-        "wait_for_message" => format_wait_for_message_envelope(envelope, fmt, target, now_ms),
-        _ => None,
-    }
+    let fallback_now = if matches!(target, RenderTarget::Plain)
+        && canonical_tool_name(tool_name) == Some("wait_for_message")
+    {
+        None
+    } else {
+        Some(now_ms)
+    };
+    let view = build_tool_result_view(tool_name, envelope, fmt, fallback_now)?;
+    Some(render_view(&view, fmt, target, None))
 }
 
 fn canonical_tool_name(tool_name: &str) -> Option<&'static str> {
@@ -68,11 +124,7 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn format_register_envelope(
-    envelope: &Value,
-    fmt: &DisplayFormat,
-    target: RenderTarget,
-) -> Option<String> {
+fn build_register_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
     let session_id = non_empty_str(
         envelope
             .get("session")
@@ -82,16 +134,12 @@ fn format_register_envelope(
     let mode = non_empty_str(envelope.get("mode"))
         .and_then(|raw| RegisterMode::parse(raw).ok())
         .unwrap_or_default();
-    Some(format_registration_with_style(
-        session_id, mode, fmt, target,
-    ))
+    Some(DisplayView::Card(build_registration_card(
+        session_id, mode, None, fmt,
+    )))
 }
 
-fn format_list_sessions_envelope(
-    envelope: &Value,
-    fmt: &DisplayFormat,
-    target: RenderTarget,
-) -> Option<String> {
+fn build_list_sessions_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
     let sessions = envelope.get("sessions")?.as_array()?;
     let rows: Vec<SessionRow<'_>> = sessions
         .iter()
@@ -112,31 +160,24 @@ fn format_list_sessions_envelope(
             })
         })
         .collect();
-    Some(format_sessions_with_style(&rows, fmt, target))
+    Some(DisplayView::Table(build_sessions_table(&rows, fmt)))
 }
 
-fn format_send_message_envelope(
+fn build_send_message_view(
     envelope: &Value,
     fmt: &DisplayFormat,
-    target: RenderTarget,
-    now_ms: i64,
-) -> Option<String> {
-    let outbound = if let Some(msg) = envelope.get("message").and_then(Value::as_object) {
+    fallback_now_ms: Option<i64>,
+) -> Option<DisplayView> {
+    let mut outbound = if let Some(msg) = envelope.get("message").and_then(Value::as_object) {
         let to_session = non_empty_str(msg.get("to_session"))?;
         let id = msg.get("id").and_then(Value::as_i64)?;
         let thread_id = non_empty_str(msg.get("thread_id"));
-        let base = format_outbound_confirmation_with_style(
-            &fmt.outbound_prefix,
-            to_session,
-            thread_id,
-            id,
-            fmt,
-            target,
-        );
-        match non_empty_str(envelope.get("recipient_warning")) {
-            Some(warning) => format!("{base}\n\n{warning}"),
-            None => base,
+        let mut card =
+            build_outbound_confirmation_card(&fmt.outbound_prefix, to_session, thread_id, id, fmt);
+        if let Some(warning) = non_empty_str(envelope.get("recipient_warning")) {
+            card.warnings.push(warning.to_owned());
         }
+        card
     } else if envelope.get("dry_run").and_then(Value::as_bool) == Some(true) {
         let matched = envelope.get("matched_sessions")?.as_array()?;
         let items: Vec<MultiRecipientItem<'_>> = matched
@@ -149,7 +190,16 @@ fn format_send_message_envelope(
                 })
             })
             .collect();
-        format_multi_message_with_style(&fmt.outbound_prefix, &items, None, "", true, fmt, target)
+        build_multi_message_card(
+            &MultiMessageCard {
+                prefix: &fmt.outbound_prefix,
+                recipients: &items,
+                thread_id: None,
+                body: "",
+                dry_run: true,
+            },
+            fmt,
+        )
     } else {
         let deliveries = envelope.get("deliveries").and_then(Value::as_array)?;
         let mut items = Vec::with_capacity(deliveries.len());
@@ -169,75 +219,68 @@ fn format_send_message_envelope(
                 });
             }
             if let Some(warning) = non_empty_str(delivery.get("recipient_warning")) {
-                warnings.push(warning);
+                warnings.push(warning.to_owned());
             }
         }
         if items.is_empty() {
             return None;
         }
-        let base = format_multi_message_with_style(
-            &fmt.outbound_prefix,
-            &items,
-            thread_id,
-            "",
-            false,
+        let mut card = build_multi_message_card(
+            &MultiMessageCard {
+                prefix: &fmt.outbound_prefix,
+                recipients: &items,
+                thread_id,
+                body: "",
+                dry_run: false,
+            },
             fmt,
-            target,
         );
-        if warnings.is_empty() {
-            base
-        } else {
-            format!("{base}\n\n{}", warnings.join("\n"))
-        }
+        card.warnings = warnings;
+        card
     };
 
     if let Some(reply_val) = envelope.get("reply")
-        && let Some(reply_card) = format_inbound_value(reply_val, fmt, target, now_ms)
+        && let Some(reply_card) = build_inbound_card(reply_val, fmt, fallback_now_ms)
     {
-        return Some(format!("{outbound}\n\n{reply_card}"));
+        return Some(DisplayView::CardBatch {
+            cards: vec![outbound, reply_card],
+            plain_compact: false,
+        });
     }
 
-    Some(outbound)
+    // Ensure non-empty warnings stay attached on the single card.
+    outbound.warnings.retain(|w| !w.is_empty());
+    Some(DisplayView::Card(outbound))
 }
 
-fn format_revoke_message_envelope(
-    envelope: &Value,
-    fmt: &DisplayFormat,
-    target: RenderTarget,
-) -> Option<String> {
+fn build_revoke_message_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
     let msg = envelope.get("message")?.as_object()?;
     let to_session = non_empty_str(msg.get("to_session"))?;
     let id = msg.get("id").and_then(Value::as_i64)?;
-    Some(format_revoke_with_style(to_session, id, fmt, target))
+    Some(DisplayView::Card(build_revoke_card(to_session, id, fmt)))
 }
 
-fn format_wait_for_message_envelope(
+fn build_wait_for_message_view(
     envelope: &Value,
     fmt: &DisplayFormat,
-    target: RenderTarget,
-    now_ms: i64,
-) -> Option<String> {
+    fallback_now_ms: Option<i64>,
+) -> Option<DisplayView> {
     let raw_messages = envelope.get("messages")?.as_array()?;
     if raw_messages.is_empty() {
         return None;
     }
 
-    if matches!(target, RenderTarget::Plain) {
-        let summaries: Vec<InboundMessageSummary<'_>> = raw_messages
-            .iter()
-            .filter_map(parse_inbound_summary)
-            .collect();
-        return format_inbound_batch_plain_summaries_with_style(&summaries, fmt);
-    }
-
-    let cards: Vec<String> = raw_messages
+    let cards: Vec<DisplayCard> = raw_messages
         .iter()
-        .filter_map(|msg| format_inbound_value(msg, fmt, target, now_ms))
+        .filter_map(|msg| build_inbound_card(msg, fmt, fallback_now_ms))
         .collect();
     if cards.is_empty() {
         None
     } else {
-        Some(cards.join("\n\n"))
+        Some(DisplayView::CardBatch {
+            cards,
+            plain_compact: true,
+        })
     }
 }
 
@@ -265,21 +308,19 @@ fn parse_inbound_summary(value: &Value) -> Option<InboundMessageSummary<'_>> {
     })
 }
 
-fn format_inbound_value(
+fn build_inbound_card(
     value: &Value,
     fmt: &DisplayFormat,
-    target: RenderTarget,
-    now_ms: i64,
-) -> Option<String> {
+    fallback_now_ms: Option<i64>,
+) -> Option<DisplayCard> {
     let summary = parse_inbound_summary(value)?;
-    let sent_age = summary.created_at.map(|created| {
+    let sent_age = summary.created_at.and_then(|created| {
         let end = summary
             .delivered_at
-            .or_else(|| TimestampMs::new(now_ms).ok())
-            .unwrap_or(created);
-        format_relative_age(end, created)
+            .or_else(|| fallback_now_ms.and_then(|ms| TimestampMs::new(ms).ok()))?;
+        Some(format_relative_age(end, created))
     });
-    Some(format_message_card(
+    Some(build_message_card(
         &MessageCard {
             prefix: &fmt.inbound_prefix,
             peer_session: summary.from_session,
@@ -288,10 +329,6 @@ fn format_inbound_value(
             sent_age: sent_age.as_deref(),
             body: summary.body,
         },
-        &CardRenderContext {
-            fmt,
-            target,
-            terminal_width: None,
-        },
+        fmt,
     ))
 }
