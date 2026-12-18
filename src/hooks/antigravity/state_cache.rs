@@ -2,16 +2,14 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::launch::{ENV_CMUX_SURFACE_ID, ENV_LAUNCH_MODE, ENV_TMUX_PANE};
+use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
 use crate::util::xdg::{app_state_dir, non_empty_trimmed, sanitize_filename_component};
 
 use super::version::ENV_ANTIGRAVITY_LS_VERSION;
-
-static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SURFACE_STATE_SUBDIR: &str = "surfaces";
 const PRE_INVOCATION_DEDUPE_SUBDIR: &str = "pre-invocation";
@@ -261,11 +259,7 @@ pub fn update_conversation_state(
     let Some(merged) = merge_conversation_state(existing, conversation_id, update, now_ms) else {
         return Ok(None);
     };
-    std::fs::create_dir_all(state_dir)?;
-    restrict_dir_permissions(state_dir)?;
-    let payload = serde_json::to_string_pretty(&merged)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    write_owner_only_json(&[state_dir], &path, &merged)?;
     Ok(Some(merged))
 }
 
@@ -403,11 +397,7 @@ pub fn record_registration_credentials_clearing_stale_title_with_provenance(
     ) else {
         return Ok(None);
     };
-    std::fs::create_dir_all(state_dir)?;
-    restrict_dir_permissions(state_dir)?;
-    let payload = serde_json::to_string_pretty(&merged)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    write_owner_only_json(&[state_dir], &path, &merged)?;
     Ok(Some(merged))
 }
 
@@ -438,11 +428,7 @@ pub fn record_resume_token_handled(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty conversation id")
     })?;
     merged.last_resume_token = Some(clean_token.to_owned());
-    std::fs::create_dir_all(state_dir)?;
-    restrict_dir_permissions(state_dir)?;
-    let payload = serde_json::to_string_pretty(&merged)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_atomic(state_dir, &path, payload.as_bytes())?;
+    write_owner_only_json(&[state_dir], &path, &merged)?;
     Ok(Some(merged))
 }
 
@@ -602,12 +588,7 @@ pub fn record_surface_conversation_state(
     };
 
     let surfaces_dir = state_dir.join(SURFACE_STATE_SUBDIR);
-    std::fs::create_dir_all(&surfaces_dir)?;
-    restrict_dir_permissions(state_dir)?;
-    restrict_dir_permissions(&surfaces_dir)?;
-    let payload = serde_json::to_string_pretty(&record)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_atomic(&surfaces_dir, &path, payload.as_bytes())?;
+    write_owner_only_json(&[state_dir, &surfaces_dir], &path, &record)?;
     Ok(Some(record))
 }
 
@@ -770,12 +751,11 @@ pub fn is_duplicate_pre_invocation_with_step_and_record(
     let prompt_hash = format!("{:032x}", fnv1a_128(&[prompt.trim().as_bytes()]));
 
     let write_record = |record: &PreInvocationDedupeRecord| {
-        if std::fs::create_dir_all(&dedupe_dir).is_ok()
-            && restrict_dir_permissions(state_dir).is_ok()
-            && restrict_dir_permissions(&dedupe_dir).is_ok()
+        if ensure_owner_only_dir(state_dir).is_ok()
+            && ensure_owner_only_dir(&dedupe_dir).is_ok()
             && let Ok(payload) = serde_json::to_vec(record)
         {
-            let _ = write_owner_only_atomic(&dedupe_dir, &path, &payload);
+            let _ = write_owner_only_atomic(&path, &payload);
         }
     };
 
@@ -843,16 +823,14 @@ pub fn enqueue_display_card(
         return Ok(false);
     };
     let display_root = state_dir.join(DISPLAY_QUEUE_SUBDIR);
-    std::fs::create_dir_all(&queue_dir)?;
-    restrict_dir_permissions(state_dir)?;
-    restrict_dir_permissions(&display_root)?;
-    restrict_dir_permissions(&queue_dir)?;
+    for dir in [state_dir, display_root.as_path(), queue_dir.as_path()] {
+        ensure_owner_only_dir(dir)?;
+    }
 
-    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let filename = format!("{ts:016}-{:08}-{seq:06}.md", std::process::id());
+    let filename = format!("{ts:016}-{}.md", uuid::Uuid::new_v4().simple());
     let final_path = queue_dir.join(filename);
-    write_owner_only_atomic(&queue_dir, &final_path, trimmed.as_bytes())?;
+    write_owner_only_atomic(&final_path, trimmed.as_bytes())?;
     Ok(true)
 }
 
@@ -880,9 +858,11 @@ pub fn drain_display_cards(state_dir: &Path, conversation_id: &str) -> Option<St
 
     let mut cards = Vec::with_capacity(card_paths.len());
     for path in card_paths {
-        let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("card");
-        let claim_path = queue_dir.join(format!(".{stem}.{}.{seq}.claiming", std::process::id()));
+        let claim_path = queue_dir.join(format!(
+            ".{stem}.{}.claiming",
+            uuid::Uuid::new_v4().simple()
+        ));
         if std::fs::rename(&path, &claim_path).is_err() {
             // Another concurrent drainer already claimed this card.
             continue;
@@ -904,70 +884,17 @@ pub fn drain_display_cards(state_dir: &Path, conversation_id: &str) -> Option<St
     }
 }
 
-#[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_owner_only_atomic(
-    state_dir: &Path,
-    final_path: &Path,
-    bytes: &[u8],
+fn write_owner_only_json<T: Serialize>(
+    dirs: &[&Path],
+    path: &Path,
+    value: &T,
 ) -> Result<(), std::io::Error> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state");
-    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = state_dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp_path, final_path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    for dir in dirs {
+        ensure_owner_only_dir(dir)?;
     }
-    write_res
-}
-
-#[cfg(not(unix))]
-fn write_owner_only_atomic(
-    state_dir: &Path,
-    final_path: &Path,
-    bytes: &[u8],
-) -> Result<(), std::io::Error> {
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state");
-    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = state_dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-    let write_res =
-        std::fs::write(&tmp_path, bytes).and_then(|()| std::fs::rename(&tmp_path, final_path));
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    let payload = serde_json::to_string_pretty(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_owner_only_atomic(path, payload.as_bytes())
 }
 
 #[cfg(test)]

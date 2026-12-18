@@ -66,6 +66,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
+which = "8"
 
 [target.'cfg(unix)'.dependencies]
 portable-pty = "0.9"

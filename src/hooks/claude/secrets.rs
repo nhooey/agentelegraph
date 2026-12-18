@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::xdg::app_state_dir;
+use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
+use crate::util::xdg::{app_state_dir, sanitize_filename_component};
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/secrets` (falling back to `~/.local/state/agentelegraph/secrets`).
 pub fn default_secrets_dir() -> Option<PathBuf> {
@@ -20,24 +21,8 @@ pub struct CachedSessionState {
 }
 
 fn secret_cache_path(secrets_dir: &Path, claude_session_id: &str) -> Option<PathBuf> {
-    let trimmed = claude_session_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let sanitized: String = trimmed
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
-        return None;
-    }
-    Some(secrets_dir.join(format!("{sanitized}.json")))
+    sanitize_filename_component(claude_session_id)
+        .map(|stem| secrets_dir.join(format!("{stem}.json")))
 }
 
 pub fn load_cached_secret(
@@ -97,41 +82,78 @@ pub(super) fn save_cached_secret(
     let Some(path) = secret_cache_path(secrets_dir, claude_session_id) else {
         return Ok(());
     };
-    std::fs::create_dir_all(secrets_dir)?;
-    restrict_dir_permissions(secrets_dir)?;
+    ensure_owner_only_dir(secrets_dir)?;
     let payload = serde_json::to_string_pretty(state)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_file(&path, payload.as_bytes())
+    write_owner_only_atomic(&path, payload.as_bytes())
 }
 
-#[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    // u=rwx,go= (owner-only directory access)
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
+    #[test]
+    fn save_cached_secret_writes_owner_only_atomically_and_sanitizes_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
 
-#[cfg(unix)]
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    // u=rw,go= (owner-only secret cache file)
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
+        let first = CachedSessionState {
+            session_id: "claude-main".to_owned(),
+            session_secret: "secret-1".to_owned(),
+            mode: Some("listen".to_owned()),
+        };
+        save_cached_secret(&secrets_dir, "../session/abc:1", &first).unwrap();
+        assert_eq!(
+            load_cached_secret(&secrets_dir, "../session/abc:1"),
+            Some(first)
+        );
 
-#[cfg(not(unix))]
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    std::fs::write(path, bytes)
+        let updated = CachedSessionState {
+            session_id: "claude-main".to_owned(),
+            session_secret: "secret-2".to_owned(),
+            mode: Some("on-demand".to_owned()),
+        };
+        save_cached_secret(&secrets_dir, "../session/abc:1", &updated).unwrap();
+        assert_eq!(
+            load_cached_secret(&secrets_dir, "../session/abc:1"),
+            Some(updated)
+        );
+
+        // Blank or all-separator session IDs are ignored safely without writing.
+        save_cached_secret(
+            &secrets_dir,
+            "///",
+            &CachedSessionState {
+                session_id: "ignored".to_owned(),
+                session_secret: "ignored".to_owned(),
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let entries: Vec<String> = std::fs::read_dir(&secrets_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["___session_abc_1.json".to_owned()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&secrets_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = std::fs::metadata(secrets_dir.join("___session_abc_1.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+    }
 }
