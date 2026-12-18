@@ -37,18 +37,20 @@ pub use harness::{
     SHARED_SKILL_MD, build_headless_agy_mcp_config,
 };
 pub use model::{
-    ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState, DeliveryStatus, DomainError,
-    ExistingSession, IdempotencyKey, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RecipientStatus, RegisterInput,
-    RegisterMode, RegistrationDecision, RegistrationResolution, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, StaticIdentityPolicy, TimestampMs, Workspace,
-    authorize_registration, decide_registration, is_session_reclaimable, normalize_optional_text,
-    resolve_registration,
+    AckMessageInput, AckState, AckStatus, ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState,
+    DeliveryStatus, DomainError, ExistingSession, IdempotencyKey, MAX_ACK_NOTE_BYTES,
+    MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES, MessageBody, MessageHistoryQuery, MessageId,
+    MessageRecord, PeerSummary, RecipientStatus, RegisterInput, RegisterMode, RegistrationDecision,
+    RegistrationResolution, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    StaticIdentityPolicy, TimestampMs, Workspace, authorize_registration, decide_registration,
+    is_session_reclaimable, normalize_optional_text, resolve_registration, validate_ack_note,
+    validate_ack_parts, validate_ack_transition,
 };
 pub use policy::{
     PolicyConfig, PolicyGrant, ROLE_SELECTOR_PREFIX, RoleBindings, evaluate_broadcast_send,
     evaluate_direct_send, validate_policy_selector, validate_role_name,
 };
 pub use state::{
-    BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome, RevokeOutcome,
+    AckOutcome, BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome,
+    RevokeOutcome,
 };

@@ -8,9 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::core::{
-    DeliveryState, DeliveryStatus, DisplayFormat, IdempotencyKey, MessageId, MessageRecord,
-    PeerSummary, RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord,
-    TimestampMs,
+    AckStatus, DeliveryState, DeliveryStatus, DisplayFormat, IdempotencyKey, MessageId,
+    MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionFilter, SessionId,
+    SessionRecord, TimestampMs,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -280,6 +280,25 @@ pub struct RevokeMessageResponse {
     pub rendered: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AckMessageParams {
+    pub message_id: i64,
+    /// accepted|started|finished|failed
+    #[schemars(with = "String")]
+    pub status: AckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckMessageResponse {
+    pub message: MessageRecord,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -437,7 +456,7 @@ pub struct WaitForMessageResponse {
     pub session_secret: Option<String>,
 }
 
-/// Builds the five MCP `Tool` definitions with compact Draft 2020-12 JSON Schemas and dynamic `[display]` `toolSummary` hints.
+/// Builds the six MCP `Tool` definitions with compact Draft 2020-12 JSON Schemas and dynamic `[display]` `toolSummary` hints.
 pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
     vec![
         Tool::new(
@@ -477,6 +496,12 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
                 display.register_prefix, display.inbound_prefix
             ),
             schema_object::<WaitForMessageParams>(),
+        ),
+        Tool::new(
+            "ack_message",
+            "Update message status. toolSummary: \"✅ ❯ agentelegraph: Acknowledging message\""
+                .to_owned(),
+            schema_object::<AckMessageParams>(),
         ),
     ]
 }
@@ -616,6 +641,7 @@ mod tests {
                 "send_message",
                 "revoke_message",
                 "wait_for_message",
+                "ack_message",
             ]
         );
 
@@ -746,6 +772,23 @@ mod tests {
                 "type": ["string", "null"],
             })
         );
+
+        let ack = tools.iter().find(|t| t.name == "ack_message").unwrap();
+        assert_eq!(
+            ack.input_schema.get("required"),
+            Some(&json!(["message_id", "status"]))
+        );
+        assert_eq!(
+            ack.input_schema["properties"]["status"],
+            json!({
+                "description": "accepted|started|finished|failed",
+                "type": "string",
+            })
+        );
+        assert_eq!(
+            ack.input_schema["properties"]["note"],
+            json!({ "type": ["string", "null"] })
+        );
     }
 
     #[test]
@@ -858,6 +901,35 @@ mod tests {
 
         let list_empty: ListSessionsParams = serde_json::from_value(json!({})).unwrap();
         assert_eq!(list_empty.ttl_seconds, None);
+
+        let ack_min: AckMessageParams = serde_json::from_value(json!({
+            "message_id": 17,
+            "status": "accepted",
+        }))
+        .unwrap();
+        assert_eq!(ack_min.message_id, 17);
+        assert_eq!(ack_min.status, AckStatus::Accepted);
+        assert_eq!(ack_min.note, None);
+        assert_eq!(ack_min.session_id, None);
+        assert_eq!(ack_min.session_secret, None);
+
+        let ack_full: AckMessageParams = serde_json::from_value(json!({
+            "message_id": 18,
+            "status": "failed",
+            "note": "compile failed",
+            "session_id": "agnes",
+            "session_secret": "sec-agnes",
+        }))
+        .unwrap();
+        assert_eq!(ack_full.status, AckStatus::Failed);
+        assert_eq!(ack_full.note.as_deref(), Some("compile failed"));
+        assert!(
+            serde_json::from_value::<AckMessageParams>(json!({
+                "message_id": 18,
+                "status": "unacked",
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -899,8 +971,15 @@ mod tests {
             "wait_for_message={} all={sizes:?} total={total}",
             sizes["wait_for_message"]
         );
-        assert!(total <= 3_860, "total={total} all={sizes:?}");
-        assert!(total <= 4_500, "catalog must stay <= 4500B: total={total}");
+        assert!(
+            sizes["ack_message"] <= 520,
+            "ack_message={} all={sizes:?} total={total}",
+            sizes["ack_message"]
+        );
+        assert!(
+            total <= 4_500,
+            "catalog must stay <= 4500B: total={total} all={sizes:?}"
+        );
     }
 
     #[test]

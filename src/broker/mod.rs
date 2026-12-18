@@ -1,5 +1,6 @@
 //! Broker service coordinating durable storage, in-process waiter wakeups, and Claude channel push.
 
+mod ack;
 mod auth;
 mod cancel;
 mod clock;

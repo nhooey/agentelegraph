@@ -1,5 +1,6 @@
-//! Broker-facing CLI subcommands (`send`, `wait`, `revoke`, `messages`, `sessions`, `status`, `cancel-waiter`).
+//! Broker-facing CLI subcommands (`send`, `wait`, `revoke`, `ack`, `messages`, `sessions`, `status`, `cancel-waiter`).
 
+pub(super) mod ack;
 pub(super) mod cancel_waiter;
 pub(super) mod credentials;
 pub(super) mod messages;

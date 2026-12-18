@@ -1100,3 +1100,301 @@ fn list_messages_enforces_caller_scope_filters_pagination_and_non_destructive_re
             .is_empty()
     );
 }
+
+#[test]
+fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_state() {
+    use crate::core::model::{AckMessageInput, AckState, AckStatus, MAX_ACK_NOTE_BYTES};
+
+    let mut state = BrokerState::new();
+    for (name, secret) in [("hank", "sec-h"), ("agnes", "sec-a"), ("eve", "sec-e")] {
+        state = state
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec(secret),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(100),
+            })
+            .unwrap()
+            .state;
+    }
+
+    let m1 = state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "deploy v1".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(200),
+        })
+        .unwrap();
+    let m2 = m1
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "run smoke".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(201),
+        })
+        .unwrap();
+    let m3 = m2
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "withdraw me".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(202),
+        })
+        .unwrap();
+
+    // Revoke m3 before draining so m3 stays revoked and m1/m2 get delivered.
+    let state = m3
+        .state
+        .revoke_message(&sid("hank"), m3.message.id, ts(210))
+        .unwrap()
+        .state;
+    let state = state.drain_unread(&sid("agnes"), ts(220)).state;
+
+    // 1. Unknown message returns UnknownMessage for both ack and get.
+    let missing_id = MessageId::new(999).unwrap();
+    assert_eq!(
+        state.get_message(&sid("hank"), missing_id),
+        Err(DomainError::UnknownMessage {
+            message_id: missing_id
+        })
+    );
+    assert_eq!(
+        state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: missing_id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(225),
+        }),
+        Err(DomainError::UnknownMessage {
+            message_id: missing_id
+        })
+    );
+
+    // 2. get_message permits sender and recipient, rejects third-party eve.
+    assert_eq!(
+        state
+            .get_message(&sid("hank"), m1.message.id)
+            .unwrap()
+            .ack_state,
+        AckState::Unacked
+    );
+    assert_eq!(
+        state
+            .get_message(&sid("agnes"), m1.message.id)
+            .unwrap()
+            .ack_state,
+        AckState::Unacked
+    );
+    assert_eq!(
+        state.get_message(&sid("eve"), m1.message.id),
+        Err(DomainError::UnauthorizedSession {
+            session_id: sid("eve")
+        })
+    );
+
+    // 3. Sender and third party cannot ack; returns UnauthorizedAck.
+    for caller in ["hank", "eve"] {
+        assert_eq!(
+            state.ack_message(AckMessageInput {
+                caller_session: sid(caller),
+                message_id: m1.message.id,
+                status: AckStatus::Accepted,
+                note: None,
+                now: ts(230),
+            }),
+            Err(DomainError::UnauthorizedAck {
+                message_id: m1.message.id,
+                session_id: sid(caller),
+            })
+        );
+    }
+
+    // 4. Oversized ack_note (> 500 UTF-8 bytes) fails with InvalidAckNote.
+    assert!(matches!(
+        state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Accepted,
+            note: Some("x".repeat(MAX_ACK_NOTE_BYTES + 1)),
+            now: ts(231),
+        }),
+        Err(DomainError::InvalidAckNote { .. })
+    ));
+
+    // 5. Revoked message rejects ack with InvalidAckTransition.
+    assert_eq!(
+        state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m3.message.id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(232),
+        }),
+        Err(DomainError::InvalidAckTransition {
+            message_id: m3.message.id,
+            delivery_state: DeliveryState::Revoked,
+            current: AckState::Unacked,
+            requested: AckStatus::Accepted,
+        })
+    );
+
+    // 6. Walk m1 through accepted -> started -> finished while DeliveryStatus stays Delivered.
+    let accepted = state
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Accepted,
+            note: Some("  queued  ".to_owned()),
+            now: ts(240),
+        })
+        .unwrap();
+    assert_eq!(accepted.message.ack_state, AckState::Accepted);
+    assert_eq!(accepted.message.ack_updated_at_ms, Some(ts(240)));
+    assert_eq!(accepted.message.ack_note.as_deref(), Some("queued"));
+    assert_eq!(
+        accepted.message.status,
+        DeliveryStatus::Delivered { at: ts(220) }
+    );
+
+    // Repeated accepted -> accepted rejected.
+    assert_eq!(
+        accepted.state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(241),
+        }),
+        Err(DomainError::InvalidAckTransition {
+            message_id: m1.message.id,
+            delivery_state: DeliveryState::Delivered,
+            current: AckState::Accepted,
+            requested: AckStatus::Accepted,
+        })
+    );
+
+    let started = accepted
+        .state
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Started,
+            note: Some("   ".to_owned()),
+            now: ts(250),
+        })
+        .unwrap();
+    assert_eq!(started.message.ack_state, AckState::Started);
+    assert_eq!(started.message.ack_updated_at_ms, Some(ts(250)));
+    assert_eq!(started.message.ack_note, None);
+
+    // Backward started -> accepted rejected.
+    assert_eq!(
+        started.state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(255),
+        }),
+        Err(DomainError::InvalidAckTransition {
+            message_id: m1.message.id,
+            delivery_state: DeliveryState::Delivered,
+            current: AckState::Started,
+            requested: AckStatus::Accepted,
+        })
+    );
+
+    let finished = started
+        .state
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Finished,
+            note: Some("deployed cleanly".to_owned()),
+            now: ts(260),
+        })
+        .unwrap();
+    assert_eq!(finished.message.ack_state, AckState::Finished);
+    assert_eq!(finished.message.ack_updated_at_ms, Some(ts(260)));
+    assert_eq!(
+        finished.message.ack_note.as_deref(),
+        Some("deployed cleanly")
+    );
+
+    // Terminal finished rejects every further transition.
+    for next in [
+        AckStatus::Accepted,
+        AckStatus::Started,
+        AckStatus::Finished,
+        AckStatus::Failed,
+    ] {
+        assert_eq!(
+            finished.state.ack_message(AckMessageInput {
+                caller_session: sid("agnes"),
+                message_id: m1.message.id,
+                status: next,
+                note: None,
+                now: ts(265),
+            }),
+            Err(DomainError::InvalidAckTransition {
+                message_id: m1.message.id,
+                delivery_state: DeliveryState::Delivered,
+                current: AckState::Finished,
+                requested: next,
+            })
+        );
+    }
+
+    // 7. Direct unacked -> failed with note is valid and terminal.
+    let failed = finished
+        .state
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m2.message.id,
+            status: AckStatus::Failed,
+            note: Some("smoke test failed".to_owned()),
+            now: ts(270),
+        })
+        .unwrap();
+    assert_eq!(failed.message.ack_state, AckState::Failed);
+    assert_eq!(
+        failed.message.ack_note.as_deref(),
+        Some("smoke test failed")
+    );
+    assert!(matches!(
+        failed.state.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m2.message.id,
+            status: AckStatus::Finished,
+            note: None,
+            now: ts(275),
+        }),
+        Err(DomainError::InvalidAckTransition {
+            current: AckState::Failed,
+            requested: AckStatus::Finished,
+            ..
+        })
+    ));
+}

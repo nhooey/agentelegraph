@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, RawQuery, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,10 +26,10 @@ use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
 use crate::core::{DomainError, RecipientStatus, TimestampMs};
 use crate::protocol::http::{
-    ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
-    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, RegisterSessionRequest,
-    RevokeMessageRequest, SendMessageRequest, SessionSummaryDto, SessionsResponse,
-    WaitForMessageRequest,
+    AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
+    HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams,
+    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, SessionSummaryDto,
+    SessionsResponse, UpdateMessageStatusRequest, WaitForMessageRequest,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
@@ -212,6 +212,8 @@ fn build_router_with_shutdown(
         .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
         .route("/messages", get(list_messages_handler))
+        .route("/messages/{id}", get(get_message_handler))
+        .route("/messages/{id}/status", post(update_message_status_handler))
         .route("/messages/send", post(send_message_handler))
         .route("/messages/wait", post(wait_for_message_handler))
         .route("/messages/revoke", post(revoke_message_handler))
@@ -397,14 +399,16 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
                 StatusCode::UNAUTHORIZED
             }
         }
-        DomainError::PolicyDenied { .. } => StatusCode::FORBIDDEN,
+        DomainError::PolicyDenied { .. } | DomainError::UnauthorizedAck { .. } => {
+            StatusCode::FORBIDDEN
+        }
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
         DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
             StatusCode::NOT_FOUND
         }
-        DomainError::MessageNotRevocable { .. } | DomainError::IdempotencyConflict { .. } => {
-            StatusCode::CONFLICT
-        }
+        DomainError::MessageNotRevocable { .. }
+        | DomainError::IdempotencyConflict { .. }
+        | DomainError::InvalidAckTransition { .. } => StatusCode::CONFLICT,
         DomainError::InvalidSessionId { .. }
         | DomainError::InvalidSessionSecret { .. }
         | DomainError::InvalidIdempotencyKey { .. }
@@ -413,6 +417,9 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidTimestamp { .. }
         | DomainError::InvalidVendor { .. }
         | DomainError::InvalidDeliveryState { .. }
+        | DomainError::InvalidAckState { .. }
+        | DomainError::InvalidAckStatus { .. }
+        | DomainError::InvalidAckNote { .. }
         | DomainError::InvalidRegisterMode { .. }
         | DomainError::EmptyWorkspace
         | DomainError::NixStoreWorkspace { .. }
@@ -516,52 +523,79 @@ fn extract_auth_header<'a>(
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn extract_required_header_auth<'a>(
+    headers: &'a HeaderMap,
+    raw_query: Option<&str>,
+) -> Result<(&'a str, &'a str), Response> {
+    let session_id = match extract_auth_header(headers, HEADER_SESSION_ID) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Id header",
+                )),
+            )
+                .into_response());
+        }
+        Err(msg) => {
+            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
+        }
+    };
+    let session_secret = match extract_auth_header(headers, HEADER_SESSION_SECRET) {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Secret header",
+                )),
+            )
+                .into_response());
+        }
+        Err(msg) => {
+            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
+        }
+    };
+
+    if query_contains_forbidden_secret_param(raw_query) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "session secrets must be passed via the X-Agentelegraph-Session-Secret header, never in query parameters",
+            )),
+        )
+            .into_response());
+    }
+
+    Ok((session_id, session_secret))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_message_id_path(raw_id: &str) -> Result<i64, Response> {
+    raw_id.trim().parse::<i64>().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(format!(
+                "invalid message_id path segment: \"{raw_id}\""
+            ))),
+        )
+            .into_response()
+    })
+}
+
 async fn list_messages_handler(
     State(broker): State<BrokerService>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
     query: Result<Query<ListMessagesQueryParams>, QueryRejection>,
 ) -> Response {
-    let session_id = match extract_auth_header(&headers, HEADER_SESSION_ID) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Id header",
-                )),
-            )
-                .into_response();
-        }
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
-        }
-    };
-    let session_secret = match extract_auth_header(&headers, HEADER_SESSION_SECRET) {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Secret header",
-                )),
-            )
-                .into_response();
-        }
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
-        }
-    };
-
-    if query_contains_forbidden_secret_param(raw_query.as_deref()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::new(
-                "session secrets must be passed via the X-Agentelegraph-Session-Secret header, never in query parameters",
-            )),
-        )
-            .into_response();
-    }
+    let (session_id, session_secret) =
+        match extract_required_header_auth(&headers, raw_query.as_deref()) {
+            Ok(auth) => auth,
+            Err(resp) => return resp,
+        };
 
     let Query(params) = match query {
         Ok(parsed) => parsed,
@@ -583,6 +617,95 @@ async fn list_messages_handler(
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = message_error_status(&err, true);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn get_message_handler(
+    State(broker): State<BrokerService>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let (session_id, session_secret) =
+        match extract_required_header_auth(&headers, raw_query.as_deref()) {
+            Ok(auth) => auth,
+            Err(resp) => return resp,
+        };
+    let message_id = match parse_message_id_path(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    match broker
+        .get_message(Some(session_id), Some(session_secret), message_id, None)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, true);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn update_message_status_handler(
+    State(broker): State<BrokerService>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let message_id = match parse_message_id_path(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let request = match serde_json::from_slice::<UpdateMessageStatusRequest>(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let header_session_id = match extract_auth_header(&headers, HEADER_SESSION_ID) {
+        Ok(val) => val,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
+        }
+    };
+    let header_secret = match extract_auth_header(&headers, HEADER_SESSION_SECRET) {
+        Ok(val) => val,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
+        }
+    };
+
+    let session_id = request
+        .session_id
+        .or_else(|| header_session_id.map(str::to_owned));
+    let session_secret = request
+        .session_secret
+        .or_else(|| header_secret.map(str::to_owned));
+    let provided_secret = has_non_empty_secret(session_secret.as_deref());
+
+    let params = AckMessageParams {
+        message_id,
+        status: request.status,
+        note: request.note,
+        session_id,
+        session_secret,
+    };
+
+    match broker.ack_message(params, None).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = message_error_status(&err, provided_secret);
             (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
         }
     }
@@ -819,5 +942,56 @@ mod tests {
         });
         assert_eq!(message_error_status(&denied, false), StatusCode::FORBIDDEN);
         assert_eq!(message_error_status(&denied, true), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn message_error_status_maps_ack_errors_to_expected_http_statuses() {
+        use crate::core::{AckState, AckStatus, DeliveryState, MessageId, SessionId};
+        use crate::storage::StorageError;
+
+        let invalid_transition =
+            BrokerError::Storage(StorageError::Domain(DomainError::InvalidAckTransition {
+                message_id: MessageId::new(11).unwrap(),
+                delivery_state: DeliveryState::Delivered,
+                current: AckState::Finished,
+                requested: AckStatus::Started,
+            }));
+        assert_eq!(
+            message_error_status(&invalid_transition, true),
+            StatusCode::CONFLICT
+        );
+
+        let revoked_ack = BrokerError::Domain(DomainError::InvalidAckTransition {
+            message_id: MessageId::new(12).unwrap(),
+            delivery_state: DeliveryState::Revoked,
+            current: AckState::Unacked,
+            requested: AckStatus::Accepted,
+        });
+        assert_eq!(
+            message_error_status(&revoked_ack, true),
+            StatusCode::CONFLICT
+        );
+
+        let unauth_ack = BrokerError::Domain(DomainError::UnauthorizedAck {
+            message_id: MessageId::new(13).unwrap(),
+            session_id: SessionId::parse("hank").unwrap(),
+        });
+        assert_eq!(
+            message_error_status(&unauth_ack, false),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            message_error_status(&unauth_ack, true),
+            StatusCode::FORBIDDEN
+        );
+
+        let oversized_note = BrokerError::Domain(DomainError::InvalidAckNote {
+            reason: "ack_note exceeds 500 UTF-8 bytes".to_owned(),
+        });
+        assert_eq!(
+            message_error_status(&oversized_note, true),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -8,9 +8,10 @@ use std::path::Path;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness, IdempotencyKey,
-    MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, RegisterInput, RegisterMode,
-    SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy, TimestampMs,
+    AckMessageInput, AckState, AckStatus, ClientVendor, DeliveryState, DeliveryStatus, DomainError,
+    Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId,
+    RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy,
+    TimestampMs,
 };
 
 use super::sqlite::SqliteStore;
@@ -63,6 +64,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_send_and_drain_unread_fifo(make_store);
     contract_send_message_idempotency_keys(make_store);
     contract_list_messages_history_scoping_filters_and_non_destructive(make_store);
+    contract_ack_message_and_get_message_parity(make_store);
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
     contract_prune_expired(make_store);
@@ -1515,6 +1517,250 @@ fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerS
         agnes_drained.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m1.id, m7.id]
     );
+}
+
+fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    for (name, secret) in [("hank", "sec-h"), ("agnes", "sec-a"), ("eve", "sec-e")] {
+        store
+            .register(register_input(name, Harness::Codex, secret, 1_000, 3_600))
+            .unwrap();
+    }
+
+    let m_walk = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "ship release".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_100),
+        })
+        .unwrap()
+        .message;
+    let m_fail = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "verify smoke".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_110),
+        })
+        .unwrap()
+        .message;
+    let m_revoked = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "cancel".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_120),
+        })
+        .unwrap()
+        .message;
+    let m_pending_ack = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "ack before drain".to_owned(),
+            metadata: BTreeMap::new(),
+            now: ts(1_130),
+        })
+        .unwrap()
+        .message;
+
+    // Newly inserted messages default to unacked.
+    assert_eq!(m_walk.ack_state, AckState::Unacked);
+    assert_eq!(m_walk.ack_updated_at_ms, None);
+    assert_eq!(m_walk.ack_note, None);
+
+    // Revoke m_revoked before draining.
+    store
+        .revoke_message(&sid("hank"), m_revoked.id, ts(1_150))
+        .unwrap();
+
+    // Acking m_pending_ack while still pending preserves its ack fields through drain_unread.
+    let pre_acked = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_pending_ack.id,
+            status: AckStatus::Accepted,
+            note: Some("seen early".to_owned()),
+            now: ts(1_160),
+        })
+        .unwrap();
+    assert_eq!(pre_acked.status, DeliveryStatus::Pending);
+    assert_eq!(pre_acked.ack_state, AckState::Accepted);
+
+    let drained = store.drain_unread(&sid("agnes"), ts(1_200)).unwrap();
+    assert_eq!(drained.len(), 3);
+    let drained_pre = drained.iter().find(|m| m.id == m_pending_ack.id).unwrap();
+    assert_eq!(drained_pre.ack_state, AckState::Accepted);
+    assert_eq!(drained_pre.ack_updated_at_ms, Some(ts(1_160)));
+    assert_eq!(drained_pre.ack_note.as_deref(), Some("seen early"));
+
+    // Unknown message ID -> UnknownMessage.
+    let missing = MessageId::new(9_999).unwrap();
+    assert!(matches!(
+        store.get_message(&sid("hank"), missing),
+        Err(StorageError::Domain(DomainError::UnknownMessage { .. }))
+    ));
+    assert!(matches!(
+        store.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: missing,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(1_210),
+        }),
+        Err(StorageError::Domain(DomainError::UnknownMessage { .. }))
+    ));
+
+    // get_message scoping: sender and recipient allowed; third-party eve denied.
+    assert_eq!(
+        store.get_message(&sid("hank"), m_walk.id).unwrap().id,
+        m_walk.id
+    );
+    assert_eq!(
+        store.get_message(&sid("agnes"), m_walk.id).unwrap().id,
+        m_walk.id
+    );
+    assert!(matches!(
+        store.get_message(&sid("eve"), m_walk.id),
+        Err(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // Sender and third party cannot ack -> UnauthorizedAck.
+    for caller in ["hank", "eve"] {
+        assert!(matches!(
+            store.ack_message(AckMessageInput {
+                caller_session: sid(caller),
+                message_id: m_walk.id,
+                status: AckStatus::Accepted,
+                note: None,
+                now: ts(1_220),
+            }),
+            Err(StorageError::Domain(DomainError::UnauthorizedAck { .. }))
+        ));
+    }
+
+    // Revoked message cannot be acked -> InvalidAckTransition.
+    assert!(matches!(
+        store.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_revoked.id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(1_225),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckTransition {
+            delivery_state: DeliveryState::Revoked,
+            ..
+        }))
+    ));
+
+    // Oversized note rejected cleanly.
+    assert!(matches!(
+        store.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_walk.id,
+            status: AckStatus::Accepted,
+            note: Some("z".repeat(MAX_ACK_NOTE_BYTES + 1)),
+            now: ts(1_226),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckNote { .. }))
+    ));
+
+    // Walk accepted -> started -> finished, inspecting via get_message and list_messages.
+    let accepted = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_walk.id,
+            status: AckStatus::Accepted,
+            note: Some("starting soon".to_owned()),
+            now: ts(1_230),
+        })
+        .unwrap();
+    assert_eq!(accepted.ack_state, AckState::Accepted);
+    assert_eq!(accepted.ack_updated_at_ms, Some(ts(1_230)));
+    assert_eq!(accepted.ack_note.as_deref(), Some("starting soon"));
+
+    let started = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_walk.id,
+            status: AckStatus::Started,
+            note: None,
+            now: ts(1_240),
+        })
+        .unwrap();
+    assert_eq!(started.ack_state, AckState::Started);
+    assert_eq!(started.ack_updated_at_ms, Some(ts(1_240)));
+    assert_eq!(started.ack_note, None);
+
+    let finished = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_walk.id,
+            status: AckStatus::Finished,
+            note: Some("release complete".to_owned()),
+            now: ts(1_250),
+        })
+        .unwrap();
+    assert_eq!(finished.ack_state, AckState::Finished);
+    assert_eq!(finished.ack_updated_at_ms, Some(ts(1_250)));
+    assert_eq!(finished.ack_note.as_deref(), Some("release complete"));
+
+    // Terminal finished rejects further transition.
+    assert!(matches!(
+        store.ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_walk.id,
+            status: AckStatus::Failed,
+            note: None,
+            now: ts(1_260),
+        }),
+        Err(StorageError::Domain(DomainError::InvalidAckTransition {
+            current: AckState::Finished,
+            requested: AckStatus::Failed,
+            ..
+        }))
+    ));
+
+    // Separate failed transition with note is terminal too.
+    let failed = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m_fail.id,
+            status: AckStatus::Failed,
+            note: Some("smoke check timed out".to_owned()),
+            now: ts(1_270),
+        })
+        .unwrap();
+    assert_eq!(failed.ack_state, AckState::Failed);
+    assert_eq!(failed.ack_note.as_deref(), Some("smoke check timed out"));
+
+    assert_eq!(
+        store.get_message(&sid("hank"), m_walk.id).unwrap(),
+        finished
+    );
+    assert_eq!(store.get_message(&sid("hank"), m_fail.id).unwrap(), failed);
+
+    // list_messages reflects persisted ack fields identically across backends.
+    let history = store
+        .list_messages(&MessageHistoryQuery::new(sid("hank")))
+        .unwrap();
+    let hist_walk = history.iter().find(|m| m.id == m_walk.id).unwrap();
+    assert_eq!(*hist_walk, finished);
 }
 
 fn make_in_memory_store() -> InMemoryStore {

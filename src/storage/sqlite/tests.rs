@@ -465,3 +465,115 @@ fn sqlite_migration_0008_creates_history_indexes_and_avoids_table_scans() {
         }
     }
 }
+
+#[test]
+fn sqlite_migration_v8_to_v9_backfills_unacked_enforces_check_and_persists_across_reopen() {
+    use crate::core::{AckMessageInput, AckState, AckStatus, MessageId};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v8_to_v9.sqlite3");
+
+    // 1. Seed a real v8 SQLite database by running migrations 1..=8 manually and inserting
+    //    pending, delivered, and revoked messages before migration 9 exists.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v <= 8) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, 1_000_i64],
+            )
+            .unwrap();
+        }
+        for (id, sec) in [("hank", "sec-h"), ("agnes", "sec-a")] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, supports_claude_channel,
+                    registered_at_ms, last_seen_at_ms, session_secret, mode, exited_at_ms
+                 ) VALUES (?1, 'codex', '/repo', NULL, 0, 1000, 1000, ?2, 'listen', NULL)",
+                params![id, sec],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO messages (
+                id, from_session, to_session, thread_id, body, metadata_json,
+                delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, idempotency_key
+             ) VALUES
+                (1, 'hank', 'agnes', 'T1', 'pending row', '{}', 'pending', 1100, NULL, NULL, NULL),
+                (2, 'hank', 'agnes', 'T1', 'delivered row', '{}', 'delivered', 1200, 1250, NULL, NULL),
+                (3, 'hank', 'agnes', 'T1', 'revoked row', '{}', 'revoked', 1300, NULL, 1350, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Open via SqliteStore::open -> runs forward migration 0009.
+    {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+        let version: i64 = store
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 9);
+
+        for id in [1_i64, 2, 3] {
+            let msg = store
+                .get_message(&sid("hank"), MessageId::new(id).unwrap())
+                .unwrap();
+            assert_eq!(msg.ack_state, AckState::Unacked);
+            assert_eq!(msg.ack_updated_at_ms, None);
+            assert_eq!(msg.ack_note, None);
+        }
+
+        // SQLite CHECK constraint rejects invalid ack_state values at the DB layer.
+        let bad_insert = store
+            .conn
+            .execute("UPDATE messages SET ack_state = 'bogus' WHERE id = 2", []);
+        assert!(
+            bad_insert.is_err(),
+            "SQLite CHECK constraint must reject invalid ack_state values"
+        );
+
+        // Transition message 2 to started -> finished with a note.
+        store
+            .ack_message(AckMessageInput {
+                caller_session: sid("agnes"),
+                message_id: MessageId::new(2).unwrap(),
+                status: AckStatus::Started,
+                note: Some("building".to_owned()),
+                now: ts(1_400),
+            })
+            .unwrap();
+        store
+            .ack_message(AckMessageInput {
+                caller_session: sid("agnes"),
+                message_id: MessageId::new(2).unwrap(),
+                status: AckStatus::Finished,
+                note: Some("green".to_owned()),
+                now: ts(1_500),
+            })
+            .unwrap();
+    }
+
+    // 3. Reopen database and confirm ack state, timestamp, and note survived cleanly.
+    let reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let reloaded = reopened
+        .get_message(&sid("hank"), MessageId::new(2).unwrap())
+        .unwrap();
+    assert_eq!(reloaded.ack_state, AckState::Finished);
+    assert_eq!(reloaded.ack_updated_at_ms, Some(ts(1_500)));
+    assert_eq!(reloaded.ack_note.as_deref(), Some("green"));
+    assert_eq!(reloaded.status, DeliveryStatus::Delivered { at: ts(1_250) });
+}

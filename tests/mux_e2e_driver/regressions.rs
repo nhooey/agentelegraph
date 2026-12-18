@@ -92,7 +92,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Dropped/bloated MCP tools (PR #39): all 5 tools with compact Draft 2020-12 schemas.
+    // 1. Dropped/bloated MCP tools (PR #39): all 6 tools with compact Draft 2020-12 schemas.
     // -------------------------------------------------------------------------
     let (mut schema_client, _) = McpHttpClient::connect(&mcp_url, "schema-check")
         .await
@@ -104,6 +104,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     assert_eq!(
         tool_names,
         vec![
+            "ack_message",
             "list_sessions",
             "register",
             "revoke_message",

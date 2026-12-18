@@ -211,7 +211,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         use crate::broker::WaitOutcome;
-        use crate::core::{DeliveryStatus, MessageId, MessageRecord, SessionId};
+        use crate::core::{AckState, DeliveryStatus, MessageId, MessageRecord, SessionId};
 
         let default_fmt = crate::config::load_shipped_defaults()
             .unwrap()
@@ -228,6 +228,9 @@ mod tests {
             metadata: BTreeMap::new(),
             status: DeliveryStatus::Delivered { at: now },
             created_at: now,
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
         };
 
         let response =

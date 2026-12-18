@@ -1,18 +1,25 @@
 ---
-state: proposed
+state: implemented
 needs:
   - conversation-history-retrieval
 touches:
   - migrations/0009_message_ack_status.sql
   - nix/harness-permissions.nix
+  - src/bin/mux_e2e/mock_peer/protocol.rs
   - src/broker/
+  - src/channels/mod.rs
   - src/cli/broker/
   - src/cli/mod.rs
   - src/client/mod.rs
+  - src/core/display/tests.rs
+  - src/core/mod.rs
   - src/core/model/delivery.rs
   - src/core/model/message.rs
   - src/core/model/mod.rs
+  - src/core/model/tests.rs
   - src/core/state.rs
+  - src/core/state/tests.rs
+  - src/hooks/claude/post_wait.rs
   - src/protocol/http.rs
   - src/protocol/mcp.rs
   - src/proxy/state.rs
@@ -23,8 +30,10 @@ touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs
   - src/storage/sqlite/mod.rs
+  - src/storage/sqlite/tests.rs
   - tests/e2e_broker/
-observed-commit: 9c9f6b6
+  - tests/mux_e2e_driver/
+  - tests/store_differential/
 ---
 
 # Explicit recipient acknowledgment and message status

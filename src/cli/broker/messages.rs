@@ -176,7 +176,7 @@ pub async fn run(
 mod tests {
     use std::collections::BTreeMap;
 
-    use agentelegraph::core::{DeliveryStatus, MessageId, MessageRecord, SessionId};
+    use agentelegraph::core::{AckState, DeliveryStatus, MessageId, MessageRecord, SessionId};
 
     use super::*;
 
@@ -214,6 +214,9 @@ mod tests {
                     metadata: BTreeMap::new(),
                     status: DeliveryStatus::Delivered { at: now },
                     created_at: TimestampMs::new(1_700_000_001_000).unwrap(),
+                    ack_state: AckState::Unacked,
+                    ack_updated_at_ms: None,
+                    ack_note: None,
                 },
                 MessageRecord {
                     id: MessageId::new(2).unwrap(),
@@ -225,6 +228,9 @@ mod tests {
                     metadata: BTreeMap::new(),
                     status: DeliveryStatus::Delivered { at: now },
                     created_at: TimestampMs::new(1_700_000_005_000).unwrap(),
+                    ack_state: AckState::Unacked,
+                    ack_updated_at_ms: None,
+                    ack_note: None,
                 },
             ],
         };

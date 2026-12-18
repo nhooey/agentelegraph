@@ -4,8 +4,55 @@ use std::time::Duration;
 
 use agentelegraph::client::{BrokerClient, DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::protocol::http::MessageStatusResponse;
 
-pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, json_output: bool) -> ExitCode {
+use super::credentials::resolve_credentials_from_env;
+
+/// Parsed arguments for `agentelegraph status`.
+#[derive(Debug, Clone, Default)]
+pub struct StatusCliArgs {
+    pub message_id: Option<i64>,
+    pub from: Option<String>,
+    pub secret: Option<String>,
+    pub json: bool,
+}
+
+/// Renders a single-message [`MessageStatusResponse`] for human terminal output.
+#[must_use]
+pub fn format_message_status(resp: &MessageStatusResponse) -> String {
+    let msg = &resp.message;
+    let (delivery_state, delivered_at, revoked_at) = msg.status.to_parts();
+    let mut lines = vec![
+        format!("message_id: {}", msg.id),
+        format!("from: {}", msg.from_session),
+        format!("to: {}", msg.to_session),
+    ];
+    if let Some(ref thread_id) = msg.thread_id {
+        lines.push(format!("thread_id: {thread_id}"));
+    }
+    lines.push(format!("state: {}", delivery_state.as_str()));
+    lines.push(format!("created_at: {}", msg.created_at.as_i64()));
+    if let Some(at) = delivered_at {
+        lines.push(format!("delivered_at: {}", at.as_i64()));
+    }
+    if let Some(at) = revoked_at {
+        lines.push(format!("revoked_at: {}", at.as_i64()));
+    }
+    lines.push(format!("ack_state: {}", msg.ack_state));
+    if let Some(at) = msg.ack_updated_at_ms {
+        lines.push(format!("ack_updated_at_ms: {}", at.as_i64()));
+    }
+    if let Some(ref note) = msg.ack_note {
+        lines.push(format!("ack_note: {note}"));
+    }
+    lines.join("\n")
+}
+
+pub async fn run(
+    config_path: Option<&Path>,
+    flags: &FlagOverrides,
+    args: &StatusCliArgs,
+) -> ExitCode {
     let effective = match load_from_environment(config_path, flags) {
         Ok(effective) => effective,
         Err(err) => {
@@ -31,6 +78,13 @@ pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, json_output:
         }
     };
 
+    match args.message_id {
+        Some(message_id) => run_message_status(&client, message_id, args).await,
+        None => run_broker_health(&client, args.json).await,
+    }
+}
+
+async fn run_broker_health(client: &BrokerClient, json_output: bool) -> ExitCode {
     let reply = match client.healthz().await {
         Ok(reply) => reply,
         Err(err) => {
@@ -76,5 +130,110 @@ pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, json_output:
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+async fn run_message_status(
+    client: &BrokerClient,
+    message_id: i64,
+    args: &StatusCliArgs,
+) -> ExitCode {
+    let creds = resolve_credentials_from_env(args.from.as_deref(), args.secret.as_deref());
+    let resp = match client
+        .get_message(
+            creds.session_id.as_deref(),
+            creds.session_secret.as_deref(),
+            message_id,
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("{err}");
+            if err.is_connectivity_error() {
+                eprintln!(
+                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let success = resp.is_success();
+    match (args.json, &resp.body) {
+        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("status error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(err) => {
+                eprintln!("status error: failed to format JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (false, Ok(payload)) => {
+            println!("{}", format_message_status(payload));
+        }
+        (false, Err(api_err)) => {
+            eprintln!(
+                "status error (HTTP {}): {}",
+                resp.status_code, api_err.error
+            );
+        }
+    }
+
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use agentelegraph::core::{
+        AckState, DeliveryStatus, MessageId, MessageRecord, SessionId, TimestampMs,
+    };
+
+    use super::*;
+
+    #[test]
+    fn format_message_status_prints_delivery_and_ack_fields() {
+        let created = TimestampMs::new(1_000).unwrap();
+        let delivered = TimestampMs::new(1_500).unwrap();
+        let acked = TimestampMs::new(2_000).unwrap();
+        let resp = MessageStatusResponse {
+            message: MessageRecord {
+                id: MessageId::new(9).unwrap(),
+                from_session: SessionId::parse("hank").unwrap(),
+                to_session: SessionId::parse("agnes").unwrap(),
+                thread_id: Some("Release".to_owned()),
+                idempotency_key: None,
+                body: "ship it".to_owned(),
+                metadata: BTreeMap::new(),
+                status: DeliveryStatus::Delivered { at: delivered },
+                created_at: created,
+                ack_state: AckState::Finished,
+                ack_updated_at_ms: Some(acked),
+                ack_note: Some("all checks green".to_owned()),
+            },
+        };
+        let rendered = format_message_status(&resp);
+        assert!(rendered.contains("message_id: 9"));
+        assert!(rendered.contains("from: hank"));
+        assert!(rendered.contains("to: agnes"));
+        assert!(rendered.contains("thread_id: Release"));
+        assert!(rendered.contains("state: delivered"));
+        assert!(rendered.contains("delivered_at: 1500"));
+        assert!(rendered.contains("ack_state: finished"));
+        assert!(rendered.contains("ack_updated_at_ms: 2000"));
+        assert!(rendered.contains("ack_note: all checks green"));
     }
 }

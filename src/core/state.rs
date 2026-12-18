@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    DeliveryStatus, DomainError, ExistingSession, MessageBody, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, RegisterInput, SendMessageInput, SessionId, SessionRecord,
-    SessionSecret, TimestampMs, Workspace, normalize_optional_text, resolve_registration,
+    AckMessageInput, AckState, DeliveryStatus, DomainError, ExistingSession, MessageBody,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RegisterInput, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
+    resolve_registration, validate_ack_note, validate_ack_transition,
 };
 
 #[cfg(test)]
@@ -53,6 +54,13 @@ pub struct ClaimReplyOutcome {
 /// Result of revoking a pending outbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeOutcome {
+    pub state: BrokerState,
+    pub message: MessageRecord,
+}
+
+/// Result of transitioning a message's recipient acknowledgment status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AckOutcome {
     pub state: BrokerState,
     pub message: MessageRecord,
 }
@@ -239,6 +247,9 @@ impl BrokerState {
             metadata: input.metadata,
             status: DeliveryStatus::Pending,
             created_at: input.now,
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
         };
 
         let messages = self
@@ -437,6 +448,80 @@ impl BrokerState {
             },
             message: revoked,
         })
+    }
+
+    /// Transitions a message's recipient acknowledgment status (`accepted`, `started`, `finished`,
+    /// `failed`) without mutating its [`DeliveryStatus`].
+    ///
+    /// Enforces recipient-only authorization (`to_session == caller_session`), rejects `revoked`
+    /// messages and invalid state transitions with [`DomainError::InvalidAckTransition`], and
+    /// validates `note` length (`<= MAX_ACK_NOTE_BYTES` UTF-8 bytes).
+    pub fn ack_message(&self, input: AckMessageInput) -> Result<AckOutcome, DomainError> {
+        let ack_note = validate_ack_note(input.note.as_deref())?;
+        let Some(existing) = self.messages.get(&input.message_id) else {
+            return Err(DomainError::UnknownMessage {
+                message_id: input.message_id,
+            });
+        };
+        if existing.to_session != input.caller_session {
+            return Err(DomainError::UnauthorizedAck {
+                message_id: input.message_id,
+                session_id: input.caller_session,
+            });
+        }
+        let next_ack_state = validate_ack_transition(
+            existing.status.state(),
+            existing.ack_state,
+            input.status,
+            input.message_id,
+        )?;
+
+        let updated_message = MessageRecord {
+            ack_state: next_ack_state,
+            ack_updated_at_ms: Some(input.now),
+            ack_note,
+            ..existing.clone()
+        };
+
+        let messages = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if *id == input.message_id {
+                    updated_message.clone()
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        Ok(AckOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                next_message_id: self.next_message_id,
+            },
+            message: updated_message,
+        })
+    }
+
+    /// Retrieves a single message strictly scoped to `from_session` or `to_session`.
+    pub fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, DomainError> {
+        let Some(existing) = self.messages.get(&message_id) else {
+            return Err(DomainError::UnknownMessage { message_id });
+        };
+        if existing.from_session != *caller_session && existing.to_session != *caller_session {
+            return Err(DomainError::UnauthorizedSession {
+                session_id: caller_session.clone(),
+            });
+        }
+        Ok(existing.clone())
     }
 
     /// Non-destructively retrieves conversation history strictly scoped to `query.caller_session`.
