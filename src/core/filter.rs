@@ -1,50 +1,20 @@
-//! Pure recipient filtering and glob matching.
-//!
-//! # Library boundary
-//!
-//! The `*`/`?` glob matcher (`glob_match`) is intentionally kept as a tiny `std`-only
-//! helper rather than adding a globbing crate.
+//! Pure recipient filtering and `*`/`?` glob matching backed by `wildmatch`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use wildmatch::WildMatch;
 
 use crate::core::model::{
     ClientVendor, DomainError, PeerSummary, RecipientStatus, RegisterMode, SessionId,
 };
 
-/// Matches `text` against a case-sensitive glob `pattern` using pure `std`.
+/// Matches `text` against a case-sensitive glob `pattern` via [`wildmatch::WildMatch`].
 ///
 /// Supports `*` (matches zero or more Unicode scalar values) and `?` (matches any single
 /// Unicode scalar value). All other characters match literally.
+#[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-
-    while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-
-    pi == pat.len()
+    WildMatch::new(pattern).matches(text)
 }
 
 /// Programmatic, typed faceted filter for querying sessions in `list_sessions`
@@ -260,7 +230,16 @@ mod tests {
         assert!(!glob_match("?", ""));
         assert!(glob_match("?", "a"));
         assert!(glob_match("?", "é"));
+        assert!(glob_match("?", "🚀"));
         assert!(!glob_match("?", "ab"));
+
+        // Non-glob syntax characters match literally (not character classes, braces, or escapes)
+        assert!(glob_match("repo-[1]", "repo-[1]"));
+        assert!(!glob_match("repo-[1]", "repo-1"));
+        assert!(glob_match("{a,b}", "{a,b}"));
+        assert!(!glob_match("{a,b}", "a"));
+        assert!(glob_match(r"a\b", r"a\b"));
+        assert!(!glob_match(r"a\*b", "a*b"));
 
         // Exact & case-sensitive
         assert!(glob_match("worker-1", "worker-1"));

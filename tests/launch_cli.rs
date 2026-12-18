@@ -1426,7 +1426,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         .unwrap();
     let explicit_conv_stdout = String::from_utf8_lossy(&explicit_conv.stdout);
     assert!(
-        explicit_conv_stdout.contains("-c --conversation=explicit-other"),
+        explicit_conv_stdout.contains("-c '--conversation=explicit-other'"),
         "explicit --conversation must suppress rewrite: {explicit_conv_stdout:?}"
     );
     assert!(!explicit_conv_stdout.contains("conv-cmux-a"));

@@ -1,15 +1,13 @@
 //! Shared low-level utilities (ANSI stripping, atomic filesystem writes, `PATH` executable
-//! lookup, wall-clock timestamps, POSIX shell quoting, and XDG paths).
-//!
-//! # Library boundary
-//!
-//! POSIX shell quoting (`shell_quote`) is intentionally kept as a tiny `std`-only helper
-//! rather than adding an external shell-escaping crate.
+//! lookup, wall-clock timestamps, `shlex`-backed POSIX shell quoting, and XDG paths).
 
 pub mod ansi;
 pub mod fs;
 pub mod path;
+pub mod shell;
 pub mod xdg;
+
+pub use shell::{format_shell_command, format_shell_command_with_env, shell_quote};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,43 +43,6 @@ pub fn detect_terminal_width(allow_stderr_fallback: bool) -> Option<u16> {
     None
 }
 
-/// Quotes a single POSIX shell argument when it contains characters outside the safe unquoted set.
-pub fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b',' | b'+' | b'@'
-                )
-        })
-    {
-        return arg.to_owned();
-    }
-    let escaped = arg.replace('\'', "'\"'\"'");
-    format!("'{escaped}'")
-}
-
-/// Formats a command and its arguments as a copy-pastable POSIX shell command line.
-pub fn format_shell_command(program: &str, args: &[String]) -> String {
-    format_shell_command_with_env(&[], program, args)
-}
-
-/// Formats leading `KEY=VALUE` environment assignments, a command, and its arguments
-/// as a copy-pastable POSIX shell command line.
-pub fn format_shell_command_with_env(
-    env: &[(String, String)],
-    program: &str,
-    args: &[String],
-) -> String {
-    env.iter()
-        .map(|(key, value)| format!("{key}={}", shell_quote(value)))
-        .chain(std::iter::once(shell_quote(program)))
-        .chain(args.iter().map(|arg| shell_quote(arg)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,23 +50,5 @@ mod tests {
     #[test]
     fn now_unix_ms_is_non_negative() {
         assert!(now_unix_ms() >= 0);
-    }
-
-    #[test]
-    fn shell_quote_preserves_safe_tokens_and_quotes_multiline_or_apostrophes() {
-        assert_eq!(shell_quote("claude"), "claude");
-        assert_eq!(shell_quote("--name"), "--name");
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(
-            shell_quote("line 1\nline 2 with 'quotes'"),
-            "'line 1\nline 2 with '\"'\"'quotes'\"'\"''"
-        );
-        assert_eq!(
-            format_shell_command(
-                "agy",
-                &["--prompt".to_owned(), "hello world\nsecond line".to_owned()]
-            ),
-            "agy --prompt 'hello world\nsecond line'"
-        );
     }
 }
