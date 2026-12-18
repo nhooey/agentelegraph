@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - plugin-config-definitions
 touches:

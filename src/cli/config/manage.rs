@@ -1,10 +1,16 @@
 use std::process::ExitCode;
 
 use agentelegraph::config::{
-    FlagOverrides, SHIPPED_DEFAULTS, SHIPPED_SCHEMA, load_from_environment,
+    ConfigWarning, FlagOverrides, SHIPPED_DEFAULTS, SHIPPED_SCHEMA, load_from_environment,
 };
 
 use crate::cli::ConfigCommand;
+
+fn print_warnings(warnings: &[ConfigWarning]) {
+    for warning in warnings {
+        eprintln!("config warning: {warning}");
+    }
+}
 
 pub fn run(action: ConfigCommand) -> ExitCode {
     match action {
@@ -18,12 +24,19 @@ pub fn run(action: ConfigCommand) -> ExitCode {
         }
         ConfigCommand::Show { overrides } => {
             let flags = FlagOverrides::from(&overrides);
-            match load_from_environment(overrides.config.as_deref(), &flags)
-                .and_then(|effective| effective.render_yaml())
-            {
-                Ok(rendered) => {
-                    print!("{rendered}");
-                    ExitCode::SUCCESS
+            match load_from_environment(overrides.config.as_deref(), &flags) {
+                Ok(effective) => {
+                    print_warnings(&effective.warnings);
+                    match effective.render_yaml() {
+                        Ok(rendered) => {
+                            print!("{rendered}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("config error: {err}");
+                            ExitCode::FAILURE
+                        }
+                    }
                 }
                 Err(err) => {
                     eprintln!("config error: {err}");
@@ -34,7 +47,10 @@ pub fn run(action: ConfigCommand) -> ExitCode {
         ConfigCommand::Check { overrides } => {
             let flags = FlagOverrides::from(&overrides);
             match load_from_environment(overrides.config.as_deref(), &flags) {
-                Ok(_) => ExitCode::SUCCESS,
+                Ok(effective) => {
+                    print_warnings(&effective.warnings);
+                    ExitCode::SUCCESS
+                }
                 Err(err) => {
                     eprintln!("config error: {err}");
                     ExitCode::from(2)
