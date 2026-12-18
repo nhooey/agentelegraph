@@ -5,6 +5,7 @@ mod mock_server;
 mod probes;
 mod report;
 mod runtime;
+mod trust_prompt;
 
 use std::process::ExitCode;
 

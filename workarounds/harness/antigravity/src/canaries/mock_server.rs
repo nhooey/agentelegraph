@@ -16,7 +16,9 @@ use tokio::sync::broadcast;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{CANARY_PARK_TOOL, CANARY_PING_TOOL, MCP_PROTOCOL_VERSION, ProbeKind};
+use crate::cli::{
+    CANARY_PARK_TOOL, CANARY_PING_TOOL, CANARY_PUSH_SETUP_TOKEN, MCP_PROTOCOL_VERSION, ProbeKind,
+};
 
 /// Snapshot of MCP cancellation and disconnect signals recorded by the mock server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,6 +197,38 @@ async fn handle_mcp_delete(State(state): State<Arc<MockMcpState>>) -> impl IntoR
     )
 }
 
+/// Returns `true` when an MCP POST payload received after a server-initiated
+/// push notification represents genuine post-push activity rather than
+/// keepalive, cancellation, or initial turn-1 setup traffic.
+pub(crate) fn is_post_push_wake_request(payload: &Value) -> bool {
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        method,
+        "initialize"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+            | "ping"
+            | "tools/list"
+    ) {
+        return false;
+    }
+    if method == "tools/call" {
+        let params = payload.get("params");
+        let tool_name = params
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let token = params
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("token"))
+            .and_then(Value::as_str);
+        if tool_name == CANARY_PING_TOOL && token == Some(CANARY_PUSH_SETUP_TOKEN) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn handle_mcp_post(
     State(state): State<Arc<MockMcpState>>,
     Json(payload): Json<Value>,
@@ -203,9 +237,7 @@ async fn handle_mcp_post(
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
     let req_id = payload.get("id").cloned();
 
-    if state.push_emitted.load(Ordering::SeqCst)
-        && !matches!(method, "notifications/cancelled" | "ping")
-    {
+    if state.push_emitted.load(Ordering::SeqCst) && is_post_push_wake_request(&payload) {
         state.post_push_request_seen.store(true, Ordering::SeqCst);
     }
 
@@ -722,6 +754,101 @@ mod tests {
         let text = String::from_utf8_lossy(&chunk);
         assert!(text.contains("CANARY_MCP_PUSH_RECEIVED"));
 
+        // Delayed turn-1 setup traffic after push emission must not flip post_push_request_seen.
+        for setup_payload in [
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": CANARY_PING_TOOL,
+                    "arguments": { "token": CANARY_PUSH_SETUP_TOKEN }
+                }
+            }),
+        ] {
+            let resp = client
+                .post(format!("{base}/mcp"))
+                .json(&setup_payload)
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+        }
+        assert!(!server.state.post_push_request_seen.load(Ordering::SeqCst));
+
+        // A genuinely new post-push tool call flips post_push_request_seen.
+        let wake_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": CANARY_PING_TOOL,
+                    "arguments": { "token": "post-push-wake" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wake_resp.status(), StatusCode::OK);
+        assert!(server.state.post_push_request_seen.load(Ordering::SeqCst));
+
         server.stop().await;
+    }
+
+    #[test]
+    fn post_push_wake_request_filter_excludes_setup_and_keepalive_traffic() {
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })));
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })));
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled"
+        })));
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        })));
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {}
+        })));
+        assert!(!is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": CANARY_PING_TOOL,
+                "arguments": { "token": CANARY_PUSH_SETUP_TOKEN }
+            }
+        })));
+        assert!(is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": CANARY_PING_TOOL,
+                "arguments": { "token": "wake-reply" }
+            }
+        })));
+        assert!(is_post_push_wake_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/list",
+            "params": {}
+        })));
     }
 }

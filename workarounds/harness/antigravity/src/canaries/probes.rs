@@ -10,8 +10,8 @@ use tokio::time::sleep;
 use crate::cli::{
     AGY_EXIT_BANNER, CANARY_LLM_FALLBACK_MARKER, CANARY_MUTATED_TOKEN, CANARY_PING_TOOL,
     CANARY_PLAIN_USER_MARKDOWN_MARKER, CANARY_PUSH_NOTIFICATION_MARKER,
-    CANARY_PUSH_NOTIFICATION_METHOD, CANARY_STDIO_BG_ACK_MARKER, CANARY_USER_MARKDOWN_MARKER,
-    ProbeKind, TURN1_TOOLS_LIST_DELAY_MS,
+    CANARY_PUSH_NOTIFICATION_METHOD, CANARY_PUSH_SETUP_TOKEN, CANARY_STDIO_BG_ACK_MARKER,
+    CANARY_USER_MARKDOWN_MARKER, ProbeKind, TURN1_TOOLS_LIST_DELAY_MS,
 };
 use crate::mock_server::{CancelSignals, RunningMockServer};
 use crate::report::{
@@ -26,6 +26,10 @@ use crate::runtime::{
     init_overwrite_probe_workspace, init_pre_invocation_terminate_probe_workspace,
     init_probe_workspace, init_sidecar_probe_workspace,
     init_stdio_background_hints_probe_workspace, read_command_output, resolve_binary_on_path,
+};
+use crate::trust_prompt::{
+    ProjectTrustPromptState, confirm_project_trust_prompt_from_screen,
+    poll_and_confirm_project_trust_prompt,
 };
 
 pub(crate) fn strip_ansi(raw: &str) -> String {
@@ -159,6 +163,52 @@ pub(crate) fn detect_push_channel_capability(capabilities: Option<&Value>) -> Op
         return Some(format!("experimental.{key}"));
     }
     None
+}
+
+const MIN_PUSH_WAKE_BUDGET: Duration = Duration::from_millis(250);
+
+/// Returns `true` when the `mcp-push-channel-capability` probe's setup turn has
+/// completed (either via `canary_ping` or after MCP + SSE initialization and an
+/// idle/tool-missing turn-1 reply) so the server can emit its SSE push probe.
+pub(crate) fn mcp_push_setup_ready(
+    ping_tool_called: bool,
+    initialize_seen: bool,
+    sse_connected: bool,
+    cleaned_screen: &str,
+) -> bool {
+    if ping_tool_called {
+        return true;
+    }
+    initialize_seen
+        && sse_connected
+        && (cleaned_screen.matches("CANARY_IDLE_READY").count() >= 2
+            || detect_tool_missing_response(cleaned_screen))
+}
+
+/// Computes the pre-push settle delay from the remaining probe budget, or
+/// returns `None` when not enough time remains to observe a wake window.
+pub(crate) fn mcp_push_settle_delay(remaining: Duration) -> Option<Duration> {
+    if remaining <= MIN_PUSH_WAKE_BUDGET {
+        return None;
+    }
+    Some(Duration::from_secs(1).min(remaining / 3))
+}
+
+/// Returns `true` when an idle-session wake signal was observed after emitting
+/// the SSE push notification.
+///
+/// When `setup_done` is `false` (fallback push after `initialize` + `GET /mcp`
+/// SSE without confirmed turn-1 completion), only the push-specific screen
+/// marker counts so late turn-1 MCP POSTs cannot trigger a false positive.
+pub(crate) fn mcp_push_wake_observed(
+    setup_done: bool,
+    post_push_request_seen: bool,
+    baseline_screen: &str,
+    current_screen: &str,
+) -> bool {
+    let marker_appeared = !baseline_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER)
+        && current_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER);
+    (setup_done && post_push_request_seen) || marker_appeared
 }
 
 pub(crate) fn detect_sidecar_cli_help(help_text: &str) -> bool {
@@ -1124,6 +1174,7 @@ async fn drive_exit_hang_stages(
     loop {
         match stage {
             ExitHangStage::WaitingForParkedTool => {
+                let mut trust_prompt = ProjectTrustPromptState::Pending;
                 while Instant::now() < deadline {
                     if server.state.parked_tool_called.load(Ordering::SeqCst) {
                         stage = stage.advance(ExitHangEvent::ParkedToolCalled);
@@ -1134,6 +1185,12 @@ async fn drive_exit_hang_stages(
                             final_screen_has_banner: false,
                         });
                         break;
+                    }
+                    let (next_trust_prompt, confirmed_now) =
+                        poll_and_confirm_project_trust_prompt(trust_prompt, tmux, target).await;
+                    trust_prompt = next_trust_prompt;
+                    if confirmed_now {
+                        continue;
                     }
                     sleep(Duration::from_millis(200)).await;
                 }
@@ -1299,12 +1356,19 @@ pub(crate) async fn run_turn1_mcp_race_probe(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut turn1_completed = false;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     while Instant::now() < deadline {
         if server.state.ping_tool_called.load(Ordering::SeqCst) {
             turn1_completed = true;
             break;
         }
         let screen = tmux.capture_pane(target);
+        let (next_trust_prompt, confirmed_now) =
+            confirm_project_trust_prompt_from_screen(trust_prompt, &tmux, target, &screen).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
+            continue;
+        }
         if detect_tool_missing_response(&screen) || tmux.pane_is_dead(target) {
             turn1_completed = true;
             break;
@@ -1370,6 +1434,7 @@ pub(crate) async fn run_hook_conversation_service_env_probe(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut captured_output: Option<String> = None;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     while Instant::now() < deadline {
         if let Ok(contents) = fs::read_to_string(&marker_path) {
             captured_output = Some(contents);
@@ -1378,6 +1443,12 @@ pub(crate) async fn run_hook_conversation_service_env_probe(
         if tmux.pane_is_dead(target) {
             captured_output = fs::read_to_string(&marker_path).ok();
             break;
+        }
+        let (next_trust_prompt, confirmed_now) =
+            poll_and_confirm_project_trust_prompt(trust_prompt, &tmux, target).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
+            continue;
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -1455,10 +1526,17 @@ pub(crate) async fn run_pre_tool_use_overwrite_probe(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut completed = false;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     while Instant::now() < deadline {
         if server.state.ping_tool_called.load(Ordering::SeqCst) || tmux.pane_is_dead(target) {
             completed = true;
             break;
+        }
+        let (next_trust_prompt, confirmed_now) =
+            poll_and_confirm_project_trust_prompt(trust_prompt, &tmux, target).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
+            continue;
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -1529,20 +1607,17 @@ pub(crate) async fn run_hook_user_markdown_probe(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut completed = false;
-    let mut trust_prompt_confirmed = false;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     let mut settled_at: Option<Instant> = None;
 
     while Instant::now() < deadline {
         let fired = marker_path.exists();
         let screen = tmux.capture_pane(target);
         let cleaned = strip_ansi(&screen);
-        if !trust_prompt_confirmed
-            && (cleaned.contains("Do you trust the contents of this project?")
-                || cleaned.contains("trust the contents of this project"))
-        {
-            tmux.send_enter(target);
-            trust_prompt_confirmed = true;
-            sleep(Duration::from_millis(400)).await;
+        let (next_trust_prompt, confirmed_now) =
+            confirm_project_trust_prompt_from_screen(trust_prompt, &tmux, target, &cleaned).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
             continue;
         }
         let log_text = fs::read_to_string(&log_path).unwrap_or_default();
@@ -1625,20 +1700,17 @@ pub(crate) async fn run_pre_invocation_terminate_user_markdown_probe(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut completed = false;
-    let mut trust_prompt_confirmed = false;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     let mut rendered_seen_at: Option<Instant> = None;
 
     while Instant::now() < deadline {
         let fired = marker_path.exists();
         let screen = tmux.capture_pane(target);
         let cleaned = strip_ansi(&screen);
-        if !trust_prompt_confirmed
-            && (cleaned.contains("Do you trust the contents of this project?")
-                || cleaned.contains("trust the contents of this project"))
-        {
-            tmux.send_enter(target);
-            trust_prompt_confirmed = true;
-            sleep(Duration::from_millis(400)).await;
+        let (next_trust_prompt, confirmed_now) =
+            confirm_project_trust_prompt_from_screen(trust_prompt, &tmux, target, &cleaned).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
             continue;
         }
         let log_text = fs::read_to_string(&log_path).unwrap_or_default();
@@ -1702,7 +1774,9 @@ pub(crate) async fn run_mcp_push_channel_capability_probe(
     let tmux = TmuxServerGuard::new("mcp-push-channel");
     let session = "canary-mcp-push-channel";
     let target = "canary-mcp-push-channel:0.0";
-    let prompt = "Call the canary_ping MCP tool right now with token='push-setup', then reply with CANARY_IDLE_READY and stop.";
+    let prompt = format!(
+        "Call the canary_ping MCP tool right now with token='{CANARY_PUSH_SETUP_TOKEN}', then reply with CANARY_IDLE_READY and stop."
+    );
 
     let spawn_status = tmux
         .cmd()
@@ -1713,7 +1787,7 @@ pub(crate) async fn run_mcp_push_channel_capability_probe(
         .args([
             "--dangerously-skip-permissions",
             "--prompt-interactive",
-            prompt,
+            &prompt,
         ])
         .status()
         .map_err(|err| format!("failed to spawn tmux session: {err}"))?;
@@ -1727,50 +1801,75 @@ pub(crate) async fn run_mcp_push_channel_capability_probe(
         .status();
 
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let push_window = Duration::from_secs(6).min(Duration::from_secs(timeout_seconds / 2));
+    let setup_deadline = deadline.checked_sub(push_window).unwrap_or(deadline);
     let mut setup_done = false;
-    while Instant::now() < deadline {
-        if server.state.ping_tool_called.load(Ordering::SeqCst) || tmux.pane_is_dead(target) {
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
+    while Instant::now() < setup_deadline {
+        let screen = tmux.capture_pane(target);
+        let cleaned = strip_ansi(&screen);
+        let (next_trust_prompt, confirmed_now) =
+            confirm_project_trust_prompt_from_screen(trust_prompt, &tmux, target, &cleaned).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
+            continue;
+        }
+        if mcp_push_setup_ready(
+            server.state.ping_tool_called.load(Ordering::SeqCst),
+            server.state.initialize_seen.load(Ordering::SeqCst),
+            server.state.sse_connected.load(Ordering::SeqCst),
+            &cleaned,
+        ) || tmux.pane_is_dead(target)
+        {
             setup_done = true;
             break;
         }
         sleep(Duration::from_millis(200)).await;
     }
 
+    let can_emit_push = (setup_done
+        || (server.state.initialize_seen.load(Ordering::SeqCst)
+            && server.state.sse_connected.load(Ordering::SeqCst)))
+        && !tmux.pane_is_dead(target);
     let mut notification_emitted = false;
     let mut idle_session_woke = false;
-    if setup_done && !tmux.pane_is_dead(target) {
-        sleep(Duration::from_secs(1)).await;
-        let baseline_screen = strip_ansi(&tmux.capture_pane(target));
-        let push_payload = json!({
-            "jsonrpc": "2.0",
-            "method": CANARY_PUSH_NOTIFICATION_METHOD,
-            "params": {
-                "content": format!(
-                    "{CANARY_PUSH_NOTIFICATION_MARKER}: reply immediately with {CANARY_PUSH_NOTIFICATION_MARKER}"
-                ),
-                "marker": CANARY_PUSH_NOTIFICATION_MARKER,
-            }
-        });
-        let _ = server.state.emit_push_notification(&push_payload);
-        notification_emitted = true;
+    if can_emit_push
+        && let Some(settle_delay) =
+            mcp_push_settle_delay(deadline.saturating_duration_since(Instant::now()))
+    {
+        sleep(settle_delay).await;
+        if Instant::now() < deadline && !tmux.pane_is_dead(target) {
+            let baseline_screen = strip_ansi(&tmux.capture_pane(target));
+            let push_payload = json!({
+                "jsonrpc": "2.0",
+                "method": CANARY_PUSH_NOTIFICATION_METHOD,
+                "params": {
+                    "content": format!(
+                        "{CANARY_PUSH_NOTIFICATION_MARKER}: reply immediately with {CANARY_PUSH_NOTIFICATION_MARKER}"
+                    ),
+                    "marker": CANARY_PUSH_NOTIFICATION_MARKER,
+                }
+            });
+            let _ = server.state.emit_push_notification(&push_payload);
+            notification_emitted = true;
 
-        let wake_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
-        while Instant::now() < wake_deadline {
-            if server.state.post_push_request_seen.load(Ordering::SeqCst) {
-                idle_session_woke = true;
-                break;
+            let wake_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
+            while Instant::now() < wake_deadline {
+                let current_screen = strip_ansi(&tmux.capture_pane(target));
+                if mcp_push_wake_observed(
+                    setup_done,
+                    server.state.post_push_request_seen.load(Ordering::SeqCst),
+                    &baseline_screen,
+                    &current_screen,
+                ) {
+                    idle_session_woke = true;
+                    break;
+                }
+                if tmux.pane_is_dead(target) {
+                    break;
+                }
+                sleep(Duration::from_millis(200)).await;
             }
-            let current_screen = strip_ansi(&tmux.capture_pane(target));
-            if !baseline_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER)
-                && current_screen.contains(CANARY_PUSH_NOTIFICATION_MARKER)
-            {
-                idle_session_woke = true;
-                break;
-            }
-            if tmux.pane_is_dead(target) {
-                break;
-            }
-            sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -1881,7 +1980,7 @@ pub(crate) async fn run_stdio_background_hints_probe(
     let mut background_ack_seen = false;
     let mut timeout_error_seen = false;
     let mut completed_before_exit = false;
-    let mut trust_prompt_confirmed = false;
+    let mut trust_prompt = ProjectTrustPromptState::Pending;
     let mut prompt_sent = false;
     let mut tools_list_seen_at: Option<Instant> = None;
 
@@ -1891,11 +1990,10 @@ pub(crate) async fn run_stdio_background_hints_probe(
         }
         let screen = tmux.capture_pane(target);
         let cleaned = strip_ansi(&screen);
-        if !trust_prompt_confirmed && cleaned.contains("Do you trust the contents of this project?")
-        {
-            tmux.send_enter(target);
-            trust_prompt_confirmed = true;
-            sleep(Duration::from_millis(400)).await;
+        let (next_trust_prompt, confirmed_now) =
+            confirm_project_trust_prompt_from_screen(trust_prompt, &tmux, target, &cleaned).await;
+        trust_prompt = next_trust_prompt;
+        if confirmed_now {
             continue;
         }
         if events.tools_list_seen {
@@ -2540,6 +2638,59 @@ mod tests {
             None
         );
         assert_eq!(detect_push_channel_capability(None), None);
+        assert!(mcp_push_setup_ready(true, false, false, ""));
+        assert!(!mcp_push_setup_ready(
+            false,
+            true,
+            true,
+            "Prompt mentions CANARY_IDLE_READY once"
+        ));
+        assert!(mcp_push_setup_ready(
+            false,
+            true,
+            true,
+            "Prompt mentions CANARY_IDLE_READY\nAssistant: CANARY_IDLE_READY"
+        ));
+        assert!(mcp_push_setup_ready(
+            false,
+            true,
+            true,
+            "The canary_ping MCP tool is not available right now."
+        ));
+        assert!(!mcp_push_setup_ready(
+            false,
+            true,
+            false,
+            "Prompt mentions CANARY_IDLE_READY\nAssistant: CANARY_IDLE_READY"
+        ));
+
+        assert_eq!(mcp_push_settle_delay(Duration::ZERO), None);
+        assert_eq!(mcp_push_settle_delay(Duration::from_millis(250)), None);
+        assert_eq!(
+            mcp_push_settle_delay(Duration::from_millis(900)),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(
+            mcp_push_settle_delay(Duration::from_secs(6)),
+            Some(Duration::from_secs(1))
+        );
+
+        // When setup_done is false (fallback push), post_push_request_seen alone must not
+        // count as a wake; only the push-specific screen marker counts.
+        assert!(!mcp_push_wake_observed(false, true, "idle", "idle"));
+        assert!(mcp_push_wake_observed(
+            false,
+            false,
+            "idle",
+            &format!("idle\n{CANARY_PUSH_NOTIFICATION_MARKER}")
+        ));
+        assert!(!mcp_push_wake_observed(
+            false,
+            false,
+            CANARY_PUSH_NOTIFICATION_MARKER,
+            CANARY_PUSH_NOTIFICATION_MARKER
+        ));
+        assert!(mcp_push_wake_observed(true, true, "idle", "idle"));
 
         let still_broken =
             classify_mcp_push_channel_capability(&McpPushChannelCapabilityObservation {
