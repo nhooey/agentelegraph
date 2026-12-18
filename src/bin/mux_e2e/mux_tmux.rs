@@ -3,9 +3,10 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use agentelegraph::core::env::{ENV_TMUX, ENV_TMUX_PANE};
+use agentelegraph::util::path::find_on_path;
 
 use crate::cli::DriverError;
-use crate::state::{MuxObservedState, MuxPane, MuxWindow, PaneLiveness, find_on_path};
+use crate::state::{MuxObservedState, MuxPane, MuxWindow, PaneLiveness};
 
 pub(crate) fn socket_name(run_id: &str) -> String {
     format!("agentelegraph-e2e-{run_id}")

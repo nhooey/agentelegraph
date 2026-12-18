@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
 use agentelegraph::core::Harness;
-use agentelegraph::util::now_unix_ms;
+use agentelegraph::util::{now_unix_ms, pick_ephemeral_loopback_port};
 use clap::{Parser, ValueEnum};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -307,7 +307,7 @@ async fn run_test_in_dir(
     tokio::fs::create_dir_all(&logs_dir).await?;
 
     let db_path = root.join("broker.sqlite3");
-    let port = pick_ephemeral_port()?;
+    let port = pick_ephemeral_loopback_port()?;
     let base_url = format!("http://127.0.0.1:{port}");
     let mcp_url = format!("{base_url}/mcp");
     let nonce = format!("relay-{}", &Uuid::new_v4().to_string()[..8]);
@@ -493,11 +493,6 @@ async fn run_test_in_dir(
         continue_resume: &continue_resume,
     })?;
     Ok(report)
-}
-
-fn pick_ephemeral_port() -> Result<u16, std::io::Error> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn spawn_broker(

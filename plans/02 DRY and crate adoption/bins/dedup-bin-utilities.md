@@ -1,11 +1,12 @@
 ---
-state: proposed
+state: implemented
 needs:
   - atomic-fs-and-path-helpers
   - chrono-utc-timestamps
   - adopt-shlex-and-wildmatch
   - adopt-humantime
 touches:
+  - Cargo.lock
   - src/util/mod.rs
   - src/bin/mux_e2e/cli.rs
   - src/bin/mux_e2e/state.rs
@@ -14,7 +15,6 @@ touches:
   - src/bin/live_agents_test.rs
   - workarounds/harness/antigravity/Cargo.toml
   - workarounds/harness/antigravity/src/canaries/runtime.rs
-observed-commit: 9c9f6b6
 ---
 
 # Deduplicate auxiliary binary utilities
