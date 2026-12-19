@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::wait::wait_heartbeat_interval;
-use crate::broker::{BrokerError, BrokerService};
+use crate::broker::{BrokerError, BrokerOptions, BrokerService, ManualClock};
 use crate::config::SessionsConfig;
 use crate::core::{DomainError, RegisterMode, TimestampMs};
 use crate::protocol::mcp::{
@@ -13,7 +14,7 @@ use crate::storage::{InMemoryStore, StoredMcpSession};
 
 use super::{shipped_display_format, test_broker};
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wait_for_message_wakes_immediately_on_send() {
     let broker = test_broker();
     let agy_reg = broker
@@ -133,7 +134,7 @@ async fn wait_for_message_returns_timed_out_when_empty() {
     assert!(resp.messages.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() {
     let broker = test_broker();
     let agy = broker
@@ -239,7 +240,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_message() {
     let broker = test_broker();
     let agy = broker
@@ -353,7 +354,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waiter() {
     let broker = test_broker();
     let agy = broker
@@ -464,17 +465,19 @@ fn wait_heartbeat_interval_scales_with_ttl_and_caps_at_five_minutes() {
     assert_eq!(wait_heartbeat_interval(1), Duration::from_millis(500));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
-    let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let options = BrokerOptions::new(
         SessionsConfig {
             ttl_seconds: 1,
             max_wait_seconds: 0,
             identities: std::collections::BTreeMap::new(),
         },
         shipped_display_format(),
-    );
+    )
+    .with_clock(Arc::new(clock.clone()));
+    let broker = BrokerService::with_options(Box::new(InMemoryStore::new()), options);
     let reg = broker
         .register(
             RegisterParams {
@@ -514,7 +517,16 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    while broker.active_waiter_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance virtual time and manual clock through two 500ms heartbeats and past the 1s TTL.
+    for step_ms in [500_u64, 500, 300] {
+        clock.advance_ms(step_ms);
+        tokio::time::advance(Duration::from_millis(step_ms)).await;
+        tokio::task::yield_now().await;
+    }
 
     let listed = broker
         .list_sessions(ListSessionsParams::default(), None)
@@ -605,7 +617,7 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
     assert!(msg.contains("claude-peer"), "got: {msg}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
     let broker = test_broker();
     let reg = broker
@@ -864,7 +876,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wait_for_message_with_on_bind_awaits_async_bind_before_parking_waiter() {
     let broker = test_broker();
     let mcp_id = "mcp-session-async-bind";

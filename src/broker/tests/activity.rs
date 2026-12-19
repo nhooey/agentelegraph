@@ -12,7 +12,7 @@ use crate::storage::InMemoryStore;
 
 use super::shipped_display_format;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
     let t0 = 1_700_000_000_000_i64;
     let clock = Arc::new(ManualClock::new(TimestampMs::new(t0).unwrap()));

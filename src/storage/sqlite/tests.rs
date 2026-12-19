@@ -129,9 +129,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
 
 #[test]
 fn sqlite_revoke_message_persists_revoked_audit_row_columns() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("revoke.sqlite3");
-    let mut store = SqliteStore::open(&db_path, 5000, SqliteSynchronous::Full).unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
 
     for (name, secret) in [("sender", "sec-sender"), ("receiver", "sec-receiver")] {
         store
@@ -272,12 +270,7 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
 fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
     use crate::storage::StoredMcpSession;
 
-    let mut store = SqliteStore::open(
-        std::path::Path::new(":memory:"),
-        5000,
-        SqliteSynchronous::Full,
-    )
-    .unwrap();
+    let mut store = SqliteStore::open_in_memory().unwrap();
     let mcp_id = "mcp-session-abc123";
     let t1 = TimestampMs::new(1_000).unwrap();
     let t2 = TimestampMs::new(2_000).unwrap();
@@ -324,18 +317,11 @@ fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
 
 #[test]
 fn sqlite_open_applies_configured_synchronous_pragma() {
-    let dir = tempdir().unwrap();
-
     // Shipped default is `full` -> SQLite PRAGMA synchronous = 2 (FULL).
     let defaults = load_shipped_defaults().unwrap().config;
     assert_eq!(defaults.storage.synchronous, SqliteSynchronous::Full);
-    let full_path = dir.path().join("full.sqlite3");
-    let full_store = SqliteStore::open(
-        &full_path,
-        defaults.storage.busy_timeout_ms,
-        defaults.storage.synchronous,
-    )
-    .unwrap();
+    let full_store =
+        SqliteStore::open_in_memory_with_synchronous(defaults.storage.synchronous).unwrap();
     let full_pragma: i64 = full_store
         .conn
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
@@ -357,13 +343,8 @@ fn sqlite_open_applies_configured_synchronous_pragma() {
     .unwrap()
     .config;
     assert_eq!(normal_cfg.storage.synchronous, SqliteSynchronous::Normal);
-    let normal_path = dir.path().join("normal.sqlite3");
-    let normal_store = SqliteStore::open(
-        &normal_path,
-        normal_cfg.storage.busy_timeout_ms,
-        normal_cfg.storage.synchronous,
-    )
-    .unwrap();
+    let normal_store =
+        SqliteStore::open_in_memory_with_synchronous(normal_cfg.storage.synchronous).unwrap();
     let normal_pragma: i64 = normal_store
         .conn
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
@@ -381,12 +362,7 @@ fn sqlite_migration_0008_creates_history_indexes_and_avoids_table_scans() {
         SQL_LIST_HISTORY_PEER_RECENT, SQL_LIST_HISTORY_PEER_SINCE,
     };
 
-    let store = SqliteStore::open(
-        std::path::Path::new(":memory:"),
-        5_000,
-        SqliteSynchronous::Full,
-    )
-    .unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
 
     // 1. Verify all three composite/timestamp indexes exist in sqlite_master.
     let mut index_stmt = store

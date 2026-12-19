@@ -18,7 +18,7 @@ use crate::storage::{InMemoryStore, StorageError};
 
 use super::shipped_display_format;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_and_non_destructive()
 {
     let clock = ManualClock::from_millis(10_000).unwrap();

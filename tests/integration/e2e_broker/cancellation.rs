@@ -27,14 +27,11 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer, localhost_http_client};
+use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_wait_for_message_cancellation_and_superseding() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-cancel.sqlite3");
-
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
     let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
@@ -192,10 +189,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 
 #[tokio::test]
 async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-delete-mcp.sqlite3");
-
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
     let mut sender = McpHttpClient::connect(&server.base_url, "codex").await;
@@ -288,10 +282,7 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
 
 #[tokio::test]
 async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-http-cancel.sqlite3");
-
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
     let http = localhost_http_client();
 
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
@@ -446,11 +437,8 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
 
 #[tokio::test]
 async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-keepalive.sqlite3");
-
     let server =
-        TestServer::start_with_sse_keep_alive(&db_path, Some(Duration::from_millis(50))).await;
+        TestServer::start_in_memory_with_sse_keep_alive(Some(Duration::from_millis(50))).await;
 
     let mut agy = McpHttpClient::connect(&server.base_url, "antigravity-idle").await;
     let mut sender = McpHttpClient::connect(&server.base_url, "codex-idle").await;

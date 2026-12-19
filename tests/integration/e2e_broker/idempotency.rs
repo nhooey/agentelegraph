@@ -8,7 +8,7 @@ use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::core::SessionFilter;
 use agentelegraph::protocol::http::{RegisterParams, SendMessageParams};
 
-use crate::support::{McpHttpClient, TestServer};
+use super::support::{McpHttpClient, TestServer};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")

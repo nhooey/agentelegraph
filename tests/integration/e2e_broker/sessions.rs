@@ -31,7 +31,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer, localhost_http_client};
+use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listeners_stay_protected()
@@ -192,9 +192,7 @@ async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listen
 
 #[tokio::test]
 async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("broker.db");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
     let http = localhost_http_client();
 
     let health_0: Value = http
@@ -252,9 +250,7 @@ async fn healthz_tracks_monotonic_mcp_tools_listed_count() {
 
 #[tokio::test]
 async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_register() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("nix-store-workspace.sqlite3");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut client = McpHttpClient::connect(&server.base_url, "antigravity").await;
     let nix_skill_path =
@@ -332,9 +328,7 @@ async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_r
 
 #[tokio::test]
 async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_parked() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("autoregister-bind-while-parked.sqlite3");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     // 1. Register a recipient peer on a separate MCP connection.
     let mut recipient = McpHttpClient::connect(&server.base_url, "codex").await;
@@ -453,9 +447,7 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
 
 #[tokio::test]
 async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("rebind.sqlite3");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut alpha = McpHttpClient::connect(&server.base_url, "antigravity").await;
     alpha
@@ -561,7 +553,6 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
 #[tokio::test]
 async fn e2e_permanent_bot_identity_switches_vendors_without_ttl_wait_and_blocks_hijack_past_ttl() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("permanent-identities.sqlite3");
     let agnes_secret_path = dir.path().join("agnes.secret");
     agentelegraph::util::fs::write_owner_only_atomic(&agnes_secret_path, b"agnes-test-token\n")
         .unwrap();
@@ -602,8 +593,7 @@ sessions:
         .with_clock(Arc::new(clock.clone()))
         .with_timing_dir(None)
         .with_static_identities(resolved_identities);
-    let server = TestServer::start_with_broker_options(
-        &db_path,
+    let server = TestServer::start_in_memory_with_broker_options(
         Some(DEFAULT_SSE_KEEP_ALIVE),
         broker_options,
     )

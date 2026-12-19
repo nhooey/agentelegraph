@@ -83,6 +83,7 @@ rustix = { version = "1", features = ["process", "termios"] }
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
 proptest = "1"
+tokio = { version = "1", features = ["test-util"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

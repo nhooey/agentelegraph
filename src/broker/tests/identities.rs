@@ -231,7 +231,7 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_and_respects_allow_takeover()
  {
     let clock = ManualClock::from_millis(10_000).unwrap();

@@ -318,7 +318,7 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allowing_live_hijack() {
     use crate::protocol::mcp::{ListSessionsParams, SendMessageParams};
     use crate::storage::StoredMcpSession;

@@ -59,6 +59,7 @@ let
     };
     clippyArgs = "--workspace --all-targets -- --deny warnings";
     nextestArgs = "--workspace --no-fail-fast --retries 2";
+    releaseTestProfile = false;
     extraNextestArgs = {
       preBuild = ''
         export PATH="$PATH:${lib.makeBinPath testRuntimeInputs}"

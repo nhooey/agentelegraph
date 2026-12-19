@@ -31,9 +31,11 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], owner_only: bool) -> Result<(),
     let parent = parent_dir(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
+    tmp.flush()?;
     if owner_only {
         restrict_file_permissions(tmp.as_file())?;
     }
+    #[cfg(not(test))]
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|err| err.error)?;
     Ok(())
