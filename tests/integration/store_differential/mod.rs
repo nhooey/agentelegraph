@@ -18,8 +18,8 @@ use agentelegraph::storage::{
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestRunnerConfig, TestError, TestRunner};
 
-use crate::ops::arb_store_ops;
-use crate::oracle::{
+use self::ops::arb_store_ops;
+use self::oracle::{
     InMemorySqliteStore, RestartableStore, TempSqliteStore, run_differential_sequence,
 };
 

@@ -13,7 +13,7 @@ use agentelegraph::protocol::http::{
 };
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
-use crate::support::{McpHttpClient, TestServer};
+use super::support::{McpHttpClient, TestServer};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")

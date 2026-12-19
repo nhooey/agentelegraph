@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
@@ -16,7 +16,7 @@ use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcp
 use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
-use crate::ops::{
+use super::ops::{
     ACTIVITY_WINDOW_BUCKETS_SECS, ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget,
     RecipientChoice, SecretChoice, StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION,
     parse_idempotency_key, parse_secret, parse_session_id, static_policy_for,
@@ -41,9 +41,7 @@ pub struct InMemorySqliteStore(SqliteStore);
 
 impl InMemorySqliteStore {
     pub fn new() -> Self {
-        let store =
-            SqliteStore::open(Path::new(":memory:"), 5_000, SqliteSynchronous::Full).unwrap();
-        Self(store)
+        Self(SqliteStore::open_in_memory().unwrap())
     }
 }
 

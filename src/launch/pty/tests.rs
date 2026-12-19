@@ -126,7 +126,9 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
     )
     .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    while broker.active_waiter_count() < 6 {
+        tokio::task::yield_now().await;
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -172,7 +174,7 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
     )
     .await;
     assert_eq!(cancelled_zero, 0);
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
     assert!(!agy_resumed.is_finished());
     assert!(!agy_renamed.is_finished());
     assert!(!agy_sibling.is_finished());
@@ -196,7 +198,7 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
             .unwrap()
             .unwrap()
     );
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
     assert!(!agy_renamed.is_finished());
     assert!(!agy_sibling.is_finished());
 
@@ -219,7 +221,7 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
             .unwrap()
             .unwrap()
     );
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
     assert!(!agy_sibling.is_finished());
 
     // 5. No session_name and no cached conversation_id (e.g. SIGTERM/SIGHUP on `--continue`
@@ -237,7 +239,7 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
         .await;
         assert_eq!(cancelled_none, 0);
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
     assert!(!agy_sibling.is_finished());
     assert!(!agy_other_ws.is_finished());
     assert!(!codex_same_ws.is_finished());
@@ -314,7 +316,7 @@ fn record_pty_exit_surface_mapping_persists_with_cached_or_fallback_session_id()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inject_prompt_into_pty_writes_bracketed_multiline_prompt_and_cr() {
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 
@@ -439,7 +441,9 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     )
     .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    while broker.active_waiter_count() < 2 {
+        tokio::task::yield_now().await;
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -492,7 +496,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     );
 
     // Sibling waiter in the same workspace remains untouched.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
     assert!(!sibling_waiter.is_finished());
 
     // When `CancelPhase::Triggered { recorded_surface: true }` is already reached,
@@ -548,7 +552,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     server.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inject_prompt_into_pty_writes_nothing_when_user_input_already_seen() {
     #[derive(Clone, Default)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);

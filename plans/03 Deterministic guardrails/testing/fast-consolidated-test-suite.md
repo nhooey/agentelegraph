@@ -1,19 +1,24 @@
 ---
-state: proposed
+state: implemented
 needs:
   - 02 DRY and crate adoption/goal
   - proptest-differential-and-chunk-fuzz
   - insta-golden-snapshots
 touches:
-  - dev/checks/rust.nix
+  - Cargo.toml
   - nix/crane.nix
-  - src/broker/tests/wait.rs
+  - src/bin/mux_e2e/cli.rs
+  - src/broker/tests/
+  - src/cli/harness/launch/mod.rs
   - src/client/mod.rs
-  - src/launch/pty/io.rs
+  - src/hooks/antigravity/client.rs
+  - src/launch/mux_title.rs
+  - src/launch/pty/tests.rs
+  - src/storage/contract_tests.rs
   - src/storage/sqlite/mod.rs
   - src/storage/sqlite/tests.rs
+  - src/util/fs.rs
   - tests/
-observed-commit: 9c9f6b6
 ---
 
 # Fast consolidated test suite and virtual time

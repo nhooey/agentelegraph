@@ -598,8 +598,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn system_mux_title_sink_bounds_hanging_subprocesses_and_completes_fast_ones() {
-        let mut sink = SystemMuxTitleSink::with_timeout(Duration::from_millis(100));
-        assert_eq!(sink.command_timeout(), Duration::from_millis(100));
+        let mut sink = SystemMuxTitleSink::with_timeout(Duration::from_secs(2));
+        assert_eq!(sink.command_timeout(), Duration::from_secs(2));
 
         // Fast zero-exit command succeeds promptly.
         let fast = MuxCommand {
@@ -620,12 +620,14 @@ mod tests {
         assert_eq!(fail_err.kind(), std::io::ErrorKind::Other);
 
         // Hanging command is killed and reaped within the configured timeout.
+        let mut bounded_sink = SystemMuxTitleSink::with_timeout(Duration::from_millis(100));
+        assert_eq!(bounded_sink.command_timeout(), Duration::from_millis(100));
         let hanging = MuxCommand {
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "sleep 5".to_owned()],
         };
         let started = Instant::now();
-        let timeout_err = sink
+        let timeout_err = bounded_sink
             .run_command(&hanging)
             .expect_err("hanging command must time out");
         let elapsed = started.elapsed();

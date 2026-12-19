@@ -15,7 +15,7 @@ use agentelegraph::broker::{BrokerOptions, resolve_static_identities_with};
 use agentelegraph::config::{FlagOverrides, PolicyConfig, load_config};
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
-use crate::support::{McpHttpClient, TestServer, localhost_http_client};
+use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
 fn sqlite_message_count(db_path: &Path) -> i64 {
     let conn = Connection::open(db_path).unwrap();

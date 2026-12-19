@@ -360,8 +360,12 @@ mod tests {
     async fn conversation_service_client_bounds_slow_responses_and_accepts_localhost_address() {
         use axum::routing::post;
         use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
         use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
 
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
         let app = Router::new()
             .route(
                 "/product.v1.ConversationService/GetConversation",
@@ -374,16 +378,22 @@ mod tests {
             )
             .route(
                 "/product.v1.ConversationService/UpdateConversation",
-                post(|| async {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    Json(json!({}))
+                post(move || {
+                    let entered_tx = Arc::clone(&entered_tx);
+                    async move {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Json(json!({}))
+                    }
                 }),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
 
         let env = ConversationServiceEnv {
@@ -403,15 +413,18 @@ mod tests {
         assert_eq!(title.as_deref(), Some("fast-title"));
 
         // Slow UpdateConversation fails fast within the bounded request timeout.
-        let started = Instant::now();
-        let err = update_conversation_title(&client, &env, "slow-title")
+        let req =
+            tokio::spawn(
+                async move { update_conversation_title(&client, &env, "slow-title").await },
+            );
+        entered_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(160)).await;
+
+        let err = req
             .await
+            .unwrap()
             .expect_err("slow UpdateConversation must time out");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "expected fast timeout, took {:?}",
-            started.elapsed()
-        );
         match err {
             HookError::Http(reqwest_err) => {
                 assert!(
@@ -421,5 +434,6 @@ mod tests {
             }
             other => panic!("expected HookError::Http timeout, got: {other:?}"),
         }
+        server.abort();
     }
 }

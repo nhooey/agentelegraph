@@ -37,6 +37,15 @@ struct RestartableBroker {
 }
 
 impl RestartableBroker {
+    async fn start_in_memory() -> Self {
+        Self::start_with_store(
+            "127.0.0.1:0".parse().unwrap(),
+            SqliteStore::open_in_memory().unwrap(),
+            None,
+        )
+        .await
+    }
+
     async fn start_on(addr: SocketAddr, db_path: &Path) -> Self {
         let flags = FlagOverrides {
             host: Some(addr.ip().to_string()),
@@ -51,6 +60,22 @@ impl RestartableBroker {
             config.storage.synchronous,
         )
         .unwrap();
+        Self::start_with_store(addr, store, Some(config)).await
+    }
+
+    async fn start_with_store(
+        addr: SocketAddr,
+        store: SqliteStore,
+        config_override: Option<agentelegraph::config::AppConfig>,
+    ) -> Self {
+        let config = config_override.unwrap_or_else(|| {
+            let flags = FlagOverrides {
+                host: Some(addr.ip().to_string()),
+                port: Some(if addr.port() == 0 { 7337 } else { addr.port() }),
+                ..FlagOverrides::default()
+            };
+            load_config(None, &BTreeMap::new(), &flags).unwrap().config
+        });
         let broker = BrokerService::with_display_format(
             Box::new(store),
             config.sessions.clone(),
@@ -450,9 +475,7 @@ async fn proxy_relays_claude_channel_sse_notifications_across_broker_restart() {
 
 #[tokio::test]
 async fn proxy_subprocess_cancels_waiters_and_marks_clean_exit_on_stdin_eof() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("broker.sqlite3");
-    let broker = RestartableBroker::start_on("127.0.0.1:0".parse().unwrap(), &db_path).await;
+    let broker = RestartableBroker::start_in_memory().await;
     let addr = broker.addr;
 
     let mut child = TokioCommand::new(bin_path())
@@ -588,9 +611,7 @@ async fn proxy_subprocess_cancels_waiters_and_marks_clean_exit_on_stdin_eof() {
 
 #[tokio::test]
 async fn proxy_returns_error_when_broker_stays_unreachable_past_reconnect_timeout() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("broker.sqlite3");
-    let broker = RestartableBroker::start_on("127.0.0.1:0".parse().unwrap(), &db_path).await;
+    let broker = RestartableBroker::start_in_memory().await;
     let addr = broker.addr;
 
     let (mut client_to_proxy, proxy_stdin) = tokio::io::duplex(16 * 1024);
@@ -815,9 +836,7 @@ async fn proxy_never_retries_send_message_after_mid_flight_disconnect() {
 
 #[tokio::test]
 async fn proxy_forwards_downstream_cancellation_to_upstream_wait_for_message() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("broker.sqlite3");
-    let broker = RestartableBroker::start_on("127.0.0.1:0".parse().unwrap(), &db_path).await;
+    let broker = RestartableBroker::start_in_memory().await;
     let addr = broker.addr;
 
     let (mut client_to_proxy, proxy_stdin) = tokio::io::duplex(16 * 1024);

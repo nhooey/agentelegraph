@@ -701,9 +701,9 @@ messages:
     );
 }
 
-const DOC_NETWORKING: &str = include_str!("../docs/networking.md");
-const DOC_MULTI_BOT: &str = include_str!("../docs/multi-bot-workflows.md");
-const DOC_CLI_AND_MCP: &str = include_str!("../docs/cli-and-mcp.md");
+const DOC_NETWORKING: &str = include_str!("../../docs/networking.md");
+const DOC_MULTI_BOT: &str = include_str!("../../docs/multi-bot-workflows.md");
+const DOC_CLI_AND_MCP: &str = include_str!("../../docs/cli-and-mcp.md");
 
 /// Pure Markdown fenced code block extractor returning `(1_based_start_line, block_body)`
 /// for every block matching `language`.

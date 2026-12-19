@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 #[allow(unused_imports)]
-use crate::support::{
+use super::support::{
     ENV_LAUNCH_SYNC_MUX_TITLE, MuxRunGuard, TmuxServerGuard, broker_bin_path, driver_path,
     fixtures_dir, parse_json_stdout, required_tools_present, run_driver, scrub_mux_env,
 };

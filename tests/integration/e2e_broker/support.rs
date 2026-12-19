@@ -30,6 +30,46 @@ impl TestServer {
             .with_timing_dir(None)
     }
 
+    pub(crate) async fn start_in_memory() -> Self {
+        Self::start_in_memory_with_sse_keep_alive(Some(DEFAULT_SSE_KEEP_ALIVE)).await
+    }
+
+    pub(crate) async fn start_in_memory_with_sse_keep_alive(
+        sse_keep_alive: Option<Duration>,
+    ) -> Self {
+        Self::start_in_memory_with_options(sse_keep_alive, None).await
+    }
+
+    pub(crate) async fn start_in_memory_with_timing_dir(timing_dir: &Path) -> Self {
+        Self::start_in_memory_with_options(
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            Some(timing_dir.to_path_buf()),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_in_memory_with_options(
+        sse_keep_alive: Option<Duration>,
+        timing_dir: Option<PathBuf>,
+    ) -> Self {
+        let broker_options = Self::default_broker_options().with_timing_dir(timing_dir);
+        Self::start_in_memory_with_broker_options(sse_keep_alive, broker_options).await
+    }
+
+    pub(crate) async fn start_in_memory_with_broker_options(
+        sse_keep_alive: Option<Duration>,
+        broker_options: BrokerOptions,
+    ) -> Self {
+        let flags = FlagOverrides {
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(7337),
+            ..FlagOverrides::default()
+        };
+        let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
+        let store = SqliteStore::open_in_memory().unwrap();
+        Self::start_with_store(store, config, sse_keep_alive, broker_options).await
+    }
+
     pub(crate) async fn start(db_path: &Path) -> Self {
         Self::start_with_sse_keep_alive(db_path, Some(DEFAULT_SSE_KEEP_ALIVE)).await
     }
@@ -83,6 +123,15 @@ impl TestServer {
             config.storage.synchronous,
         )
         .unwrap();
+        Self::start_with_store(store, config, sse_keep_alive, broker_options).await
+    }
+
+    async fn start_with_store(
+        store: SqliteStore,
+        config: agentelegraph::config::AppConfig,
+        sse_keep_alive: Option<Duration>,
+        broker_options: BrokerOptions,
+    ) -> Self {
         let broker = BrokerService::with_options(Box::new(store), broker_options);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

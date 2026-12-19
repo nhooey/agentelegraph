@@ -27,7 +27,7 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer, localhost_http_client};
+use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
 #[tokio::test]
 async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
@@ -325,9 +325,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
 
 #[tokio::test]
 async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("auto-register.sqlite3");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut agy = McpHttpClient::connect(&server.base_url, "agy-auto").await;
     let mut opencode = McpHttpClient::connect(&server.base_url, "opencode-peer").await;
@@ -388,10 +386,15 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
 
 #[tokio::test]
 async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
+    use agentelegraph::broker::{BrokerOptions, ManualClock};
+    use std::sync::Arc;
+
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("liveness-revoke.sqlite3");
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
 
-    // Start a broker with a 1-second session TTL so we can observe both Idle and Stale statuses.
+    // Start a broker with a 1-second session TTL and ManualClock so we can deterministically
+    // observe both Stale and Idle statuses without wall-clock sleeps.
     let flags = FlagOverrides {
         host: Some("127.0.0.1".to_owned()),
         port: Some(7337),
@@ -407,11 +410,9 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
         config.storage.synchronous,
     )
     .unwrap();
-    let broker = BrokerService::with_display_format(
-        Box::new(store),
-        config.sessions.clone(),
-        config.display.clone(),
-    );
+    let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+        .with_clock(Arc::new(clock.clone()));
+    let broker = BrokerService::with_options(Box::new(store), options);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -463,7 +464,8 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
         )
         .await;
 
-    // 2. Wait until the 1s TTL expires and codex-receiver is classified as stale.
+    // 2. Advance past the 1s TTL so codex-receiver is classified as stale.
+    clock.advance_ms(1_500);
     sender
         .wait_for_session_status("codex-receiver", "stale", true)
         .await;

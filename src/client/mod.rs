@@ -812,39 +812,47 @@ mod tests {
         use axum::Router;
         use axum::http::StatusCode;
         use axum::routing::get;
+        use std::sync::Mutex;
+        use tokio::sync::oneshot;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let entered_tx = std::sync::Arc::new(Mutex::new(Some(entered_tx)));
         let app = Router::new().route(
             "/healthz",
-            get(|| async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({ "status": "ok" })),
-                )
+            get(move || {
+                let entered_tx = std::sync::Arc::clone(&entered_tx);
+                async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "status": "ok" })),
+                    )
+                }
             }),
         );
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let started = std::time::Instant::now();
-        let err = BrokerClient::probe_socket_healthz(addr, Duration::from_millis(120))
-            .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
+        let probe = tokio::spawn(async move {
+            BrokerClient::probe_socket_healthz(addr, Duration::from_millis(120)).await
+        });
+        entered_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(125)).await;
 
+        let err = probe.await.unwrap().unwrap_err();
         assert_eq!(
             err,
             BrokerClientError::TimedOut {
                 url: format!("http://{addr}/healthz"),
                 timeout_ms: 120,
             }
-        );
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "expected fast timeout, took {elapsed:?}"
         );
 
         server.abort();
@@ -982,11 +990,19 @@ mod tests {
         // 2. Stalled server returns TimedOut within the bounded request timeout.
         let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled_addr = stalled_listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(entered_tx)));
         let app = Router::new().route(
             "/sessions/register",
-            post(|| async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                (StatusCode::OK, axum::Json(serde_json::json!({})))
+            post(move || {
+                let entered_tx = std::sync::Arc::clone(&entered_tx);
+                async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    (StatusCode::OK, axum::Json(serde_json::json!({})))
+                }
             }),
         );
         let server = tokio::spawn(async move {
@@ -995,20 +1011,18 @@ mod tests {
 
         let fast_client =
             BrokerClient::from_socket_addr(stalled_addr, Duration::from_millis(120)).unwrap();
-        let started = std::time::Instant::now();
-        let timed_out = fast_client.register_session(&params).await.unwrap_err();
-        let elapsed = started.elapsed();
+        let req = tokio::spawn(async move { fast_client.register_session(&params).await });
+        entered_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(125)).await;
 
+        let timed_out = req.await.unwrap().unwrap_err();
         assert_eq!(
             timed_out,
             BrokerClientError::TimedOut {
                 url: format!("http://{stalled_addr}/sessions/register"),
                 timeout_ms: 120,
             }
-        );
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "expected fast timeout, took {elapsed:?}"
         );
 
         server.abort();

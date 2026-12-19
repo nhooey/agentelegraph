@@ -29,34 +29,28 @@ use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
 #[allow(unused_imports)]
 use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::support::{McpHttpClient, TestServer};
+use super::support::{McpHttpClient, TestServer};
 
 #[tokio::test]
 async fn e2e_sparse_yaml_config_applies_custom_display_format() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-yaml-config.sqlite3");
-    let config_path = dir.path().join("config.yaml");
     let user_yaml = r#"
 display:
   outbound_prefix: "OUT >>"
   inbound_prefix: "IN <<"
 "#;
-    agentelegraph::util::fs::write_atomic(&config_path, user_yaml.as_bytes()).unwrap();
-
     let flags = FlagOverrides {
         host: Some("127.0.0.1".to_owned()),
         port: Some(7337),
-        db_path: Some(db_path.display().to_string()),
         ..FlagOverrides::default()
     };
-    let effective = load_config(Some((&config_path, user_yaml)), &BTreeMap::new(), &flags).unwrap();
-    let config = effective.config;
-    let store = SqliteStore::open(
-        &db_path,
-        config.storage.busy_timeout_ms,
-        config.storage.synchronous,
+    let effective = load_config(
+        Some((Path::new("config.yaml"), user_yaml)),
+        &BTreeMap::new(),
+        &flags,
     )
     .unwrap();
+    let config = effective.config;
+    let store = SqliteStore::open_in_memory().unwrap();
     let broker = BrokerService::with_display_format(
         Box::new(store),
         config.sessions.clone(),
@@ -159,102 +153,10 @@ display:
 }
 
 #[tokio::test]
-async fn e2e_long_multiline_message_preserves_newlines_and_draws_80_col_rules() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("e2e-no-wrap.sqlite3");
-    let server = TestServer::start(&db_path).await;
-
-    let mut sender = McpHttpClient::connect(&server.base_url, "agy-sender").await;
-    let mut receiver = McpHttpClient::connect(&server.base_url, "codex-receiver").await;
-
-    sender
-        .call_tool(
-            "register",
-            json!({
-                "session_id": "agy-sender",
-                "vendor": "codex",
-                "workspace": "agentelegraph"
-            }),
-        )
-        .await;
-    receiver
-        .call_tool(
-            "register",
-            json!({
-                "session_id": "codex-receiver",
-                "vendor": "codex",
-                "workspace": "agentelegraph"
-            }),
-        )
-        .await;
-
-    let long_sentence = "This single sentence intentionally exceeds one hundred and twenty characters so that we prove the broker never hard-wraps or breaks sender lines anywhere.";
-    assert!(long_sentence.len() > 120);
-    let body = format!("{long_sentence}\n\n- Second paragraph bullet preserved verbatim\n");
-
-    let sent = sender
-        .call_tool(
-            "send_message",
-            json!({
-                "to_session": "codex-receiver",
-                "thread_id": "Wrapping check",
-                "body": body
-            }),
-        )
-        .await;
-    let sent_rendered = sent["rendered"].as_str().unwrap();
-    let sent_lines: Vec<&str> = sent_rendered.lines().collect();
-    assert!(
-        sent_lines[0].starts_with("📤 ❯❯❯ 🤖·`codex-receiver`"),
-        "expected concise outbound confirmation header on line 1, got: {:?}",
-        sent_lines
-    );
-    assert!(
-        !sent_rendered.contains(long_sentence),
-        "send_message rendered must not echo outbound body: {:?}",
-        sent_lines
-    );
-    assert_eq!(sent_lines[1], "");
-    assert!(
-        sent_lines[2].starts_with("ℹ️ 🤖·codex-receiver is not currently listening"),
-        "expected idle warning on a separate paragraph, got: {:?}",
-        sent_lines
-    );
-
-    let received = receiver
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
-        .await;
-    let recv_rendered = received["rendered"].as_str().unwrap();
-    let recv_lines: Vec<&str> = recv_rendered.lines().collect();
-    assert_eq!(
-        recv_lines.len(),
-        5,
-        "must not invent stray trailing lines: {recv_lines:?}"
-    );
-    assert!(
-        recv_lines[0].starts_with("> 📩 ❮❮❮ 🤖·`agy-sender`"),
-        "expected inbound header inside blockquote on line 1, got: {recv_lines:?}"
-    );
-    assert!(
-        recv_lines[1].starts_with("> ┄"),
-        "expected inner divider inside blockquote on line 2, got: {recv_lines:?}"
-    );
-    assert_eq!(recv_lines[2], format!("> {long_sentence}"));
-    assert_eq!(recv_lines[3], ">");
-    assert_eq!(
-        recv_lines[4],
-        "> - Second paragraph bullet preserved verbatim"
-    );
-
-    server.stop().await;
-}
-
-#[tokio::test]
 async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("broker.db");
     let timing_dir = dir.path().join("register-timing");
-    let server = TestServer::start_with_timing_dir(&db_path, &timing_dir).await;
+    let server = TestServer::start_in_memory_with_timing_dir(&timing_dir).await;
 
     let mut client = McpHttpClient::connect(&server.base_url, "agy").await;
 
@@ -362,9 +264,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
 async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_policies() {
     // 1. Default `auto` policy: Antigravity, Claude Code, and OpenCode omit `rendered`
     //    with `echo_rendered: false`, while Codex keeps `echo_rendered: true` + `rendered`.
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("zero-echo-auto.sqlite3");
-    let server = TestServer::start(&db_path).await;
+    let server = TestServer::start_in_memory().await;
 
     let mut agy = McpHttpClient::connect(&server.base_url, "agy-ze").await;
     let mut claude = McpHttpClient::connect(&server.base_url, "claude-ze").await;
@@ -439,32 +339,17 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     server.stop().await;
 
     // 2. Explicit `display.programmatic_render: never` restores `echo_rendered: true` for Antigravity.
-    let never_cfg_path = dir.path().join("never.yaml");
-    agentelegraph::util::fs::write_atomic(
-        &never_cfg_path,
-        b"display:\n  programmatic_render: never\n",
-    )
-    .unwrap();
     let never_config = load_config(
         Some((
-            never_cfg_path.as_path(),
+            Path::new("never.yaml"),
             "display:\n  programmatic_render: never\n",
         )),
         &BTreeMap::new(),
-        &FlagOverrides {
-            db_path: Some(dir.path().join("never.sqlite3").display().to_string()),
-            ..FlagOverrides::default()
-        },
+        &FlagOverrides::default(),
     )
     .unwrap()
     .config;
-    let never_db_path = dir.path().join("never.sqlite3");
-    let never_store = SqliteStore::open(
-        &never_db_path,
-        never_config.storage.busy_timeout_ms,
-        never_config.storage.synchronous,
-    )
-    .unwrap();
+    let never_store = SqliteStore::open_in_memory().unwrap();
     let never_broker = BrokerService::with_display_format(
         Box::new(never_store),
         never_config.sessions.clone(),
@@ -495,99 +380,6 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
         .await;
     assert_eq!(reg_never["echo_rendered"], true);
     assert!(reg_never["rendered"].as_str().is_some());
-
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-}
-
-#[tokio::test]
-async fn legacy_antigravity_broker_returns_echo_rendered_true_under_auto_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("legacy-agy.sqlite3");
-    let config = load_config(
-        None,
-        &BTreeMap::new(),
-        &FlagOverrides {
-            db_path: Some(db_path.display().to_string()),
-            ..FlagOverrides::default()
-        },
-    )
-    .unwrap()
-    .config;
-    let store = SqliteStore::open(
-        &db_path,
-        config.storage.busy_timeout_ms,
-        config.storage.synchronous,
-    )
-    .unwrap();
-    let broker = BrokerService::with_display_format(
-        Box::new(store),
-        config.sessions.clone(),
-        config.display.clone(),
-    )
-    .with_antigravity_user_markdown_safe(false);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let app = agentelegraph::server::build_router(broker, &config);
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
-
-    let base_url = format!("http://{addr}");
-    let mut alpha = McpHttpClient::connect(&base_url, "antigravity").await;
-    let reg_alpha = alpha
-        .call_tool(
-            "register",
-            json!({
-                "session_id": "legacy-alpha",
-                "vendor": "antigravity",
-                "workspace": "/repo/legacy"
-            }),
-        )
-        .await;
-    assert_eq!(reg_alpha["echo_rendered"], true);
-    assert_eq!(reg_alpha["echo_inbound_rendered"], true);
-    assert!(reg_alpha["rendered"].as_str().is_some());
-
-    let mut beta = McpHttpClient::connect(&base_url, "antigravity").await;
-    beta.call_tool(
-        "register",
-        json!({
-            "session_id": "legacy-beta",
-            "vendor": "antigravity",
-            "workspace": "/repo/legacy"
-        }),
-    )
-    .await;
-
-    let sent = alpha
-        .call_tool(
-            "send_message",
-            json!({
-                "to_session": "legacy-beta",
-                "thread_id": "Check",
-                "body": "hello legacy agy"
-            }),
-        )
-        .await;
-    assert_eq!(sent["echo_rendered"], true);
-    assert!(sent["rendered"].as_str().unwrap().contains("legacy-beta"));
-
-    let waited = beta
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
-        .await;
-    assert_eq!(waited["echo_rendered"], true);
-    assert!(
-        waited["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("hello legacy agy")
-    );
 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

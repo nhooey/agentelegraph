@@ -34,7 +34,27 @@ pub struct SqliteStore {
     pub(super) conn: Connection,
 }
 
+const DEFAULT_IN_MEMORY_BUSY_TIMEOUT_MS: u64 = 5_000;
+
 impl SqliteStore {
+    /// Opens an ephemeral in-memory SQLite database with the default `PRAGMA synchronous = FULL`
+    /// setting and applies all schema migrations.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::open_in_memory_with_synchronous(SqliteSynchronous::Full)
+    }
+
+    /// Opens an ephemeral in-memory SQLite database with the requested `PRAGMA synchronous` mode
+    /// and applies all schema migrations.
+    pub fn open_in_memory_with_synchronous(
+        synchronous: SqliteSynchronous,
+    ) -> Result<Self, StorageError> {
+        Self::open(
+            Path::new(":memory:"),
+            DEFAULT_IN_MEMORY_BUSY_TIMEOUT_MS,
+            synchronous,
+        )
+    }
+
     /// Opens or creates a SQLite database at `path` (or `:memory:`), enables WAL mode,
     /// configures `PRAGMA synchronous`, and applies idempotent migrations.
     pub fn open(

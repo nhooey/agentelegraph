@@ -154,7 +154,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
     assert_eq!(empty.rendered, None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
     let broker = test_broker();
     let sender = broker
@@ -280,7 +280,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
     assert!(wait_resp.rendered.as_deref().unwrap().contains("live ping"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards() {
     let broker = test_broker();
 
@@ -772,7 +772,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programmatic_callers() {
     let broker = test_broker();
     let agy = broker
@@ -963,7 +963,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexists_with_parked_listener()
  {
     let broker = test_broker();
@@ -1172,7 +1172,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
     assert_eq!(leftover.messages[0].body.as_deref(), Some("from bystander"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
     let broker = test_broker();
     let sender = broker
@@ -1343,7 +1343,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
     assert!(inbox.messages.iter().any(|m| m.id == cancelled_id));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_with_wait_reply() {
     let broker = test_broker();
     let sender = broker

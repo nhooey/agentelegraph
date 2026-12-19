@@ -12,7 +12,7 @@ use agentelegraph::protocol::http::{
     HEADER_SESSION_ID, HEADER_SESSION_SECRET, ListMessagesQueryParams, SendMessageParams,
 };
 
-use crate::support::{McpHttpClient, TestServer};
+use super::support::{McpHttpClient, TestServer};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")

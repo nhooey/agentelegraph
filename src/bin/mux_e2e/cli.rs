@@ -980,4 +980,113 @@ mod tests {
         assert_eq!(time.len(), 6);
         assert!(time.bytes().all(|b| b.is_ascii_digit()));
     }
+
+    #[test]
+    fn cli_help_and_usage_validation_follow_long_option_contract() {
+        use clap::Parser;
+
+        let parse_with_bin = |args: &[&str]| {
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push("agentelegraph-mux-e2e");
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+
+        let top_help = parse_with_bin(&["--help"]).expect_err("--help must exit cleanly");
+        assert_eq!(top_help.exit_code(), 0);
+        let top_stdout = top_help.to_string();
+        for expected in [
+            "plan",
+            "observe",
+            "apply",
+            "verify",
+            "teardown",
+            "run",
+            "--backend",
+            "--scenario",
+            "--agents",
+            "--run-id",
+            "--timeout-seconds",
+            "--checkpoints",
+            "--transport",
+            "--workflows",
+            "--broker-bin",
+            "--state-dir",
+            "--keep-temp",
+            "--dry-run",
+            "--json",
+            "--help",
+            "0",
+            "1",
+            "2",
+            "3",
+        ] {
+            assert!(
+                top_stdout.contains(expected),
+                "top-level --help missing {expected:?}:\n{top_stdout}"
+            );
+        }
+
+        for subcmd in ["plan", "observe", "apply", "verify", "teardown", "run"] {
+            let sub_help = parse_with_bin(&[subcmd, "--help"])
+                .expect_err("subcommand --help must exit cleanly");
+            assert_eq!(sub_help.exit_code(), 0, "{subcmd} --help failed");
+            let sub_stdout = sub_help.to_string();
+            assert!(
+                sub_stdout.contains(&format!("agentelegraph-mux-e2e {subcmd}")),
+                "{subcmd} --help missing subcommand header:\n{sub_stdout}"
+            );
+        }
+
+        let bad_cases: &[&[&str]] = &[
+            &["-h"],
+            &["-j"],
+            &["plan", "-b", "tmux"],
+            &["--unknown-flag"],
+            &["--backend", "screen"],
+            &["--scenario", "bogus"],
+            &["--timeout-seconds", "0"],
+            &["--agents", "peer-alpha"],
+            &["--scenario", "live", "--agents", "agy,unknown-cli"],
+            &["--run-id", "../escape"],
+            &["--checkpoints", "5m,1m"],
+            &["--checkpoints", "0s"],
+            &["--checkpoints", "abc"],
+            &["--checkpoints", "1s,1s"],
+            &["--checkpoints", "60s,1m"],
+            &["--checkpoints", "1s,"],
+            &["--checkpoints", ",1s"],
+            &["--checkpoints", "-5s"],
+            &["--checkpoints", "10"],
+            &["--transport", "bogus"],
+            &["--workflows", ""],
+            &["--workflows", "bogus"],
+            &["--workflows", "core,"],
+            &["--workflows", ",core"],
+            &["--workflows", "core,,restart"],
+            &["unexpected-positional"],
+        ];
+
+        for args in bad_cases {
+            let exit_code = match parse_with_bin(args) {
+                Ok(parsed) => match resolve_cli(parsed) {
+                    Ok(_) => {
+                        panic!("expected usage error for {args:?}, but resolve_cli succeeded")
+                    }
+                    Err(err) => err.exit_code(),
+                },
+                Err(err) => {
+                    if err.exit_code() == 0 {
+                        EXIT_OK
+                    } else {
+                        EXIT_USAGE
+                    }
+                }
+            };
+            assert_eq!(
+                exit_code, EXIT_USAGE,
+                "expected usage exit code {EXIT_USAGE} for {args:?}, got {exit_code}"
+            );
+        }
+    }
 }

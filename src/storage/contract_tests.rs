@@ -4,9 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use crate::config::SqliteSynchronous;
 use crate::core::{
     AckMessageInput, AckState, AckStatus, ActivityQuery, ClientVendor, DeliveryState,
     DeliveryStatus, DomainError, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT,
@@ -2406,7 +2404,7 @@ fn make_in_memory_store() -> InMemoryStore {
 }
 
 fn make_sqlite_in_memory_store() -> SqliteStore {
-    SqliteStore::open(Path::new(":memory:"), 5_000, SqliteSynchronous::Full).unwrap()
+    SqliteStore::open_in_memory().unwrap()
 }
 
 #[test]

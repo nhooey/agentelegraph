@@ -676,4 +676,238 @@ mod tests {
             .await
         );
     }
+
+    fn render_launch_dry_run_from_cli(
+        args: &[&str],
+        workspace: &Path,
+        inherited_name: Option<&str>,
+        inherited_mode: Option<RegisterMode>,
+        pre_registration_enabled: bool,
+    ) -> String {
+        use clap::Parser;
+
+        use crate::cli::{Cli, Command};
+
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push("agentelegraph");
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("launch CLI args must parse");
+        let Some(Command::Launch {
+            harness,
+            bin,
+            name,
+            mode,
+            dry_run,
+            extra_args,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected launch subcommand");
+        };
+        assert!(dry_run, "test helper expects --dry-run");
+        let effective_mode = mode
+            .map(RegisterMode::from)
+            .or(inherited_mode)
+            .unwrap_or(RegisterMode::Listen);
+        let inputs = resolve_launch_inputs(
+            Harness::from(harness),
+            name.as_deref(),
+            inherited_name,
+            workspace,
+            &extra_args,
+        );
+        let final_name = inputs.initial_name.clone();
+        let spec = build_launch_spec_from_inputs_with_options(
+            inputs,
+            final_name,
+            effective_mode,
+            bin.as_deref(),
+            LaunchPromptOptions {
+                pre_registration_enabled,
+                codex_pre_registered: false,
+            },
+        );
+        format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
+    }
+
+    #[test]
+    fn launch_dry_run_matrix_covers_bin_override_session_title_reentry_resume_and_continue() {
+        let ws = Path::new("/tmp/demo-repo");
+
+        // 1. `--bin` override + `--name` + extra args.
+        assert_eq!(
+            render_launch_dry_run_from_cli(
+                &[
+                    "launch",
+                    "agy",
+                    "--bin",
+                    "/opt/wrappers/agy-env",
+                    "--name",
+                    "demo-session",
+                    "--dry-run",
+                    "--",
+                    "--model",
+                    "fast",
+                ],
+                ws,
+                None,
+                None,
+                true,
+            ),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-session /opt/wrappers/agy-env --model fast --prompt-interactive '/agentelegraph register as \"demo-session\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        );
+
+        // 2. `--session-title` before `--`, after `--`, and Claude native `--name`.
+        assert_eq!(
+            render_launch_dry_run_from_cli(
+                &[
+                    "launch",
+                    "agy",
+                    "--bin",
+                    "/opt/wrappers/agy-env",
+                    "--session-title",
+                    "My Task",
+                    "--dry-run",
+                ],
+                ws,
+                None,
+                None,
+                true,
+            ),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"My Task\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        );
+        assert_eq!(
+            render_launch_dry_run_from_cli(
+                &[
+                    "launch",
+                    "--dry-run",
+                    "agy",
+                    "--",
+                    "--session-title",
+                    "My Task",
+                ],
+                ws,
+                None,
+                None,
+                true,
+            ),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' agy --prompt-interactive '/agentelegraph register as \"My Task\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        );
+        assert_eq!(
+            render_launch_dry_run_from_cli(
+                &["launch", "--dry-run", "claude", "--", "--name", "My Task"],
+                ws,
+                None,
+                None,
+                true,
+            ),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME='My Task' claude --name 'My Task' '/agentelegraph register as \"My Task\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        );
+
+        // 3. Wrapper re-entry preserves inherited env name and avoids duplicate prompt.
+        let reentry = render_launch_dry_run_from_cli(
+            &[
+                "launch",
+                "--dry-run",
+                "--bin",
+                "/opt/wrappers/agy-env",
+                "agy",
+                "--",
+                "--prompt-interactive",
+                "/agentelegraph register as \"git-marshal\"",
+            ],
+            Path::new("/tmp/add-c-flag"),
+            Some("git-marshal"),
+            Some(RegisterMode::Listen),
+            true,
+        );
+        assert_eq!(
+            reentry,
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=git-marshal /opt/wrappers/agy-env --prompt-interactive '/agentelegraph register as \"git-marshal\"'"
+        );
+        assert_eq!(reentry.matches("--prompt-interactive").count(), 1);
+        assert!(!reentry.contains("add-c-flag"));
+
+        // 4. `agy -- --conversation=...` and `--conversation ...` are recognized as resume.
+        for extra in [
+            vec!["--conversation=conv-direct-1"],
+            vec!["--conversation", "conv-direct-2"],
+        ] {
+            let mut args = vec!["launch", "--dry-run", "agy", "--"];
+            args.extend(extra);
+            let out = render_launch_dry_run_from_cli(&args, ws, None, None, true);
+            assert!(
+                !out.contains("AGENTELEGRAPH_LAUNCH_NAME="),
+                "resuming via --conversation must not force AGENTELEGRAPH_LAUNCH_NAME: {out:?}"
+            );
+            assert!(
+                out.contains("preserving resumed session title"),
+                "resuming via --conversation must preserve resumed session title: {out:?}"
+            );
+        }
+
+        // 5. Workspace default hint mentions `--session-title` and `--no-agentelegraph`.
+        assert_eq!(
+            render_launch_dry_run_from_cli(&["launch", "--dry-run", "agy"], ws, None, None, true),
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=demo-repo agy --prompt-interactive '/agentelegraph register as \"demo-repo\"\n> (defaulted from workspace directory; pass --session-title \"<name>\" | --no-agentelegraph at launch, or cancel, /rename, and re-run /agentelegraph register)'"
+        );
+
+        // 6. `--continue` / `-c` across agy, claude, and opencode (listen, legacy opencode, on-demand).
+        let continue_ws = Path::new("/tmp/demo-continue-ws");
+        for harness in ["agy", "claude", "opencode"] {
+            for flag in ["--continue", "-c"] {
+                let out = render_launch_dry_run_from_cli(
+                    &["launch", "--dry-run", harness, "--", flag],
+                    continue_ws,
+                    None,
+                    None,
+                    true,
+                );
+                assert!(
+                    out.contains(&format!(" {flag}")),
+                    "expected {harness} to forward {flag}, got: {out:?}"
+                );
+                assert!(!out.contains("AGENTELEGRAPH_LAUNCH_NAME="));
+                assert!(!out.contains("--name"));
+                assert!(!out.contains("demo-continue-ws"));
+                if matches!(harness, "agy" | "claude") {
+                    assert!(out.contains("preserving resumed session title"));
+                }
+            }
+        }
+
+        let oc_legacy = render_launch_dry_run_from_cli(
+            &["launch", "--dry-run", "opencode", "--", "--continue"],
+            continue_ws,
+            None,
+            None,
+            false,
+        );
+        assert!(oc_legacy.contains("opencode --continue --prompt "));
+        assert!(oc_legacy.contains("preserving resumed session title"));
+        assert!(!oc_legacy.contains("AGENTELEGRAPH_LAUNCH_NAME=") && !oc_legacy.contains("--name"));
+
+        for harness in ["agy", "claude", "opencode"] {
+            let out = render_launch_dry_run_from_cli(
+                &[
+                    "launch",
+                    "--dry-run",
+                    "--mode",
+                    "on-demand",
+                    harness,
+                    "--",
+                    "--continue",
+                ],
+                continue_ws,
+                None,
+                None,
+                true,
+            );
+            assert_eq!(
+                out,
+                format!("AGENTELEGRAPH_LAUNCH_MODE=on-demand {harness} --continue"),
+                "unexpected on-demand --continue dry-run for {harness}"
+            );
+        }
+    }
 }

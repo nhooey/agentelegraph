@@ -1,12 +1,11 @@
 ---
-state: proposed
+state: implemented
 needs:
   - 02 DRY and crate adoption/goal
   - clippy-disallowed-and-dep-hygiene
   - proptest-differential-and-chunk-fuzz
   - insta-golden-snapshots
   - fast-consolidated-test-suite
-observed-commit: 9c9f6b6
 ---
 
 # Deterministic guardrails
@@ -41,7 +40,7 @@ This plan lands right after [02 DRY and crate adoption](../02%20DRY%20and%20crat
 
 - **Static:** `clippy.toml` (`disallowed-methods` and `disallowed-types`) enforcing canonical HTTP, filesystem, clock, and async-safety boundaries at compile time, plus `cargo-machete` and offline `cargo-deny` (`bans` + `licenses`) checks in `dev/checks/rust.nix` and `pkgs.cargo-deny` in `devshells.analysis`.
 - **Testing (property & fuzz):** stateful `proptest` differential harness verifying `InMemoryStore` and `SqliteStore` equivalence across randomized command sequences (extending Plan `12`'s `src/storage/contract_tests.rs`, folding duplicated per-backend scenario tests out of `src/storage/sqlite/tests.rs`, and structured for direct reuse by [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md)), plus arbitrary byte-chunk boundary property tests for `AnsiStripper` and `ExitBannerWatcher`.
-- **Testing (snapshots):** `insta` golden snapshots (plus two `proptest` layout invariants) replacing brittle line-by-line assertions in `src/core/display/tests.rs` and locking `config/schema.yaml` and the `<= 4,500 B` MCP tool catalog schema, with `.snap` files exposed in `nix/crane.nix`.
+- **Testing (snapshots):** a Display IR with three minimal `insta` golden snapshots (plus two `proptest` layout invariants) replacing brittle line-by-line assertions in `src/core/display/tests.rs` and locking the `<= 4,500 B` MCP tool catalog schema (`mcp_tool_catalog.snap`), with `.snap` files exposed in `nix/crane.nix`.
 - **Testing (consolidated & fast suite):** single `tests/integration.rs` integration binary, pruned duplicate in-process and subprocess CLI tests, `tokio::time::pause()` + `advance()` virtual-time unit tests (`cargo test --lib` under `0.5 s`), `SqliteStore::open_in_memory()` for non-reopen tests, and unoptimized test compilation in `nix/crane.nix` / `dev/checks/rust.nix`.
 
 ```mermaid
@@ -65,7 +64,7 @@ flowchart LR
 - `clippy.toml` enforces compile-time bans on raw `reqwest::Client::new` / `reqwest::get`, blocking `std::thread::sleep` in async modules, raw `std::fs::write` on state/secret paths, and direct `std::time::SystemTime::now` outside `src/util/` (with tightly scoped `#[allow(clippy::disallowed_methods)]` only inside the canonical wrapper implementations).
 - `dev/checks/rust.nix` runs `cargo-machete` and offline `cargo-deny` (`deny.toml` covering licenses and duplicate/banned crates) cleanly inside `nix flake check`, and `devshells.analysis` (`dev/flake-module.nix`) ships `pkgs.cargo-deny` alongside `pkgs.cargo-machete` while keeping `devshells.default` lean and free of `self.packages`.
 - A reusable `proptest` stateful differential suite verifies step-by-step parity between `InMemoryStore` and `SqliteStore` across randomized command and restart sequences (with duplicated per-backend scenario tests removed from `src/storage/sqlite/tests.rs`), and chunk-boundary property tests verify `AnsiStripper` and `ExitBannerWatcher` invariance across arbitrary byte splits.
-- `insta` golden snapshots (with two `proptest` layout invariants in `src/core/display/tests.rs`) lock rendered Markdown cards, terminal box tables, `config/schema.yaml`, and the `<= 4,500 B` MCP tool catalog schema against unintended regressions.
+- Display IR plus three minimal `insta` golden snapshots (with two `proptest` layout invariants in `src/core/display/tests.rs`) and `mcp_tool_catalog.snap` lock rendered Markdown cards, terminal box tables, and the `<= 4,500 B` MCP tool catalog schema against unintended regressions.
 - All integration tests link as one `tests/integration.rs` binary with pruned duplicate scenarios and subprocess CLI tests, async unit tests use `tokio::time::pause()` and `advance()` so `cargo test --lib` completes in `< 0.5 s`, and non-reopen SQLite tests use `SqliteStore::open_in_memory()`.
 - `nix/crane.nix` and `dev/checks/rust.nix` run unoptimized `craneBuild.nextest` `agentelegraph-tests` cleanly offline.
 

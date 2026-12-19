@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use tempfile::tempdir;
 use tokio::process::Command as TokioCommand;
 
 use agentelegraph::broker::ManualClock;
@@ -16,7 +15,7 @@ use agentelegraph::protocol::http::{
 };
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
-use crate::support::{McpHttpClient, TestServer, localhost_http_client};
+use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
@@ -24,9 +23,6 @@ fn bin_path() -> &'static str {
 
 #[tokio::test]
 async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() {
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("activity_e2e.sqlite3");
-
     // Final snapshot timestamp `t_final`:
     //   m_expired created at t_final - 3_900_000 (1h 5m)
     //   m_started created at t_final - 258_000   (4m 18s)
@@ -37,7 +33,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
     let mut options = TestServer::default_broker_options().with_clock(clock.clone());
     options.sessions_config.ttl_seconds = 3_600;
     let server =
-        TestServer::start_with_broker_options(&db_path, Some(DEFAULT_SSE_KEEP_ALIVE), options)
+        TestServer::start_in_memory_with_broker_options(Some(DEFAULT_SSE_KEEP_ALIVE), options)
             .await;
     let http = BrokerClient::from_base_url(&server.base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
     let port = server
