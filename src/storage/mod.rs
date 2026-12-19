@@ -5,12 +5,13 @@ pub mod sqlite;
 #[cfg(test)]
 mod contract_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
     AckMessageInput, ActivityQuery, ActivitySnapshot, BrokerState, DomainError,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query, QueryResponse,
+    RecipientStatus, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord,
+    SessionSecret, TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -39,6 +40,112 @@ pub struct StoredMessage {
     pub deduplicated: bool,
 }
 
+static EMPTY_ACTIVE_LISTENERS: BTreeSet<SessionId> = BTreeSet::new();
+
+/// Read-only evaluation context passed to [`BrokerStore::query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageQueryContext<'a> {
+    /// Wall-clock evaluation timestamp in Unix milliseconds.
+    pub now: TimestampMs,
+    /// Default session liveness TTL in seconds (overridden by `SessionSelector::ttl_seconds` when present).
+    pub default_ttl_seconds: u64,
+    /// Optional authenticated or connection-bound caller session ID used for `exclude_self`.
+    pub caller_session: Option<&'a SessionId>,
+    /// Call-site default when `SessionSelector::exclude_self` is omitted
+    /// (`false` on read queries, `true` on filtered sends).
+    pub default_exclude_self: bool,
+    /// Sessions currently holding an active in-process listener (`WakeupHub` waiter or push channel).
+    pub active_listeners: &'a BTreeSet<SessionId>,
+}
+
+impl<'a> StorageQueryContext<'a> {
+    /// Builds a read query context at `now` with `default_ttl_seconds` and no caller/listener overrides.
+    #[must_use]
+    pub const fn new(now: TimestampMs, default_ttl_seconds: u64) -> Self {
+        Self {
+            now,
+            default_ttl_seconds,
+            caller_session: None,
+            default_exclude_self: false,
+            active_listeners: &EMPTY_ACTIVE_LISTENERS,
+        }
+    }
+
+    /// Sets the caller session used to evaluate `SessionSelector::exclude_self`.
+    #[must_use]
+    pub const fn with_caller(mut self, caller_session: Option<&'a SessionId>) -> Self {
+        self.caller_session = caller_session;
+        self
+    }
+
+    /// Sets the default `exclude_self` policy when `SessionSelector::exclude_self` is `None`.
+    #[must_use]
+    pub const fn with_default_exclude_self(mut self, default_exclude_self: bool) -> Self {
+        self.default_exclude_self = default_exclude_self;
+        self
+    }
+
+    /// Supplies the live set of sessions with an active in-process waiter or push channel subscriber.
+    #[must_use]
+    pub const fn with_active_listeners(
+        mut self,
+        active_listeners: &'a BTreeSet<SessionId>,
+    ) -> Self {
+        self.active_listeners = active_listeners;
+        self
+    }
+}
+
+/// Ordering for bounded pending outbound rows returned by [`BrokerStore::caller_awareness`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CallerAwarenessOrder {
+    /// Oldest pending outbound messages first (`created_at_ms ASC, id ASC`).
+    #[default]
+    OldestFirst,
+    /// Newest pending outbound messages first (`created_at_ms DESC, id DESC`).
+    NewestFirst,
+}
+
+/// Read-only lookup parameters for [`BrokerStore::caller_awareness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerAwarenessRequest<'a> {
+    pub session_id: &'a SessionId,
+    pub now: TimestampMs,
+    pub session_ttl_seconds: u64,
+    pub min_age_seconds: u64,
+    pub max_items: usize,
+    pub order: CallerAwarenessOrder,
+}
+
+/// One bounded pending outbound message row returned by [`BrokerStore::caller_awareness`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawPendingOutbound {
+    pub message_id: MessageId,
+    pub to_session: SessionId,
+    pub thread_id: Option<String>,
+    pub created_at: TimestampMs,
+    pub age_seconds: u64,
+    /// Storage-level recipient liveness (`Idle` or `Stale`); callers with live in-process
+    /// listener state upgrade this to [`RecipientStatus::Listening`] when active.
+    pub recipient_status: RecipientStatus,
+}
+
+/// Bounded pending outbound rows and pending counts returned by [`BrokerStore::caller_awareness`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawCallerAwareness {
+    pub pending_outbound: Vec<RawPendingOutbound>,
+    pub pending_outbound_total: usize,
+    pub pending_inbound_count: usize,
+}
+
+impl RawCallerAwareness {
+    /// Returns `true` when both `pending_outbound_total` and `pending_inbound_count` are zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.pending_outbound_total == 0 && self.pending_inbound_count == 0
+    }
+}
+
 /// Typed storage errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -50,6 +157,8 @@ pub enum StorageError {
     Serialization(#[from] serde_json::Error),
     #[error("failed to create database directory {path}: {message}")]
     Io { path: String, message: String },
+    #[error("unsupported storage operation: {0}")]
+    Unsupported(&'static str),
 }
 
 /// Effect boundary separating persistence from the pure core and MCP handlers.
@@ -89,6 +198,28 @@ pub trait BrokerStore: Send {
         now: TimestampMs,
         session_ttl_seconds: u64,
     ) -> Result<ActivitySnapshot, StorageError>;
+
+    /// Executes a strictly read-only, non-destructive uniform [`Query`] against the store.
+    fn query(
+        &self,
+        _query: &Query,
+        _ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        Err(StorageError::Unsupported(
+            "uniform query is only supported by relational storage backends",
+        ))
+    }
+
+    /// Returns a strictly read-only, bounded snapshot of the caller's still-pending outbound
+    /// messages alongside total pending outbound and inbound counts.
+    fn caller_awareness(
+        &self,
+        _request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        Err(StorageError::Unsupported(
+            "caller_awareness is only supported by relational storage backends",
+        ))
+    }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError>;
 
@@ -210,6 +341,25 @@ impl BrokerStore for InMemoryStore {
         Ok(self
             .state
             .activity_snapshot(query, now, session_ttl_seconds))
+    }
+
+    fn query(
+        &self,
+        _query: &Query,
+        _ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        Err(StorageError::Unsupported(
+            "InMemoryStore does not implement relational query; use SqliteStore",
+        ))
+    }
+
+    fn caller_awareness(
+        &self,
+        _request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        Err(StorageError::Unsupported(
+            "InMemoryStore does not implement caller_awareness; use SqliteStore",
+        ))
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

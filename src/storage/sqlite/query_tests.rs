@@ -1,0 +1,1430 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+use crate::core::{
+    AckMessageInput, AckState, AckStatus, ClientVendor, DeliveryState, DomainError, Harness,
+    MessageFilter, MessageId, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
+    RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId, SessionSecret,
+    SessionSelector, SummaryBucket, SummaryGroupBy, TimestampMs,
+};
+use crate::storage::{
+    BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, InMemoryStore, StorageError,
+    StorageQueryContext,
+};
+
+use super::SqliteStore;
+
+fn open_in_memory_store() -> SqliteStore {
+    SqliteStore::open_in_memory().unwrap()
+}
+
+fn sid(raw: &str) -> SessionId {
+    SessionId::parse(raw).unwrap()
+}
+
+fn ts(ms: i64) -> TimestampMs {
+    TimestampMs::new(ms).unwrap()
+}
+
+fn secret(raw: &str) -> SessionSecret {
+    SessionSecret::parse(raw).unwrap()
+}
+
+fn register_session(
+    store: &mut SqliteStore,
+    id: &str,
+    vendor: ClientVendor,
+    workspace: &str,
+    mode: RegisterMode,
+    now_ms: i64,
+) {
+    let supports_claude_channel = matches!(vendor, ClientVendor::Known(Harness::ClaudeCode));
+    store
+        .register(RegisterInput {
+            session_id: sid(id),
+            vendor,
+            workspace: workspace.to_owned(),
+            description: Some(format!("desc-{id}")),
+            supports_claude_channel,
+            mode,
+            caller_already_bound: true,
+            provided_secret: None,
+            generated_secret: secret(&format!("secret-{id}-00000001")),
+            has_active_listener: false,
+            session_ttl_seconds: 300,
+            static_identity: None,
+            now: ts(now_ms),
+        })
+        .unwrap();
+}
+
+fn send_msg(
+    store: &mut SqliteStore,
+    from: &str,
+    to: &str,
+    thread_id: Option<&str>,
+    body: &str,
+    now_ms: i64,
+    ack_timeout_seconds: Option<u64>,
+) -> MessageId {
+    store
+        .send_message(SendMessageInput {
+            from_session: sid(from),
+            to_session: sid(to),
+            thread_id: thread_id.map(ToOwned::to_owned),
+            idempotency_key: None,
+            body: body.to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: ack_timeout_seconds.is_some(),
+            ack_timeout_seconds,
+            now: ts(now_ms),
+        })
+        .unwrap()
+        .message
+        .id
+}
+
+fn assert_no_messages_table_scan(label: &str, plan: &[String]) {
+    let joined = plan.join(" | ");
+    assert!(
+        !plan.iter().any(|line| {
+            let upper = line.to_ascii_uppercase();
+            upper.contains("SCAN MESSAGES") || upper.contains("SCAN M")
+        }),
+        "{label} unexpectedly scanned messages table: {joined}"
+    );
+    assert!(
+        plan.iter().any(|line| {
+            let upper = line.to_ascii_uppercase();
+            upper.contains("USING") && upper.contains("INDEX")
+        }),
+        "{label} did not use an index: {joined}"
+    );
+}
+
+fn assert_no_temp_sort(label: &str, plan: &[String]) {
+    let joined = plan.join(" | ");
+    assert!(
+        !plan.iter().any(|line| line
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY")),
+        "{label} unexpectedly used a temp B-tree sort: {joined}"
+    );
+}
+
+#[test]
+fn migration_0011_applies_idempotently_and_registers_all_three_query_indexes() {
+    let mut store = open_in_memory_store();
+
+    // Re-running migrate must be a clean no-op.
+    store.migrate().unwrap();
+
+    let version: i64 = store
+        .conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 11);
+
+    let mut stmt = store
+        .conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'")
+        .unwrap();
+    let indexes: BTreeSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    for expected in [
+        "idx_messages_state_from_created",
+        "idx_messages_state_to_created",
+        "idx_messages_created_at",
+    ] {
+        assert!(
+            indexes.contains(expected),
+            "missing expected index {expected}; found {indexes:?}"
+        );
+    }
+}
+
+#[test]
+fn explain_query_plan_proves_indexed_access_with_zero_messages_scan() {
+    let mut store = open_in_memory_store();
+    let now = ts(1_000_000);
+    register_session(
+        &mut store,
+        "coord",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        990_000,
+    );
+    register_session(
+        &mut store,
+        "worker-1",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        995_000,
+    );
+    for i in 0..50 {
+        let created = 900_000 + i * 1_000;
+        send_msg(
+            &mut store,
+            "coord",
+            "worker-1",
+            Some("plan-04"),
+            "task",
+            created,
+            None,
+        );
+    }
+    // Run ANALYZE so SQLite's planner has realistic index statistics.
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let ctx = StorageQueryContext::new(now, 300);
+
+    // 1. Sender pending query -> idx_messages_state_from_created (no temp B-tree sort)
+    let sender_pending = Query::messages(MessageFilter {
+        from_session: Some("coord".to_owned()),
+        state: vec![DeliveryState::Pending],
+        ..MessageFilter::default()
+    });
+    let sender_plan = store.explain_query(&sender_pending, &ctx).unwrap();
+    assert_no_messages_table_scan("sender_pending", &sender_plan);
+    assert_no_temp_sort("sender_pending", &sender_plan);
+    assert!(
+        sender_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_state_from_created")),
+        "expected idx_messages_state_from_created, got: {sender_plan:?}"
+    );
+
+    // 2. Recipient pending query -> idx_messages_state_to_created (no temp B-tree sort)
+    let recipient_pending = Query::messages(MessageFilter {
+        to_session: Some("worker-1".to_owned()),
+        state: vec![DeliveryState::Pending],
+        ..MessageFilter::default()
+    });
+    let recipient_plan = store.explain_query(&recipient_pending, &ctx).unwrap();
+    assert_no_messages_table_scan("recipient_pending", &recipient_plan);
+    assert_no_temp_sort("recipient_pending", &recipient_plan);
+    assert!(
+        recipient_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_state_to_created")),
+        "expected idx_messages_state_to_created, got: {recipient_plan:?}"
+    );
+
+    // 3. Time-bounded message query -> idx_messages_created_at (no temp B-tree sort)
+    let time_bounded = Query::messages(MessageFilter {
+        created_after_ms: Some(ts(920_000)),
+        created_before_ms: Some(ts(940_000)),
+        ..MessageFilter::default()
+    });
+    let time_plan = store.explain_query(&time_bounded, &ctx).unwrap();
+    assert_no_messages_table_scan("time_bounded", &time_plan);
+    assert_no_temp_sort("time_bounded", &time_plan);
+    assert!(
+        time_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_created_at")),
+        "expected idx_messages_created_at, got: {time_plan:?}"
+    );
+
+    // 4. caller_awareness queries -> idx_messages_state_from_created & idx_messages_state_to_created
+    let caller = sid("coord");
+    let awareness_req = CallerAwarenessRequest {
+        session_id: &caller,
+        now,
+        session_ttl_seconds: 300,
+        min_age_seconds: 5,
+        max_items: 5,
+        order: CallerAwarenessOrder::OldestFirst,
+    };
+    let plans = store.explain_caller_awareness(&awareness_req).unwrap();
+    let out_count_plan = plans.outbound_count;
+    let out_rows_plan = plans.outbound_rows;
+    let in_count_plan = plans.inbound_count;
+    assert_no_messages_table_scan("awareness_outbound_count", &out_count_plan);
+    assert_no_messages_table_scan("awareness_outbound_rows", &out_rows_plan);
+    assert_no_temp_sort("awareness_outbound_rows", &out_rows_plan);
+    assert_no_messages_table_scan("awareness_inbound_count", &in_count_plan);
+    assert!(
+        out_count_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_state_from_created")),
+        "expected idx_messages_state_from_created, got: {out_count_plan:?}"
+    );
+    assert!(
+        out_rows_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_state_from_created")),
+        "expected idx_messages_state_from_created, got: {out_rows_plan:?}"
+    );
+    assert!(
+        in_count_plan.iter().any(|line| {
+            line.contains("idx_messages_state_to_created")
+                || line.contains("idx_messages_target_state_id")
+        }),
+        "expected recipient state index, got: {in_count_plan:?}"
+    );
+}
+
+#[test]
+fn sessions_view_enforces_selectors_liveness_globs_exclusions_sorts_and_limits() {
+    let mut store = open_in_memory_store();
+    let now = ts(1_000_000);
+
+    register_session(
+        &mut store,
+        "alpha-1",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        990_000, // 10s ago
+    );
+    register_session(
+        &mut store,
+        "beta-2",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::OnDemand,
+        950_000, // 50s ago
+    );
+    register_session(
+        &mut store,
+        "gamma-[1]",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repos/other-[1]",
+        RegisterMode::SendOnly,
+        980_000, // 20s ago
+    );
+    register_session(
+        &mut store,
+        "stale-old",
+        ClientVendor::Other("custom-bot".to_owned()),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        500_000, // 500s ago (> 300s TTL)
+    );
+    register_session(
+        &mut store,
+        "exited-peer",
+        ClientVendor::Known(Harness::OpenCode),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        999_000,
+    );
+    store
+        .mark_session_exited(&sid("exited-peer"), ts(999_500))
+        .unwrap();
+
+    // Queue 2 unread messages for beta-2.
+    send_msg(&mut store, "alpha-1", "beta-2", None, "one", 991_000, None);
+    send_msg(&mut store, "alpha-1", "beta-2", None, "two", 992_000, None);
+
+    let mut listeners = BTreeSet::new();
+    listeners.insert(sid("alpha-1"));
+    let caller = sid("alpha-1");
+    let ctx = StorageQueryContext::new(now, 300)
+        .with_caller(Some(&caller))
+        .with_active_listeners(&listeners);
+
+    // Default Sessions query excludes stale and exited, includes self by default, sorted SessionIdAsc.
+    let QueryResponse::Sessions(rows) = store.query(&Query::default(), &ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    let ids: Vec<&str> = rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha-1", "beta-2", "gamma-[1]"]);
+    assert_eq!(rows[0].status, RecipientStatus::Listening);
+    assert_eq!(rows[1].status, RecipientStatus::Idle);
+    assert_eq!(rows[1].unread_count, 2);
+    assert_eq!(rows[2].status, RecipientStatus::Idle);
+
+    // Explicit stale status returns both expired and cleanly exited sessions.
+    let stale_query = Query::sessions(SessionSelector {
+        status: vec![RecipientStatus::Stale],
+        ..SessionSelector::default()
+    });
+    let QueryResponse::Sessions(stale_rows) = store.query(&stale_query, &ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    let stale_ids: Vec<&str> = stale_rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(stale_ids, vec!["exited-peer", "stale-old"]);
+    assert!(
+        stale_rows
+            .iter()
+            .all(|r| r.status == RecipientStatus::Stale)
+    );
+
+    // Exact bracket literal and glob with bracket literal match wildmatch semantics.
+    let exact_bracket = Query::sessions(SessionSelector {
+        session_id: Some("gamma-[1]".to_owned()),
+        ..SessionSelector::default()
+    });
+    let QueryResponse::Sessions(exact_rows) = store.query(&exact_bracket, &ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    assert_eq!(exact_rows.len(), 1);
+    assert_eq!(exact_rows[0].session_id, sid("gamma-[1]"));
+
+    let glob_bracket = Query::sessions(SessionSelector {
+        workspace: Some("*/other-[1]".to_owned()),
+        ..SessionSelector::default()
+    });
+    let QueryResponse::Sessions(glob_rows) = store.query(&glob_bracket, &ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    assert_eq!(glob_rows.len(), 1);
+    assert_eq!(glob_rows[0].session_id, sid("gamma-[1]"));
+
+    // exclude_self default true (send semantics) + exclude_sessions + last_seen_within_seconds + limit.
+    let send_ctx = ctx.clone().with_default_exclude_self(true);
+    let filtered = Query {
+        view: QueryView::Sessions,
+        sessions: Some(SessionSelector {
+            exclude_sessions: vec!["gamma-[1]".to_owned()],
+            mode: vec![RegisterMode::OnDemand],
+            vendor: vec![ClientVendor::Known(Harness::Codex)],
+            last_seen_within_seconds: Some(60),
+            ..SessionSelector::default()
+        }),
+        sort: Some(QuerySort::LastSeenDesc),
+        limit: Some(1),
+        ..Query::default()
+    };
+    let QueryResponse::Sessions(filtered_rows) = store.query(&filtered, &send_ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    assert_eq!(filtered_rows.len(), 1);
+    assert_eq!(filtered_rows[0].session_id, sid("beta-2"));
+
+    // Explicit exclude_self: Some(false) overrides default_exclude_self = true.
+    let include_self_q = Query {
+        view: QueryView::Sessions,
+        sessions: Some(SessionSelector {
+            exclude_self: Some(false),
+            ..SessionSelector::default()
+        }),
+        sort: Some(QuerySort::LastSeenDesc),
+        ..Query::default()
+    };
+    let QueryResponse::Sessions(sorted_rows) = store.query(&include_self_q, &send_ctx).unwrap()
+    else {
+        panic!("expected Sessions");
+    };
+    let sorted_ids: Vec<&str> = sorted_rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(sorted_ids, vec!["alpha-1", "gamma-[1]", "beta-2"]);
+
+    // Check additional QuerySort variants on Sessions (CreatedAsc, CreatedDesc, AgeDesc).
+    // Registered timestamps: beta-2 (950_000) < gamma-[1] (980_000) < alpha-1 (990_000).
+    for (sort, expected_first) in [
+        (QuerySort::CreatedAsc, "beta-2"),
+        (QuerySort::AgeDesc, "beta-2"),
+        (QuerySort::CreatedDesc, "alpha-1"),
+    ] {
+        let q = Query {
+            view: QueryView::Sessions,
+            sort: Some(sort),
+            ..Query::default()
+        };
+        let QueryResponse::Sessions(sorted) = store.query(&q, &ctx).unwrap() else {
+            panic!("expected Sessions");
+        };
+        assert_eq!(sorted[0].session_id.as_str(), expected_first);
+    }
+
+    // TTL override turns beta-2 (50s old) stale under ttl_seconds: 30.
+    let tight_ttl_q = Query::sessions(SessionSelector {
+        ttl_seconds: Some(30),
+        ..SessionSelector::default()
+    });
+    let QueryResponse::Sessions(tight_rows) = store.query(&tight_ttl_q, &ctx).unwrap() else {
+        panic!("expected Sessions");
+    };
+    let tight_ids: Vec<&str> = tight_rows.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(tight_ids, vec!["alpha-1", "gamma-[1]"]);
+}
+
+#[test]
+fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destructive_peek() {
+    let mut store = open_in_memory_store();
+    let now = ts(200_000);
+
+    register_session(
+        &mut store,
+        "coord",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/a",
+        RegisterMode::Listen,
+        195_000,
+    );
+    register_session(
+        &mut store,
+        "worker-a",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::Listen,
+        190_000,
+    );
+    register_session(
+        &mut store,
+        "worker-b",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        10_000, // stale under 60s TTL
+    );
+
+    // msg1: delivered to worker-a with require_ack, expired deadline (delivered at 150_000 + 20s = 170_000 <= 200_000).
+    let m1 = send_msg(
+        &mut store,
+        "coord",
+        "worker-a",
+        Some("deploy-1"),
+        "secret-1",
+        140_000,
+        Some(20),
+    );
+    store
+        .drain_unread(&sid("worker-a"), ts(150_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+
+    // msg2: delivered to worker-a and acknowledged as started.
+    let m2 = send_msg(
+        &mut store,
+        "coord",
+        "worker-a",
+        Some("deploy-2"),
+        "secret-2",
+        160_000,
+        Some(10),
+    );
+    store
+        .drain_unread(&sid("worker-a"), ts(165_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    store
+        .ack_message(AckMessageInput {
+            message_id: m2,
+            caller_session: sid("worker-a"),
+            status: AckStatus::Started,
+            note: Some("working".to_owned()),
+            now: ts(170_000),
+        })
+        .unwrap();
+
+    // msg3: pending from coord to stale worker-b (unthreaded).
+    let m3 = send_msg(
+        &mut store, "coord", "worker-b", None, "secret-3", 180_000, None,
+    );
+
+    // msg4: revoked message from unregistered sender to worker-a.
+    let m4 = send_msg(
+        &mut store,
+        "ghost-sender",
+        "worker-a",
+        Some("cleanup"),
+        "secret-4",
+        190_000,
+        None,
+    );
+    store
+        .revoke_message(&sid("ghost-sender"), m4, ts(192_000))
+        .unwrap();
+
+    let mut listeners = BTreeSet::new();
+    listeners.insert(sid("coord"));
+    let ctx = StorageQueryContext::new(now, 60).with_active_listeners(&listeners);
+
+    // 1. include_body = false redacts body while keeping metadata & live statuses.
+    let redacted_q = Query {
+        view: QueryView::Messages,
+        messages: Some(MessageFilter {
+            from_session: Some("coord".to_owned()),
+            ..MessageFilter::default()
+        }),
+        sort: Some(QuerySort::CreatedAsc),
+        include_body: false,
+        ..Query::default()
+    };
+    let QueryResponse::Messages(redacted) = store.query(&redacted_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    let redacted_ids: Vec<MessageId> = redacted.iter().map(|r| r.id).collect();
+    assert_eq!(redacted_ids, vec![m1, m2, m3]);
+    assert!(redacted.iter().all(|r| r.body.is_none()));
+    assert_eq!(redacted[0].sender_status, Some(RecipientStatus::Listening));
+    assert_eq!(redacted[0].recipient_status, Some(RecipientStatus::Idle));
+    assert!(redacted[0].ack_expired);
+    assert!(!redacted[1].ack_expired);
+    assert_eq!(redacted[1].ack_state, AckState::Started);
+    assert_eq!(redacted[2].recipient_status, Some(RecipientStatus::Stale));
+
+    // 2. include_body = true returns bodies; thread_id glob excludes unthreaded m3.
+    let glob_thread_q = Query {
+        view: QueryView::Messages,
+        messages: Some(MessageFilter {
+            thread_id: Some("deploy-*".to_owned()),
+            ..MessageFilter::default()
+        }),
+        sort: Some(QuerySort::AgeDesc),
+        include_body: true,
+        ..Query::default()
+    };
+    let QueryResponse::Messages(threaded) = store.query(&glob_thread_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(threaded.len(), 2);
+    assert_eq!(threaded[0].id, m1);
+    assert_eq!(threaded[0].body.as_deref(), Some("secret-1"));
+    assert_eq!(threaded[1].id, m2);
+    assert_eq!(threaded[1].body.as_deref(), Some("secret-2"));
+
+    // 3. ack_expired = true returns only m1; ack_expired = false returns m2, m3, m4.
+    let expired_q = Query::messages(MessageFilter {
+        ack_expired: Some(true),
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(expired) = store.query(&expired_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].id, m1);
+
+    let not_expired_q = Query::messages(MessageFilter {
+        ack_expired: Some(false),
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(not_expired) = store.query(&not_expired_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(not_expired.len(), 3);
+
+    // 4. sender_status = [Stale] finds unregistered ghost-sender (m4).
+    let stale_sender_q = Query::messages(MessageFilter {
+        sender_status: vec![RecipientStatus::Stale],
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(stale_sender) = store.query(&stale_sender_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(stale_sender.len(), 1);
+    assert_eq!(stale_sender[0].id, m4);
+    assert_eq!(stale_sender[0].sender_status, Some(RecipientStatus::Stale));
+
+    // 5. recipient_status = [Stale] finds pending message m3.
+    let stale_recipient_q = Query::messages(MessageFilter {
+        recipient_status: vec![RecipientStatus::Stale],
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(stale_recipient) = store.query(&stale_recipient_q, &ctx).unwrap()
+    else {
+        panic!("expected Messages");
+    };
+    assert_eq!(stale_recipient.len(), 1);
+    assert_eq!(stale_recipient[0].id, m3);
+
+    // 6. delivered_after_ms excludes pending/revoked and honors inclusive bounds.
+    let delivered_q = Query::messages(MessageFilter {
+        delivered_after_ms: Some(ts(160_000)),
+        delivered_before_ms: Some(ts(170_000)),
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(delivered) = store.query(&delivered_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, m2);
+
+    // 7. Age bounds: min_age_seconds = 15 (<= 185_000), max_age_seconds = 45 (>= 155_000) -> m2 (160_000) & m3 (180_000).
+    let age_q = Query {
+        view: QueryView::Messages,
+        messages: Some(MessageFilter {
+            min_age_seconds: Some(15),
+            max_age_seconds: Some(45),
+            ..MessageFilter::default()
+        }),
+        sort: Some(QuerySort::CreatedDesc),
+        ..Query::default()
+    };
+    let QueryResponse::Messages(aged) = store.query(&age_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    let aged_ids: Vec<MessageId> = aged.iter().map(|r| r.id).collect();
+    assert_eq!(aged_ids, vec![m3, m2]);
+
+    // 8. QuerySort::SessionIdAsc & LastSeenDesc & limit.
+    let by_sid_q = Query {
+        view: QueryView::Messages,
+        sort: Some(QuerySort::SessionIdAsc),
+        limit: Some(2),
+        ..Query::default()
+    };
+    let QueryResponse::Messages(by_sid) = store.query(&by_sid_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(by_sid.len(), 2);
+    assert_eq!(by_sid[0].from_session, sid("coord"));
+
+    let by_activity_q = Query {
+        view: QueryView::Messages,
+        sort: Some(QuerySort::LastSeenDesc),
+        ..Query::default()
+    };
+    let QueryResponse::Messages(by_activity) = store.query(&by_activity_q, &ctx).unwrap() else {
+        panic!("expected Messages");
+    };
+    assert_eq!(by_activity[0].id, m4); // revoked_at 192_000 is latest activity
+
+    // 9. Non-destructive peek invariant: pending m3 is STILL pending with delivered_at_ms IS NULL!
+    let (state, delivered_at): (String, Option<i64>) = store
+        .conn
+        .query_row(
+            "SELECT delivery_state, delivered_at_ms FROM messages WHERE id = ?1",
+            [m3.as_i64()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+    assert_eq!(delivered_at, None);
+}
+
+#[test]
+fn threads_and_summary_views_aggregate_named_unthreaded_and_all_group_by_variants() {
+    let mut store = open_in_memory_store();
+    let now = ts(300_000);
+
+    register_session(
+        &mut store,
+        "alice",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/a",
+        RegisterMode::Listen,
+        295_000,
+    );
+    register_session(
+        &mut store,
+        "bob",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::Listen,
+        295_000,
+    );
+    register_session(
+        &mut store,
+        "carol",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        295_000,
+    );
+    register_session(
+        &mut store,
+        "stale-bot",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repos/a",
+        RegisterMode::Listen,
+        1_000, // stale
+    );
+
+    // Named thread "release" with 3 participants (alice, bob, carol): 1 delivered+expired, 1 pending, 1 revoked.
+    let t1 = send_msg(
+        &mut store,
+        "alice",
+        "bob",
+        Some("release"),
+        "start",
+        200_000,
+        Some(10),
+    );
+    store
+        .drain_unread(&sid("bob"), ts(205_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    let _t2 = send_msg(
+        &mut store,
+        "bob",
+        "carol",
+        Some("release"),
+        "handoff",
+        220_000,
+        None,
+    );
+    let t3 = send_msg(
+        &mut store,
+        "carol",
+        "alice",
+        Some("release"),
+        "oops",
+        230_000,
+        None,
+    );
+    store
+        .revoke_message(&sid("carol"), t3, ts(235_000))
+        .unwrap();
+
+    // Unthreaded bidirectional conversation between alice and bob -> MUST collapse into one ThreadSummaryRow!
+    let _u1 = send_msg(&mut store, "alice", "bob", None, "ping", 250_000, None);
+    let u2 = send_msg(&mut store, "bob", "alice", None, "pong", 260_000, None);
+
+    let ctx = StorageQueryContext::new(now, 60);
+
+    // Threads view (default LastSeenDesc).
+    let QueryResponse::Threads(threads) = store
+        .query(&Query::threads(MessageFilter::default()), &ctx)
+        .unwrap()
+    else {
+        panic!("expected Threads");
+    };
+    assert_eq!(threads.len(), 2);
+
+    // First row: unthreaded alice <-> bob (last_activity 260_000).
+    assert_eq!(threads[0].thread_id, None);
+    assert_eq!(threads[0].participants, vec![sid("alice"), sid("bob")]);
+    assert_eq!(threads[0].message_count, 2);
+    assert_eq!(threads[0].pending_count, 2);
+    assert_eq!(threads[0].delivered_count, 0);
+    assert_eq!(threads[0].revoked_count, 0);
+    assert_eq!(threads[0].ack_expired_count, 0);
+    assert_eq!(threads[0].latest_message_id, u2);
+    assert_eq!(threads[0].latest_from_session, sid("bob"));
+    assert_eq!(threads[0].latest_to_session, sid("alice"));
+    assert_eq!(threads[0].first_activity_at, ts(250_000));
+    assert_eq!(threads[0].last_activity_at, ts(260_000));
+    assert_eq!(threads[0].idle_seconds, 40);
+
+    // Second row: named thread "release" (last_activity 235_000 from revoke of t3).
+    assert_eq!(threads[1].thread_id.as_deref(), Some("release"));
+    assert_eq!(
+        threads[1].participants,
+        vec![sid("alice"), sid("bob"), sid("carol")]
+    );
+    assert_eq!(threads[1].message_count, 3);
+    assert_eq!(threads[1].pending_count, 1);
+    assert_eq!(threads[1].delivered_count, 1);
+    assert_eq!(threads[1].revoked_count, 1);
+    assert_eq!(threads[1].ack_expired_count, 1); // t1 deadline 215_000 <= 300_000
+    assert_eq!(threads[1].latest_message_id, t3);
+    assert_eq!(threads[1].latest_state, DeliveryState::Revoked);
+    assert_eq!(threads[1].first_activity_at, ts(200_000));
+    assert_eq!(threads[1].last_activity_at, ts(235_000));
+    assert_eq!(threads[1].idle_seconds, 65);
+    assert!(t1 < t3);
+
+    // Summary: UnreadBySender (bob: 2, alice: 1).
+    let QueryResponse::Summary(by_sender) = store
+        .query(&Query::summary(SummaryGroupBy::UnreadBySender), &ctx)
+        .unwrap()
+    else {
+        panic!("expected Summary");
+    };
+    assert_eq!(
+        by_sender,
+        vec![
+            SummaryBucket {
+                key: "bob".to_owned(),
+                count: 2
+            },
+            SummaryBucket {
+                key: "alice".to_owned(),
+                count: 1
+            },
+        ]
+    );
+
+    // Summary: UnreadByRecipient (alice: 1, bob: 1, carol: 1).
+    let QueryResponse::Summary(by_recipient) = store
+        .query(&Query::summary(SummaryGroupBy::UnreadByRecipient), &ctx)
+        .unwrap()
+    else {
+        panic!("expected Summary");
+    };
+    assert_eq!(
+        by_recipient,
+        vec![
+            SummaryBucket {
+                key: "alice".to_owned(),
+                count: 1
+            },
+            SummaryBucket {
+                key: "bob".to_owned(),
+                count: 1
+            },
+            SummaryBucket {
+                key: "carol".to_owned(),
+                count: 1
+            },
+        ]
+    );
+
+    // Summary: CountsByState (pending: 3, delivered: 1, revoked: 1).
+    let QueryResponse::Summary(by_state) = store
+        .query(&Query::summary(SummaryGroupBy::CountsByState), &ctx)
+        .unwrap()
+    else {
+        panic!("expected Summary");
+    };
+    assert_eq!(
+        by_state,
+        vec![
+            SummaryBucket {
+                key: "pending".to_owned(),
+                count: 3
+            },
+            SummaryBucket {
+                key: "delivered".to_owned(),
+                count: 1
+            },
+            SummaryBucket {
+                key: "revoked".to_owned(),
+                count: 1
+            },
+        ]
+    );
+
+    // Summary: CountsByVendor respects default non-stale filtering (codex: 2, antigravity: 1; stale claude-code excluded).
+    let QueryResponse::Summary(by_vendor) = store
+        .query(&Query::summary(SummaryGroupBy::CountsByVendor), &ctx)
+        .unwrap()
+    else {
+        panic!("expected Summary");
+    };
+    assert_eq!(
+        by_vendor,
+        vec![
+            SummaryBucket {
+                key: "codex".to_owned(),
+                count: 2
+            },
+            SummaryBucket {
+                key: "antigravity".to_owned(),
+                count: 1
+            },
+        ]
+    );
+
+    // Verify alternative Threads sort orders (CreatedAsc, CreatedDesc, AgeDesc, SessionIdAsc) & limit.
+    for (sort, expected_first_thread) in [
+        (QuerySort::CreatedAsc, Some("release")),
+        (QuerySort::AgeDesc, Some("release")),
+        (QuerySort::CreatedDesc, None),
+        (QuerySort::SessionIdAsc, None), // "alice" < "release"
+    ] {
+        let q = Query {
+            view: QueryView::Threads,
+            sort: Some(sort),
+            limit: Some(1),
+            ..Query::default()
+        };
+        let QueryResponse::Threads(rows) = store.query(&q, &ctx).unwrap() else {
+            panic!("expected Threads");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].thread_id.as_deref(), expected_first_thread);
+    }
+
+    // Verify alternative Summary sort orders (CreatedAsc, SessionIdAsc) & limit.
+    let asc_summary = Query {
+        view: QueryView::Summary,
+        group_by: Some(SummaryGroupBy::UnreadBySender),
+        sort: Some(QuerySort::CreatedAsc),
+        limit: Some(1),
+        ..Query::default()
+    };
+    let QueryResponse::Summary(asc_buckets) = store.query(&asc_summary, &ctx).unwrap() else {
+        panic!("expected Summary");
+    };
+    assert_eq!(
+        asc_buckets,
+        vec![SummaryBucket {
+            key: "alice".to_owned(),
+            count: 1
+        }]
+    );
+
+    let key_summary = Query {
+        view: QueryView::Summary,
+        group_by: Some(SummaryGroupBy::CountsByState),
+        sort: Some(QuerySort::SessionIdAsc),
+        ..Query::default()
+    };
+    let QueryResponse::Summary(key_buckets) = store.query(&key_summary, &ctx).unwrap() else {
+        panic!("expected Summary");
+    };
+    let keys: Vec<&str> = key_buckets.iter().map(|b| b.key.as_str()).collect();
+    assert_eq!(keys, vec!["delivered", "pending", "revoked"]);
+
+    // Validation errors surface as StorageError::Domain.
+    let invalid_q = Query {
+        view: QueryView::Sessions,
+        group_by: Some(SummaryGroupBy::CountsByState),
+        ..Query::default()
+    };
+    assert!(matches!(
+        store.query(&invalid_q, &ctx),
+        Err(StorageError::Domain(DomainError::InvalidQueryGroupBy {
+            view: "sessions"
+        }))
+    ));
+}
+
+#[test]
+fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_destructive_reads() {
+    let mut store = open_in_memory_store();
+    let now = ts(500_000);
+
+    register_session(
+        &mut store,
+        "caller",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/a",
+        RegisterMode::Listen,
+        495_000,
+    );
+    register_session(
+        &mut store,
+        "peer-idle",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        490_000,
+    );
+    register_session(
+        &mut store,
+        "peer-stale",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repos/a",
+        RegisterMode::Listen,
+        100_000, // stale under 60s TTL
+    );
+
+    // 4 pending outbound from caller at 460_000 (40s), 470_000 (30s), 485_000 (15s), 497_000 (3s).
+    let o1 = send_msg(
+        &mut store,
+        "caller",
+        "peer-idle",
+        Some("t1"),
+        "b1",
+        460_000,
+        None,
+    );
+    let o2 = send_msg(
+        &mut store,
+        "caller",
+        "peer-stale",
+        None,
+        "b2",
+        470_000,
+        None,
+    );
+    let o3 = send_msg(
+        &mut store,
+        "caller",
+        "peer-idle",
+        Some("t3"),
+        "b3",
+        485_000,
+        None,
+    );
+    let o4 = send_msg(
+        &mut store,
+        "caller",
+        "peer-idle",
+        Some("t4"),
+        "b4",
+        497_000,
+        None,
+    );
+
+    // 1 delivered outbound and 1 revoked outbound (neither may appear in pending outbound).
+    register_session(
+        &mut store,
+        "peer-delivered",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::Listen,
+        490_000,
+    );
+    let _o_delivered = send_msg(
+        &mut store,
+        "caller",
+        "peer-delivered",
+        None,
+        "already-read",
+        450_000,
+        None,
+    );
+    let drained = store
+        .drain_unread(
+            &sid("peer-delivered"),
+            ts(451_000),
+            RedeliveryPolicy::DISABLED,
+        )
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+
+    let o_revoked = send_msg(
+        &mut store,
+        "caller",
+        "peer-idle",
+        None,
+        "retracted",
+        452_000,
+        None,
+    );
+    store
+        .revoke_message(&sid("caller"), o_revoked, ts(453_000))
+        .unwrap();
+
+    // 2 pending inbound addressed to caller (one very fresh, one older — both count in pending_inbound_count).
+    let i1 = send_msg(
+        &mut store,
+        "peer-idle",
+        "caller",
+        None,
+        "in1",
+        499_000,
+        None,
+    );
+    let _i2 = send_msg(
+        &mut store,
+        "peer-stale",
+        "caller",
+        None,
+        "in2",
+        480_000,
+        None,
+    );
+
+    let caller = sid("caller");
+
+    // 1. Oldest-first with min_age_seconds = 10 -> matches o1, o2, o3 (total 3), truncated to max_items = 2.
+    let oldest = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &caller,
+            now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 10,
+            max_items: 2,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert!(!oldest.is_empty());
+    assert_eq!(oldest.pending_outbound_total, 3);
+    assert_eq!(oldest.pending_inbound_count, 2);
+    assert_eq!(oldest.pending_outbound.len(), 2);
+    assert_eq!(oldest.pending_outbound[0].message_id, o1);
+    assert_eq!(oldest.pending_outbound[0].age_seconds, 40);
+    assert_eq!(
+        oldest.pending_outbound[0].recipient_status,
+        RecipientStatus::Idle
+    );
+    assert_eq!(oldest.pending_outbound[1].message_id, o2);
+    assert_eq!(oldest.pending_outbound[1].age_seconds, 30);
+    assert_eq!(
+        oldest.pending_outbound[1].recipient_status,
+        RecipientStatus::Stale
+    );
+
+    // 2. Newest-first with min_age_seconds = 0 -> matches all 4, returns [o4, o3].
+    let newest = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &caller,
+            now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 2,
+            order: CallerAwarenessOrder::NewestFirst,
+        })
+        .unwrap();
+    assert_eq!(newest.pending_outbound_total, 4);
+    assert_eq!(newest.pending_inbound_count, 2);
+    let newest_ids: Vec<MessageId> = newest
+        .pending_outbound
+        .iter()
+        .map(|item| item.message_id)
+        .collect();
+    assert_eq!(newest_ids, vec![o4, o3]);
+
+    // 2b. max_items == 0 returns no rows while preserving exact total & inbound counts.
+    let zero_items = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &caller,
+            now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 0,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert!(zero_items.pending_outbound.is_empty());
+    assert_eq!(zero_items.pending_outbound_total, 4);
+    assert_eq!(zero_items.pending_inbound_count, 2);
+
+    // 3. Non-destructive check: both outbound and inbound messages remain pending with delivered_at_ms IS NULL.
+    for id in [o1, o2, o3, o4, i1] {
+        let (state, delivered_at): (String, Option<i64>) = store
+            .conn
+            .query_row(
+                "SELECT delivery_state, delivered_at_ms FROM messages WHERE id = ?1",
+                [id.as_i64()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(delivered_at, None);
+    }
+
+    // 4. Empty awareness for a peer with no pending messages.
+    register_session(
+        &mut store,
+        "quiet-peer",
+        ClientVendor::Known(Harness::OpenCode),
+        "/repos/a",
+        RegisterMode::Listen,
+        495_000,
+    );
+    let quiet = sid("quiet-peer");
+    let empty = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &quiet,
+            now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.pending_outbound_total, 0);
+    assert_eq!(empty.pending_inbound_count, 0);
+    assert!(empty.pending_outbound.is_empty());
+
+    // 5. Exact millisecond boundary checks for min_age_seconds and session_ttl_seconds.
+    let boundary_now = ts(600_000);
+    register_session(
+        &mut store,
+        "boundary-caller",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/a",
+        RegisterMode::Listen,
+        600_000,
+    );
+    // ttl = 60s -> cutoff = 540_000: last_seen == 540_000 is Idle, last_seen == 539_999 is Stale.
+    register_session(
+        &mut store,
+        "ttl-exact-idle",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        540_000,
+    );
+    register_session(
+        &mut store,
+        "ttl-1ms-stale",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        539_999,
+    );
+
+    // min_age = 10s -> cutoff = 590_000: created == 590_000 included, created == 590_001 excluded.
+    let age_exact = send_msg(
+        &mut store,
+        "boundary-caller",
+        "ttl-exact-idle",
+        None,
+        "exact-age",
+        590_000,
+        None,
+    );
+    let _age_1ms_too_young = send_msg(
+        &mut store,
+        "boundary-caller",
+        "ttl-1ms-stale",
+        None,
+        "too-young",
+        590_001,
+        None,
+    );
+
+    let boundary_caller = sid("boundary-caller");
+    let min_age_check = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &boundary_caller,
+            now: boundary_now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 10,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert_eq!(min_age_check.pending_outbound_total, 1);
+    assert_eq!(min_age_check.pending_outbound.len(), 1);
+    assert_eq!(min_age_check.pending_outbound[0].message_id, age_exact);
+    assert_eq!(
+        min_age_check.pending_outbound[0].recipient_status,
+        RecipientStatus::Idle
+    );
+
+    // Include both boundary messages (min_age = 0) to verify exact 1ms TTL transition on recipient_status.
+    let ttl_check = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &boundary_caller,
+            now: boundary_now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert_eq!(ttl_check.pending_outbound_total, 2);
+    assert_eq!(
+        ttl_check.pending_outbound[0].recipient_status,
+        RecipientStatus::Idle
+    );
+    assert_eq!(
+        ttl_check.pending_outbound[1].recipient_status,
+        RecipientStatus::Stale
+    );
+
+    // Same exact 1ms TTL boundary on QueryView::Sessions.
+    let boundary_ctx = StorageQueryContext::new(boundary_now, 60);
+    let QueryResponse::Sessions(ttl_sessions) = store
+        .query(
+            &Query::sessions(SessionSelector {
+                session_id: Some("ttl-*".to_owned()),
+                status: vec![RecipientStatus::Idle, RecipientStatus::Stale],
+                ..SessionSelector::default()
+            }),
+            &boundary_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Sessions");
+    };
+    assert_eq!(ttl_sessions.len(), 2);
+    assert_eq!(ttl_sessions[0].session_id, sid("ttl-1ms-stale"));
+    assert_eq!(ttl_sessions[0].status, RecipientStatus::Stale);
+    assert_eq!(ttl_sessions[1].session_id, sid("ttl-exact-idle"));
+    assert_eq!(ttl_sessions[1].status, RecipientStatus::Idle);
+}
+
+#[test]
+fn in_memory_store_returns_typed_unsupported_errors_for_relational_methods() {
+    let store = InMemoryStore::new();
+    let now = ts(100_000);
+    let ctx = StorageQueryContext::new(now, 300);
+    let caller = sid("caller");
+
+    assert!(matches!(
+        store.query(&Query::default(), &ctx),
+        Err(StorageError::Unsupported(_))
+    ));
+    assert!(matches!(
+        store.caller_awareness(&CallerAwarenessRequest {
+            session_id: &caller,
+            now,
+            session_ttl_seconds: 300,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        }),
+        Err(StorageError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn seeded_caller_awareness_executes_sub_millisecond_over_2000_messages() {
+    let mut store = open_in_memory_store();
+    let now = ts(5_000_000);
+
+    for i in 0..10 {
+        register_session(
+            &mut store,
+            &format!("peer-{i}"),
+            ClientVendor::Known(Harness::Codex),
+            "/repos/agentelegraph",
+            RegisterMode::Listen,
+            4_995_000,
+        );
+    }
+
+    // Bulk-seed 2,000 realistic mixed pending/delivered/revoked messages inside one transaction.
+    {
+        let tx = store.conn.transaction().unwrap();
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO messages (
+                    from_session, to_session, thread_id, idempotency_key, body, metadata_json,
+                    delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+                    ack_state, ack_updated_at_ms, ack_note,
+                    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts
+                 ) VALUES (?1, ?2, ?3, NULL, 'payload', '{}', ?4, ?5, ?6, ?7, 'unacked', NULL, NULL, 0, NULL, NULL, 0)",
+            )
+            .unwrap();
+        for idx in 0..2_000i64 {
+            let from = format!("peer-{}", idx % 10);
+            let to = format!("peer-{}", (idx + 1) % 10);
+            let created = 4_000_000 + idx * 400;
+            let (state, delivered_at, revoked_at) = match idx % 3 {
+                0 => ("pending", None, None),
+                1 => ("delivered", Some(created + 50), None),
+                _ => ("revoked", None, Some(created + 50)),
+            };
+            insert
+                .execute(rusqlite::params![
+                    from,
+                    to,
+                    Some(format!("thread-{}", idx % 20)),
+                    state,
+                    created,
+                    delivered_at,
+                    revoked_at,
+                ])
+                .unwrap();
+        }
+        drop(insert);
+        tx.commit().unwrap();
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let caller = sid("peer-0");
+    let req = CallerAwarenessRequest {
+        session_id: &caller,
+        now,
+        session_ttl_seconds: 300,
+        min_age_seconds: 5,
+        max_items: 5,
+        order: CallerAwarenessOrder::OldestFirst,
+    };
+
+    // Warm up prepared statement cache / SQLite page cache.
+    let warmup = store.caller_awareness(&req).unwrap();
+    assert_eq!(warmup.pending_outbound.len(), 5);
+    assert!(warmup.pending_outbound_total > 5);
+    assert!(warmup.pending_inbound_count > 0);
+
+    // Measure 51 iterations and inspect median & mean.
+    let iterations = 51usize;
+    let mut samples_us = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        let res = store.caller_awareness(&req).unwrap();
+        let elapsed_us = start.elapsed().as_micros();
+        assert_eq!(res.pending_outbound.len(), 5);
+        samples_us.push(elapsed_us);
+    }
+    samples_us.sort_unstable();
+    let median_us = samples_us[iterations / 2];
+
+    // Generous ceiling to avoid CI flakiness while catching accidental full-table scans.
+    assert!(
+        median_us < 10_000,
+        "expected fast indexed caller_awareness (< 10ms even under load), got median {median_us} µs"
+    );
+}

@@ -403,6 +403,9 @@ fn project_result<'a, T>(
         Err(StorageError::Io { path, message }) => Err(TestCaseError::fail(format!(
             "step {step} ({label}): unexpected {side} I/O error at {path}: {message}"
         ))),
+        Err(StorageError::Unsupported(reason)) => Err(TestCaseError::fail(format!(
+            "step {step} ({label}): unexpected {side} unsupported error: {reason}"
+        ))),
     }
 }
 

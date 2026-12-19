@@ -1,0 +1,336 @@
+//! Typed `sea-query` schema identifiers and pure SQLite expression helpers.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+use sea_query::extension::sqlite::SqliteExpr;
+use sea_query::{CaseStatement, Condition, Expr, ExprTrait, Func, Iden};
+
+use crate::core::{AckState, DomainError, RecipientStatus, SessionId, TimestampMs};
+use crate::storage::StorageError;
+
+/// SQLite `sessions` table and columns.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Sessions {
+    Table,
+    SessionId,
+    Vendor,
+    Workspace,
+    Description,
+    SupportsClaudeChannel,
+    Mode,
+    RegisteredAtMs,
+    LastSeenAtMs,
+    ExitedAtMs,
+}
+
+impl Sessions {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "sessions",
+            Self::SessionId => "session_id",
+            Self::Vendor => "vendor",
+            Self::Workspace => "workspace",
+            Self::Description => "description",
+            Self::SupportsClaudeChannel => "supports_claude_channel",
+            Self::Mode => "mode",
+            Self::RegisteredAtMs => "registered_at_ms",
+            Self::LastSeenAtMs => "last_seen_at_ms",
+            Self::ExitedAtMs => "exited_at_ms",
+        }
+    }
+}
+
+impl Iden for Sessions {
+    fn quoted(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.as_str())
+    }
+
+    fn unquoted(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// SQLite `messages` table and columns.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Messages {
+    Table,
+    Id,
+    FromSession,
+    ToSession,
+    ThreadId,
+    IdempotencyKey,
+    Body,
+    MetadataJson,
+    DeliveryState,
+    CreatedAtMs,
+    DeliveredAtMs,
+    RevokedAtMs,
+    AckState,
+    AckUpdatedAtMs,
+    AckNote,
+    RequireAck,
+    AckTimeoutSeconds,
+    AckDeadlineAtMs,
+    DeliveryAttempts,
+}
+
+impl Messages {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "messages",
+            Self::Id => "id",
+            Self::FromSession => "from_session",
+            Self::ToSession => "to_session",
+            Self::ThreadId => "thread_id",
+            Self::IdempotencyKey => "idempotency_key",
+            Self::Body => "body",
+            Self::MetadataJson => "metadata_json",
+            Self::DeliveryState => "delivery_state",
+            Self::CreatedAtMs => "created_at_ms",
+            Self::DeliveredAtMs => "delivered_at_ms",
+            Self::RevokedAtMs => "revoked_at_ms",
+            Self::AckState => "ack_state",
+            Self::AckUpdatedAtMs => "ack_updated_at_ms",
+            Self::AckNote => "ack_note",
+            Self::RequireAck => "require_ack",
+            Self::AckTimeoutSeconds => "ack_timeout_seconds",
+            Self::AckDeadlineAtMs => "ack_deadline_at_ms",
+            Self::DeliveryAttempts => "delivery_attempts",
+        }
+    }
+}
+
+impl Iden for Messages {
+    fn quoted(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.as_str())
+    }
+
+    fn unquoted(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Short table aliases for joins and correlated subqueries.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TableAlias {
+    Sessions,
+    Messages,
+    SenderSessions,
+    RecipientSessions,
+    UnreadMessages,
+}
+
+impl TableAlias {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sessions => "s",
+            Self::Messages => "m",
+            Self::SenderSessions => "sf",
+            Self::RecipientSessions => "st",
+            Self::UnreadMessages => "um",
+        }
+    }
+}
+
+impl Iden for TableAlias {
+    fn quoted(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.as_str())
+    }
+
+    fn unquoted(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Projected column aliases shared across query builders.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum QueryAlias {
+    UnreadCount,
+    Status,
+    SenderStatus,
+    RecipientStatus,
+    Key,
+    Count,
+}
+
+impl QueryAlias {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnreadCount => "unread_count",
+            Self::Status => "status",
+            Self::SenderStatus => "sender_status",
+            Self::RecipientStatus => "recipient_status",
+            Self::Key => "key",
+            Self::Count => "count",
+        }
+    }
+}
+
+impl Iden for QueryAlias {
+    fn quoted(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.as_str())
+    }
+
+    fn unquoted(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Returns `true` when `pattern` contains `*` or `?` glob wildcards.
+#[must_use]
+pub(super) fn pattern_has_wildcards(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
+/// Escapes `[` as `[[]` so SQLite's `GLOB` treats character-class brackets literally,
+/// matching `crate::core::filter::glob_match` (`wildmatch::WildMatch`) semantics.
+#[must_use]
+pub(super) fn escape_sqlite_glob(pattern: &str) -> String {
+    if !pattern.contains('[') {
+        return pattern.to_owned();
+    }
+    let mut escaped = String::with_capacity(pattern.len() + 4);
+    for ch in pattern.chars() {
+        if ch == '[' {
+            escaped.push_str("[[]");
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+/// Matches a text column using exact `=` when `pattern` has no `*`/`?` wildcards (preserving
+/// B-tree covering index lookups) and case-sensitive SQLite `GLOB` when wildcards are present.
+#[must_use]
+pub(super) fn text_match_expr(column: Expr, pattern: &str) -> Expr {
+    if pattern_has_wildcards(pattern) {
+        column.glob(escape_sqlite_glob(pattern))
+    } else {
+        column.eq(pattern)
+    }
+}
+
+/// Computes the signed Unix millisecond threshold `now - age_seconds * 1000` without clamping at `0`,
+/// so `created_at_ms <= threshold` matches zero valid rows when `age_seconds` exceeds `now`.
+#[must_use]
+pub(super) fn age_cutoff_ms(now: TimestampMs, age_seconds: u64) -> i64 {
+    let delta_ms = i64::try_from(age_seconds.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    now.as_i64().saturating_sub(delta_ms)
+}
+
+/// Collects sorted string slices from an active listener set for parameterized `IN (...)` predicates.
+#[must_use]
+pub(super) fn listener_ids(active_listeners: &BTreeSet<SessionId>) -> Vec<&str> {
+    active_listeners.iter().map(SessionId::as_str).collect()
+}
+
+/// Builds a SQLite `CASE` expression classifying a session's live [`RecipientStatus`]
+/// (`"listening"`, `"idle"`, or `"stale"`) consistently with `RecipientStatus::classify`
+/// and `classify_stored_recipient_status`.
+#[must_use]
+pub(super) fn session_status_expr(
+    session_id_expr: Expr,
+    session_alias: TableAlias,
+    stale_cutoff_ms: i64,
+    active_listeners: &[&str],
+    nullable_join: bool,
+) -> Expr {
+    let mut stale_cond = Condition::any()
+        .add(Expr::col((session_alias, Sessions::ExitedAtMs)).is_not_null())
+        .add(Expr::col((session_alias, Sessions::LastSeenAtMs)).lt(stale_cutoff_ms));
+    if nullable_join {
+        stale_cond = stale_cond.add(Expr::col((session_alias, Sessions::SessionId)).is_null());
+    }
+
+    let mut case_stmt = CaseStatement::new();
+    if !active_listeners.is_empty() {
+        case_stmt = case_stmt.case(
+            session_id_expr.is_in(active_listeners.iter().copied()),
+            RecipientStatus::Listening.as_str(),
+        );
+    }
+    case_stmt
+        .case(stale_cond, RecipientStatus::Stale.as_str())
+        .finally(RecipientStatus::Idle.as_str())
+        .into()
+}
+
+/// Builds a SQLite `=` (single value) or `IN (...)` (multiple values) predicate for a column or expression.
+#[must_use]
+pub(super) fn eq_or_in_strs(expr: Expr, values: &[&str]) -> Expr {
+    match values {
+        [single] => expr.eq(*single),
+        many => expr.is_in(many.iter().copied()),
+    }
+}
+
+/// SQLite predicate matching messages whose `require_ack` lease is expired at `now_ms`.
+#[must_use]
+pub(super) fn ack_expired_condition(msg_alias: TableAlias, now_ms: i64) -> Condition {
+    Condition::all()
+        .add(Expr::col((msg_alias, Messages::RequireAck)).eq(1i64))
+        .add(Expr::col((msg_alias, Messages::AckState)).eq(AckState::Unacked.as_str()))
+        .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).is_not_null())
+        .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).lte(now_ms))
+}
+
+/// SQLite predicate matching messages whose `require_ack` lease is NOT expired at `now_ms`.
+#[must_use]
+pub(super) fn ack_not_expired_condition(msg_alias: TableAlias, now_ms: i64) -> Condition {
+    Condition::any()
+        .add(Expr::col((msg_alias, Messages::RequireAck)).eq(0i64))
+        .add(Expr::col((msg_alias, Messages::AckState)).ne(AckState::Unacked.as_str()))
+        .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).is_null())
+        .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).gt(now_ms))
+}
+
+/// SQLite scalar `MAX(created_at_ms, COALESCE(delivered_at_ms, 0), ...)` matching `message_activity_at`.
+#[must_use]
+pub(super) fn message_activity_at_expr(msg_alias: TableAlias) -> Expr {
+    Func::cust("MAX")
+        .args([
+            Expr::col((msg_alias, Messages::CreatedAtMs)),
+            Func::coalesce([
+                Expr::col((msg_alias, Messages::DeliveredAtMs)),
+                Expr::val(0i64),
+            ])
+            .into(),
+            Func::coalesce([
+                Expr::col((msg_alias, Messages::RevokedAtMs)),
+                Expr::val(0i64),
+            ])
+            .into(),
+            Func::coalesce([
+                Expr::col((msg_alias, Messages::AckUpdatedAtMs)),
+                Expr::val(0i64),
+            ])
+            .into(),
+        ])
+        .into()
+}
+
+/// Decodes a SQL-computed `RecipientStatus` label (`"listening"`, `"idle"`, `"stale"`).
+pub(super) fn parse_recipient_status(raw: &str) -> Result<RecipientStatus, StorageError> {
+    match raw {
+        "listening" => Ok(RecipientStatus::Listening),
+        "idle" => Ok(RecipientStatus::Idle),
+        "stale" => Ok(RecipientStatus::Stale),
+        other => Err(StorageError::Domain(DomainError::InvalidDeliveryState {
+            value: format!("invalid recipient status: \"{other}\""),
+        })),
+    }
+}
+
+/// Decodes a SQLite `COUNT(*)` / `SUM(...)` integer into `usize`, clamping negative values to `0`.
+#[must_use]
+pub(super) fn decode_count(raw: i64) -> usize {
+    usize::try_from(Ord::max(raw, 0)).unwrap_or(usize::MAX)
+}
+
+/// Converts a `usize` query limit to SQLite `u64`.
+#[must_use]
+pub(super) fn limit_to_u64(limit: usize) -> u64 {
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}

@@ -476,6 +476,7 @@ fn message_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode 
         BrokerError::Storage(
             StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
+        BrokerError::Storage(StorageError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
     }
 }
 
@@ -501,6 +502,7 @@ fn register_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode
         BrokerError::Storage(
             StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
+        BrokerError::Storage(StorageError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
     }
 }
 

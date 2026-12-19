@@ -623,7 +623,7 @@ fn sqlite_migration_v9_to_v10_backfills_lease_defaults_enforces_checks_and_persi
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, MIGRATIONS.last().unwrap().0);
 
         for id in [1_i64, 2] {
             let msg = store

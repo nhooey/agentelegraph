@@ -35,6 +35,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../../migrations/0009_message_ack_status.sql"),
     ),
     (10, include_str!("../../../migrations/0010_ack_leases.sql")),
+    (
+        11,
+        include_str!("../../../migrations/0011_query_indexes.sql"),
+    ),
 ];
 
 impl SqliteStore {
