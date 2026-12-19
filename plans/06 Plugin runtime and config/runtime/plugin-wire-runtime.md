@@ -29,5 +29,5 @@ An earlier standalone `src/plugins/` implementation was removed in commit `68c2b
 ## Transition
 
 - Introduce `src/plugins/mod.rs`, `src/plugins/protocol.rs`, and `src/plugins/runtime.rs` directly alongside the first consuming plugin domain (Plan `07` or Plan `08`) so zero dead code sits unreferenced on `master`.
-- Align `docs/plugin-protocol.md` with any current `DomainError` variants (including Plan `12` errors) and export `pub mod plugins;` from `src/lib.rs`.
+- Align `docs/plugin-protocol.md` with all current `DomainError` variants (including idempotency, ack, and policy errors) and export `pub mod plugins;` from `src/lib.rs`.
 - Add golden wire-protocol and mock-plugin supervision/one-shot tests and verify `cargo test --workspace` and `nix flake check` pass cleanly.

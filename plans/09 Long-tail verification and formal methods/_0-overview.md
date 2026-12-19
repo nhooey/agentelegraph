@@ -12,17 +12,17 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-After [03 Deterministic guardrails](../03%20Deterministic%20guardrails/_0-overview.md) and core product features ([04 Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) through [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md) and [12 Multi-bot reliability and observability](../12%20Multi-bot%20reliability%20and%20observability/_0-overview.md)) land, several deeper verification and structural isolation techniques remain unimplemented:
+With deterministic guardrails (`clippy.toml`, `deny.toml`, `tests/integration/store_differential/`, `insta` snapshots) and multi-bot reliability (`docs/multi-bot-workflows.md`) already landed alongside open feature plans ([04 Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) through [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md)), several deeper verification and structural isolation techniques remain unimplemented:
 
 - `Cargo.toml` is already a Cargo workspace (`members = [".", "workarounds/harness/antigravity"]`, `resolver = "3"`, `[workspace.lints]`), yet pure domain logic (`src/core/`) still lives inside the root `agentelegraph` crate alongside `tokio`, `axum`, `rusqlite`, and `reqwest`, so only code review prevents accidental I/O imports inside core state machines and query ADTs.
-- Concurrency protocols (`WakeupHub` + `wait`/`send` + `broker_restarting` + `DELETE /mcp`, at-most-once unread alert sweeps, `Mcp-Session-Id` restart recovery, and Plan `12` ack-lease expiry) are verified by example and property tests rather than exhaustive state-space model checking.
-- Multi-hour multi-agent broker traffic, TTL expiries, unread-alert sweeps, and restart interleavings are not simulated under a seeded virtual clock (`tokio::time::pause()`) with deterministic seed replay (reusing Plan `12`'s injectable `Clock` seam on `BrokerService` when landed).
+- Concurrency protocols (`WakeupHub` + `wait`/`send` + `broker_restarting` + `DELETE /mcp`, at-most-once unread alert sweeps, `Mcp-Session-Id` restart recovery, and ack-lease expiry) are verified by example and property tests rather than exhaustive state-space model checking.
+- Multi-hour multi-agent broker traffic, TTL expiries, unread-alert sweeps, and restart interleavings are not simulated under a seeded virtual clock (`tokio::time::pause()`) with deterministic seed replay (reusing `BrokerService`'s injectable `Clock` seam in `src/broker/clock.rs`).
 - Test-suite fault-detection strength on `src/broker/` and `src/launch/exit_banner.rs` is not measured with mutation testing (`cargo-mutants`), and `skills/agentelegraph/SKILL.md` plus harness hooks lack an automated fixture-based eval suite.
 
 ## Non-goals
 
-- Fast, high-ROI static bans (`clippy.toml`), dependency hygiene (`cargo-machete`, `cargo-deny`), `proptest` store differential tests, chunk-boundary fuzzing, `insta` golden snapshots, and consolidated fast test targets belong to [03 Deterministic guardrails](../03%20Deterministic%20guardrails/_0-overview.md) (with `cargo-nextest` already wired in `nix/crane.nix` and `dev/checks/rust.nix`).
-- Core user-facing features (uniform query, unread timeout alerts, plugin runtime, multiplexer plugins, storage plugins, and multi-bot reliability) belong to plans [04](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) through [08](../08%20Storage%20plugins/_0-overview.md) and [12](../12%20Multi-bot%20reliability%20and%20observability/_0-overview.md); this plan is placed intentionally last so none of its leaves block product delivery.
+- Fast, high-ROI static bans (`clippy.toml`), dependency hygiene (`cargo-machete`, `cargo-deny`), `proptest` store differential tests, chunk-boundary fuzzing, `insta` golden snapshots, and consolidated fast test targets are already landed (`docs/development.md`, `nix/crane.nix`, `dev/checks/rust.nix`).
+- Core user-facing features (uniform query, unread timeout alerts, plugin runtime, multiplexer plugins, and storage plugins) belong to plans [04](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) through [08](../08%20Storage%20plugins/_0-overview.md); this plan is placed intentionally last so none of its leaves block product delivery.
 - External model-checking toolchains requiring JVM or Python runtimes (such as TLA+ / TLC or Alloy) are excluded in favor of pure-Rust `stateright` models that execute directly via `cargo test`.
 - Heavyweight mutation runs or LLM-backed evals must never slow down or introduce flakiness into `nix flake check`; they run as opt-in checks or dedicated local/CI apps.
 
@@ -46,7 +46,6 @@ Each leaf in this plan is independent and can be adopted on its own once its spe
 
 ```mermaid
 flowchart LR
-  guardrails["03 Deterministic guardrails"]
   query["04 Uniform query and outbound status"]
   alerts["05 Unread timeout alerts"]
   core["Architecture (crates/agentelegraph-core)"]
@@ -56,9 +55,7 @@ flowchart LR
 
   query --> core
   alerts --> stateright
-  guardrails --> dst
   alerts --> dst
-  guardrails --> mutants
 ```
 
 ## Desired state

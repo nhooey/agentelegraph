@@ -20,9 +20,9 @@ There is no unified CLI query subcommand spanning sessions, messages, unread out
 ## Desired state
 
 - `src/cli/mod.rs` exposes `agentelegraph query [sessions|messages|threads|summary]` (defaulting to `sessions` when omitted) plus ergonomic top-level shortcuts backed by the exact same `POST /query` request, with zero legacy `sessions` or `list` subcommands:
-  - `agentelegraph messages`: shorthand for `agentelegraph query messages` (preserving CLI compatibility with Plan `12`'s `agentelegraph messages`).
+  - `agentelegraph messages`: shorthand for `agentelegraph query messages` (preserving CLI compatibility with existing `agentelegraph messages` flags documented in `docs/multi-bot-workflows.md`).
   - `agentelegraph unread`: shorthand for `agentelegraph query messages --state pending`.
-  - `agentelegraph activity`: shorthand projecting Plan `12`'s live conversation and waiting-request view over `POST /query`.
+  - `agentelegraph activity`: shorthand projecting the live conversation and waiting-request view over `POST /query`.
 - `src/cli/broker/query.rs` exposes typed flags mapping directly onto `Query`: `--from`, `--to`, `--thread`, `--session`, `--vendor`, `--workspace`, `--mode`, `--state`, `--status`, `--min-age`, `--max-age`, `--created-after`, `--created-before`, `--last-seen-within`, `--group-by`, `--sort`, `--limit`, `--no-body`, and `--json`.
 - Terminal output renders clean, aligned tables tailored to each `QueryView` (`sessions` with live `STATUS` and `MODE`, `messages` with `ID`, `STATE`, `FROM`, `TO`, `THREAD`, `AGE`, and `STATUS`, `threads`, and `summary` buckets), while `--json` prints pretty-formatted `QueryResponse` JSON.
 - `src/cli/broker/sessions.rs` does not exist; `src/cli/broker/query.rs` owns all CLI query subcommands.
@@ -30,5 +30,5 @@ There is no unified CLI query subcommand spanning sessions, messages, unread out
 ## Transition
 
 - Create `src/cli/broker/query.rs` translating CLI flags into `Query`, calling `BrokerClient::query`, and formatting aligned terminal tables or JSON output for all four views.
-- Replace `Command::Sessions` with `Command::Query`, `Command::Messages`, and `Command::Unread` (and route `Command::Activity` when Plan `12` is present) in `src/cli/mod.rs` and `src/cli/broker/mod.rs`, removing `src/cli/broker/sessions.rs`.
+- Replace `Command::Sessions` with `Command::Query`, `Command::Messages`, and `Command::Unread`, routing `Command::Activity` over `POST /query` in `src/cli/mod.rs` and `src/cli/broker/mod.rs`, and remove `src/cli/broker/sessions.rs`.
 - Add CLI argument-parsing and table-rendering unit tests covering all views, filter flags, `--json` output, and empty-result messages.

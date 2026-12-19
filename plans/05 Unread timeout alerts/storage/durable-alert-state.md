@@ -15,7 +15,7 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-`migrations/0003_revoked_state.sql` through `migrations/0006_session_exited_at.sql` occupy versions `3`–`6`, [Multi-bot reliability and observability](../../12%20Multi-bot%20reliability%20and%20observability/_0-overview.md) reserves versions `7`–`10`, and [Uniform query and outbound status](../../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md) reserves `migrations/0011_query_indexes.sql` (version `11`).
+`migrations/0003_revoked_state.sql` through `migrations/0011_query_indexes.sql` occupy versions `3`–`11` (with `0011_query_indexes.sql` owned by [Uniform query and outbound status](../../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md)).
 `BrokerStore` (`src/storage/mod.rs`), `BrokerState` (`src/core/state.rs`), `InMemoryStore`, and `SqliteStore` (`src/storage/sqlite/`) have no `unread_alert_at_ms` / `unread_alert_sent_at_ms` columns or atomic `claim_due_unread_alerts` method.
 
 ## Desired state
