@@ -36,6 +36,8 @@ let
       ../plugins
       ../skills/agentelegraph/SKILL.md
       ../tests/fixtures
+      (lib.fileset.fileFilter (file: file.hasExt "snap") ../src)
+      (lib.fileset.fileFilter (file: file.hasExt "snap") ../tests)
     ];
     cargoExtraArgs = "--no-default-features";
     nativeBuildInputs = [ pkgs.pkg-config ];

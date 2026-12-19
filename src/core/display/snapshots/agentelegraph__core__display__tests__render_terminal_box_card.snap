@@ -1,0 +1,13 @@
+---
+source: src/core/display/tests.rs
+expression: plain
+---
+╭──────────────────────────────────────────╮
+│ 📤 ❯❯❯ 🤖·peer-日本語  🧵·"✨ release"   │
+│ 🔖·7                                     │
+├──────────────────────────────────────────┤
+│ 中文测试 café ✅ ⚠️ ⏳ ✨ status ok      │
+│                                          │
+│ Wrapping long paragraph cleanly inside a │
+│ narrow terminal box.                     │
+╰──────────────────────────────────────────╯

@@ -5,10 +5,32 @@ use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
 
 use crate::core::model::{PeerSummary, RegisterMode};
 
-use super::card::{CardRenderContext, MessageCard, format_message_card};
-use super::format::{DisplayFormat, RenderTarget, format_denoted_field};
+use super::card::{CardRenderContext, MessageCard, format_badge, format_message_card};
+use super::format::{DisplayFormat, RenderTarget};
 use super::format_registration_with_style;
+use super::ir::{
+    BadgeStyle, ColumnAlign, DisplayBadge, SessionsTable, SessionsTableRow, TableColumn,
+};
 use super::wrap::strip_ansi_and_backticks_width;
+
+const SESSION_TABLE_COLUMNS: [TableColumn; 4] = [
+    TableColumn {
+        label: "Session",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Vendor",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Unread",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Workspace",
+        align: ColumnAlign::Left,
+    },
+];
 
 /// Minimal borrowed fields needed to render a row in an active-sessions listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,29 +52,55 @@ impl<'a> From<&'a PeerSummary> for SessionRow<'a> {
     }
 }
 
-/// Formats active sessions using [`DisplayFormat`] and [`RenderTarget`].
-pub fn format_sessions_with_style(
-    rows: &[SessionRow<'_>],
-    fmt: &DisplayFormat,
-    target: RenderTarget,
-) -> String {
-    let count_text = rows.len().to_string();
-    let count_part = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
-        &count_text,
-        true,
-        false,
-        target,
-    );
-    let header = format!("{} {count_part}", fmt.sessions_prefix);
-    if rows.is_empty() {
+/// Builds a pure [`SessionsTable`] IR from active-session rows and [`DisplayFormat`].
+pub fn build_sessions_table(rows: &[SessionRow<'_>], fmt: &DisplayFormat) -> SessionsTable {
+    SessionsTable {
+        prefix: fmt.sessions_prefix.clone(),
+        count_badge: DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: rows.len().to_string(),
+            style: BadgeStyle::Code,
+        },
+        columns: SESSION_TABLE_COLUMNS.to_vec(),
+        rows: rows
+            .iter()
+            .map(|row| SessionsTableRow {
+                session_id: row.session_id.to_owned(),
+                vendor: row.vendor.to_owned(),
+                unread_count: row.unread_count,
+                workspace: row.workspace.to_owned(),
+            })
+            .collect(),
+    }
+}
+
+/// Projects a [`SessionsTable`] IR into Markdown, plain text, or Unicode box-drawn terminal output.
+pub fn render_table(table: &SessionsTable, fmt: &DisplayFormat, target: RenderTarget) -> String {
+    let count_part = format_badge(&table.count_badge, fmt, target);
+    let header = format!("{} {count_part}", table.prefix);
+    if table.rows.is_empty() {
         return header;
     }
 
     match target {
         RenderTarget::Markdown => {
-            let md_rows = rows
+            let header_row = table
+                .columns
+                .iter()
+                .map(|col| col.label)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let align_row = table
+                .columns
+                .iter()
+                .map(|col| match col.align {
+                    ColumnAlign::Left => "---",
+                    ColumnAlign::Right => "---:",
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let md_rows = table
+                .rows
                 .iter()
                 .map(|row| {
                     format!(
@@ -62,22 +110,29 @@ pub fn format_sessions_with_style(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!(
-                "{header}\n\n| Session | Vendor | Unread | Workspace |\n| --- | --- | ---: | --- |\n{md_rows}"
-            )
+            format!("{header}\n\n| {header_row} |\n| {align_row} |\n{md_rows}")
         }
         RenderTarget::Plain | RenderTarget::Terminal { .. } => {
             let color = matches!(target, RenderTarget::Terminal { color: true });
-            let table = build_sessions_table(rows, color);
-            format!("{header}\n\n{table}")
+            let rendered = build_comfy_sessions_table(table, color);
+            format!("{header}\n\n{rendered}")
         }
     }
 }
 
-fn header_cell(label: &str, alignment: Option<CellAlignment>, color: bool) -> Cell {
-    let cell = match alignment {
-        Some(align) => Cell::new(label).set_alignment(align),
-        None => Cell::new(label),
+/// Formats active sessions using [`DisplayFormat`] and [`RenderTarget`].
+pub fn format_sessions_with_style(
+    rows: &[SessionRow<'_>],
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    render_table(&build_sessions_table(rows, fmt), fmt, target)
+}
+
+fn header_cell(column: TableColumn, color: bool) -> Cell {
+    let cell = match column.align {
+        ColumnAlign::Left => Cell::new(column.label),
+        ColumnAlign::Right => Cell::new(column.label).set_alignment(CellAlignment::Right),
     };
     if color {
         cell.add_attribute(Attribute::Bold)
@@ -86,29 +141,24 @@ fn header_cell(label: &str, alignment: Option<CellAlignment>, color: bool) -> Ce
     }
 }
 
-fn build_sessions_table(rows: &[SessionRow<'_>], color: bool) -> Table {
+fn build_comfy_sessions_table(ir: &SessionsTable, color: bool) -> Table {
     let mut table = Table::new();
     table.load_preset(UTF8_FULL).force_no_tty();
     if color {
         table.enforce_styling();
     }
-    table.set_header([
-        header_cell("Session", None, color),
-        header_cell("Vendor", None, color),
-        header_cell("Unread", Some(CellAlignment::Right), color),
-        header_cell("Workspace", None, color),
-    ]);
-    for row in rows {
+    table.set_header(ir.columns.iter().map(|&col| header_cell(col, color)));
+    for row in &ir.rows {
         let session_cell = if color {
-            Cell::new(row.session_id).fg(Color::Cyan)
+            Cell::new(&row.session_id).fg(Color::Cyan)
         } else {
-            Cell::new(row.session_id)
+            Cell::new(&row.session_id)
         };
         table.add_row([
             session_cell,
-            Cell::new(row.vendor),
+            Cell::new(&row.vendor),
             Cell::new(row.unread_count).set_alignment(CellAlignment::Right),
-            Cell::new(row.workspace),
+            Cell::new(&row.workspace),
         ]);
     }
     table

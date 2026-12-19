@@ -81,6 +81,7 @@ portable-pty = "0.9"
 rustix = { version = "1", features = ["process", "termios"] }
 
 [dev-dependencies]
+insta = { version = "1", features = ["json"] }
 proptest = "1"
 
 [workspace.lints.rust]

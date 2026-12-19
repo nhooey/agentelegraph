@@ -17,6 +17,7 @@
 mod activity;
 mod card;
 mod format;
+mod ir;
 mod table;
 mod tool_card;
 mod wrap;
@@ -30,19 +31,25 @@ use self::format::format_denoted_field;
 
 pub use self::activity::format_activity_snapshot;
 pub use self::card::{
-    CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, format_message_card,
-    format_message_with_style, format_multi_message_card, format_multi_message_with_style,
-    format_outbound_confirmation_with_style,
+    CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
+    build_multi_message_card, build_outbound_confirmation_card, build_registration_card,
+    build_revoke_card, format_message_card, format_message_with_style, format_multi_message_card,
+    format_multi_message_with_style, format_outbound_confirmation_with_style, render_card,
+    render_markdown, render_plain, render_terminal,
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,
     format_humantime_ms, format_relative_age, format_utc_timestamp, parse_columns_env,
 };
-pub use self::table::{
-    SessionRow, format_sessions_with_style, render_example_exchange,
-    render_example_exchange_with_width,
+pub use self::ir::{
+    BadgeStyle, CardRecipient, CardRecipients, ColumnAlign, DisplayBadge, DisplayCard, DisplayView,
+    SessionsTable, SessionsTableRow, TableColumn,
 };
-pub use self::tool_card::format_tool_result_card;
+pub use self::table::{
+    SessionRow, build_sessions_table, format_sessions_with_style, render_example_exchange,
+    render_example_exchange_with_width, render_table,
+};
+pub use self::tool_card::{build_tool_result_view, format_tool_result_card, render_view};
 
 /// How an interactive agent harness displays `agentelegraph` cards and confirmations
 /// to the human user.
@@ -274,26 +281,13 @@ pub fn format_revoke_with_style(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
-    let session_part = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
-        to_session,
-        true,
-        false,
-        target,
-    );
-    let id_text = id.to_string();
-    let seq_part = format_denoted_field(
-        &fmt.sequence_emoji,
-        &fmt.field_connector,
-        &id_text,
-        true,
-        false,
-        target,
-    );
-    format!(
-        "↩️ ❯ {session_part}{}{seq_part} revoked",
-        fmt.group_separator
+    render_card(
+        &build_revoke_card(to_session, id, fmt),
+        &CardRenderContext {
+            fmt,
+            target,
+            terminal_width: None,
+        },
     )
 }
 
@@ -304,20 +298,7 @@ pub fn format_registration_with_style(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
-    let session = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
-        session_id,
-        true,
-        false,
-        target,
-    );
-    let status = match mode {
-        RegisterMode::Listen => "listening for inbound messages",
-        RegisterMode::OnDemand => "registered, check inbox on demand",
-        RegisterMode::SendOnly => "registered, send-only",
-    };
-    format!("{} {session} {status}", fmt.register_prefix)
+    format_registration_with_style_and_duration(session_id, mode, None, fmt, target)
 }
 
 /// Formats a registration status line with an optional end-to-end duration suffix
@@ -329,9 +310,12 @@ pub fn format_registration_with_style_and_duration(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
-    let base = format_registration_with_style(session_id, mode, fmt, target);
-    match duration_ms {
-        Some(ms) => format!("{base} ({})", format_humantime_ms(ms)),
-        None => base,
-    }
+    render_card(
+        &build_registration_card(session_id, mode, duration_ms, fmt),
+        &CardRenderContext {
+            fmt,
+            target,
+            terminal_width: None,
+        },
+    )
 }

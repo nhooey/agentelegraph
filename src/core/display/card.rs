@@ -1,9 +1,12 @@
-//! Single-recipient and multi-recipient message card formatters.
+//! Single-recipient and multi-recipient message card builders and target renderers.
+
+use crate::core::model::RegisterMode;
 
 use super::format::{
-    AGE_EMOJI, DisplayFormat, RenderTarget, format_denoted_field, format_optional_underline,
-    normalized_body_lines, normalized_thread_id, repeat_rule_chars,
+    AGE_EMOJI, DisplayFormat, RenderTarget, format_denoted_field, format_humantime_ms,
+    format_optional_underline, normalized_body_lines, normalized_thread_id, repeat_rule_chars,
 };
+use super::ir::{BadgeStyle, CardRecipient, CardRecipients, DisplayBadge, DisplayCard};
 use super::wrap::{strip_ansi_and_backticks_width, visible_width_ansi, wrap_ansi_line_to_width};
 
 const MARKDOWN_CARD_DIVIDER_CHAR: char = '┄';
@@ -42,6 +45,291 @@ pub struct MultiMessageCard<'a> {
     pub thread_id: Option<&'a str>,
     pub body: &'a str,
     pub dry_run: bool,
+}
+
+pub(super) fn format_badge(
+    badge: &DisplayBadge,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    let (as_code, as_quoted) = match badge.style {
+        BadgeStyle::Code => (true, false),
+        BadgeStyle::Quoted => (false, true),
+    };
+    format_denoted_field(
+        &badge.emoji,
+        &fmt.field_connector,
+        &badge.value,
+        as_code,
+        as_quoted,
+        target,
+    )
+}
+
+fn thread_badge(thread_id: Option<&str>, fmt: &DisplayFormat) -> Option<DisplayBadge> {
+    normalized_thread_id(thread_id).map(|thread| DisplayBadge {
+        emoji: fmt.thread_emoji.clone(),
+        value: thread.to_owned(),
+        style: if fmt.quote_thread {
+            BadgeStyle::Quoted
+        } else {
+            BadgeStyle::Code
+        },
+    })
+}
+
+fn message_header_badges(
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    sent_age: Option<&str>,
+    fmt: &DisplayFormat,
+) -> Vec<DisplayBadge> {
+    let session_badge = DisplayBadge {
+        emoji: fmt.session_emoji.clone(),
+        value: peer_session.to_owned(),
+        style: BadgeStyle::Code,
+    };
+    let seq_badge = DisplayBadge {
+        emoji: fmt.sequence_emoji.clone(),
+        value: id.to_string(),
+        style: BadgeStyle::Code,
+    };
+    let age_badge = sent_age
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|age| DisplayBadge {
+            emoji: AGE_EMOJI.to_owned(),
+            value: age.to_owned(),
+            style: BadgeStyle::Code,
+        });
+
+    [
+        Some(session_badge),
+        thread_badge(thread_id, fmt),
+        Some(seq_badge),
+        age_badge,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Builds a pure [`DisplayCard`] IR from a [`MessageCard`] and [`DisplayFormat`].
+pub fn build_message_card(card: &MessageCard<'_>, fmt: &DisplayFormat) -> DisplayCard {
+    DisplayCard {
+        prefix: card.prefix.to_owned(),
+        badges: message_header_badges(
+            card.peer_session,
+            card.thread_id,
+            card.id,
+            card.sent_age,
+            fmt,
+        ),
+        suffix: None,
+        recipients: None,
+        body_lines: normalized_body_lines(card.body)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+        warnings: Vec::new(),
+        underline_when_empty: true,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for a concise single-recipient outbound confirmation header.
+pub fn build_outbound_confirmation_card(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    DisplayCard {
+        prefix: prefix.to_owned(),
+        badges: message_header_badges(peer_session, thread_id, id, None, fmt),
+        suffix: None,
+        recipients: None,
+        body_lines: Vec::new(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR from a [`MultiMessageCard`] and [`DisplayFormat`].
+pub fn build_multi_message_card(card: &MultiMessageCard<'_>, fmt: &DisplayFormat) -> DisplayCard {
+    let count = card.recipients.len();
+    let count_label = if count == 1 {
+        "1 recipient".to_owned()
+    } else {
+        format!("{count} recipients")
+    };
+    let session_badge = DisplayBadge {
+        emoji: fmt.session_emoji.clone(),
+        value: count_label,
+        style: BadgeStyle::Code,
+    };
+
+    let ids: Vec<i64> = card
+        .recipients
+        .iter()
+        .filter_map(|r| r.message_id)
+        .collect();
+    let seq_badge = if card.dry_run || ids.is_empty() {
+        None
+    } else {
+        let id_summary = match ids.as_slice() {
+            [only] => only.to_string(),
+            [a, b] => format!("{a}, {b}"),
+            [a, b, c] => format!("{a}, {b}, {c}"),
+            [first, .., last] => format!("{first}..={last}"),
+            [] => String::new(),
+        };
+        Some(DisplayBadge {
+            emoji: fmt.sequence_emoji.clone(),
+            value: id_summary,
+            style: BadgeStyle::Code,
+        })
+    };
+
+    let badges = [
+        Some(session_badge),
+        thread_badge(card.thread_id, fmt),
+        seq_badge,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let prefix = if card.dry_run {
+        format!("{} [dry-run]", card.prefix)
+    } else {
+        card.prefix.to_owned()
+    };
+    let recipients = CardRecipients {
+        label: if card.dry_run {
+            "Matched"
+        } else {
+            "Recipients"
+        },
+        entries: card
+            .recipients
+            .iter()
+            .map(|item| CardRecipient {
+                session_id: item.session_id.to_owned(),
+                message_id: item.message_id,
+            })
+            .collect(),
+    };
+
+    DisplayCard {
+        prefix,
+        badges,
+        suffix: None,
+        recipients: Some(recipients),
+        body_lines: normalized_body_lines(card.body)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for a message revocation confirmation.
+pub fn build_revoke_card(to_session: &str, id: i64, fmt: &DisplayFormat) -> DisplayCard {
+    DisplayCard {
+        prefix: "↩️ ❯".to_owned(),
+        badges: vec![
+            DisplayBadge {
+                emoji: fmt.session_emoji.clone(),
+                value: to_session.to_owned(),
+                style: BadgeStyle::Code,
+            },
+            DisplayBadge {
+                emoji: fmt.sequence_emoji.clone(),
+                value: id.to_string(),
+                style: BadgeStyle::Code,
+            },
+        ],
+        suffix: Some("revoked".to_owned()),
+        recipients: None,
+        body_lines: Vec::new(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for a session registration status line.
+pub fn build_registration_card(
+    session_id: &str,
+    mode: RegisterMode,
+    duration_ms: Option<u64>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let status = match mode {
+        RegisterMode::Listen => "listening for inbound messages",
+        RegisterMode::OnDemand => "registered, check inbox on demand",
+        RegisterMode::SendOnly => "registered, send-only",
+    };
+    let suffix = match duration_ms {
+        Some(ms) => format!("{status} ({})", format_humantime_ms(ms)),
+        None => status.to_owned(),
+    };
+    DisplayCard {
+        prefix: fmt.register_prefix.clone(),
+        badges: vec![DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: session_id.to_owned(),
+            style: BadgeStyle::Code,
+        }],
+        suffix: Some(suffix),
+        recipients: None,
+        body_lines: Vec::new(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+fn format_header_line(card: &DisplayCard, fmt: &DisplayFormat, target: RenderTarget) -> String {
+    let meta = card
+        .badges
+        .iter()
+        .map(|badge| format_badge(badge, fmt, target))
+        .collect::<Vec<_>>()
+        .join(&fmt.group_separator);
+    let base = if meta.is_empty() {
+        card.prefix.clone()
+    } else {
+        format!("{} {meta}", card.prefix)
+    };
+    match card.suffix.as_deref() {
+        Some(suffix) => format!("{base} {suffix}"),
+        None => base,
+    }
+}
+
+fn format_recipients_line(recipients: &CardRecipients, target: RenderTarget) -> String {
+    let summary = if recipients.entries.is_empty() {
+        "(none)".to_owned()
+    } else {
+        recipients
+            .entries
+            .iter()
+            .map(|entry| match (target, entry.message_id) {
+                (RenderTarget::Markdown, Some(id)) => format!("`{}` (#{id})", entry.session_id),
+                (RenderTarget::Markdown, None) => format!("`{}`", entry.session_id),
+                (RenderTarget::Plain | RenderTarget::Terminal { .. }, Some(id)) => {
+                    format!("{} (#{id})", entry.session_id)
+                }
+                (RenderTarget::Plain | RenderTarget::Terminal { .. }, None) => {
+                    entry.session_id.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{}: {summary}", recipients.label)
 }
 
 fn markdown_divider_width(
@@ -161,53 +449,161 @@ fn format_terminal_box_lines(
         .collect()
 }
 
-fn format_message_header_line(
-    prefix: &str,
-    peer_session: &str,
-    thread_id: Option<&str>,
-    id: i64,
-    sent_age: Option<&str>,
+fn append_warnings(base: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        base
+    } else {
+        format!("{base}\n\n{}", warnings.join("\n"))
+    }
+}
+
+fn render_unframed_card(
+    header_line: &str,
+    recipients_line: Option<&str>,
+    body_lines: &[&str],
     fmt: &DisplayFormat,
     target: RenderTarget,
+    terminal_width: Option<u16>,
 ) -> String {
-    let session_part = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
-        peer_session,
-        true,
-        false,
-        target,
-    );
-    let id_text = id.to_string();
-    let seq_part = format_denoted_field(
-        &fmt.sequence_emoji,
-        &fmt.field_connector,
-        &id_text,
-        true,
-        false,
-        target,
-    );
-    let thread_part = normalized_thread_id(thread_id).map(|thread| {
-        format_denoted_field(
-            &fmt.thread_emoji,
-            &fmt.field_connector,
-            thread,
-            !fmt.quote_thread,
-            fmt.quote_thread,
-            target,
-        )
-    });
-    let age_part = sent_age
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|age| format_denoted_field(AGE_EMOJI, &fmt.field_connector, age, true, false, target));
-    let meta = [Some(session_part), thread_part, Some(seq_part), age_part]
-        .into_iter()
-        .flatten()
+    let normalized_body = body_lines
+        .iter()
+        .map(|line| if line.trim().is_empty() { "" } else { *line })
         .collect::<Vec<_>>()
-        .join(&fmt.group_separator);
+        .join("\n");
+    let header = format_optional_underline(header_line, fmt, target, terminal_width);
+    if let Some(recipients) = recipients_line {
+        format!("{header}\n{recipients}\n{normalized_body}")
+    } else if matches!(target, RenderTarget::Plain) || fmt.underline_headers {
+        format!("{header}\n{normalized_body}")
+    } else {
+        format!("{header}\n\n{normalized_body}")
+    }
+}
 
-    format!("{prefix} {meta}")
+/// Projects a [`DisplayCard`] into GFM Markdown output.
+pub fn render_markdown(
+    card: &DisplayCard,
+    fmt: &DisplayFormat,
+    terminal_width: Option<u16>,
+) -> String {
+    let target = RenderTarget::Markdown;
+    let header_line = format_header_line(card, fmt, target);
+    let recipients_line = card
+        .recipients
+        .as_ref()
+        .map(|r| format_recipients_line(r, target));
+    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+
+    let base = if body_refs.is_empty() {
+        if let Some(recipients) = recipients_line {
+            format!("{header_line}  \n{recipients}")
+        } else if card.underline_when_empty {
+            format_optional_underline(&header_line, fmt, target, terminal_width)
+        } else {
+            header_line
+        }
+    } else if fmt.frame_body {
+        let mut header_refs = vec![header_line.as_str()];
+        if let Some(recipients) = recipients_line.as_deref() {
+            header_refs.push(recipients);
+        }
+        format_markdown_blockquote_card(&header_refs, &body_refs, fmt, terminal_width)
+    } else {
+        render_unframed_card(
+            &header_line,
+            recipients_line.as_deref(),
+            &body_refs,
+            fmt,
+            target,
+            terminal_width,
+        )
+    };
+
+    append_warnings(base, &card.warnings)
+}
+
+/// Projects a [`DisplayCard`] into terminal output (rounded box frame or unframed).
+pub fn render_terminal(
+    card: &DisplayCard,
+    fmt: &DisplayFormat,
+    color: bool,
+    terminal_width: Option<u16>,
+) -> String {
+    let target = RenderTarget::Terminal { color };
+    let header_line = format_header_line(card, fmt, target);
+    let recipients_line = card
+        .recipients
+        .as_ref()
+        .map(|r| format_recipients_line(r, target));
+    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+
+    let base = if body_refs.is_empty() {
+        if let Some(recipients) = recipients_line {
+            format!("{header_line}\n{recipients}")
+        } else if card.underline_when_empty {
+            format_optional_underline(&header_line, fmt, target, terminal_width)
+        } else {
+            header_line
+        }
+    } else if fmt.frame_body {
+        let mut header_refs = vec![header_line.as_str()];
+        if let Some(recipients) = recipients_line.as_deref() {
+            header_refs.push(recipients);
+        }
+        format_terminal_box_lines(&header_refs, &body_refs, fmt, color, terminal_width).join("\n")
+    } else {
+        render_unframed_card(
+            &header_line,
+            recipients_line.as_deref(),
+            &body_refs,
+            fmt,
+            target,
+            terminal_width,
+        )
+    };
+
+    append_warnings(base, &card.warnings)
+}
+
+/// Projects a [`DisplayCard`] into compact plain text (no backticks, frames, or ANSI escapes).
+pub fn render_plain(card: &DisplayCard, fmt: &DisplayFormat) -> String {
+    let target = RenderTarget::Plain;
+    let header_line = format_header_line(card, fmt, target);
+    let recipients_line = card
+        .recipients
+        .as_ref()
+        .map(|r| format_recipients_line(r, target));
+    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+
+    let base = if body_refs.is_empty() {
+        if let Some(recipients) = recipients_line {
+            format!("{header_line}\n{recipients}")
+        } else {
+            header_line
+        }
+    } else {
+        render_unframed_card(
+            &header_line,
+            recipients_line.as_deref(),
+            &body_refs,
+            fmt,
+            target,
+            None,
+        )
+    };
+
+    append_warnings(base, &card.warnings)
+}
+
+/// Projects a [`DisplayCard`] using the target and width in [`CardRenderContext`].
+pub fn render_card(card: &DisplayCard, ctx: &CardRenderContext<'_>) -> String {
+    match ctx.target {
+        RenderTarget::Plain => render_plain(card, ctx.fmt),
+        RenderTarget::Markdown => render_markdown(card, ctx.fmt, ctx.terminal_width),
+        RenderTarget::Terminal { color } => {
+            render_terminal(card, ctx.fmt, color, ctx.terminal_width)
+        }
+    }
 }
 
 /// Formats a concise single-recipient outbound delivery confirmation header without echoing the body.
@@ -219,50 +615,20 @@ pub fn format_outbound_confirmation_with_style(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
-    format_message_header_line(prefix, peer_session, thread_id, id, None, fmt, target)
+    let card = build_outbound_confirmation_card(prefix, peer_session, thread_id, id, fmt);
+    render_card(
+        &card,
+        &CardRenderContext {
+            fmt,
+            target,
+            terminal_width: None,
+        },
+    )
 }
 
 /// Formats a single-peer message card using typed [`MessageCard`] and [`CardRenderContext`].
 pub fn format_message_card(card: &MessageCard<'_>, ctx: &CardRenderContext<'_>) -> String {
-    let fmt = ctx.fmt;
-    let target = ctx.target;
-    let header_line = format_message_header_line(
-        card.prefix,
-        card.peer_session,
-        card.thread_id,
-        card.id,
-        card.sent_age,
-        fmt,
-        target,
-    );
-    let body_lines = normalized_body_lines(card.body);
-    if body_lines.is_empty() {
-        return format_optional_underline(&header_line, fmt, target, ctx.terminal_width);
-    }
-
-    match (fmt.frame_body, target) {
-        (true, RenderTarget::Markdown) => {
-            format_markdown_blockquote_card(&[&header_line], &body_lines, fmt, ctx.terminal_width)
-        }
-        (true, RenderTarget::Terminal { color }) => {
-            format_terminal_box_lines(&[&header_line], &body_lines, fmt, color, ctx.terminal_width)
-                .join("\n")
-        }
-        (true | false, RenderTarget::Plain)
-        | (false, RenderTarget::Markdown | RenderTarget::Terminal { .. }) => {
-            let normalized_body = body_lines
-                .iter()
-                .map(|line| if line.trim().is_empty() { "" } else { *line })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let header = format_optional_underline(&header_line, fmt, target, ctx.terminal_width);
-            if matches!(target, RenderTarget::Plain) || fmt.underline_headers {
-                format!("{header}\n{normalized_body}")
-            } else {
-                format!("{header}\n\n{normalized_body}")
-            }
-        }
-    }
+    render_card(&build_message_card(card, ctx.fmt), ctx)
 }
 
 /// Formats a peer message (inbound or outbound) using [`DisplayFormat`] and [`RenderTarget`]
@@ -299,130 +665,7 @@ pub fn format_multi_message_card(
     card: &MultiMessageCard<'_>,
     ctx: &CardRenderContext<'_>,
 ) -> String {
-    let fmt = ctx.fmt;
-    let target = ctx.target;
-    let count = card.recipients.len();
-    let count_label = if count == 1 {
-        "1 recipient".to_owned()
-    } else {
-        format!("{count} recipients")
-    };
-    let session_part = format_denoted_field(
-        &fmt.session_emoji,
-        &fmt.field_connector,
-        &count_label,
-        true,
-        false,
-        target,
-    );
-
-    let ids: Vec<i64> = card
-        .recipients
-        .iter()
-        .filter_map(|r| r.message_id)
-        .collect();
-    let seq_part = if card.dry_run || ids.is_empty() {
-        None
-    } else {
-        let id_summary = match ids.as_slice() {
-            [only] => only.to_string(),
-            [a, b] => format!("{a}, {b}"),
-            [a, b, c] => format!("{a}, {b}, {c}"),
-            [first, .., last] => format!("{first}..={last}"),
-            [] => String::new(),
-        };
-        Some(format_denoted_field(
-            &fmt.sequence_emoji,
-            &fmt.field_connector,
-            &id_summary,
-            true,
-            false,
-            target,
-        ))
-    };
-
-    let thread_part = normalized_thread_id(card.thread_id).map(|thread| {
-        format_denoted_field(
-            &fmt.thread_emoji,
-            &fmt.field_connector,
-            thread,
-            !fmt.quote_thread,
-            fmt.quote_thread,
-            target,
-        )
-    });
-    let meta = [Some(session_part), thread_part, seq_part]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(&fmt.group_separator);
-    let header_line = if card.dry_run {
-        format!("{} [dry-run] {meta}", card.prefix)
-    } else {
-        format!("{} {meta}", card.prefix)
-    };
-
-    let recipients_label = if card.dry_run {
-        "Matched"
-    } else {
-        "Recipients"
-    };
-    let recipients_summary = if card.recipients.is_empty() {
-        "(none)".to_owned()
-    } else {
-        card.recipients
-            .iter()
-            .map(|item| match (target, item.message_id) {
-                (RenderTarget::Markdown, Some(id)) => format!("`{}` (#{id})", item.session_id),
-                (RenderTarget::Markdown, None) => format!("`{}`", item.session_id),
-                (RenderTarget::Plain | RenderTarget::Terminal { .. }, Some(id)) => {
-                    format!("{} (#{id})", item.session_id)
-                }
-                (RenderTarget::Plain | RenderTarget::Terminal { .. }, None) => {
-                    item.session_id.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let recipients_line = format!("{recipients_label}: {recipients_summary}");
-
-    let body_lines = normalized_body_lines(card.body);
-    if body_lines.is_empty() {
-        return match target {
-            RenderTarget::Markdown => format!("{header_line}  \n{recipients_line}"),
-            RenderTarget::Plain | RenderTarget::Terminal { .. } => {
-                format!("{header_line}\n{recipients_line}")
-            }
-        };
-    }
-
-    match (fmt.frame_body, target) {
-        (true, RenderTarget::Markdown) => format_markdown_blockquote_card(
-            &[&header_line, &recipients_line],
-            &body_lines,
-            fmt,
-            ctx.terminal_width,
-        ),
-        (true, RenderTarget::Terminal { color }) => format_terminal_box_lines(
-            &[&header_line, &recipients_line],
-            &body_lines,
-            fmt,
-            color,
-            ctx.terminal_width,
-        )
-        .join("\n"),
-        (true | false, RenderTarget::Plain)
-        | (false, RenderTarget::Markdown | RenderTarget::Terminal { .. }) => {
-            let normalized_body = body_lines
-                .iter()
-                .map(|line| if line.trim().is_empty() { "" } else { *line })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let header = format_optional_underline(&header_line, fmt, target, ctx.terminal_width);
-            format!("{header}\n{recipients_line}\n{normalized_body}")
-        }
-    }
+    render_card(&build_multi_message_card(card, ctx.fmt), ctx)
 }
 
 /// Formats a multi-recipient (or dry-run) outbound message using [`DisplayFormat`] and
