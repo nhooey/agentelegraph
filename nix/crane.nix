@@ -31,6 +31,9 @@ let
       ../clippy.toml
       ../config
       ../deny.toml
+      ../docs/cli-and-mcp.md
+      ../docs/multi-bot-workflows.md
+      ../docs/networking.md
       ../migrations
       ../nix/modules/launchd-agent.plist.in
       ../plugins

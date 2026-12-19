@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - idempotency-keys
   - permanent-bot-identities
@@ -14,10 +14,10 @@ touches:
   - docs/cli-and-mcp.md
   - docs/multi-bot-workflows.md
   - docs/networking.md
+  - nix/crane.nix
   - skills/agentelegraph/SKILL.md
   - src/config/model.rs
   - tests/config_cli.rs
-observed-commit: 9c9f6b6
 ---
 
 # Networking and operator how-to guides
@@ -41,7 +41,7 @@ observed-commit: 9c9f6b6
 - `docs/multi-bot-workflows.md` provides concise, task-oriented how-to recipes covering:
   - **Permanent identities and vendor switches:** configuring `sessions.identities` via `secret_env` / `secret_file` and switching a bot across harnesses (`claude-code` -> `codex`) while pulling prior thread history via `agentelegraph messages` or `register.include_recent_messages`.
   - **Idempotency and explicit acknowledgments:** sending idempotent requests (`idempotency_key`), reporting recipient progress (`ack_message` / `agentelegraph ack` for `accepted`, `started`, `finished`, `failed`), inspecting status (`agentelegraph status --message`), and opting into crash-visible leases (`require_ack`, `ack_timeout_seconds`, `messages.redeliver_on_ack_timeout`).
-  - **Messaging ACLs and broadcast gating:** authoring `policy.default_allow`, `policy.allow_broadcast_by_default`, and `policy.rules` (`allow_to`, `deny_to`, `allow_broadcast`).
+  - **Additive messaging grants and identity roles:** authoring `sessions.identities.<name>.roles`, `policy.enforce`, and purely additive `policy.grants` (`from`, `to`, `broadcast: true`).
   - **Live activity monitoring:** inspecting peer conversations, waiting requests, and elapsed wait durations with `agentelegraph activity`.
 - `README.md`, `docs/cli-and-mcp.md`, and `skills/agentelegraph/SKILL.md` link both guides in the `Documentation` table, update *Features* and *Not built yet*, and reflect every added CLI subcommand, flag, config key, and MCP field (one sentence per line, zero private repo names, local home paths, or hostnames).
 - Automated tests in `tests/config_cli.rs` validate the documented `sessions.identities`, `messages`, and `policy` YAML snippets from `docs/multi-bot-workflows.md` and `docs/networking.md` through `agentelegraph config check` and verify documented CLI subcommands and flags against the compiled `agentelegraph` binary so docs stay strictly in sync with schema and CLI behavior.

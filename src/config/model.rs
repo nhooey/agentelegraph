@@ -45,7 +45,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Loopback interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1" or "::1").
+    /// Loopback or private VPN interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1", "::1", or a Tailscale/WireGuard IP).
     pub host: String,
     /// TCP port for the Streamable HTTP MCP server (1..=65535).
     #[schemars(range(min = 1))]
