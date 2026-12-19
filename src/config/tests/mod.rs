@@ -43,6 +43,10 @@ fn shipped_defaults_parse_cleanly() {
     assert_eq!(effective.config.messages.default_ack_timeout_seconds, 60);
     assert!(!effective.config.messages.redeliver_on_ack_timeout);
     assert_eq!(effective.config.messages.max_delivery_attempts, 3);
+    assert!(effective.config.display.outbound_unread_footer);
+    assert_eq!(effective.config.display.outbound_unread_min_age_seconds, 0);
+    assert_eq!(effective.config.display.outbound_unread_max_items, 5);
+    assert!(effective.config.display.inbound_unread_footer);
 }
 
 #[test]
@@ -157,4 +161,39 @@ fn resolved_db_path_expands_tilde_and_preserves_memory() {
         cfg.resolved_db_path(Some(Path::new("/Users/tester"))),
         PathBuf::from(":memory:")
     );
+}
+
+#[test]
+fn display_awareness_footer_settings_validate_and_accept_overrides() {
+    let custom_yaml = "\
+display:
+  outbound_unread_footer: false
+  outbound_unread_min_age_seconds: 15
+  outbound_unread_max_items: 3
+  inbound_unread_footer: false
+";
+    let custom = load_config(
+        Some((Path::new("user.yaml"), custom_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert!(!custom.config.display.outbound_unread_footer);
+    assert_eq!(custom.config.display.outbound_unread_min_age_seconds, 15);
+    assert_eq!(custom.config.display.outbound_unread_max_items, 3);
+    assert!(!custom.config.display.inbound_unread_footer);
+
+    let zero_max = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "display:\n  outbound_unread_max_items: 0\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        zero_max,
+        ConfigError::InvalidValue { ref key, .. } if key == "display.outbound_unread_max_items"
+    ));
 }

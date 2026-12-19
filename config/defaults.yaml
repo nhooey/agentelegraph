@@ -72,6 +72,14 @@ display:
   rule_fallback_width: 80
   # Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
   programmatic_render: auto
+  # Appends a compact unread-outbound awareness footer below rendered tool output when the caller has still-pending outbound messages.
+  outbound_unread_footer: true
+  # Minimum age in whole seconds before a still-pending outbound message appears in the caller awareness footer (0 includes all immediately).
+  outbound_unread_min_age_seconds: 0
+  # Maximum number of individual pending outbound messages shown in the caller awareness footer before collapsing the remainder into `+N more` (>= 1).
+  outbound_unread_max_items: 5
+  # Appends a compact unread-inbound awareness count below rendered tool output when the caller has waiting inbound messages.
+  inbound_unread_footer: true
 
 launch:
   # Controls when `agentelegraph launch` prompts on /dev/tty for a session name (`on-collision`, `always`, or `never`).

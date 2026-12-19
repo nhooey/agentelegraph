@@ -288,3 +288,95 @@ fn session_selector_matches_recency_stale_and_send_target_count_guards() {
     assert_eq!(matched, vec![sid("worker-1")]);
     assert!(check_recipient_count_guard(&matched, min_recipients, max_recipients).is_ok());
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+struct SamplePayload {
+    ok: bool,
+    count: usize,
+}
+
+#[test]
+fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() {
+    let empty = CallerAwareness::default();
+    assert!(empty.is_empty());
+
+    let plain = CommandEnvelope::new(SamplePayload { ok: true, count: 2 });
+    let plain_json = serde_json::to_value(&plain).unwrap();
+    assert_eq!(plain_json, serde_json::json!({ "ok": true, "count": 2 }));
+    assert!(plain_json.get("caller_awareness").is_none());
+    let decoded_plain: CommandEnvelope<SamplePayload> = serde_json::from_value(plain_json).unwrap();
+    assert_eq!(decoded_plain, plain);
+
+    // Passing empty awareness through `with_awareness` collapses it to `None`.
+    let collapsed_owned =
+        CommandEnvelope::with_awareness(SamplePayload { ok: true, count: 2 }, empty.clone());
+    assert_eq!(collapsed_owned.caller_awareness, None);
+    let collapsed_opt =
+        CommandEnvelope::with_awareness(SamplePayload { ok: true, count: 2 }, Some(empty));
+    assert_eq!(collapsed_opt.caller_awareness, None);
+    assert!(
+        serde_json::to_value(&collapsed_owned)
+            .unwrap()
+            .get("caller_awareness")
+            .is_none()
+    );
+
+    // Populated awareness serializes cleanly and omits optional None fields (`thread_id`, `unread_alert_in_seconds`).
+    let awareness = CallerAwareness {
+        pending_outbound: vec![
+            PendingOutboundSummary {
+                message_id: MessageId::new(225).unwrap(),
+                to_session: sid("peer-a"),
+                thread_id: Some("research".to_owned()),
+                age_seconds: 42,
+                recipient_status: RecipientStatus::Idle,
+                unread_alert_in_seconds: Some(138),
+            },
+            PendingOutboundSummary {
+                message_id: MessageId::new(228).unwrap(),
+                to_session: sid("peer-b"),
+                thread_id: None,
+                age_seconds: 5,
+                recipient_status: RecipientStatus::Listening,
+                unread_alert_in_seconds: None,
+            },
+        ],
+        pending_outbound_total: 2,
+        pending_inbound_count: 1,
+    };
+    assert!(!awareness.is_empty());
+
+    let enriched = CommandEnvelope::with_awareness(SamplePayload { ok: true, count: 3 }, awareness);
+    let enriched_json = serde_json::to_value(&enriched).unwrap();
+    assert_eq!(enriched_json["ok"], true);
+    assert_eq!(enriched_json["count"], 3);
+    assert_eq!(
+        enriched_json["caller_awareness"]["pending_outbound_total"],
+        2
+    );
+    assert_eq!(
+        enriched_json["caller_awareness"]["pending_inbound_count"],
+        1
+    );
+    assert_eq!(
+        enriched_json["caller_awareness"]["pending_outbound"][0]["unread_alert_in_seconds"],
+        138
+    );
+    assert!(
+        enriched_json["caller_awareness"]["pending_outbound"][1]
+            .get("thread_id")
+            .is_none()
+    );
+    assert!(
+        enriched_json["caller_awareness"]["pending_outbound"][1]
+            .get("unread_alert_in_seconds")
+            .is_none()
+    );
+
+    let decoded_enriched: CommandEnvelope<SamplePayload> =
+        serde_json::from_value(enriched_json).unwrap();
+    assert_eq!(decoded_enriched, enriched);
+
+    let _envelope_schema = schemars::schema_for!(CommandEnvelope<SamplePayload>);
+    let _awareness_schema = schemars::schema_for!(CallerAwareness);
+}

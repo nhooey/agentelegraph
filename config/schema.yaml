@@ -67,10 +67,26 @@ $defs:
         description: Non-empty prefix rendered before inbound (received) peer messages.
         type: string
         minLength: 1
+      inbound_unread_footer:
+        description: Appends a compact unread-inbound awareness count below rendered tool output when the caller has waiting inbound messages.
+        type: boolean
       outbound_prefix:
         description: Non-empty prefix rendered before outbound (sent) peer messages.
         type: string
         minLength: 1
+      outbound_unread_footer:
+        description: Appends a compact unread-outbound awareness footer below rendered tool output when the caller has still-pending outbound messages.
+        type: boolean
+      outbound_unread_max_items:
+        description: Maximum number of individual pending outbound messages shown in the caller awareness footer before collapsing the remainder into `+N more` (>= 1).
+        type: integer
+        format: uint
+        minimum: 1
+      outbound_unread_min_age_seconds:
+        description: Minimum age in whole seconds before a still-pending outbound message appears in the caller awareness footer (`0` includes all immediately).
+        type: integer
+        format: uint64
+        minimum: 0
       programmatic_render:
         description: Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
         $ref: '#/$defs/ProgrammaticRenderPolicy'
@@ -130,6 +146,10 @@ $defs:
     - rule_max_width
     - rule_fallback_width
     - programmatic_render
+    - outbound_unread_footer
+    - outbound_unread_min_age_seconds
+    - outbound_unread_max_items
+    - inbound_unread_footer
   HooksConfig:
     description: Harness hook behavior configuration.
     type: object

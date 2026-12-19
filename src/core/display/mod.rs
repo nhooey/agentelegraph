@@ -15,6 +15,7 @@
 //!   age formatting ([`format_relative_age`]) remains a small `std`-only helper.
 
 mod activity;
+mod awareness;
 mod card;
 mod format;
 mod ir;
@@ -30,6 +31,11 @@ use crate::core::model::{ClientVendor, MessageRecord, RecipientStatus, RegisterM
 use self::format::format_denoted_field;
 
 pub use self::activity::format_activity_snapshot;
+pub use self::awareness::{
+    CallerAwarenessFooter, OutboundAwarenessItem, OutboundAwarenessSection,
+    append_awareness_footer, build_caller_awareness_footer, format_caller_awareness_footer,
+    render_caller_awareness_footer,
+};
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
     build_multi_message_card, build_outbound_confirmation_card, build_registration_card,

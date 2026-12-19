@@ -4,8 +4,11 @@
 //! (`SqliteStore` executes relational filtering, sorting, and grouping via `sea-query` without a
 //! duplicate in-memory engine).
 
+mod envelope;
 #[cfg(test)]
 mod tests;
+
+pub use self::envelope::{CallerAwareness, CommandEnvelope, PendingOutboundSummary};
 
 use std::collections::BTreeMap;
 use std::fmt;

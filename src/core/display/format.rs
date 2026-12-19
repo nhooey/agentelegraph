@@ -84,6 +84,15 @@ pub struct DisplayFormat {
     pub rule_fallback_width: u16,
     /// Controls whether harnesses with programmatic display support suppress verbatim `rendered` Markdown echoes (`auto`, `always`, or `never`).
     pub programmatic_render: ProgrammaticRenderPolicy,
+    /// Appends a compact unread-outbound awareness footer below rendered tool output when the caller has still-pending outbound messages.
+    pub outbound_unread_footer: bool,
+    /// Minimum age in whole seconds before a still-pending outbound message appears in the caller awareness footer (`0` includes all immediately).
+    pub outbound_unread_min_age_seconds: u64,
+    /// Maximum number of individual pending outbound messages shown in the caller awareness footer before collapsing the remainder into `+N more` (>= 1).
+    #[schemars(range(min = 1))]
+    pub outbound_unread_max_items: usize,
+    /// Appends a compact unread-inbound awareness count below rendered tool output when the caller has waiting inbound messages.
+    pub inbound_unread_footer: bool,
 }
 
 impl DisplayFormat {
