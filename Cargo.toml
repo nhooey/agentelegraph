@@ -37,7 +37,7 @@ anstyle-parse = "1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
-cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 comfy-table = "7"
 etcetera = "0.8"
 futures-util = "0.3"

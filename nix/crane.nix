@@ -8,8 +8,8 @@ let
   cargoVendorDir = craneLib.vendorCargoDeps {
     cargoLock = ../Cargo.lock;
     outputHashes = {
-      "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d" =
-        "sha256-g3GO5f+q0nLI31c5geUxG5vpBYRwqPnLTOA+VGWNHpw=";
+      "git+https://github.com/nhooey/cli-plugins.git?rev=39f5b37e0c4533a5a97b4aad6ed7f86daff03742#39f5b37e0c4533a5a97b4aad6ed7f86daff03742" =
+        "sha256-Sivz2VTArwXKxPMZOwLSWyk9D4VuXJCguRMvGfqVRdM=";
     };
   };
 

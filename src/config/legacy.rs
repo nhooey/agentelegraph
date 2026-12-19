@@ -4,8 +4,6 @@
 //! `plugins.*` equivalents while keeping legacy fields synchronized for callers
 //! that still read `storage.*` or `launch.sync_*` directly.
 
-use std::collections::BTreeMap;
-
 use cli_plugin_config::Loaded;
 
 use super::model::{
@@ -70,23 +68,17 @@ const LEGACY_KEY_MAPPINGS: &[LegacyKeyMapping] = &[
 /// deprecation warnings.
 pub(super) fn bridge_legacy_keys(
     loaded: &Loaded<AppConfig>,
-    env_sources: &BTreeMap<String, String>,
     flags: &FlagOverrides,
 ) -> (AppConfig, Vec<ConfigWarning>) {
     let mut config = loaded.value.clone();
     let mut warnings = Vec::new();
 
     for mapping in LEGACY_KEY_MAPPINGS {
-        let (legacy_rank, legacy_source) =
-            resolve_key_origin(loaded, env_sources, false, mapping.legacy_path);
+        let (legacy_rank, legacy_source) = resolve_key_origin(loaded, false, mapping.legacy_path);
         let canonical_flag_set =
             matches!(mapping.field, LegacyField::StorageDbPath) && flags.db_path.is_some();
-        let (canonical_rank, _) = resolve_key_origin(
-            loaded,
-            env_sources,
-            canonical_flag_set,
-            mapping.canonical_path,
-        );
+        let (canonical_rank, _) =
+            resolve_key_origin(loaded, canonical_flag_set, mapping.canonical_path);
 
         if legacy_rank > LayerRank::Defaults {
             warnings.push(ConfigWarning {
@@ -108,17 +100,14 @@ pub(super) fn bridge_legacy_keys(
 
 fn resolve_key_origin(
     loaded: &Loaded<AppConfig>,
-    env_sources: &BTreeMap<String, String>,
     flag_set: bool,
     dotted_path: &str,
 ) -> (LayerRank, String) {
     if flag_set {
         return (LayerRank::Flag, "cli: --db-path".to_owned());
     }
-    if let Some(var_name) = env_sources.get(dotted_path) {
-        return (LayerRank::Env, format!("env: {var_name}"));
-    }
     match loaded.provenance(dotted_path) {
+        Some(label) if label.starts_with("env: ") => (LayerRank::Env, label),
         Some(label) if label.starts_with("user: ") => (LayerRank::User, label),
         Some(label) if label.starts_with("system: ") => (LayerRank::System, label),
         Some(label) => (LayerRank::Defaults, label),

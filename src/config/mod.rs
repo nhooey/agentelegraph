@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use cli_plugin_config::{LoadSpec, NamedYaml};
+use cli_plugin_config::{EnvKeyCase, LoadSpec, NamedYaml};
 
 pub use model::{
     AppConfig, ConfigError, ConfigParseError, ConfigWarning, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
@@ -52,8 +52,6 @@ pub const DEFAULT_SYSTEM_CONFIG_PATH: &str = "/etc/agentelegraph/config.yaml";
 
 /// Complete shipped defaults file embedded at compile time.
 pub const SHIPPED_DEFAULTS: &str = include_str!("../../config/defaults.yaml");
-
-const ENV_PREFIX: &str = "AGENTELEGRAPH__";
 
 /// Resolved system configuration file path paired with whether its presence is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,36 +98,22 @@ pub fn load_config_layers(
     env_vars: &BTreeMap<String, String>,
     flags: &FlagOverrides,
 ) -> Result<EffectiveConfig, ConfigError> {
-    let env_overrides = collect_env_overrides(env_vars);
-    let env_sources: BTreeMap<String, String> = env_overrides
-        .iter()
-        .map(|entry| (entry.dotted_path.clone(), entry.var_name.clone()))
-        .collect();
-    let cli_sets: Vec<String> = env_overrides
-        .into_iter()
-        .map(|entry| format!("{}={}", entry.dotted_path, entry.raw_value))
-        .chain(collect_flag_sets(flags))
-        .collect();
+    let cli_sets = collect_flag_sets(flags);
 
-    let empty_env = BTreeMap::new();
     let system_label = system_file.map(|(path, _)| format!("system: {}", path.display()));
     let user_label = user_file.map(|(path, _)| format!("user: {}", path.display()));
 
-    let mut spec = LoadSpec::new(APP_NAME, SHIPPED_DEFAULTS, &empty_env, &cli_sets);
-    // `cli-plugin-config` merges `defaults -> user_yaml -> project_yaml -> env -> cli_sets`.
-    // We place the optional system config in slot 2 and sparse user config in slot 3 with
-    // project trust-boundary filtering disabled so user configs retain full plugin privileges
-    // while strictly outranking system defaults.
-    spec.enforce_project_trust_boundary = false;
+    let mut spec = LoadSpec::new(APP_NAME, SHIPPED_DEFAULTS, env_vars, &cli_sets)
+        .with_env_key_case(EnvKeyCase::SnakeCase);
     if let (Some(label), Some((_, yaml))) = (system_label.as_deref(), system_file) {
-        spec.user_yaml = Some(NamedYaml { label, yaml });
+        spec.system_yaml = Some(NamedYaml { label, yaml });
     }
     if let (Some(label), Some((_, yaml))) = (user_label.as_deref(), user_file) {
-        spec.project_yaml = Some(NamedYaml { label, yaml });
+        spec.user_yaml = Some(NamedYaml { label, yaml });
     }
 
     let loaded = cli_plugin_config::load_from::<AppConfig>(&spec)?;
-    let (config, warnings) = bridge_legacy_keys(&loaded, &env_sources, flags);
+    let (config, warnings) = bridge_legacy_keys(&loaded, flags);
     validate_config(&config)?;
     Ok(EffectiveConfig { config, warnings })
 }
@@ -192,36 +176,6 @@ fn read_config_file(path: &Path, required: bool) -> Result<Option<(PathBuf, Stri
         }
         .into()),
     }
-}
-
-struct EnvOverride {
-    var_name: String,
-    dotted_path: String,
-    raw_value: String,
-}
-
-/// Translates `AGENTELEGRAPH__<SECTION>__<KEY>` environment variables into dotted
-/// `key.path` overrides while preserving snake_case field names.
-fn collect_env_overrides(env_vars: &BTreeMap<String, String>) -> Vec<EnvOverride> {
-    env_vars
-        .iter()
-        .filter_map(|(var_name, raw_val)| {
-            let remainder = var_name.strip_prefix(ENV_PREFIX)?;
-            let segments: Vec<String> = remainder
-                .split("__")
-                .filter(|seg| !seg.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            if segments.is_empty() {
-                return None;
-            }
-            Some(EnvOverride {
-                var_name: var_name.clone(),
-                dotted_path: segments.join("."),
-                raw_value: raw_val.clone(),
-            })
-        })
-        .collect()
 }
 
 fn quote_yaml_string(value: &str) -> String {

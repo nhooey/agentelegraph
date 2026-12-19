@@ -376,3 +376,139 @@ fn resolve_system_config_source_precedence() {
         SystemConfigSource::Default(default_path.to_path_buf())
     );
 }
+
+#[test]
+fn snake_case_env_overrides_and_empty_segments_use_native_env_layer() {
+    let system_yaml =
+        "server:\n  mcp_path: \"/sys-mcp\"\nplugins:\n  multiplexer:\n    sync_title: true\n";
+    let user_yaml = "server:\n  mcp_path: \"/user-mcp\"\n";
+    let env = BTreeMap::from([
+        ("AGENTELEGRAPH__".to_owned(), "ignored".to_owned()),
+        ("AGENTELEGRAPH____".to_owned(), "ignored".to_owned()),
+        (
+            "AGENTELEGRAPH__SERVER__MCP_PATH".to_owned(),
+            "/snake-env-mcp".to_owned(),
+        ),
+        (
+            "AGENTELEGRAPH__PLUGINS__MULTIPLEXER__SYNC_TITLE".to_owned(),
+            "false".to_owned(),
+        ),
+    ]);
+
+    let effective = load_config_layers(
+        Some((Path::new("/etc/agentelegraph/config.yaml"), system_yaml)),
+        Some((Path::new("/tmp/user.yaml"), user_yaml)),
+        &env,
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+
+    assert!(effective.warnings.is_empty());
+    assert_eq!(effective.config.server.mcp_path, "/snake-env-mcp");
+    assert!(!effective.config.plugins.multiplexer.sync_title);
+    assert!(!effective.config.launch.sync_mux_title);
+
+    let secret_env = BTreeMap::from([(
+        "AGENTELEGRAPH__DISPLAY__REGISTER_PREFIX".to_owned(),
+        "ghp_supersecret123".to_owned(),
+    )]);
+    let err = load_config(None, &secret_env, &FlagOverrides::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::Loader(cli_plugin_config::ConfigError::SecretDetected {
+            ref layer,
+            prefix: "ghp_",
+            ..
+        }) if layer == "env: AGENTELEGRAPH__DISPLAY__REGISTER_PREFIX"
+    ));
+}
+
+#[test]
+fn legacy_env_overrides_preserve_precedence_and_env_provenance() {
+    let user_canonical = r#"
+plugins:
+  storage:
+    backends:
+      sqlite:
+        options:
+          db_path: "/tmp/user-canonical.sqlite3"
+"#;
+    let legacy_env = BTreeMap::from([(
+        "AGENTELEGRAPH__STORAGE__DB_PATH".to_owned(),
+        "/tmp/env-legacy.sqlite3".to_owned(),
+    )]);
+
+    // Legacy env beats lower-layer canonical user YAML and preserves `env: <VAR>` provenance.
+    let env_over_user = load_config(
+        Some((Path::new("/tmp/user.yaml"), user_canonical)),
+        &legacy_env,
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    let Some(StorageBackendConfig::Sqlite { options }) =
+        env_over_user.config.plugins.storage.backends.get("sqlite")
+    else {
+        panic!("expected built-in sqlite backend");
+    };
+    assert_eq!(options.db_path, "/tmp/env-legacy.sqlite3");
+    assert_eq!(
+        env_over_user.config.storage.db_path,
+        "/tmp/env-legacy.sqlite3"
+    );
+    assert_eq!(env_over_user.warnings.len(), 1);
+    assert_eq!(env_over_user.warnings[0].legacy_key, "storage.db_path");
+    assert_eq!(
+        env_over_user.warnings[0].source,
+        "env: AGENTELEGRAPH__STORAGE__DB_PATH"
+    );
+
+    // Same-layer canonical env beats legacy env while still warning on the legacy env var.
+    let mut both_envs = legacy_env.clone();
+    both_envs.insert(
+        "AGENTELEGRAPH__PLUGINS__STORAGE__BACKENDS__SQLITE__OPTIONS__DB_PATH".to_owned(),
+        "/tmp/env-canonical.sqlite3".to_owned(),
+    );
+    let canonical_env_wins = load_config(None, &both_envs, &FlagOverrides::default()).unwrap();
+    let Some(StorageBackendConfig::Sqlite { options }) = canonical_env_wins
+        .config
+        .plugins
+        .storage
+        .backends
+        .get("sqlite")
+    else {
+        panic!("expected built-in sqlite backend");
+    };
+    assert_eq!(options.db_path, "/tmp/env-canonical.sqlite3");
+    assert_eq!(
+        canonical_env_wins.config.storage.db_path,
+        "/tmp/env-canonical.sqlite3"
+    );
+    assert_eq!(canonical_env_wins.warnings.len(), 1);
+    assert_eq!(
+        canonical_env_wins.warnings[0].source,
+        "env: AGENTELEGRAPH__STORAGE__DB_PATH"
+    );
+
+    // CLI `--db-path` beats legacy env while keeping the deprecation warning with env provenance.
+    let cli_wins = load_config(
+        None,
+        &legacy_env,
+        &FlagOverrides {
+            db_path: Some("/tmp/cli.sqlite3".to_owned()),
+            ..FlagOverrides::default()
+        },
+    )
+    .unwrap();
+    let Some(StorageBackendConfig::Sqlite { options }) =
+        cli_wins.config.plugins.storage.backends.get("sqlite")
+    else {
+        panic!("expected built-in sqlite backend");
+    };
+    assert_eq!(options.db_path, "/tmp/cli.sqlite3");
+    assert_eq!(cli_wins.config.storage.db_path, "/tmp/cli.sqlite3");
+    assert_eq!(cli_wins.warnings.len(), 1);
+    assert_eq!(
+        cli_wins.warnings[0].source,
+        "env: AGENTELEGRAPH__STORAGE__DB_PATH"
+    );
+}
