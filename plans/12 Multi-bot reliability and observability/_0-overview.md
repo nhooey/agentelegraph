@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - broker-prefactoring
   - idempotency-keys
@@ -10,7 +10,6 @@ needs:
   - messaging-acls-and-broadcast-policy
   - activity-and-wait-time-view
   - networking-and-operator-guides
-observed-commit: 9c9f6b6
 ---
 
 # Multi-bot reliability and observability

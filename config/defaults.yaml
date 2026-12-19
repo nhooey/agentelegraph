@@ -4,7 +4,7 @@
 # and only need to list keys that differ from these defaults.
 
 server:
-  # Loopback interface address to bind the Streamable HTTP MCP server.
+  # Loopback or private VPN interface IPv4/IPv6 address to bind the Streamable HTTP MCP server.
   host: "127.0.0.1"
   # TCP port for the Streamable HTTP MCP server.
   port: 7337

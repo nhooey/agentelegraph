@@ -431,7 +431,7 @@ $defs:
     type: object
     properties:
       host:
-        description: Loopback interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1" or "::1").
+        description: Loopback or private VPN interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1", "::1", or a Tailscale/WireGuard IP).
         type: string
       mcp_path:
         description: Non-empty HTTP path starting with "/" where the Streamable HTTP MCP endpoint is mounted.

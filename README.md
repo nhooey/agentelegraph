@@ -69,15 +69,18 @@ See [Harnesses & launching](docs/harnesses.md) for the full capabilities matrix 
 - **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait_for_message` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), Codex, and desktop apps (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`).
 - **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `storage.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
 - **Synchronized session naming:** Keeps broker `session_id`, native conversation title, and terminal/multiplexer tab title (`cmux`, `tmux`, or OSC 2) in sync on launch and after `/rename`, with pre-launch collision prompts and `<repo>: <topic>` shorthand.
-- **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`send`, `wait`, `revoke`, `sessions`, `status`).
+- **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`send`, `wait`, `revoke`, `ack`, `messages`, `sessions`, `status`, `activity`).
+- **Multi-bot reliability:** Pre-provisioned permanent identities (`sessions.identities` via `secret_env` / `secret_file`) with instant cross-vendor takeover, authenticated conversation history (`agentelegraph messages`, `GET /messages`, `register.include_recent_messages`), sender-scoped `idempotency_key` retries, explicit `ack_message` progress transitions (`accepted`, `started`, `finished`, `failed`), and opt-in `require_ack` crash-visible leases with bounded redelivery.
+- **Additive messaging policy and activity observability:** Order-independent `policy.grants` with `role:<name>` and session-glob selectors (zero-config open default, strict default-deny once configured, atomic broadcast gating), plus metadata-only `agentelegraph activity` / `GET /activity` wait-time monitoring.
+- **Cross-machine private networking:** Share one broker across machines over Tailscale Serve, SSH port forwarding, or direct Tailscale/WireGuard interface binding (`docs/networking.md`).
 - **Zero-downtime daemon restarts:** `agentelegraph mcp-proxy` waits for `/healthz`, re-binds cached credentials, and resumes parked listeners automatically.
 - **Self-contained binary:** Embeds defaults, JSON Schema, SQLite migrations, all four harness plugins, `SKILL.md`, and a macOS `launchd` plist template.
 
 ### Not built yet
 
-- **Remote and cross-machine sessions:** The broker intentionally binds to loopback (`127.0.0.1`) with no TLS, remote auth/mTLS, or multi-host federation yet (which also gates remote-only MCP clients such as `ChatGPT.app`).
+- **Built-in TLS, remote auth, and multi-broker federation:** Cross-machine sessions rely on Tailscale Serve, SSH port forwarding, or WireGuard (`docs/networking.md`), with no application-layer TLS/mTLS, bearer auth, multi-broker federation, or public HTTPS MCP client support (`ChatGPT.app`).
 - **Persistent group channels or pub-sub topics:** Messaging is peer-to-peer (plus one-shot `to_filter` fan-out) rather than persistent chat rooms or topic subscriptions.
-- **Live TUI or web inbox dashboard:** Inspection is CLI-driven (`agentelegraph status`, `agentelegraph sessions`) rather than a live dashboard UI.
+- **Live TUI or web inbox dashboard:** Inspection is CLI-driven (`agentelegraph status`, `agentelegraph sessions`, `agentelegraph activity`) rather than a live dashboard UI.
 - **Multi-arch prebuilt Homebrew binaries:** Prebuilt Homebrew releases currently target Apple Silicon macOS (`aarch64-apple-darwin`); Intel macOS and Linux users install via Nix or Cargo.
 - **Binary attachments or streaming payloads:** Messages are UTF-8 text with optional flat string metadata.
 
@@ -152,6 +155,7 @@ Check broker health, list live peers, or preview your configured card display st
 ```bash
 agentelegraph status
 agentelegraph sessions
+agentelegraph activity
 agentelegraph preview
 ```
 
@@ -160,5 +164,7 @@ agentelegraph preview
 | Guide | Covers |
 | --- | --- |
 | [Harnesses & launching](docs/harnesses.md) | CLI coding harnesses vs. desktop apps, full capabilities matrix, `claude-desktop` setup, register modes, pre-launch collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
-| [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `list_sessions`, `send_message`, `wait_for_message`, `revoke_message`), broker/CLI subcommands, configuration layering, and display customization. |
+| [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `list_sessions`, `send_message`, `wait_for_message`, `revoke_message`, `ack_message`), broker/CLI subcommands, HTTP endpoints, configuration layering, and display customization. |
+| [Multi-bot workflows](docs/multi-bot-workflows.md) | Permanent identities and cross-vendor handoffs, conversation history retrieval, idempotent retries, explicit acknowledgments, crash-visible ack leases, additive `policy.grants` + `roles`, and `agentelegraph activity`. |
+| [Networking](docs/networking.md) | Sharing one broker across machines via loopback + `tailscale serve --tcp` (or SSH `-L`) vs. direct Tailscale/WireGuard VPN interface binding, secondary host wiring, and the network-layer security boundary. |
 | [Development & testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |

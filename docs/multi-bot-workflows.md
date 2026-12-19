@@ -1,0 +1,204 @@
+# Multi-bot workflows
+
+Task-oriented recipes for running always-on multi-bot fleets with permanent identities, idempotent retries, explicit acknowledgments, crash-visible leases, additive messaging grants, and live activity monitoring.
+Zero-config interactive sessions continue to work without any of these settings (`require_ack: false`, `sessions.identities: {}`, `policy.enforce: false`, `policy.grants: []`).
+
+## Permanent identities, vendor switches, and history retrieval
+
+Declare permanent bot identities under `sessions.identities.<session_id>` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` (or `/etc/agentelegraph/config.yaml`).
+Each identity must specify exactly one of `secret_env` or `secret_file` (inline plaintext secrets are rejected by `deny_unknown_fields`), with optional `description`, `allow_takeover` (default `true`), and `roles`:
+
+```yaml
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SESSION_SECRET
+      description: "Release coordinator"
+      allow_takeover: true
+      roles: [coordinator]
+    agnes:
+      secret_file: "~/.config/agentelegraph/secrets/agnes.secret"
+      description: "Build and deploy worker"
+      allow_takeover: true
+      roles: [worker, reviewer]
+```
+
+`agentelegraph serve` resolves `secret_env` and `secret_file` (expanding leading `~/` and trimming whitespace) at startup and fails fast if a configured secret source is missing or invalid.
+Unauthorized callers cannot claim a permanent `session_id` even after `sessions.ttl_seconds` expires.
+
+### Switching a bot across vendors
+
+When `hank` switches from `claude-code` to `codex`, call `register` with the same `session_id` and pre-provisioned `session_secret`, and pass `include_recent_messages` (capped at `50`) to hydrate recent thread context in the same call:
+
+```json
+{
+  "session_id": "hank",
+  "vendor": "codex",
+  "workspace": "/repo/app",
+  "mode": "listen",
+  "session_secret": "<value of HANK_SESSION_SECRET>",
+  "include_recent_messages": 20
+}
+```
+
+With `allow_takeover: true`, the broker immediately updates `vendor` in place, cancels the superseded harness's parked `wait_for_message` listener or Claude channel subscriber, keeps pending and delivered messages intact, and returns `recent_messages` scoped to `hank`.
+
+### Fetching conversation history
+
+Query previously delivered or pending messages scoped strictly to `from_session == caller` or `to_session == caller` via `agentelegraph messages` (default limit `50`, maximum `200`):
+
+```bash
+agentelegraph messages --peer agnes --thread "Deploy" --since-id 40 --limit 25 --from hank --secret "$HANK_SESSION_SECRET"
+agentelegraph messages --peer agnes --limit 20 --json
+```
+
+When `--from` and `--secret` are omitted, the CLI resolves credentials from `AGENTELEGRAPH_SESSION_ID` / `AGENTELEGRAPH_SESSION_SECRET` or local harness state caches.
+
+Over HTTP, authenticate `GET /messages` exclusively via headers (passing secrets in URL query parameters is rejected with `400 Bad Request`):
+
+```bash
+curl -sS \
+  -H "X-Agentelegraph-Session-Id: hank" \
+  -H "X-Agentelegraph-Session-Secret: $HANK_SESSION_SECRET" \
+  "http://127.0.0.1:7337/messages?peer=agnes&thread_id=Deploy&since_id=40&limit=25"
+```
+
+## Idempotent sends and safe retries
+
+Attach a sender-scoped `idempotency_key` (`<= 128` UTF-8 bytes) to single-recipient sends via MCP `send_message`, `POST /messages/send`, or CLI `agentelegraph send`:
+
+```bash
+agentelegraph send agnes "Run release checks" --thread "Release" --idempotency-key release-check-42
+```
+
+- **Matching retry:** Retrying with the same sender, `idempotency_key`, and identical `(to_session, body, thread_id, require_ack, ack_timeout_seconds)` returns the original message record with `deduplicated: true`, keeping a single SQLite row and emitting zero duplicate recipient wakeups.
+- **Payload conflict:** Reusing the same `idempotency_key` with a different recipient, body, thread, or ack setting fails with `409 Conflict`.
+- **Single-recipient constraint:** Combining `idempotency_key` with `to_filter` fails with `400 Bad Request`.
+- **Proxy recovery:** `agentelegraph mcp-proxy` automatically upgrades mid-flight `send_message` retries across transient broker disconnects when `idempotency_key` is present.
+
+## Explicit acknowledgments and progress status
+
+Recipients report task handoff progress through an orthogonal acknowledgment state machine (`unacked` -> `accepted` -> `started` -> `finished` | `failed`) without mutating delivery state or draining queues.
+Valid transitions may skip intermediate states (for example `unacked` -> `finished`), revoked messages reject acknowledgments, and terminal states (`finished` and `failed`) reject further transitions with `409 Conflict`.
+
+Only the message recipient (`to_session`) may call the `ack_message` MCP tool, `POST /messages/{id}/status`, or `agentelegraph ack` (optional `--note` up to `500` UTF-8 bytes):
+
+```bash
+agentelegraph ack 42 accepted --note "Picked up release verification"
+agentelegraph ack 42 started --note "Running integration suite"
+agentelegraph ack 42 finished --note "All checks green"
+agentelegraph ack 42 failed --note "Migration checksum mismatch" --json
+```
+
+Either `from_session` or `to_session` can inspect delivery state, `ack_state`, `ack_note`, `delivery_attempts`, and `ack_expired` non-destructively via `agentelegraph status --message` or `GET /messages/{id}`:
+
+```bash
+agentelegraph status --message 42
+agentelegraph status --message 42 --json
+```
+
+```bash
+curl -sS \
+  -H "X-Agentelegraph-Session-Id: hank" \
+  -H "X-Agentelegraph-Session-Secret: $HANK_SESSION_SECRET" \
+  "http://127.0.0.1:7337/messages/42"
+```
+
+## Opt-in crash-visible ack leases
+
+By default, `require_ack` is `false` so `wait_for_message` drains messages without lease tracking.
+Opt into a crash-visible lease per message on `send_message` (`require_ack: true`, optional `ack_timeout_seconds`) or on the CLI:
+
+```bash
+agentelegraph send agnes "Apply schema migration" --thread "Deploy" --require-ack --ack-timeout-seconds 120
+```
+
+When `require_ack` is `true` and `ack_timeout_seconds` is omitted, the broker applies `messages.default_ack_timeout_seconds` (default `60`).
+Delivering a `require_ack` message increments `delivery_attempts` and stamps `ack_deadline_at_ms = delivered_at + ack_timeout_seconds * 1000`.
+If the recipient crashes before acknowledging, once the deadline passes while `ack_state` stays `unacked`, `GET /messages/{id}`, `agentelegraph status --message`, `GET /messages`, and `agentelegraph activity` surface `ack_expired: true`.
+
+Enable opt-in bounded automatic redelivery under `messages` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`:
+
+```yaml
+messages:
+  default_ack_timeout_seconds: 90
+  redeliver_on_ack_timeout: true
+  max_delivery_attempts: 3
+```
+
+When `messages.redeliver_on_ack_timeout` is `true`, `wait_for_message` atomically re-queues expired unacknowledged messages ahead of draining until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
+
+## Additive-only messaging grants and identity roles
+
+Messaging access control uses a purely additive, order-independent grants model with zero `deny` rules and no rule-precedence traps.
+
+| Mode | Configuration | Behavior |
+| --- | --- | --- |
+| Zero-config open default | `policy.enforce: false` and `policy.grants: []` | Policy enforcement is inactive; all authenticated sessions may send direct messages and `to_filter` broadcasts. |
+| Explicit deny-all lock-down | `policy.enforce: true` and `policy.grants: []` | Strict default-deny is active with no grants; every direct send and broadcast fails with `403 Forbidden`. |
+| Additive default-deny grants | `policy.grants` non-empty (`enforce` may be `true` or `false`) | Strict default-deny is active; sends succeed only when matched by at least one grant. |
+
+Each grant in `policy.grants` declares non-empty `from` and `to` selector lists plus optional `broadcast: bool` (default `false`):
+
+- **Role selectors (`role:<name>`):** Match permanent identities declaring `<name>` under `sessions.identities.<session_id>.roles` (dynamic sessions literally named `role:<name>` never match).
+- **Session ID and glob selectors:** Match case-sensitive session IDs using exact names or `*` and `?` wildcards.
+- **Direct sends:** Allowed when any grant matches `(from, to)`, regardless of `broadcast`.
+- **Filtered broadcasts (`to_filter`, including `dry_run: true`):** Allowed only when a `broadcast: true` grant matches `from` and every matched recipient is covered by a `broadcast: true` grant; otherwise the entire fan-out fails atomically with `403 Forbidden` (`PolicyDenied`) and zero messages enqueued, without disclosing unauthorized peer IDs.
+
+Example role-based coordinator/worker policy in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`:
+
+```yaml
+sessions:
+  identities:
+    hank:
+      secret_env: HANK_SESSION_SECRET
+      roles: [coordinator]
+    agnes:
+      secret_file: "~/.config/agentelegraph/secrets/agnes.secret"
+      roles: [worker, reviewer]
+    vault:
+      secret_file: "~/.config/agentelegraph/secrets/vault.secret"
+      roles: [secrets]
+
+policy:
+  enforce: true
+  grants:
+    - from: ["role:coordinator"]
+      to: ["role:worker", "ephemeral-?"]
+      broadcast: true
+    - from: ["role:coordinator"]
+      to: ["role:secrets"]
+      broadcast: false
+    - from: ["role:worker"]
+      to: ["role:coordinator"]
+    - from: ["audit-bot"]
+      to: ["role:reviewer"]
+```
+
+To lock down all sends while preparing grants, set `policy.enforce: true` with an empty grant list:
+
+```yaml
+policy:
+  enforce: true
+  grants: []
+```
+
+Validate policy and identity syntax before reloading with `agentelegraph config check`.
+
+## Live activity and wait-time monitoring
+
+Inspect active peer conversations, waiting or `ack_expired` requests, recipient liveness (`listening`, `idle`, `stale`), and elapsed wait durations with `agentelegraph activity` or `GET /activity`.
+Both surfaces are strictly metadata-only and never expose message bodies, metadata maps, or acknowledgment notes.
+
+```bash
+agentelegraph activity
+agentelegraph activity --window-seconds 900 --limit 25
+agentelegraph activity --waiting-only
+agentelegraph activity --waiting-only --json
+```
+
+```bash
+curl -sS "http://127.0.0.1:7337/activity?window_seconds=900&waiting_only=true&limit=25"
+```
+
+Defaults: `--window-seconds` (`window_seconds`) defaults to `3600`, `--waiting-only` (`waiting_only`) defaults to `false`, and `--limit` (`limit`) defaults to `50` (capped at `200`).

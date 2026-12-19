@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
+use agentelegraph::broker::resolve_static_identities_with;
 use agentelegraph::config::{
     AppConfig, SHIPPED_DEFAULTS, SHIPPED_SCHEMA, SYSTEM_CONFIG_ENV_VAR, SqliteSynchronous,
     StorageBackendConfig,
@@ -697,4 +699,313 @@ messages:
         "stderr: {}",
         String::from_utf8_lossy(&unknown.stderr)
     );
+}
+
+const DOC_NETWORKING: &str = include_str!("../docs/networking.md");
+const DOC_MULTI_BOT: &str = include_str!("../docs/multi-bot-workflows.md");
+const DOC_CLI_AND_MCP: &str = include_str!("../docs/cli-and-mcp.md");
+
+/// Pure Markdown fenced code block extractor returning `(1_based_start_line, block_body)`
+/// for every block matching `language`.
+fn extract_fenced_blocks(markdown: &str, language: &str) -> Vec<(usize, String)> {
+    let fence_header = format!("```{language}");
+    let mut blocks = Vec::new();
+    let mut in_block = false;
+    let mut start_line = 0;
+    let mut current = String::new();
+
+    for (idx, line) in markdown.lines().enumerate() {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed == fence_header {
+                in_block = true;
+                start_line = idx + 1;
+                current.clear();
+            }
+        } else if trimmed == "```" {
+            blocks.push((start_line, std::mem::take(&mut current)));
+            in_block = false;
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert!(
+        !in_block,
+        "unclosed ```{language} code fence starting at line {start_line}"
+    );
+    blocks
+}
+
+/// Pure shell-line extractor collecting `(subcommand, long_flags)` for every
+/// `agentelegraph <subcmd> ...` command appearing in fenced `bash` blocks.
+fn extract_documented_cli_invocations(markdown: &str) -> Vec<(String, Vec<String>)> {
+    extract_fenced_blocks(markdown, "bash")
+        .into_iter()
+        .flat_map(|(_, body)| {
+            body.lines()
+                .filter_map(|raw_line| {
+                    let tokens: Vec<&str> = raw_line.split_whitespace().collect();
+                    if tokens.first().copied() != Some("agentelegraph") || tokens.len() < 2 {
+                        return None;
+                    }
+                    let subcmd = tokens[1].to_owned();
+                    let flags = tokens[2..]
+                        .iter()
+                        .filter(|tok| tok.starts_with("--") && tok.len() > 2)
+                        .map(|tok| tok.split('=').next().unwrap_or(tok).to_owned())
+                        .collect();
+                    Some((subcmd, flags))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs: [(&str, &str, usize); 2] = [
+        ("docs/networking.md", DOC_NETWORKING, 3),
+        ("docs/multi-bot-workflows.md", DOC_MULTI_BOT, 4),
+    ];
+
+    let mut saw_non_loopback_host = false;
+    let mut saw_identities = false;
+    let mut saw_messages = false;
+    let mut saw_policy_grants = false;
+
+    for (doc_name, content, min_blocks) in docs {
+        let blocks = extract_fenced_blocks(content, "yaml");
+        assert!(
+            blocks.len() >= min_blocks,
+            "{doc_name} expected at least {min_blocks} ```yaml blocks, found {}",
+            blocks.len()
+        );
+
+        for (idx, (line_no, yaml)) in blocks.iter().enumerate() {
+            let safe_name = doc_name.replace(['/', '.'], "_");
+            let cfg_path = dir.path().join(format!("{safe_name}_{idx}.yaml"));
+            write_fixture(&cfg_path, yaml);
+
+            let check = isolated_cmd(dir.path())
+                .args(["config", "check", "--config"])
+                .arg(&cfg_path)
+                .output()
+                .unwrap();
+            assert!(
+                check.status.success(),
+                "{doc_name}:{line_no} failed `agentelegraph config check`:\n{yaml}\nstderr: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            assert!(
+                check.stderr.is_empty(),
+                "{doc_name}:{line_no} emitted unexpected warnings:\n{}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+
+            let show = isolated_cmd(dir.path())
+                .args(["config", "show", "--config"])
+                .arg(&cfg_path)
+                .output()
+                .unwrap();
+            assert!(
+                show.status.success(),
+                "{doc_name}:{line_no} failed `agentelegraph config show`: {}",
+                String::from_utf8_lossy(&show.stderr)
+            );
+            let parsed: AppConfig = serde_yaml_ng::from_slice(&show.stdout).unwrap();
+
+            if parsed.server.host != "127.0.0.1" {
+                saw_non_loopback_host = true;
+            }
+            if !parsed.sessions.identities.is_empty() {
+                saw_identities = true;
+                let mut env_fixtures = BTreeMap::new();
+                for (id, entry) in &parsed.sessions.identities {
+                    if let Some(env_var) = &entry.secret_env {
+                        env_fixtures.insert(env_var.clone(), format!("test-secret-for-{id}"));
+                    }
+                    if let Some(secret_file) = &entry.secret_file {
+                        let expanded = secret_file.to_str().map_or_else(
+                            || secret_file.clone(),
+                            |raw| cli_plugin_config::expand_tilde(raw, Some(dir.path())),
+                        );
+                        if let Some(parent) = expanded.parent() {
+                            std::fs::create_dir_all(parent).unwrap();
+                        }
+                        write_fixture(&expanded, &format!("test-secret-for-{id}\n"));
+                    }
+                }
+                let resolved = resolve_static_identities_with(
+                    &parsed.sessions.identities,
+                    Some(dir.path()),
+                    |var| env_fixtures.get(var).cloned(),
+                    |path| std::fs::read_to_string(path),
+                )
+                .unwrap_or_else(|err| {
+                    panic!("{doc_name}:{line_no} failed static identity resolution: {err}")
+                });
+                assert_eq!(resolved.len(), parsed.sessions.identities.len());
+            }
+            if parsed.messages.redeliver_on_ack_timeout {
+                saw_messages = true;
+            }
+            if !parsed.policy.grants.is_empty() {
+                saw_policy_grants = true;
+            }
+        }
+    }
+
+    assert!(
+        saw_non_loopback_host,
+        "expected docs/networking.md to include a VPN interface server.host snippet"
+    );
+    assert!(
+        saw_identities,
+        "expected docs/multi-bot-workflows.md to include sessions.identities snippets"
+    );
+    assert!(
+        saw_messages,
+        "expected docs/multi-bot-workflows.md to include messages ack-lease snippet"
+    );
+    assert!(
+        saw_policy_grants,
+        "expected docs/multi-bot-workflows.md to include policy.grants snippet"
+    );
+}
+
+#[test]
+fn documented_cli_subcommands_and_flags_match_compiled_binary() {
+    let required_surface: &[(&str, &[&str])] = &[
+        ("serve", &["--host", "--port", "--mcp-path"]),
+        ("setup", &["--host", "--port", "--mcp-path", "--dry-run"]),
+        (
+            "mcp-proxy",
+            &[
+                "--host",
+                "--port",
+                "--mcp-path",
+                "--reconnect-timeout-seconds",
+            ],
+        ),
+        (
+            "status",
+            &[
+                "--host",
+                "--port",
+                "--message",
+                "--from",
+                "--secret",
+                "--json",
+            ],
+        ),
+        (
+            "activity",
+            &["--window-seconds", "--waiting-only", "--limit", "--json"],
+        ),
+        (
+            "messages",
+            &[
+                "--peer",
+                "--thread",
+                "--since-id",
+                "--limit",
+                "--from",
+                "--secret",
+                "--json",
+            ],
+        ),
+        (
+            "ack",
+            &[
+                "--note", "--from", "--secret", "--json", "accepted", "started", "finished",
+                "failed",
+            ],
+        ),
+        (
+            "send",
+            &[
+                "--thread",
+                "--idempotency-key",
+                "--require-ack",
+                "--ack-timeout-seconds",
+                "--wait-reply",
+                "--to-filter",
+                "--max-recipients",
+                "--min-recipients",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+    ];
+
+    let mut help_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut subcommand_help = |subcmd: &str| -> String {
+        if let Some(cached) = help_cache.get(subcmd) {
+            return cached.clone();
+        }
+        let output = Command::new(bin_path())
+            .args([subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "`agentelegraph {subcmd} --help` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        help_cache.insert(subcmd.to_owned(), text.clone());
+        text
+    };
+
+    for (subcmd, expected_tokens) in required_surface {
+        let help = subcommand_help(subcmd);
+        for token in *expected_tokens {
+            assert!(
+                help.contains(token),
+                "`agentelegraph {subcmd} --help` is missing documented token `{token}`:\n{help}"
+            );
+        }
+    }
+
+    let docs = [
+        ("docs/networking.md", DOC_NETWORKING),
+        ("docs/multi-bot-workflows.md", DOC_MULTI_BOT),
+        ("docs/cli-and-mcp.md", DOC_CLI_AND_MCP),
+    ];
+    let mut verified_subcommands = BTreeSet::new();
+    for (doc_name, content) in docs {
+        let invocations = extract_documented_cli_invocations(content);
+        assert!(
+            !invocations.is_empty(),
+            "expected at least one `agentelegraph` bash command in {doc_name}"
+        );
+        for (subcmd, flags) in invocations {
+            let help = subcommand_help(&subcmd);
+            verified_subcommands.insert(subcmd.clone());
+            for flag in flags {
+                assert!(
+                    help.contains(&flag),
+                    "{doc_name} references `{flag}` on `agentelegraph {subcmd}`, which is absent from `--help`:\n{help}"
+                );
+            }
+        }
+    }
+
+    for expected in [
+        "serve",
+        "setup",
+        "mcp-proxy",
+        "status",
+        "activity",
+        "messages",
+        "ack",
+        "send",
+    ] {
+        assert!(
+            verified_subcommands.contains(expected),
+            "expected docs bash snippets to exercise `agentelegraph {expected}`"
+        );
+    }
 }

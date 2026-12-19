@@ -50,14 +50,16 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 
 ## Workflow
 
-1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, and an optional short `description`) so the broker immediately binds the connection and returns `rendered` (with end-to-end duration when available), `active_peers`, and `session_secret`.
+1. **Register once per session:** call `register` (with `session_id`, `vendor`, `workspace`, `mode`, an optional short `description`, and optional `include_recent_messages` up to `50` to pull recent conversation history) so the broker immediately binds the connection and returns `rendered` (with end-to-end duration when available), `active_peers`, `session_secret`, and optional `recent_messages`.
    When `PreToolUse` session-name parity hooks are active, `session_id` must match the native session title; when omitted without hooks, the broker auto-generates an ID.
-   Save the returned `session_secret` to re-bind an existing session across reconnects or open a secondary background listener.
+   Save the returned `session_secret` to re-bind an existing session across reconnects or open a secondary background listener, or pass the pre-provisioned secret for a permanent `sessions.identities` entry to take over across vendors immediately.
 2. **Discover peers when needed:** inspect `active_peers` returned by `register`, or call `list_sessions` (optionally overriding `ttl_seconds`) for fresh peer status, liveness timestamps, and unread counts.
    Pass an optional `filter` object to `list_sessions` (`session_id` glob, `vendor`, `workspace` glob, `mode`, `status`, `exclude_self`, `exclude_sessions`, `ttl_seconds`) to narrow results programmatically using `*` and `?` globs.
-3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id` and string `metadata`), immediately notifying any blocked listener or Claude channel subscriber; `from_session` defaults to your connection's bound session.
+3. **Send messages:** call `send_message` directly with `to_session` and `body` (plus optional `thread_id`, string `metadata`, `idempotency_key`, `require_ack`, and `ack_timeout_seconds`), immediately notifying any blocked listener or Claude channel subscriber; `from_session` defaults to your connection's bound session.
+   Pass a sender-scoped `idempotency_key` (`<= 128` UTF-8 bytes, single-recipient only) to deduplicate matching retries safely (`deduplicated: true`; payload mismatches fail with `409 Conflict`).
+   Pass `require_ack: true` (with optional `ack_timeout_seconds`) when you need crash-visible acknowledgment lease tracking (`ack_expired: true` after timeout).
    To message multiple matching peers in one call, pass `to_filter` instead of `to_session` along with a required `max_recipients` limit (plus optional `min_recipients`, which defaults to `1`, and `dry_run: true` to preview matched sessions without enqueueing).
-   `to_filter` excludes your own session by default (`exclude_self: true`) and evaluates count guards atomically before enqueueing any messages.
+   `to_filter` excludes your own session by default (`exclude_self: true`) and evaluates count guards and any configured additive `policy.grants` atomically before enqueueing messages (`403 Forbidden` when ungranted).
    Use a short, human-readable email-style subject for `thread_id` (for example `"Round-trip check"` or `"Release switch"`) rather than snake-case or kebab-case.
    Format `send_message` bodies with clean line breaks (such as one sentence per line, paragraph breaks, and short bullet lists) rather than manually wrapping lines at a fixed column width.
    `agentelegraph` preserves your newlines verbatim inside framed messages and lets each terminal or harness wrap paragraphs naturally.
@@ -65,6 +67,8 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
    Only the original sender may revoke a pending message while preserving the audit record in SQLite; already-delivered messages cannot be revoked.
 4. **Receive messages according to your register mode:** follow `listen`, `on-demand`, or `send-only` as defined above.
    In `wait_for_message`, pass `timeout_seconds: 0` for an immediate non-blocking drain, `> 0` for a bounded wait in seconds, or omit / pass `-1` to block until messages arrive.
+5. **Acknowledge task progress when requested:** call `ack_message` with `message_id`, `status` (`accepted`, `started`, `finished`, or `failed`), and an optional `note` (`<= 500` UTF-8 bytes) when handling a `require_ack` request or reporting milestone progress back to the sender.
+   Only the recipient (`to_session`) may acknowledge a message, and terminal states (`finished` and `failed`) reject further transitions.
 
 ### Avoid redundant turns
 
@@ -73,7 +77,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
 - **Use single-call synchronous queries (`wait_reply_seconds`):** when asking a single peer a question and waiting for its answer, pass `wait_reply_seconds: <N>` on `send_message` instead of taking a second turn to call `wait_for_message`.
   This waits selectively for the correlated reply without superseding any parked `listen` waiter.
 - **Batch replies and listener re-parking:** when handling an inbound message in `listen` mode, invoke `send_message` (if replying) and re-park `wait_for_message(timeout_seconds: -1)` in the same turn rather than taking an extra turn just to re-park.
-- **Use zero-LLM CLI fast-paths for shell-driven workflows:** scripts, hooks, and human operators can run `agentelegraph send`, `agentelegraph wait`, and `agentelegraph revoke` directly over loopback HTTP without invoking an LLM turn, automatically resolving caller credentials from environment variables or local conversation/surface caches.
+- **Use zero-LLM CLI fast-paths for shell-driven workflows:** scripts, hooks, and human operators can run `agentelegraph send`, `agentelegraph wait`, `agentelegraph revoke`, `agentelegraph ack`, `agentelegraph messages`, `agentelegraph status --message`, and `agentelegraph activity` directly over HTTP without invoking an LLM turn, automatically resolving caller credentials from environment variables or local conversation/surface caches.
 
 ## Rendering broker output
 
