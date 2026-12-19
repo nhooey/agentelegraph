@@ -1,5 +1,5 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/sessions`, `/sessions/register`, `/messages`, `/messages/{id}`,
+//! (`/healthz`, `/activity`, `/sessions`, `/sessions/register`, `/messages`, `/messages/{id}`,
 //! `/messages/{id}/status`, `/messages/send`, `/messages/wait`, `/messages/revoke`,
 //! `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
@@ -14,12 +14,12 @@ use tokio::time::Instant;
 
 use crate::core::SessionId;
 use crate::protocol::http::{
-    AckMessageParams, AckMessageResponse, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
-    CancelWaitersResponse, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
-    ListMessagesQueryParams, MessageHistoryResponse, MessageStatusResponse, RegisterParams,
-    RegisterResponse, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
-    SendMessageResponse, SessionsResponse, UpdateMessageStatusRequest, WaitForMessageParams,
-    WaitForMessageResponse,
+    AckMessageParams, AckMessageResponse, ActivityQueryParams, ActivityResponse, ApiErrorResponse,
+    CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
+    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, MessageHistoryResponse,
+    MessageStatusResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
+    RevokeMessageResponse, SendMessageParams, SendMessageResponse, SessionsResponse,
+    UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
 };
 
 /// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
@@ -200,6 +200,33 @@ impl BrokerClient {
         Self::from_socket_addr(bind_addr, timeout)?
             .probe_healthz()
             .await
+    }
+
+    /// Fetches `GET /activity` with optional `window_seconds`, `waiting_only`, and `limit` filters.
+    pub async fn activity(
+        &self,
+        params: &ActivityQueryParams,
+    ) -> Result<BrokerResponse<ActivityResponse>, BrokerClientError> {
+        let url = format!("{}/activity", self.base_url);
+        let mut query_pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(window_seconds) = params.window_seconds {
+            query_pairs.push(("window_seconds", window_seconds.to_string()));
+        }
+        if let Some(waiting_only) = params.waiting_only {
+            query_pairs.push(("waiting_only", waiting_only.to_string()));
+        }
+        if let Some(limit) = params.limit {
+            query_pairs.push(("limit", limit.to_string()));
+        }
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(self.timeout)
+            .query(&query_pairs)
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
     }
 
     /// Fetches `GET /sessions`.

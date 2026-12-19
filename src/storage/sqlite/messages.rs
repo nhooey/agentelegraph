@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
-    AckMessageInput, AckState, DeliveryState, DeliveryStatus, DomainError, IdempotencyKey,
-    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, RedeliveryPolicy, SendMessageInput,
-    SessionId, TimestampMs, compute_ack_deadline, normalize_optional_text, validate_ack_note,
-    validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
-    validate_send_ack_lease,
+    AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow,
+    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery,
+    MessageId, MessageRecord, RedeliveryPolicy, SendMessageInput, SessionId, TimestampMs,
+    WaitingRequestRow, classify_stored_recipient_status, compute_ack_deadline, elapsed_ms_since,
+    is_ack_lease_expired, normalize_optional_text, validate_ack_note, validate_ack_parts,
+    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 use crate::storage::{StorageError, StoredMessage};
 
@@ -349,7 +350,262 @@ SELECT * FROM (
 ORDER BY id ASC
 LIMIT ?5";
 
+struct RawConversationActivityRow {
+    from_session: String,
+    to_session: String,
+    thread_id: Option<String>,
+    message_count: i64,
+    latest_status: String,
+    last_activity_at_ms: i64,
+}
+
+impl RawConversationActivityRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            from_session: row.get(0)?,
+            to_session: row.get(1)?,
+            thread_id: row.get(2)?,
+            message_count: row.get(3)?,
+            latest_status: row.get(4)?,
+            last_activity_at_ms: row.get(5)?,
+        })
+    }
+
+    fn into_row(self, now: TimestampMs) -> Result<ConversationActivityRow, StorageError> {
+        let last_activity_at = TimestampMs::new(self.last_activity_at_ms)?;
+        let message_count = usize::try_from(self.message_count.max(0)).unwrap_or(usize::MAX);
+        Ok(ConversationActivityRow {
+            from_session: SessionId::parse(&self.from_session)?,
+            to_session: SessionId::parse(&self.to_session)?,
+            thread_id: self.thread_id,
+            message_count,
+            latest_status: DeliveryState::parse(&self.latest_status)?,
+            last_activity_at,
+            idle_ms: elapsed_ms_since(now, last_activity_at),
+        })
+    }
+}
+
+struct RawWaitingRequestRow {
+    id: i64,
+    from_session: String,
+    to_session: String,
+    thread_id: Option<String>,
+    delivery_state: String,
+    ack_state: String,
+    require_ack: i64,
+    ack_deadline_at_ms: Option<i64>,
+    delivery_attempts: i64,
+    created_at_ms: i64,
+    recipient_last_seen_at_ms: Option<i64>,
+    recipient_exited_at_ms: Option<i64>,
+}
+
+impl RawWaitingRequestRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            from_session: row.get(1)?,
+            to_session: row.get(2)?,
+            thread_id: row.get(3)?,
+            delivery_state: row.get(4)?,
+            ack_state: row.get(5)?,
+            require_ack: row.get(6)?,
+            ack_deadline_at_ms: row.get(7)?,
+            delivery_attempts: row.get(8)?,
+            created_at_ms: row.get(9)?,
+            recipient_last_seen_at_ms: row.get(10)?,
+            recipient_exited_at_ms: row.get(11)?,
+        })
+    }
+
+    fn into_row(
+        self,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<WaitingRequestRow, StorageError> {
+        let delivery_state = DeliveryState::parse(&self.delivery_state)?;
+        let ack_state = AckState::parse(&self.ack_state)?;
+        let require_ack = self.require_ack != 0;
+        let ack_deadline_at_ms = self.ack_deadline_at_ms.map(TimestampMs::new).transpose()?;
+        let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?;
+        let created_at = TimestampMs::new(self.created_at_ms)?;
+        let recipient_last_seen = self
+            .recipient_last_seen_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let recipient_exited = self
+            .recipient_exited_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let recipient_status = classify_stored_recipient_status(
+            recipient_last_seen,
+            recipient_exited,
+            now,
+            session_ttl_seconds,
+        );
+        Ok(WaitingRequestRow {
+            message_id: MessageId::new(self.id)?,
+            from_session: SessionId::parse(&self.from_session)?,
+            to_session: SessionId::parse(&self.to_session)?,
+            thread_id: self.thread_id,
+            delivery_state,
+            ack_state,
+            ack_expired: is_ack_lease_expired(require_ack, ack_state, ack_deadline_at_ms, now),
+            delivery_attempts,
+            waiting_ms: elapsed_ms_since(now, created_at),
+            recipient_status,
+        })
+    }
+}
+
+const SQL_ACTIVITY_CONVERSATIONS: &str = "
+WITH windowed AS (
+    SELECT
+        id,
+        from_session,
+        to_session,
+        thread_id,
+        delivery_state,
+        MAX(
+            created_at_ms,
+            COALESCE(delivered_at_ms, 0),
+            COALESCE(revoked_at_ms, 0),
+            COALESCE(ack_updated_at_ms, 0)
+        ) AS activity_at_ms
+    FROM messages
+    WHERE MAX(
+        created_at_ms,
+        COALESCE(delivered_at_ms, 0),
+        COALESCE(revoked_at_ms, 0),
+        COALESCE(ack_updated_at_ms, 0)
+    ) >= ?1
+),
+ranked AS (
+    SELECT
+        from_session,
+        to_session,
+        thread_id,
+        delivery_state,
+        activity_at_ms,
+        COUNT(*) OVER (PARTITION BY from_session, to_session, thread_id) AS message_count,
+        ROW_NUMBER() OVER (
+            PARTITION BY from_session, to_session, thread_id
+            ORDER BY activity_at_ms DESC, id DESC
+        ) AS rn
+    FROM windowed
+)
+SELECT
+    from_session,
+    to_session,
+    thread_id,
+    message_count,
+    delivery_state,
+    activity_at_ms
+FROM ranked
+WHERE rn = 1
+ORDER BY activity_at_ms DESC, from_session ASC, to_session ASC, thread_id ASC
+LIMIT ?2";
+
+const SQL_ACTIVITY_WAITING: &str = "
+SELECT
+    m.id,
+    m.from_session,
+    m.to_session,
+    m.thread_id,
+    m.delivery_state,
+    m.ack_state,
+    m.require_ack,
+    m.ack_deadline_at_ms,
+    m.delivery_attempts,
+    m.created_at_ms,
+    s.last_seen_at_ms,
+    s.exited_at_ms
+FROM messages m
+LEFT JOIN sessions s ON s.session_id = m.to_session
+WHERE (
+    m.delivery_state = 'pending'
+    OR (
+        m.delivery_state = 'delivered'
+        AND m.ack_state NOT IN ('finished', 'failed')
+        AND (
+            m.require_ack = 1
+            OR (
+                m.thread_id IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM messages r
+                    WHERE r.from_session = m.to_session
+                      AND r.to_session = m.from_session
+                      AND r.thread_id = m.thread_id
+                      AND r.delivery_state != 'revoked'
+                      AND r.id > m.id
+                      AND r.created_at_ms >= m.created_at_ms
+                )
+            )
+        )
+    )
+)
+ORDER BY MAX(0, ?1 - m.created_at_ms) DESC, m.id ASC
+LIMIT ?2";
+
 impl SqliteStore {
+    pub(super) fn activity_snapshot_sql(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        let limit = query.effective_limit();
+        if limit == 0 {
+            return Ok(ActivitySnapshot {
+                generated_at: now,
+                window_seconds: query.window_seconds,
+                waiting_only: query.waiting_only,
+                conversations: Vec::new(),
+                waiting_requests: Vec::new(),
+            });
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let conversations = if query.waiting_only {
+            Vec::new()
+        } else {
+            let cutoff = query.cutoff(now);
+            let mut stmt = self.conn.prepare(SQL_ACTIVITY_CONVERSATIONS)?;
+            let mapped = stmt.query_map(
+                params![cutoff.as_i64(), limit_i64],
+                RawConversationActivityRow::from_row,
+            )?;
+            let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;
+            raw_rows
+                .into_iter()
+                .map(|row| row.into_row(now))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let waiting_requests = {
+            let mut stmt = self.conn.prepare(SQL_ACTIVITY_WAITING)?;
+            let mapped = stmt.query_map(
+                params![now.as_i64(), limit_i64],
+                RawWaitingRequestRow::from_row,
+            )?;
+            let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;
+            raw_rows
+                .into_iter()
+                .map(|row| row.into_row(now, session_ttl_seconds))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        Ok(ActivitySnapshot {
+            generated_at: now,
+            window_seconds: query.window_seconds,
+            waiting_only: query.waiting_only,
+            conversations,
+            waiting_requests,
+        })
+    }
+
     pub(super) fn list_messages_sql(
         &self,
         query: &MessageHistoryQuery,

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - conversation-history-retrieval
   - ack-lease-expiry-and-crash-visibility
@@ -10,8 +10,10 @@ touches:
   - src/cli/mod.rs
   - src/client/mod.rs
   - src/core/display/
+  - src/core/mod.rs
   - src/core/model/
   - src/core/state.rs
+  - src/core/state/tests.rs
   - src/protocol/http.rs
   - src/server/http.rs
   - src/storage/contract_tests.rs
@@ -19,7 +21,7 @@ touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/mod.rs
   - tests/e2e_broker/
-observed-commit: 9c9f6b6
+  - tests/store_differential/
 ---
 
 # Activity and wait-time view

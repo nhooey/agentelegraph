@@ -8,9 +8,9 @@ mod contract_tests;
 use std::collections::BTreeMap;
 
 use crate::core::{
-    AckMessageInput, BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord,
-    PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord,
-    SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, BrokerState, DomainError,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -82,6 +82,13 @@ pub trait BrokerStore: Send {
         caller_session: &SessionId,
         message_id: MessageId,
     ) -> Result<MessageRecord, StorageError>;
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError>;
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError>;
 
@@ -192,6 +199,17 @@ impl BrokerStore for InMemoryStore {
         message_id: MessageId,
     ) -> Result<MessageRecord, StorageError> {
         Ok(self.state.get_message(caller_session, message_id)?)
+    }
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        Ok(self
+            .state
+            .activity_snapshot(query, now, session_ttl_seconds))
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

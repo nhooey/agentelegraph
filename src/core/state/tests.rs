@@ -1513,3 +1513,286 @@ fn state_ack_lease_expiry_and_bounded_redelivery_lifecycle() {
     assert_eq!(final_msg.delivery_attempts, 2);
     assert!(final_msg.is_ack_expired(ts(30_000)));
 }
+
+#[test]
+fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
+    use crate::core::model::{AckStatus, ActivityQuery, DeliveryState, RecipientStatus};
+
+    let mut state = BrokerState::new();
+    for (id, secret, seen) in [
+        ("hank", "sec-h", 1_000),
+        ("agnes", "sec-a", 1_000),
+        ("ops", "sec-o", 1_000),
+    ] {
+        state = state
+            .register(RegisterInput {
+                session_id: sid(id),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec(secret),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(seen),
+            })
+            .unwrap()
+            .state;
+    }
+
+    // 1. Replied thread: hank -> agnes ("Deploy") at t=2_000, drained at 2_500, replied by agnes -> hank at 3_000, drained at 3_500, reply acked finished at 3_600.
+    let m1 = state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "SECRET_BODY_M1".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(2_000),
+        })
+        .unwrap();
+    let d1 = m1
+        .state
+        .drain_unread(&sid("agnes"), ts(2_500), RedeliveryPolicy::DISABLED);
+    let m2 = d1
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("agnes"),
+            to_session: sid("hank"),
+            thread_id: Some("Deploy".to_owned()),
+            idempotency_key: None,
+            body: "SECRET_BODY_M2".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(3_000),
+        })
+        .unwrap();
+    let d2 = m2
+        .state
+        .drain_unread(&sid("hank"), ts(3_500), RedeliveryPolicy::DISABLED);
+    let ack_m2 = d2
+        .state
+        .ack_message(AckMessageInput {
+            caller_session: sid("hank"),
+            message_id: m2.message.id,
+            status: AckStatus::Finished,
+            note: None,
+            now: ts(3_600),
+        })
+        .unwrap();
+
+    // 2. Unreplied threaded request whose only reverse message was revoked (revoked reply does NOT clear waiting!).
+    let m3 = ack_m2
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("agnes"),
+            to_session: sid("ops"),
+            thread_id: Some("Incident".to_owned()),
+            idempotency_key: None,
+            body: "SECRET_BODY_M3".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(10_000),
+        })
+        .unwrap();
+    let d3 = m3
+        .state
+        .drain_unread(&sid("ops"), ts(11_000), RedeliveryPolicy::DISABLED);
+    let m4_revoked_reply = d3
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("ops"),
+            to_session: sid("agnes"),
+            thread_id: Some("Incident".to_owned()),
+            idempotency_key: None,
+            body: "SECRET_BODY_M4".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(12_000),
+        })
+        .unwrap();
+    let r4 = m4_revoked_reply
+        .state
+        .revoke_message(&sid("ops"), m4_revoked_reply.message.id, ts(12_500))
+        .unwrap();
+
+    // 3. Delivered require_ack message whose lease expires at 20_000 + 30_000 = 50_000.
+    let m5_expired = r4
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("CrashCheck".to_owned()),
+            idempotency_key: None,
+            body: "SECRET_BODY_M5".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            now: ts(19_000),
+        })
+        .unwrap();
+    let d5 = m5_expired
+        .state
+        .drain_unread(&sid("agnes"), ts(20_000), RedeliveryPolicy::DISABLED);
+
+    // 4. Pending unthreaded message (waiting) + delivered unthreaded message (not waiting).
+    let m6_delivered_unthreaded = d5
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("ops"),
+            to_session: sid("hank"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "SECRET_BODY_M6".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(30_000),
+        })
+        .unwrap();
+    let d6 = m6_delivered_unthreaded.state.drain_unread(
+        &sid("hank"),
+        ts(31_000),
+        RedeliveryPolicy::DISABLED,
+    );
+    let m7_pending = d6
+        .state
+        .send_message(SendMessageInput {
+            from_session: sid("ops"),
+            to_session: sid("hank"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "SECRET_BODY_M7".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(45_000),
+        })
+        .unwrap();
+
+    // Mark agnes cleanly exited so storage-level recipient status for agnes is Stale.
+    let (state, exited) = m7_pending
+        .state
+        .mark_session_exited(&sid("agnes"), ts(55_000));
+    assert!(exited);
+
+    // Snapshot at t = 60_000 with 60s window and 60s TTL.
+    let snap = state.activity_snapshot(
+        &ActivityQuery {
+            window_seconds: 60,
+            waiting_only: false,
+            limit: 50,
+        },
+        ts(60_000),
+        60,
+    );
+    assert_eq!(snap.generated_at, ts(60_000));
+    assert_eq!(snap.window_seconds, 60);
+    assert!(!snap.waiting_only);
+
+    // ops -> hank (None) grouped 2 messages (m6 delivered, m7 pending), latest status pending at 45_000.
+    let ops_hank = snap
+        .conversations
+        .iter()
+        .find(|c| {
+            c.from_session == sid("ops") && c.to_session == sid("hank") && c.thread_id.is_none()
+        })
+        .unwrap();
+    assert_eq!(ops_hank.message_count, 2);
+    assert_eq!(ops_hank.latest_status, DeliveryState::Pending);
+    assert_eq!(ops_hank.last_activity_at, ts(45_000));
+    assert_eq!(ops_hank.idle_ms, 15_000);
+
+    // Waiting requests ordered longest-waiting first: m3 (50s), m5 (41s, ack_expired=true, Stale), m7 (15s, Idle).
+    // Excluded: m1 (replied by m2), m2 (terminal Finished), m4 (Revoked), m6 (delivered unthreaded).
+    let waiting_ids: Vec<i64> = snap
+        .waiting_requests
+        .iter()
+        .map(|w| w.message_id.as_i64())
+        .collect();
+    assert_eq!(
+        waiting_ids,
+        vec![
+            m3.message.id.as_i64(),
+            m5_expired.message.id.as_i64(),
+            m7_pending.message.id.as_i64()
+        ]
+    );
+    assert_eq!(snap.waiting_requests[0].waiting_ms, 50_000);
+    assert!(!snap.waiting_requests[0].ack_expired);
+    assert_eq!(
+        snap.waiting_requests[0].recipient_status,
+        RecipientStatus::Idle
+    );
+
+    assert_eq!(snap.waiting_requests[1].waiting_ms, 41_000);
+    assert!(snap.waiting_requests[1].ack_expired);
+    assert_eq!(snap.waiting_requests[1].delivery_attempts, 1);
+    assert_eq!(
+        snap.waiting_requests[1].recipient_status,
+        RecipientStatus::Stale
+    );
+
+    assert_eq!(snap.waiting_requests[2].waiting_ms, 15_000);
+    assert_eq!(
+        snap.waiting_requests[2].delivery_state,
+        DeliveryState::Pending
+    );
+    assert_eq!(
+        snap.waiting_requests[2].recipient_status,
+        RecipientStatus::Idle
+    );
+
+    // waiting_only: true omits conversations while preserving waiting_requests.
+    let waiting_only = state.activity_snapshot(
+        &ActivityQuery {
+            window_seconds: 60,
+            waiting_only: true,
+            limit: 50,
+        },
+        ts(60_000),
+        60,
+    );
+    assert!(waiting_only.waiting_only);
+    assert!(waiting_only.conversations.is_empty());
+    assert_eq!(waiting_only.waiting_requests, snap.waiting_requests);
+
+    // Narrow window excludes older conversations, while limit: 0 returns empty sections.
+    let narrow = state.activity_snapshot(
+        &ActivityQuery {
+            window_seconds: 20,
+            waiting_only: false,
+            limit: 50,
+        },
+        ts(60_000),
+        60,
+    );
+    assert_eq!(narrow.conversations.len(), 1);
+    assert_eq!(narrow.conversations[0].from_session, sid("ops"));
+
+    let zero_limit = state.activity_snapshot(
+        &ActivityQuery {
+            window_seconds: 60,
+            waiting_only: false,
+            limit: 0,
+        },
+        ts(60_000),
+        60,
+    );
+    assert!(zero_limit.conversations.is_empty());
+    assert!(zero_limit.waiting_requests.is_empty());
+
+    // Zero message-body leakage in serialized snapshot JSON.
+    let json = serde_json::to_string(&snap).unwrap();
+    assert!(!json.contains("SECRET_BODY_"));
+}
