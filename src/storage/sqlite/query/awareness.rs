@@ -1,0 +1,211 @@
+//! Indexed per-command `caller_awareness` SQL builders (`sea-query`) and execution.
+
+use sea_query::{
+    Asterisk, Expr, ExprTrait, Func, JoinType, Order, Query as SeaQuery, SelectStatement,
+    SqliteQueryBuilder,
+};
+use sea_query_rusqlite::RusqliteBinder;
+
+use crate::core::{
+    DeliveryState, MessageId, SessionId, TimestampMs, classify_stored_recipient_status,
+    elapsed_ms_since,
+};
+use crate::storage::{
+    CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, RawPendingOutbound,
+    StorageError,
+};
+
+use super::super::SqliteStore;
+use super::schema::{Messages, Sessions, TableAlias, age_cutoff_ms, decode_count, limit_to_u64};
+
+/// Builds the covering-index `COUNT(*)` query for a caller's pending outbound messages
+/// matching `min_age_seconds` (`idx_messages_state_from_created`).
+#[must_use]
+pub(super) fn build_pending_outbound_count_select(
+    request: &CallerAwarenessRequest<'_>,
+) -> SelectStatement {
+    let mut stmt = SeaQuery::select();
+    stmt.expr(Func::count(Expr::col(Asterisk)))
+        .from_as(Messages::Table, TableAlias::Messages)
+        .and_where(
+            Expr::col((TableAlias::Messages, Messages::DeliveryState))
+                .eq(DeliveryState::Pending.as_str()),
+        )
+        .and_where(
+            Expr::col((TableAlias::Messages, Messages::FromSession))
+                .eq(request.session_id.as_str()),
+        );
+    if request.min_age_seconds > 0 {
+        stmt.and_where(
+            Expr::col((TableAlias::Messages, Messages::CreatedAtMs))
+                .lte(age_cutoff_ms(request.now, request.min_age_seconds)),
+        );
+    }
+    stmt
+}
+
+/// Builds the bounded indexed `SELECT` for a caller's pending outbound rows ordered
+/// oldest-first or newest-first (`idx_messages_state_from_created` + PK join on `sessions`).
+#[must_use]
+pub(super) fn build_pending_outbound_rows_select(
+    request: &CallerAwarenessRequest<'_>,
+) -> SelectStatement {
+    let sort_order = match request.order {
+        CallerAwarenessOrder::OldestFirst => Order::Asc,
+        CallerAwarenessOrder::NewestFirst => Order::Desc,
+    };
+
+    let mut stmt = SeaQuery::select();
+    stmt.columns([
+        (TableAlias::Messages, Messages::Id),
+        (TableAlias::Messages, Messages::ToSession),
+        (TableAlias::Messages, Messages::ThreadId),
+        (TableAlias::Messages, Messages::CreatedAtMs),
+    ])
+    .columns([
+        (TableAlias::RecipientSessions, Sessions::LastSeenAtMs),
+        (TableAlias::RecipientSessions, Sessions::ExitedAtMs),
+    ])
+    .from_as(Messages::Table, TableAlias::Messages)
+    .join_as(
+        JoinType::LeftJoin,
+        Sessions::Table,
+        TableAlias::RecipientSessions,
+        Expr::col((TableAlias::RecipientSessions, Sessions::SessionId))
+            .equals((TableAlias::Messages, Messages::ToSession)),
+    )
+    .and_where(
+        Expr::col((TableAlias::Messages, Messages::DeliveryState))
+            .eq(DeliveryState::Pending.as_str()),
+    )
+    .and_where(
+        Expr::col((TableAlias::Messages, Messages::FromSession)).eq(request.session_id.as_str()),
+    );
+
+    if request.min_age_seconds > 0 {
+        stmt.and_where(
+            Expr::col((TableAlias::Messages, Messages::CreatedAtMs))
+                .lte(age_cutoff_ms(request.now, request.min_age_seconds)),
+        );
+    }
+
+    stmt.order_by(
+        (TableAlias::Messages, Messages::CreatedAtMs),
+        sort_order.clone(),
+    )
+    .order_by((TableAlias::Messages, Messages::Id), sort_order)
+    .limit(limit_to_u64(request.max_items));
+    stmt
+}
+
+/// Builds the covering-index `COUNT(*)` query for a caller's waiting inbound messages
+/// (`idx_messages_state_to_created`).
+#[must_use]
+pub(super) fn build_pending_inbound_count_select(
+    request: &CallerAwarenessRequest<'_>,
+) -> SelectStatement {
+    let mut stmt = SeaQuery::select();
+    stmt.expr(Func::count(Expr::col(Asterisk)))
+        .from_as(Messages::Table, TableAlias::Messages)
+        .and_where(
+            Expr::col((TableAlias::Messages, Messages::DeliveryState))
+                .eq(DeliveryState::Pending.as_str()),
+        )
+        .and_where(
+            Expr::col((TableAlias::Messages, Messages::ToSession)).eq(request.session_id.as_str()),
+        );
+    stmt
+}
+
+struct RawAwarenessRow {
+    id: i64,
+    to_session: String,
+    thread_id: Option<String>,
+    created_at_ms: i64,
+    recipient_last_seen_at_ms: Option<i64>,
+    recipient_exited_at_ms: Option<i64>,
+}
+
+impl RawAwarenessRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            to_session: row.get(1)?,
+            thread_id: row.get(2)?,
+            created_at_ms: row.get(3)?,
+            recipient_last_seen_at_ms: row.get(4)?,
+            recipient_exited_at_ms: row.get(5)?,
+        })
+    }
+
+    fn into_item(
+        self,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<RawPendingOutbound, StorageError> {
+        let created_at = TimestampMs::new(self.created_at_ms)?;
+        let last_seen = self
+            .recipient_last_seen_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let exited = self
+            .recipient_exited_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let recipient_status =
+            classify_stored_recipient_status(last_seen, exited, now, session_ttl_seconds);
+
+        Ok(RawPendingOutbound {
+            message_id: MessageId::new(self.id)?,
+            to_session: SessionId::parse(&self.to_session)?,
+            thread_id: self.thread_id,
+            created_at,
+            age_seconds: elapsed_ms_since(now, created_at) / 1_000,
+            recipient_status,
+        })
+    }
+}
+
+impl SqliteStore {
+    pub(in super::super) fn caller_awareness_sql(
+        &self,
+        request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        let (outbound_count_sql, outbound_count_values) =
+            build_pending_outbound_count_select(request).build_rusqlite(SqliteQueryBuilder);
+        let pending_outbound_total: i64 = self.conn.query_row(
+            &outbound_count_sql,
+            &*outbound_count_values.as_params(),
+            |row| row.get(0),
+        )?;
+        let pending_outbound_total = decode_count(pending_outbound_total);
+
+        let pending_outbound = if pending_outbound_total > 0 && request.max_items > 0 {
+            let (rows_sql, rows_values) =
+                build_pending_outbound_rows_select(request).build_rusqlite(SqliteQueryBuilder);
+            let mut stmt = self.conn.prepare(&rows_sql)?;
+            let mapped = stmt.query_map(&*rows_values.as_params(), RawAwarenessRow::from_row)?;
+            let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;
+            raw_rows
+                .into_iter()
+                .map(|raw| raw.into_item(request.now, request.session_ttl_seconds))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        let (inbound_count_sql, inbound_count_values) =
+            build_pending_inbound_count_select(request).build_rusqlite(SqliteQueryBuilder);
+        let pending_inbound_count: i64 = self.conn.query_row(
+            &inbound_count_sql,
+            &*inbound_count_values.as_params(),
+            |row| row.get(0),
+        )?;
+
+        Ok(RawCallerAwareness {
+            pending_outbound,
+            pending_outbound_total,
+            pending_inbound_count: decode_count(pending_inbound_count),
+        })
+    }
+}

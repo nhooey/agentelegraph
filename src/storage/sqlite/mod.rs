@@ -9,8 +9,11 @@
 mod mcp_sessions;
 mod messages;
 mod migrations;
+mod query;
 mod sessions;
 
+#[cfg(test)]
+mod query_tests;
 #[cfg(test)]
 mod tests;
 
@@ -22,11 +25,12 @@ use rusqlite::Connection;
 use crate::config::SqliteSynchronous;
 use crate::core::{
     AckMessageInput, ActivityQuery, ActivitySnapshot, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs,
+    MessageRecord, PeerSummary, Query, QueryResponse, RedeliveryPolicy, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
-    BrokerStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+    BrokerStore, CallerAwarenessRequest, RawCallerAwareness, StorageError, StorageQueryContext,
+    StoredMcpSession, StoredMessage, StoredRegistration,
 };
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
@@ -145,6 +149,21 @@ impl BrokerStore for SqliteStore {
         session_ttl_seconds: u64,
     ) -> Result<ActivitySnapshot, StorageError> {
         self.activity_snapshot_sql(query, now, session_ttl_seconds)
+    }
+
+    fn query(
+        &self,
+        query: &Query,
+        ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        self.query_sql(query, ctx)
+    }
+
+    fn caller_awareness(
+        &self,
+        request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        self.caller_awareness_sql(request)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

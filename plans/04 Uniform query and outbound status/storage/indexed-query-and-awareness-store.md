@@ -1,14 +1,17 @@
 ---
-state: proposed
+state: implemented
 needs:
   - query-model-and-predicates
   - command-envelope-and-awareness
 touches:
   - Cargo.toml
+  - Cargo.lock
+  - deny.toml
   - migrations/0011_query_indexes.sql
   - src/storage/mod.rs
   - src/storage/sqlite/
-observed-commit: 9c9f6b6
+  - src/server/http.rs
+  - tests/integration/store_differential/oracle.rs
 ---
 
 # Indexed storage queries and awareness boundary
@@ -24,15 +27,15 @@ observed-commit: 9c9f6b6
   - `idx_messages_state_from_created ON messages (delivery_state, from_session, created_at_ms)` for sub-millisecond per-command outbound-unread lookups and sender queries.
   - `idx_messages_state_to_created ON messages (delivery_state, to_session, created_at_ms)` for recipient pending counts and inbox peeks.
   - `CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at_ms)` for time-bounded message and thread queries (idempotent with `0008_message_history_indexes.sql`).
-- `SqliteStore` is the single query execution engine using `sea-query` (`default-features = false, features = ["backend-sqlite"]`) and `sea-query-rusqlite`, with `SqliteStore::open_in_memory()` serving fast in-memory unit and integration tests instead of duplicating a parallel home-cooked relational filter, sort, and group-by engine in `InMemoryStore`.
-- `BrokerStore` exposes two composable, strictly read-only (`&self`) methods implemented in `SqliteStore` (replacing separate `list_sessions` / `activity_snapshot` queries):
-  - `query(&self, query: &Query, now: TimestampMs, default_ttl_seconds: u64) -> Result<StorageQueryResult, StorageError>` building parameterized SQL via `sea-query` + `sea-query-rusqlite` to push state, sender/recipient filters, time/age bounds, grouping, ordering, and `LIMIT` into indexed SQLite while never modifying `delivery_state` or `delivered_at_ms`.
-  - `caller_awareness(&self, session_id: &SessionId, now: TimestampMs, min_age_seconds: u64, max_items: usize) -> Result<RawCallerAwareness, StorageError>` returning the caller's bounded pending outbound rows (oldest-first or newest-first per config), total pending outbound count, and caller's own `pending_inbound_count` in under `1 ms` with zero full-table scans.
+- `SqliteStore` is the single query execution engine using `sea-query` (`default-features = false, features = ["backend-sqlite"]`) and `sea-query-rusqlite`, with in-memory SQLite serving fast unit and integration tests instead of duplicating a parallel home-cooked relational filter, sort, and group-by engine in `InMemoryStore` (which returns `Err(StorageError::Unsupported(_))`).
+- `BrokerStore` exposes two composable, strictly read-only (`&self`) methods implemented in `SqliteStore` (with legacy `BrokerStore::list_sessions`, `list_messages`, and `activity_snapshot` retained intact until [Uniform broker query execution and piggybacked awareness](../broker/uniform-query-and-piggyback.md) migrates callers):
+  - `query(&self, query: &Query, ctx: &StorageQueryContext<'_>) -> Result<QueryResponse, StorageError>` building parameterized SQL via `sea-query` + `sea-query-rusqlite` to push state, sender/recipient filters, time/age bounds, live liveness classification, grouping, ordering, and `LIMIT` into indexed SQLite while never modifying `delivery_state` or `delivered_at_ms`.
+  - `caller_awareness(&self, request: &CallerAwarenessRequest<'_>) -> Result<RawCallerAwareness, StorageError>` returning the caller's bounded pending outbound rows (oldest-first or newest-first), total pending outbound count, and caller's own `pending_inbound_count` in under `1 ms` with zero full-table scans.
 - The `query` and `caller_awareness` boundary aligns directly with `StorageBackend` in [Storage plugins](../../08%20Storage%20plugins/_0-overview.md) so external plugins (Datalevin, Datahike, CozoDB, Dolt, XTDB) implement one composable query primitive instead of separate `list_sessions`, `count_unread`, and `pending_*` RPCs.
 
 ## Transition
 
-- Add `sea-query` (`default-features = false, features = ["backend-sqlite"]`) and `sea-query-rusqlite` to `Cargo.toml`.
+- Add `sea-query` (`default-features = false, features = ["backend-sqlite"]`) and `sea-query-rusqlite` (aligning `rusqlite` and `deny.toml`) to `Cargo.toml`.
 - Create `migrations/0011_query_indexes.sql` and wire migration version `11` into `SqliteStore::migrate` in `src/storage/sqlite/migrations.rs`.
-- Replace `BrokerStore::list_sessions` with `BrokerStore::query` and `BrokerStore::caller_awareness` in `src/storage/mod.rs`, implementing both via `sea-query` + `sea-query-rusqlite` in `SqliteStore` (`src/storage/sqlite/`) and migrating in-memory query tests to `SqliteStore::open_in_memory()` rather than duplicating relational execution in `InMemoryStore`.
-- Add `EXPLAIN QUERY PLAN` assertions proving zero `SCAN messages` for sender/recipient pending and time-bounded queries, `SqliteStore::open_in_memory()` coverage across all four query views and filter/sort/group-by combinations, non-destructive peek assertions verifying `pending` rows stay `pending`, and a `< 1 ms` latency benchmark over seeded message tables.
+- Add `BrokerStore::query` and `BrokerStore::caller_awareness` alongside typed context/awareness structs and `StorageError::Unsupported` in `src/storage/mod.rs`, implementing both via `sea-query` + `sea-query-rusqlite` in `SqliteStore` (`src/storage/sqlite/query/`) while retaining legacy `list_sessions` / `list_messages` / `activity_snapshot` until `uniform-query-and-piggyback` switches callers over.
+- Add `EXPLAIN QUERY PLAN` assertions proving zero `SCAN messages` for sender/recipient pending, `caller_awareness`, and time-bounded queries, in-memory SQLite coverage across all four query views and filter/sort/group-by combinations, non-destructive peek assertions verifying `pending` rows stay `pending`, and a seeded latency check over 2,000 messages in `src/storage/sqlite/query_tests.rs`.

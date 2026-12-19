@@ -16,7 +16,7 @@ use crate::storage::{StorageError, StoredMessage};
 
 use super::SqliteStore;
 
-fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainError> {
+pub(super) fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainError> {
     let parsed = raw
         .map(|value| {
             u64::try_from(value).map_err(|_| DomainError::InvalidAckTimeout {
@@ -27,7 +27,7 @@ fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainErr
     validate_ack_timeout_seconds(parsed)
 }
 
-fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
+pub(super) fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
     if raw < 0 {
         return Err(DomainError::InvalidDeliveryState {
             value: format!("negative delivery_attempts ({raw})"),
