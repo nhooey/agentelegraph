@@ -458,7 +458,11 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::MissingMaxRecipients
         | DomainError::InvalidRecipientBounds { .. }
         | DomainError::RecipientCountGuardFailed { .. }
-        | DomainError::WaitReplyUnsupported { .. } => StatusCode::BAD_REQUEST,
+        | DomainError::WaitReplyUnsupported { .. }
+        | DomainError::InvalidQueryTimeBounds { .. }
+        | DomainError::InvalidQueryAgeBounds { .. }
+        | DomainError::InvalidQueryLimit { .. }
+        | DomainError::InvalidQueryGroupBy { .. } => StatusCode::BAD_REQUEST,
     }
 }
 

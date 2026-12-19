@@ -8,6 +8,7 @@ pub mod filter;
 pub mod harness;
 pub mod model;
 pub mod policy;
+pub mod query;
 pub mod state;
 
 pub use display::{
@@ -54,6 +55,11 @@ pub use model::{
 pub use policy::{
     PolicyConfig, PolicyGrant, ROLE_SELECTOR_PREFIX, RoleBindings, evaluate_broadcast_send,
     evaluate_direct_send, validate_policy_selector, validate_role_name,
+};
+pub use query::{
+    DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, MessageFilter, MessageQueryRow, Query, QueryResponse,
+    QuerySort, QueryView, SessionQueryRow, SessionSelector, SummaryBucket, SummaryGroupBy,
+    ThreadSummaryRow, is_within_seconds,
 };
 pub use state::{
     AckOutcome, BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome,

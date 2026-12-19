@@ -141,6 +141,22 @@ pub enum DomainError {
         from_session: SessionId,
         reason: String,
     },
+    InvalidQueryTimeBounds {
+        field: &'static str,
+        after_ms: TimestampMs,
+        before_ms: TimestampMs,
+    },
+    InvalidQueryAgeBounds {
+        min_age_seconds: u64,
+        max_age_seconds: u64,
+    },
+    InvalidQueryLimit {
+        limit: usize,
+        max_limit: usize,
+    },
+    InvalidQueryGroupBy {
+        view: &'static str,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -283,6 +299,37 @@ impl fmt::Display for DomainError {
                 from_session,
                 reason,
             } => write!(f, "policy denied for session \"{from_session}\": {reason}"),
+            Self::InvalidQueryTimeBounds {
+                field,
+                after_ms,
+                before_ms,
+            } => write!(
+                f,
+                "invalid query {field} time bounds: `{field}_after_ms` ({}) exceeds `{field}_before_ms` ({})",
+                after_ms.as_i64(),
+                before_ms.as_i64(),
+            ),
+            Self::InvalidQueryAgeBounds {
+                min_age_seconds,
+                max_age_seconds,
+            } => write!(
+                f,
+                "invalid query age bounds: `min_age_seconds` ({min_age_seconds}) exceeds `max_age_seconds` ({max_age_seconds})",
+            ),
+            Self::InvalidQueryLimit { limit, max_limit } => {
+                if *limit == 0 {
+                    f.write_str("invalid query limit: `limit` must be >= 1")
+                } else {
+                    write!(
+                        f,
+                        "invalid query limit: `limit` ({limit}) exceeds maximum allowed ({max_limit})",
+                    )
+                }
+            }
+            Self::InvalidQueryGroupBy { view } => write!(
+                f,
+                "`group_by` is only valid when `view` is \"summary\" (got \"{view}\")",
+            ),
         }
     }
 }
