@@ -30,7 +30,8 @@ async fn register_reports_pending_unread_count_on_reconnect() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(receiver.unread_count, 0);
 
     let sender = broker
@@ -49,7 +50,8 @@ async fn register_reports_pending_unread_count_on_reconnect() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     for body in ["first missed note", "second missed note"] {
         broker
@@ -81,7 +83,8 @@ async fn register_reports_pending_unread_count_on_reconnect() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(!reconnected.created);
     assert_eq!(reconnected.unread_count, 2);
 }
@@ -137,7 +140,8 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(live.created);
 
     let live_dup = broker
@@ -208,7 +212,8 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(reclaimed.created);
     assert_ne!(reclaimed.session_secret, old_secret.as_str());
     assert_eq!(
@@ -288,8 +293,9 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
         .await
         .unwrap();
     assert_eq!(resolved_id.as_str(), "auto-stale");
-    assert!(resp.timed_out);
+    assert!(resp.data.timed_out);
     let new_secret = resp
+        .data
         .session_secret
         .expect("auto-register reclaim must return fresh session_secret");
     assert_ne!(new_secret, old_secret.as_str());
@@ -349,7 +355,8 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let worker = broker
         .register(
@@ -367,7 +374,8 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let worker_id = SessionId::parse("worker-1").unwrap();
 
     // Live session rejects unauthorized hijack.
@@ -422,7 +430,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
         .unwrap();
     assert!(cancelled);
     let (_, wait_resp) = wait_task.await.unwrap();
-    assert!(wait_resp.cancelled);
+    assert!(wait_resp.data.cancelled);
 
     // Cleanly exited worker does not appear in list_sessions.
     let listed = broker
@@ -468,7 +476,8 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(reclaimed.created);
     assert_ne!(reclaimed.session_secret, worker.session_secret);
     assert_eq!(reclaimed.unread_count, 1);
@@ -501,7 +510,8 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(reclaimed_again.created);
     assert_ne!(reclaimed_again.session_secret, reclaimed.session_secret);
 
@@ -519,11 +529,11 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
         )
         .await
         .unwrap();
-    assert_eq!(drained.messages.len(), 1);
-    assert!(!drained.echo_rendered);
-    assert_eq!(drained.rendered, None);
+    assert_eq!(drained.data.messages.len(), 1);
+    assert!(!drained.data.echo_rendered);
+    assert_eq!(drained.data.rendered, None);
     assert_eq!(
-        drained.messages[0].body.as_deref(),
+        drained.data.messages[0].body.as_deref(),
         Some("hello after cancel exit")
     );
 }

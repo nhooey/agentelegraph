@@ -339,7 +339,7 @@ impl ServerHandler for BrokerMcpHandler {
                             handler
                                 .persist_bound_session(
                                     mcp_session_id.as_deref(),
-                                    resp.session.session_id.clone(),
+                                    resp.data.session.session_id.clone(),
                                 )
                                 .await;
                             drop(_register_guard);
@@ -379,7 +379,7 @@ impl ServerHandler for BrokerMcpHandler {
                         .await
                     {
                         Ok(resp) => {
-                            if let Some(ref msg) = resp.message {
+                            if let Some(ref msg) = resp.data.message {
                                 if bound.as_ref() != Some(&msg.from_session) {
                                     handler
                                         .persist_bound_session(
@@ -413,11 +413,11 @@ impl ServerHandler for BrokerMcpHandler {
                         .await;
                     match broker.revoke_message(params, bound.as_ref()).await {
                         Ok(resp) => {
-                            if bound.as_ref() != Some(&resp.message.from_session) {
+                            if bound.as_ref() != Some(&resp.data.message.from_session) {
                                 handler
                                     .persist_bound_session(
                                         mcp_session_id.as_deref(),
-                                        resp.message.from_session.clone(),
+                                        resp.data.message.from_session.clone(),
                                     )
                                     .await;
                             }
@@ -438,11 +438,11 @@ impl ServerHandler for BrokerMcpHandler {
                         .await;
                     match broker.ack_message(params, bound.as_ref()).await {
                         Ok(resp) => {
-                            if bound.as_ref() != Some(&resp.message.to_session) {
+                            if bound.as_ref() != Some(&resp.data.message.to_session) {
                                 handler
                                     .persist_bound_session(
                                         mcp_session_id.as_deref(),
-                                        resp.message.to_session.clone(),
+                                        resp.data.message.to_session.clone(),
                                     )
                                     .await;
                             }

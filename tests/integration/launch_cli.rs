@@ -350,7 +350,8 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                 None,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .data;
         let broker_clone = broker.clone();
         tokio::spawn(async move {
             let (_, resp) = broker_clone
@@ -370,10 +371,10 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                 )
                 .await
                 .unwrap();
-            if resp.cancelled {
+            if resp.data.cancelled {
                 agentelegraph::util::fs::write_atomic(&release_path, b"released").unwrap();
             }
-            resp.cancelled
+            resp.data.cancelled
         })
     }
 
@@ -1389,7 +1390,8 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let broker_for_wait = broker.clone();
     let release_for_wait = release_file.clone();
     let waiter = tokio::spawn(async move {
@@ -1411,7 +1413,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
             .await
             .unwrap();
         agentelegraph::util::fs::write_atomic(&release_for_wait, b"cancelled\n").unwrap();
-        resp.cancelled
+        resp.data.cancelled
     });
 
     tokio::time::sleep(Duration::from_millis(40)).await;

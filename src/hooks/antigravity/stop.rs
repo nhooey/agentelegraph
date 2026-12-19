@@ -323,7 +323,7 @@ mod tests {
             state_dir.path(),
             "conv-stop",
             "agy-stop",
-            &reg.session_secret,
+            &reg.data.session_secret,
             1_000,
         )
         .unwrap();
@@ -355,7 +355,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let wait_cancel = cancel.clone();
         let wait_broker = broker.clone();
-        let secret = reg.session_secret.clone();
+        let secret = reg.data.session_secret.clone();
         let waiter = tokio::spawn(async move {
             let _ = wait_broker
                 .wait_for_message(

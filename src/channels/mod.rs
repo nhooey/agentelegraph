@@ -4,7 +4,7 @@
 //! future Antigravity MCP push channels (`notifications/antigravity/channel`), and
 //! local event-bridge subscribers without coupling `BrokerService` to a single harness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{CustomNotification, ServerNotification};
@@ -179,6 +179,16 @@ impl PushChannelRegistry {
             .len()
     }
 
+    /// Returns a snapshot of all session IDs currently registered on any push channel driver.
+    pub fn subscriber_session_ids(&self) -> BTreeSet<SessionId> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Dispatches `message` to `message.to_session`'s active push driver, if any.
     ///
     /// Disconnected subscribers are unregistered cleanly on send failure.
@@ -320,8 +330,6 @@ pub fn build_channel_notification_with_style(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use crate::core::{AckState, DeliveryStatus, MessageId, TimestampMs};
 
     use super::*;
@@ -415,6 +423,10 @@ mod tests {
             Some(PushDriverKind::LocalEventBridge)
         );
         assert_eq!(registry.subscriber_count(), 1);
+        assert_eq!(
+            registry.subscriber_session_ids(),
+            BTreeSet::from([target.clone()])
+        );
 
         // Unregistering a different driver kind must preserve the active LocalEventBridge.
         assert!(!registry.unregister_if_kind(&target, PushDriverKind::ClaudeMcpChannel));

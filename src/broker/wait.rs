@@ -7,8 +7,8 @@ use rmcp::service::{Peer, RoleServer};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
-    DisplayFormat, DomainError, MessageRecord, RenderTarget, SessionId, TimestampMs,
-    format_inbound_message_with_style,
+    CommandEnvelope, DisplayFormat, DomainError, MessageRecord, RenderTarget, SessionId,
+    TimestampMs, format_inbound_message_with_style,
 };
 use crate::protocol::mcp::{
     RegisterParams, WaitForMessageParams, WaitForMessageResponse, WaitMessageItem,
@@ -132,7 +132,7 @@ impl BrokerService {
         bound_session: Option<&SessionId>,
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
-    ) -> Result<(SessionId, WaitForMessageResponse), BrokerError> {
+    ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError> {
         self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_| {
             std::future::ready(())
         })
@@ -149,7 +149,7 @@ impl BrokerService {
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
         on_bind: F,
-    ) -> Result<(SessionId, WaitForMessageResponse), BrokerError>
+    ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError>
     where
         F: FnOnce(SessionId) -> Fut,
         Fut: Future<Output = ()>,
@@ -185,7 +185,8 @@ impl BrokerService {
                             None,
                             peer,
                         )
-                        .await?;
+                        .await?
+                        .data;
                     (
                         reg.session.session_id,
                         reg.echo_rendered,
@@ -235,7 +236,8 @@ impl BrokerService {
                                 None,
                                 peer,
                             )
-                            .await?;
+                            .await?
+                            .data;
                         (
                             reg.session.session_id,
                             reg.echo_rendered,
@@ -257,24 +259,24 @@ impl BrokerService {
         if self.shutdown_token.is_cancelled() {
             return Ok((
                 session_id,
-                WaitOutcome::BrokerRestarting.into_response(
+                CommandEnvelope::new(WaitOutcome::BrokerRestarting.into_response(
                     &self.display,
                     echo_rendered,
                     auto_secret,
                     self.clock.now_ms()?,
-                ),
+                )),
             ));
         }
 
         if cancel.is_cancelled() {
             return Ok((
                 session_id,
-                WaitOutcome::Cancelled.into_response(
+                CommandEnvelope::new(WaitOutcome::Cancelled.into_response(
                     &self.display,
                     echo_rendered,
                     auto_secret,
                     self.clock.now_ms()?,
-                ),
+                )),
             ));
         }
 
@@ -353,14 +355,20 @@ impl BrokerService {
         };
 
         drop(waiter);
+        let finished_now = self.clock.now_ms()?;
+        let attach_awareness = matches!(outcome, WaitOutcome::Delivered(_) | WaitOutcome::TimedOut);
+        let mut response =
+            outcome.into_response(&self.display, echo_rendered, auto_secret, finished_now);
+        let awareness = if attach_awareness {
+            self.compute_caller_awareness(&session_id, finished_now)
+                .await?
+        } else {
+            None
+        };
+        response.rendered = self.attach_awareness_footer(response.rendered, awareness.as_ref());
         Ok((
             session_id,
-            outcome.into_response(
-                &self.display,
-                echo_rendered,
-                auto_secret,
-                self.clock.now_ms()?,
-            ),
+            CommandEnvelope::with_awareness(response, awareness),
         ))
     }
 }

@@ -319,7 +319,8 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(first.created);
     assert_eq!(first.session_secret, hank_secret.as_str());
     assert_eq!(
@@ -400,7 +401,8 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(!taken_over.created);
     assert_eq!(taken_over.session_secret, hank_secret.as_str());
     assert_eq!(
@@ -418,7 +420,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
         .await
         .expect("superseded waiter must wake immediately on takeover")
         .unwrap();
-    assert!(wait_resp.cancelled);
+    assert!(wait_resp.data.cancelled);
     assert!(!broker.push_channels().has_subscriber(&hank_id));
 
     // 4. `allow_takeover: false` rejects live takeover from a different connection,
@@ -439,7 +441,8 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(locked_first.created);
 
     // Unbound challenger with matching secret is rejected while session is still live.
@@ -484,7 +487,8 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(!bound_refresh.created);
     assert_eq!(
         bound_refresh.session.description.as_deref(),
@@ -549,7 +553,8 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(!reclaimed_after_ttl.created);
     assert_eq!(reclaimed_after_ttl.unread_count, 1);
     assert_eq!(

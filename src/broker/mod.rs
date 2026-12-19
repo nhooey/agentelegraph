@@ -7,6 +7,7 @@ mod clock;
 pub mod hub;
 mod identities;
 mod options;
+mod query;
 mod register;
 mod send;
 mod service;

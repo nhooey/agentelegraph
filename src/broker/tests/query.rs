@@ -1,0 +1,1305 @@
+//! Broker-level unit and integration tests for `BrokerService::query`, unified filtered sends,
+//! piggybacked `CallerAwareness` envelopes, and summary-backed `health_metrics`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::broker::{
+    BrokerError, BrokerOptions, BrokerService, ManualClock, ResolvedStaticIdentity,
+};
+use crate::channels::PushDriver;
+use crate::config::{PolicyConfig, PolicyGrant, SessionsConfig};
+use crate::core::{
+    AckStatus, CallerAwareness, DeliveryState, DisplayFormat, DomainError, MessageFilter,
+    OutboundAwarenessItem, PendingOutboundSummary, Query, QueryResponse, QuerySort, QueryView,
+    RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionSecret, SummaryBucket,
+    SummaryGroupBy, build_caller_awareness_footer, format_caller_awareness_footer,
+};
+use crate::protocol::mcp::{
+    AckMessageParams, RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
+};
+use crate::storage::sqlite::SqliteStore;
+
+use super::shipped_display_format;
+
+fn sqlite_broker(
+    clock: &ManualClock,
+    ttl_seconds: u64,
+    display: DisplayFormat,
+    policy: PolicyConfig,
+    static_identities: BTreeMap<SessionId, ResolvedStaticIdentity>,
+) -> BrokerService {
+    let options = BrokerOptions::new(
+        SessionsConfig {
+            ttl_seconds,
+            max_wait_seconds: 0,
+            identities: BTreeMap::new(),
+        },
+        display,
+    )
+    .with_clock(Arc::new(clock.clone()))
+    .with_timing_dir(None)
+    .with_policy(policy)
+    .with_static_identities(static_identities);
+    BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options)
+}
+
+async fn register_peer(
+    broker: &BrokerService,
+    session_id: &str,
+    vendor: &str,
+    workspace: &str,
+    mode: RegisterMode,
+    secret: Option<&str>,
+) -> (SessionId, String) {
+    let env = broker
+        .register(
+            RegisterParams {
+                session_id: Some(session_id.to_owned()),
+                vendor: vendor.to_owned(),
+                workspace: workspace.to_owned(),
+                description: Some(format!("desc-{session_id}")),
+                supports_claude_channel: Some(false),
+                session_secret: secret.map(ToOwned::to_owned),
+                mode: Some(mode),
+                include_recent_messages: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    (env.data.session.session_id, env.data.session_secret)
+}
+
+#[tokio::test(start_paused = true)]
+async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
+    let clock = ManualClock::from_millis(1_000_000).unwrap();
+    let broker = sqlite_broker(
+        &clock,
+        60,
+        shipped_display_format(),
+        PolicyConfig::default(),
+        BTreeMap::new(),
+    );
+
+    let (stale_id, _) = register_peer(
+        &broker,
+        "worker-stale",
+        "opencode",
+        "/repos/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    // Advance past 60s TTL so `worker-stale` expires before the live peers register.
+    clock.advance_secs(120);
+    let (coord_id, _) = register_peer(
+        &broker,
+        "coord",
+        "codex",
+        "/repos/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (push_id, _) = register_peer(
+        &broker,
+        "worker-push",
+        "claude-code",
+        "/repos/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (idle_id, _) = register_peer(
+        &broker,
+        "worker-idle",
+        "codex",
+        "/repos/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    // Attach a LocalEventBridge push channel to `worker-push`.
+    let (push_tx, mut push_rx) = mpsc::channel(8);
+    broker
+        .push_channels()
+        .register(push_id.clone(), PushDriver::LocalEventBridge(push_tx));
+
+    // Queue pending messages: one to `worker-push` (named thread) and one to `worker-idle` (unthreaded).
+    clock.advance_secs(5);
+    let m_push = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("worker-push".to_owned()),
+                thread_id: Some("plan-04".to_owned()),
+                body: "SECRET_PUSH_BODY".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    let _pushed_event = push_rx.recv().await.expect("initial send pushes once");
+
+    clock.advance_secs(5);
+    let m_idle = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("worker-idle".to_owned()),
+                body: "SECRET_IDLE_BODY".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    // Send and immediately revoke a third message to `worker-stale`.
+    clock.advance_secs(5);
+    let m_revoked = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("worker-stale".to_owned()),
+                thread_id: Some("plan-04".to_owned()),
+                body: "retracted".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    broker
+        .revoke_message(
+            RevokeMessageParams {
+                message_id: m_revoked.as_i64(),
+                from_session: None,
+                session_secret: None,
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+
+    // Park a live WakeupHub waiter on `coord` so both WakeupHub and PushChannelRegistry feed `active_listeners`.
+    let cancel_coord = CancellationToken::new();
+    let waiter_broker = broker.clone();
+    let waiter_coord_id = coord_id.clone();
+    let waiter_cancel = cancel_coord.clone();
+    let coord_waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&waiter_coord_id),
+                None,
+                waiter_cancel,
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&coord_id) {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        broker.active_listeners(),
+        BTreeSet::from([coord_id.clone(), push_id.clone()])
+    );
+
+    // 1. QueryView::Sessions: default excludes stale, classifies Listening vs Idle live.
+    let sessions_env = broker
+        .query(Query::default(), Some(&coord_id))
+        .await
+        .unwrap();
+    let QueryResponse::Sessions(session_rows) = sessions_env.data else {
+        panic!("expected Sessions response");
+    };
+    let session_statuses: Vec<(&str, RecipientStatus)> = session_rows
+        .iter()
+        .map(|row| (row.session_id.as_str(), row.status))
+        .collect();
+    assert_eq!(
+        session_statuses,
+        vec![
+            ("coord", RecipientStatus::Listening),
+            ("worker-idle", RecipientStatus::Idle),
+            ("worker-push", RecipientStatus::Listening),
+        ]
+    );
+
+    let stale_env = broker
+        .query(
+            Query::sessions(SessionFilter {
+                status: vec![RecipientStatus::Stale],
+                ..SessionFilter::default()
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_env.caller_awareness, None);
+    let QueryResponse::Sessions(stale_rows) = stale_env.data else {
+        panic!("expected Sessions response");
+    };
+    assert_eq!(stale_rows.len(), 1);
+    assert_eq!(stale_rows[0].session_id, stale_id);
+    assert_eq!(stale_rows[0].status, RecipientStatus::Stale);
+
+    // 2. QueryView::Messages: joins live sender/recipient status, respects include_body = false.
+    let msgs_env = broker
+        .query(
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    state: vec![DeliveryState::Pending],
+                    ..MessageFilter::default()
+                }),
+                sort: Some(QuerySort::CreatedAsc),
+                include_body: false,
+                ..Query::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    let QueryResponse::Messages(msg_rows) = msgs_env.data else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(msg_rows.len(), 2);
+    assert_eq!(msg_rows[0].id, m_push);
+    assert_eq!(msg_rows[0].body, None);
+    assert_eq!(msg_rows[0].sender_status, Some(RecipientStatus::Listening));
+    assert_eq!(
+        msg_rows[0].recipient_status,
+        Some(RecipientStatus::Listening)
+    );
+    assert_eq!(msg_rows[1].id, m_idle);
+    assert_eq!(msg_rows[1].recipient_status, Some(RecipientStatus::Idle));
+
+    // 3. QueryView::Threads: aggregates named thread ("plan-04") and unthreaded pair cleanly.
+    let threads_env = broker
+        .query(Query::threads(MessageFilter::default()), None)
+        .await
+        .unwrap();
+    let QueryResponse::Threads(threads) = threads_env.data else {
+        panic!("expected Threads response");
+    };
+    assert_eq!(threads.len(), 2);
+    let plan_thread = threads
+        .iter()
+        .find(|t| t.thread_id.as_deref() == Some("plan-04"))
+        .expect("named thread must be present");
+    assert_eq!(plan_thread.message_count, 2);
+    assert_eq!(plan_thread.pending_count, 1);
+    assert_eq!(plan_thread.revoked_count, 1);
+
+    // 4. QueryView::Summary: CountsByState and CountsByVendor.
+    let state_env = broker
+        .query(Query::summary(SummaryGroupBy::CountsByState), None)
+        .await
+        .unwrap();
+    let QueryResponse::Summary(state_buckets) = state_env.data else {
+        panic!("expected Summary response");
+    };
+    assert_eq!(
+        state_buckets,
+        vec![
+            SummaryBucket {
+                key: "pending".to_owned(),
+                count: 2,
+            },
+            SummaryBucket {
+                key: "revoked".to_owned(),
+                count: 1,
+            },
+        ]
+    );
+
+    // 5. Validation errors fail cleanly before touching storage.
+    let bad_limit = broker
+        .query(
+            Query {
+                limit: Some(0),
+                ..Query::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_limit,
+        BrokerError::Domain(DomainError::InvalidQueryLimit { limit: 0, .. })
+    ));
+
+    // 6. Non-destructive peek invariants: zero extra push events, parked waiter undisturbed,
+    //    and pending messages remain drainable afterwards.
+    assert!(
+        push_rx.try_recv().is_err(),
+        "query must never trigger PushChannelRegistry notifications"
+    );
+    assert!(
+        broker.hub.has_active_waiter(&coord_id),
+        "query must never disturb parked WakeupHub waiters"
+    );
+
+    let (_, drained_push) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&push_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained_push.data.messages.len(), 1);
+    assert_eq!(drained_push.data.messages[0].id, m_push);
+
+    let (_, drained_idle) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&idle_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained_idle.data.messages.len(), 1);
+    assert_eq!(drained_idle.data.messages[0].id, m_idle);
+
+    cancel_coord.cancel();
+    let (_, coord_done) = tokio::time::timeout(Duration::from_secs(1), coord_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(coord_done.data.cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically() {
+    let clock = ManualClock::from_millis(500_000).unwrap();
+    let static_identities = BTreeMap::from([
+        (
+            SessionId::parse("coord").unwrap(),
+            ResolvedStaticIdentity {
+                secret: SessionSecret::parse("coord-secret").unwrap(),
+                allow_takeover: true,
+                description: None,
+                roles: BTreeSet::from(["coordinator".to_owned()]),
+            },
+        ),
+        (
+            SessionId::parse("worker-fast").unwrap(),
+            ResolvedStaticIdentity {
+                secret: SessionSecret::parse("fast-secret").unwrap(),
+                allow_takeover: true,
+                description: None,
+                roles: BTreeSet::from(["worker".to_owned()]),
+            },
+        ),
+        (
+            SessionId::parse("worker-slow").unwrap(),
+            ResolvedStaticIdentity {
+                secret: SessionSecret::parse("slow-secret").unwrap(),
+                allow_takeover: true,
+                description: None,
+                roles: BTreeSet::from(["worker".to_owned()]),
+            },
+        ),
+        (
+            SessionId::parse("worker-exited").unwrap(),
+            ResolvedStaticIdentity {
+                secret: SessionSecret::parse("exited-secret").unwrap(),
+                allow_takeover: true,
+                description: None,
+                roles: BTreeSet::from(["worker".to_owned()]),
+            },
+        ),
+        (
+            SessionId::parse("vault").unwrap(),
+            ResolvedStaticIdentity {
+                secret: SessionSecret::parse("vault-secret").unwrap(),
+                allow_takeover: true,
+                description: None,
+                roles: BTreeSet::from(["secrets".to_owned()]),
+            },
+        ),
+    ]);
+    let policy = PolicyConfig {
+        enforce: true,
+        grants: vec![PolicyGrant {
+            from: vec!["role:coordinator".to_owned()],
+            to: vec!["role:worker".to_owned()],
+            broadcast: true,
+        }],
+    };
+    let broker = sqlite_broker(
+        &clock,
+        300,
+        shipped_display_format(),
+        policy,
+        static_identities,
+    );
+
+    let (slow_id, _) = register_peer(
+        &broker,
+        "worker-slow",
+        "codex",
+        "/repos/fleet",
+        RegisterMode::OnDemand,
+        Some("slow-secret"),
+    )
+    .await;
+    let (exited_id, _) = register_peer(
+        &broker,
+        "worker-exited",
+        "codex",
+        "/repos/fleet",
+        RegisterMode::Listen,
+        Some("exited-secret"),
+    )
+    .await;
+    broker
+        .cancel_waiter_and_mark_exited(&exited_id)
+        .await
+        .unwrap();
+
+    // Advance 45s before registering `worker-fast`, `coord`, and `vault` so `last_seen_within_seconds: 15`
+    // distinguishes `worker-fast` from `worker-slow`.
+    clock.advance_secs(45);
+    let (coord_id, _) = register_peer(
+        &broker,
+        "coord",
+        "codex",
+        "/repos/fleet",
+        RegisterMode::SendOnly,
+        Some("coord-secret"),
+    )
+    .await;
+    let (fast_id, _) = register_peer(
+        &broker,
+        "worker-fast",
+        "claude-code",
+        "/repos/fleet",
+        RegisterMode::Listen,
+        Some("fast-secret"),
+    )
+    .await;
+    let (vault_id, _) = register_peer(
+        &broker,
+        "vault",
+        "codex",
+        "/repos/fleet",
+        RegisterMode::OnDemand,
+        Some("vault-secret"),
+    )
+    .await;
+
+    // Park a live WakeupHub listener on `worker-fast`.
+    let waiter_broker = broker.clone();
+    let waiter_fast_id = fast_id.clone();
+    let fast_waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&waiter_fast_id),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&fast_id) {
+        tokio::task::yield_now().await;
+    }
+
+    // 1. Policy denies any broadcast whose SessionSelector matches `vault`, atomically with zero writes.
+    let policy_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    workspace: Some("*/fleet".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                body: "blocked broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        policy_err,
+        BrokerError::Domain(DomainError::PolicyDenied { .. })
+    ));
+
+    // 2. Count guard rejects when `worker-*` matches 2 workers (`worker-fast`, `worker-slow`) > max 1.
+    let guard_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(1),
+                body: "too many".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap_err();
+    let BrokerError::Domain(DomainError::RecipientCountGuardFailed {
+        matched_count,
+        matched_sessions,
+        ..
+    }) = guard_err
+    else {
+        panic!("expected RecipientCountGuardFailed, got {guard_err:?}");
+    };
+    assert_eq!(matched_count, 2);
+    assert_eq!(matched_sessions, vec!["worker-fast", "worker-slow"]);
+
+    // 3. `last_seen_within_seconds: 15` + `dry_run: true` narrows strictly to `worker-fast` without writing.
+    let dry = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    last_seen_within_seconds: Some(15),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                dry_run: true,
+                body: "dry check".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    assert!(dry.data.dry_run);
+    assert_eq!(dry.data.matched_sessions, Some(vec![fast_id.clone()]));
+    assert!(dry.data.deliveries.as_ref().unwrap().is_empty());
+
+    // 4. Live send with `status: [Listening]` targets only `worker-fast` and wakes its parked waiter.
+    let live = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    status: vec![RecipientStatus::Listening],
+                    ..SessionFilter::default()
+                }),
+                min_recipients: Some(1),
+                max_recipients: Some(2),
+                body: "wake listening worker".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    let deliveries = live.data.deliveries.as_ref().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].message.to_session, fast_id);
+    assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
+
+    let (_, fast_received) = tokio::time::timeout(Duration::from_secs(1), fast_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fast_received.data.messages.len(), 1);
+    assert_eq!(
+        fast_received.data.messages[0].body.as_deref(),
+        Some("wake listening worker")
+    );
+
+    // 5. Explicit `status: [Stale]` matches cleanly exited `worker-exited` and reports Stale delivery status.
+    let stale_send = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    status: vec![RecipientStatus::Stale],
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                body: "for relaunch".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    let stale_deliveries = stale_send.data.deliveries.as_ref().unwrap();
+    assert_eq!(stale_deliveries.len(), 1);
+    assert_eq!(stale_deliveries[0].message.to_session, exited_id);
+    assert_eq!(stale_deliveries[0].recipient_status, RecipientStatus::Stale);
+
+    // Confirm `worker-slow` and `vault` received zero messages throughout.
+    for untouched in [&slow_id, &vault_id] {
+        let (_, drained) = broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(0),
+                    ..WaitForMessageParams::default()
+                },
+                Some(untouched),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(drained.data.messages.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_liveness_and_zero_noise()
+ {
+    let clock = ManualClock::from_millis(2_000_000).unwrap();
+    let display = DisplayFormat {
+        outbound_unread_footer: true,
+        outbound_unread_min_age_seconds: 10,
+        outbound_unread_max_items: 2,
+        inbound_unread_footer: true,
+        ..shipped_display_format()
+    };
+    let broker = sqlite_broker(
+        &clock,
+        60,
+        display.clone(),
+        PolicyConfig::default(),
+        BTreeMap::new(),
+    );
+
+    // 1. Clean initial state produces zero caller_awareness and zero footer noise.
+    let stale_peer_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-stale".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repos/app".to_owned(),
+                supports_claude_channel: Some(false),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_peer_reg.caller_awareness, None);
+    assert_eq!(
+        stale_peer_reg.data.rendered.as_deref(),
+        Some("📡 ❯ 🤖·`peer-stale` listening for inbound messages")
+    );
+
+    // Expire `peer-stale` (> 60s TTL), then register `coord` (codex, echoing), `prog` (claude-code,
+    // programmatic), `peer-listen` (push channel), and `peer-idle`.
+    clock.advance_secs(120);
+    let (coord_id, coord_secret) = register_peer(
+        &broker,
+        "coord",
+        "codex",
+        "/repos/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (prog_id, _) = register_peer(
+        &broker,
+        "prog",
+        "claude-code",
+        "/repos/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (listen_id, _) = register_peer(
+        &broker,
+        "peer-listen",
+        "claude-code",
+        "/repos/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (idle_id, _) = register_peer(
+        &broker,
+        "peer-idle",
+        "codex",
+        "/repos/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    let (push_tx, _push_rx) = mpsc::channel(8);
+    broker
+        .push_channels()
+        .register(listen_id.clone(), PushDriver::LocalEventBridge(push_tx));
+
+    // Empty poll and query omit `caller_awareness` cleanly.
+    let empty_q = broker
+        .query(Query::default(), Some(&coord_id))
+        .await
+        .unwrap();
+    assert_eq!(empty_q.caller_awareness, None);
+    let empty_q_json = serde_json::to_value(&empty_q).unwrap();
+    assert!(empty_q_json.get("caller_awareness").is_none());
+
+    // 2. Seed 3 older pending outbound messages from `coord` (ages 40s, 30s, 15s at inspection)
+    //    plus 1 young outbound (age 2s, filtered out by min_age_seconds = 10), plus 1 inbound to `coord`.
+    let m1 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-listen".to_owned()),
+                thread_id: Some("alpha".to_owned()),
+                body: "first".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(10);
+    let m2 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-idle".to_owned()),
+                thread_id: Some("beta".to_owned()),
+                body: "second".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(15);
+    let m3 = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-stale".to_owned()),
+                body: "third".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    clock.advance_secs(13);
+    // Send 1 inbound message from `peer-idle` to `coord` (for mid-turn pending_inbound_count = 1).
+    let inbound_for_coord = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("coord".to_owned()),
+                body: "heads up".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&idle_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    // Young outbound from `coord` (will be 2s old at inspection, below min_age_seconds = 10).
+    let m_young = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-idle".to_owned()),
+                body: "fresh".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    // Even on `send_message` itself, `coord` sees its 3 aged pending outbound + 1 pending inbound,
+    // and its echoing `rendered` card ends with the exact structured awareness footer.
+    let send_awareness = m_young
+        .caller_awareness
+        .as_ref()
+        .expect("send_message must attach caller_awareness");
+    assert_eq!(send_awareness.pending_outbound_total, 3);
+    assert_eq!(send_awareness.pending_inbound_count, 1);
+    let send_footer_ir = build_caller_awareness_footer(send_awareness, &display).unwrap();
+    assert_eq!(send_footer_ir.pending_inbound_count, Some(1));
+    assert_eq!(send_footer_ir.outbound.as_ref().unwrap().overflow_count, 1);
+    let expected_send_footer = format_caller_awareness_footer(send_awareness, &display).unwrap();
+    assert!(
+        m_young
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .ends_with(&format!("\n\n{expected_send_footer}"))
+    );
+
+    // Advance 2s so ages are: m1=40s, m2=30s, m3=15s, m_young=2s (< 10s).
+    clock.advance_secs(2);
+
+    // 3. `query` piggybacks bounded oldest-first awareness with live Listening/Idle/Stale recipient statuses.
+    let q_env = broker
+        .query(Query::default(), Some(&coord_id))
+        .await
+        .unwrap();
+    let expected_awareness = CallerAwareness {
+        pending_outbound: vec![
+            PendingOutboundSummary {
+                message_id: m1,
+                to_session: listen_id.clone(),
+                thread_id: Some("alpha".to_owned()),
+                age_seconds: 40,
+                recipient_status: RecipientStatus::Listening,
+                unread_alert_in_seconds: None,
+            },
+            PendingOutboundSummary {
+                message_id: m2,
+                to_session: idle_id.clone(),
+                thread_id: Some("beta".to_owned()),
+                age_seconds: 30,
+                recipient_status: RecipientStatus::Idle,
+                unread_alert_in_seconds: None,
+            },
+        ],
+        pending_outbound_total: 3,
+        pending_inbound_count: 1,
+    };
+    assert_eq!(q_env.caller_awareness.as_ref(), Some(&expected_awareness));
+
+    // 4. `register` refresh carries identical awareness and attaches footer to `rendered`.
+    let reg_refresh = broker
+        .register(
+            RegisterParams {
+                session_id: Some("coord".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repos/app".to_owned(),
+                supports_claude_channel: Some(false),
+                session_secret: Some(coord_secret),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            Some(&coord_id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reg_refresh.caller_awareness.as_ref(),
+        Some(&expected_awareness)
+    );
+    let expected_reg_footer =
+        format_caller_awareness_footer(&expected_awareness, &display).unwrap();
+    assert!(
+        reg_refresh
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .ends_with(&format!("\n\n{expected_reg_footer}"))
+    );
+
+    // 5. `revoke_message` removes m1 so m2 (Idle) and m3 (Stale) shift into the top-2 window.
+    let revoked = broker
+        .revoke_message(
+            RevokeMessageParams {
+                message_id: m1.as_i64(),
+                from_session: None,
+                session_secret: None,
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    let revoke_awareness = revoked
+        .caller_awareness
+        .as_ref()
+        .expect("revoke must attach updated caller_awareness");
+    assert_eq!(revoke_awareness.pending_outbound_total, 2);
+    assert_eq!(revoke_awareness.pending_inbound_count, 1);
+    assert_eq!(
+        revoke_awareness
+            .pending_outbound
+            .iter()
+            .map(|item| (item.message_id, item.recipient_status))
+            .collect::<Vec<_>>(),
+        vec![(m2, RecipientStatus::Idle), (m3, RecipientStatus::Stale)]
+    );
+    let revoke_footer = format_caller_awareness_footer(revoke_awareness, &display).unwrap();
+    assert!(
+        revoked
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .ends_with(&format!("\n\n{revoke_footer}"))
+    );
+
+    // 6. `wait_for_message` drains `coord`'s inbound message -> `pending_inbound_count` drops to 0
+    //    while pending outbound awareness remains visible and appended to `rendered`.
+    let (_, waited) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&coord_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.data.messages.len(), 1);
+    assert_eq!(waited.data.messages[0].id, inbound_for_coord);
+    let wait_awareness = waited
+        .caller_awareness
+        .as_ref()
+        .expect("wait_for_message must keep outbound awareness");
+    assert_eq!(wait_awareness.pending_outbound_total, 2);
+    assert_eq!(wait_awareness.pending_inbound_count, 0);
+    let wait_footer_ir = build_caller_awareness_footer(wait_awareness, &display).unwrap();
+    assert_eq!(wait_footer_ir.pending_inbound_count, None);
+    assert_eq!(
+        wait_footer_ir.outbound.as_ref().unwrap().items,
+        vec![
+            OutboundAwarenessItem {
+                message_id: m2,
+                to_session: idle_id.clone(),
+                thread_id: Some("beta".to_owned()),
+                recipient_status: RecipientStatus::Idle,
+                age_seconds: 30,
+                unread_alert_in_seconds: None,
+            },
+            OutboundAwarenessItem {
+                message_id: m3,
+                to_session: SessionId::parse("peer-stale").unwrap(),
+                thread_id: None,
+                recipient_status: RecipientStatus::Stale,
+                age_seconds: 15,
+                unread_alert_in_seconds: None,
+            },
+        ]
+    );
+    let wait_footer = format_caller_awareness_footer(wait_awareness, &display).unwrap();
+    assert!(
+        waited
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .ends_with(&format!("\n\n{wait_footer}"))
+    );
+
+    // 7. `ack_message` attaches `caller_awareness` to the acknowledging recipient's envelope.
+    let acked = broker
+        .ack_message(
+            AckMessageParams {
+                message_id: inbound_for_coord.as_i64(),
+                status: AckStatus::Accepted,
+                note: Some("on it".to_owned()),
+                session_id: None,
+                session_secret: None,
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(acked.caller_awareness.as_ref(), Some(wait_awareness));
+
+    // 8. Programmatic harness (`claude-code`, `echo_rendered == false`) gets structured
+    //    `caller_awareness` while keeping `rendered: None`.
+    broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("prog".to_owned()),
+                body: "for programmatic peer".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord_id),
+        )
+        .await
+        .unwrap();
+    let prog_send = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-idle".to_owned()),
+                body: "from prog".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&prog_id),
+        )
+        .await
+        .unwrap();
+    assert!(!prog_send.data.echo_rendered);
+    assert_eq!(prog_send.data.rendered, None);
+    assert_eq!(
+        prog_send
+            .caller_awareness
+            .as_ref()
+            .map(|a| a.pending_inbound_count),
+        Some(1)
+    );
+
+    // 9. Disabling footers via DisplayFormat suppresses disabled channels and collapses cleanly to None.
+    for (outbound_on, inbound_on, expect_outbound, expect_inbound) in [
+        (false, false, false, false),
+        (false, true, false, true),
+        (true, false, true, false),
+    ] {
+        let cfg_clock = ManualClock::from_millis(100_000).unwrap();
+        let cfg_display = DisplayFormat {
+            outbound_unread_footer: outbound_on,
+            inbound_unread_footer: inbound_on,
+            outbound_unread_min_age_seconds: 0,
+            ..shipped_display_format()
+        };
+        let cfg_broker = sqlite_broker(
+            &cfg_clock,
+            60,
+            cfg_display,
+            PolicyConfig::default(),
+            BTreeMap::new(),
+        );
+        let (a_id, _) = register_peer(
+            &cfg_broker,
+            "a",
+            "codex",
+            "/repo",
+            RegisterMode::OnDemand,
+            None,
+        )
+        .await;
+        let (b_id, _) = register_peer(
+            &cfg_broker,
+            "b",
+            "codex",
+            "/repo",
+            RegisterMode::OnDemand,
+            None,
+        )
+        .await;
+        cfg_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("b".to_owned()),
+                    body: "out".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&a_id),
+            )
+            .await
+            .unwrap();
+        cfg_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("a".to_owned()),
+                    body: "in".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&b_id),
+            )
+            .await
+            .unwrap();
+
+        let awareness = cfg_broker
+            .compute_caller_awareness(&a_id, cfg_clock.current())
+            .await
+            .unwrap();
+        if !expect_outbound && !expect_inbound {
+            assert_eq!(awareness, None);
+        } else {
+            let a = awareness.expect("enabled channel must populate awareness");
+            assert_eq!(a.pending_outbound_total > 0, expect_outbound);
+            assert_eq!(a.pending_inbound_count > 0, expect_inbound);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_messages() {
+    let clock = ManualClock::from_millis(1_000_000).unwrap();
+    let broker = sqlite_broker(
+        &clock,
+        60,
+        shipped_display_format(),
+        PolicyConfig::default(),
+        BTreeMap::new(),
+    );
+
+    let initial = broker.health_metrics().await.unwrap();
+    assert_eq!(initial.active_sessions, 0);
+    assert_eq!(initial.pending_messages, 0);
+    assert_eq!(initial.channel_subscribers, 0);
+
+    // Register one session that will expire and one older session that stays active via PushDriver.
+    let (_expired_id, _) = register_peer(
+        &broker,
+        "expired-peer",
+        "opencode",
+        "/repo",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (push_old_id, _) = register_peer(
+        &broker,
+        "push-old",
+        "claude-code",
+        "/repo",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (tx, _rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(push_old_id, PushDriver::LocalEventBridge(tx));
+
+    clock.advance_secs(120);
+    let (codex_id, _) = register_peer(
+        &broker,
+        "codex-active",
+        "codex",
+        "/repo",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (agy_id, _) = register_peer(
+        &broker,
+        "agy-active",
+        "antigravity",
+        "/repo",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (exited_id, _) = register_peer(
+        &broker,
+        "exited-peer",
+        "codex",
+        "/repo",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    broker
+        .cancel_waiter_and_mark_exited(&exited_id)
+        .await
+        .unwrap();
+
+    // Queue 3 messages: leave 1 pending, deliver 1, revoke 1.
+    broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agy-active".to_owned()),
+                body: "stays pending".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&codex_id),
+        )
+        .await
+        .unwrap();
+    broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("codex-active".to_owned()),
+                body: "gets delivered".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&agy_id),
+        )
+        .await
+        .unwrap();
+    broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&codex_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let to_revoke = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agy-active".to_owned()),
+                body: "gets revoked".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&codex_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    broker
+        .revoke_message(
+            RevokeMessageParams {
+                message_id: to_revoke.as_i64(),
+                from_session: None,
+                session_secret: None,
+            },
+            Some(&codex_id),
+        )
+        .await
+        .unwrap();
+
+    // Active sessions: `push-old` (live listener), `codex-active`, `agy-active` = 3
+    // (`expired-peer` and `exited-peer` excluded). Pending messages: 1.
+    let metrics = broker.health_metrics().await.unwrap();
+    assert_eq!(metrics.active_sessions, 3);
+    assert_eq!(metrics.pending_messages, 1);
+    assert_eq!(metrics.channel_subscribers, 1);
+}

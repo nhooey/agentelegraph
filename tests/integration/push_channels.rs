@@ -54,7 +54,8 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let agy_reg = broker
         .register(
             RegisterParams {
@@ -71,7 +72,8 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let agy_id = SessionId::parse("agy-app").unwrap();
     let (tx, mut rx) = mpsc::channel(8);
@@ -99,9 +101,9 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
         )
         .await
         .unwrap();
-    assert_eq!(single_resp.pushed_via_claude_channel, Some(false));
+    assert_eq!(single_resp.data.pushed_via_claude_channel, Some(false));
     assert_eq!(
-        single_resp.recipient_status,
+        single_resp.data.recipient_status,
         Some(RecipientStatus::Listening)
     );
     let event1 = rx.recv().await.unwrap();
@@ -126,7 +128,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
         )
         .await
         .unwrap();
-    let deliveries = filtered_resp.deliveries.unwrap();
+    let deliveries = filtered_resp.data.deliveries.unwrap();
     assert_eq!(deliveries.len(), 1);
     assert!(!deliveries[0].pushed_via_claude_channel);
     assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
@@ -149,7 +151,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
         .await
         .unwrap();
     assert_eq!(
-        after_disconnect.recipient_status,
+        after_disconnect.data.recipient_status,
         Some(RecipientStatus::Idle)
     );
     assert!(!broker.push_channels().has_subscriber(&agy_id));
@@ -168,7 +170,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
         )
         .await
         .unwrap();
-    assert_eq!(drained.messages.len(), 3);
+    assert_eq!(drained.data.messages.len(), 3);
 }
 
 #[tokio::test]
@@ -198,7 +200,8 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let claude_reg = broker
         .register(
             RegisterParams {
@@ -215,7 +218,8 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     broker
         .send_message(
             SendMessageParams {

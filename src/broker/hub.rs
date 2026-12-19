@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -308,6 +308,15 @@ impl WakeupHub {
         state.waiters.len()
     }
 
+    /// Returns a snapshot of all session IDs currently holding an active parked `wait_for_message` listener.
+    pub fn active_waiter_ids(&self) -> BTreeSet<SessionId> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiters.keys().cloned().collect()
+    }
+
     /// Wakes the active waiter for `session_id`, if one is currently parked.
     pub fn notify(&self, session_id: &SessionId) {
         let notifier = {
@@ -481,7 +490,12 @@ mod tests {
         let agy_guard = hub.register_waiter(&agy);
         let codex_guard = hub.register_waiter(&codex);
 
+        assert_eq!(
+            hub.active_waiter_ids(),
+            BTreeSet::from([agy.clone(), codex.clone()])
+        );
         assert_eq!(hub.cancel_all_waiters(), 2);
+        assert!(hub.active_waiter_ids().is_empty());
         assert_eq!(hub.cancel_all_waiters(), 0);
         assert!(agy_guard.token().is_cancelled());
         assert!(codex_guard.token().is_cancelled());
@@ -549,7 +563,9 @@ mod tests {
 
         // cancel_all_waiters cancels both general and scoped reply waiters.
         let reply_after = hub.register_reply_waiter(&sender, &peer_a, None);
+        assert_eq!(hub.active_waiter_ids(), BTreeSet::from([sender.clone()]));
         assert_eq!(hub.cancel_all_waiters(), 2);
+        assert!(hub.active_waiter_ids().is_empty());
         assert!(general.token().is_cancelled());
         assert!(reply_after.token().is_cancelled());
         drop(general);

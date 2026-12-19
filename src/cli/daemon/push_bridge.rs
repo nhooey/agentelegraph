@@ -1131,8 +1131,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap();
-
+            .unwrap()
+            .data;
         broker
             .send_message(
                 SendMessageParams {
@@ -1153,7 +1153,7 @@ mod tests {
             state_dir.path(),
             "conv-abc-123",
             "agy-desktop",
-            &agy_reg.session_secret,
+            &agy_reg.data.session_secret,
             1_000,
         )
         .unwrap();
@@ -1349,7 +1349,7 @@ mod tests {
                         from_session: Some("peer-sender".to_owned()),
                         to_session: Some(target.to_owned()),
                         body: format!("message for {target}"),
-                        session_secret: Some(sender.session_secret.clone()),
+                        session_secret: Some(sender.data.session_secret.clone()),
                         ..SendMessageParams::default()
                     },
                     None,
@@ -1363,7 +1363,7 @@ mod tests {
             state_dir.path(),
             "conv-cli-tagged",
             "agy-cli-tagged",
-            &cli_tagged.session_secret,
+            &cli_tagged.data.session_secret,
             Some(AntigravityHostRuntime::Cli),
             Some("/Users/dev/.gemini/antigravity-cli"),
             1_000,
@@ -1373,7 +1373,7 @@ mod tests {
             state_dir.path(),
             "conv-cli-legacy",
             "agy-cli-legacy",
-            &cli_legacy.session_secret,
+            &cli_legacy.data.session_secret,
             1_000,
         )
         .unwrap();
@@ -1381,7 +1381,7 @@ mod tests {
             state_dir.path(),
             "conv-on-demand",
             "agy-on-demand",
-            &on_demand.session_secret,
+            &on_demand.data.session_secret,
             Some(AntigravityHostRuntime::App),
             Some("/Users/dev/.gemini/antigravity"),
             1_000,
@@ -1457,9 +1457,9 @@ mod tests {
 
         // Every session's unread message MUST still be intact in the broker!
         for (sid, secret) in [
-            ("agy-cli-tagged", cli_tagged.session_secret),
-            ("agy-cli-legacy", cli_legacy.session_secret),
-            ("agy-on-demand", on_demand.session_secret),
+            ("agy-cli-tagged", cli_tagged.data.session_secret),
+            ("agy-cli-legacy", cli_legacy.data.session_secret),
+            ("agy-on-demand", on_demand.data.session_secret),
         ] {
             let (_bound, drained) = broker
                 .wait_for_message(
@@ -1476,7 +1476,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                drained.messages.len(),
+                drained.data.messages.len(),
                 1,
                 "message for {sid} must not have been drained by push-bridge"
             );

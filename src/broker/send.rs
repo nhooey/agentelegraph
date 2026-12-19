@@ -6,9 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
 use crate::core::{
-    DomainError, IdempotencyKey, MessageBody, MessageId, MessageRecord, MultiRecipientItem,
-    RecipientStatus, RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId,
-    TimestampMs, check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
+    CommandEnvelope, DomainError, IdempotencyKey, MAX_QUERY_LIMIT, MessageBody, MessageId,
+    MessageRecord, MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus,
+    RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
+    check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
     format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
     resolve_ack_lease, resolve_send_target, validate_idempotency_key, validate_wait_reply_seconds,
@@ -17,7 +18,7 @@ use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
     SendMessageResponse, SentMessageSummary, WaitMessageItem,
 };
-use crate::storage::StorageError;
+use crate::storage::{StorageError, StorageQueryContext};
 
 use super::service::{BrokerError, BrokerService};
 use super::wait::wait_heartbeat_interval;
@@ -78,7 +79,7 @@ impl BrokerService {
         &self,
         params: SendMessageParams,
         bound_session: Option<&SessionId>,
-    ) -> Result<SendMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         self.send_message_with_cancel(params, bound_session, CancellationToken::new())
             .await
     }
@@ -90,7 +91,7 @@ impl BrokerService {
         params: SendMessageParams,
         bound_session: Option<&SessionId>,
         cancel: CancellationToken,
-    ) -> Result<SendMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -165,7 +166,7 @@ impl BrokerService {
         &self,
         request: SendSingleRequest,
         cancel: CancellationToken,
-    ) -> Result<SendMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let SendSingleRequest {
             from_session,
             to_session,
@@ -397,28 +398,37 @@ impl BrokerService {
             }
         };
 
-        Ok(SendMessageResponse {
-            message: Some(SentMessageSummary::from(message)),
-            pushed_via_claude_channel: Some(pushed_via_claude_channel),
-            recipient_status: Some(recipient_status),
-            recipient_last_seen_at: Some(recipient_last_seen_at),
-            recipient_warning,
-            deliveries: None,
-            matched_sessions: None,
-            recipients_count: None,
-            dry_run: false,
-            deduplicated,
-            reply,
-            reply_timed_out,
-            echo_rendered,
-            rendered,
-        })
+        let awareness_now = self.clock.now_ms()?;
+        let awareness = self
+            .compute_caller_awareness(&message.from_session, awareness_now)
+            .await?;
+        let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
+
+        Ok(CommandEnvelope::with_awareness(
+            SendMessageResponse {
+                message: Some(SentMessageSummary::from(message)),
+                pushed_via_claude_channel: Some(pushed_via_claude_channel),
+                recipient_status: Some(recipient_status),
+                recipient_last_seen_at: Some(recipient_last_seen_at),
+                recipient_warning,
+                deliveries: None,
+                matched_sessions: None,
+                recipients_count: None,
+                dry_run: false,
+                deduplicated,
+                reply,
+                reply_timed_out,
+                echo_rendered,
+                rendered,
+            },
+            awareness,
+        ))
     }
 
     async fn send_filtered_message(
         &self,
         request: SendFilteredRequest,
-    ) -> Result<SendMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let SendFilteredRequest {
             from_session,
             filter,
@@ -436,30 +446,57 @@ impl BrokerService {
         let effective_ttl = filter
             .ttl_seconds
             .unwrap_or(self.sessions_config.ttl_seconds);
-        let fetch_ttl = if filter.includes_stale() {
-            u64::MAX
-        } else {
-            effective_ttl
+        let active_listeners = self.active_listeners();
+        let selector_query = Query {
+            view: QueryView::Sessions,
+            sessions: Some(filter.clone()),
+            limit: Some(MAX_QUERY_LIMIT),
+            ..Query::default()
         };
+        let query_ctx = StorageQueryContext::new(now, self.sessions_config.ttl_seconds)
+            .with_caller(Some(&from_session))
+            .with_default_exclude_self(true)
+            .with_active_listeners(&active_listeners);
 
         let (matched_ids, enqueued) = {
             let mut store = self.store.lock().await;
-            let candidates = store.list_sessions(now, fetch_ttl)?;
-            let matched: Vec<(SessionId, TimestampMs)> = candidates
-                .into_iter()
-                .filter(|peer| {
-                    let status = RecipientStatus::classify(
-                        self.has_active_listener(&peer.session_id),
-                        peer.last_seen_at,
-                        now,
-                        effective_ttl,
-                    );
-                    filter.matches(peer, status, Some(&from_session), true)
-                })
-                .map(|peer| (peer.session_id, peer.last_seen_at))
-                .collect();
+            let matched: Vec<(SessionId, TimestampMs, RecipientStatus)> =
+                match store.query(&selector_query, &query_ctx) {
+                    Ok(QueryResponse::Sessions(rows)) => rows
+                        .into_iter()
+                        .map(|row| (row.session_id, row.last_seen_at, row.status))
+                        .collect(),
+                    Ok(
+                        QueryResponse::Messages(_)
+                        | QueryResponse::Threads(_)
+                        | QueryResponse::Summary(_),
+                    ) => Vec::new(),
+                    Err(StorageError::Unsupported(_)) => {
+                        let fetch_ttl = if filter.includes_stale() {
+                            u64::MAX
+                        } else {
+                            effective_ttl
+                        };
+                        store
+                            .list_sessions(now, fetch_ttl)?
+                            .into_iter()
+                            .filter_map(|peer| {
+                                let status = RecipientStatus::classify(
+                                    active_listeners.contains(&peer.session_id),
+                                    peer.last_seen_at,
+                                    now,
+                                    effective_ttl,
+                                );
+                                filter
+                                    .matches_at(&peer, status, now, Some(&from_session), true)
+                                    .then_some((peer.session_id, peer.last_seen_at, status))
+                            })
+                            .collect()
+                    }
+                    Err(err) => return Err(BrokerError::Storage(err)),
+                };
 
-            let matched_ids: Vec<SessionId> = matched.iter().map(|(id, _)| id.clone()).collect();
+            let matched_ids: Vec<SessionId> = matched.iter().map(|(id, _, _)| id.clone()).collect();
             // Atomic broadcast & per-recipient ACL check BEFORE count guard, `dry_run`,
             // or any SQLite writes so unauthorized peers are never written or disclosed.
             evaluate_broadcast_send(
@@ -475,7 +512,7 @@ impl BrokerService {
                 (matched_ids, Vec::new())
             } else {
                 let mut enqueued = Vec::with_capacity(matched.len());
-                for (to_session, last_seen_at) in matched {
+                for (to_session, last_seen_at, initial_status) in matched {
                     let stored = store.send_message(SendMessageInput {
                         from_session: from_session.clone(),
                         to_session,
@@ -487,7 +524,7 @@ impl BrokerService {
                         ack_timeout_seconds,
                         now,
                     })?;
-                    enqueued.push((stored.message, last_seen_at));
+                    enqueued.push((stored.message, last_seen_at, initial_status));
                 }
                 (matched_ids, enqueued)
             }
@@ -496,6 +533,7 @@ impl BrokerService {
         let echo_rendered = self.echo_rendered_for(&from_session).await?;
 
         if dry_run {
+            let awareness = self.compute_caller_awareness(&from_session, now).await?;
             let rendered = echo_rendered.then(|| {
                 let items: Vec<MultiRecipientItem<'_>> = matched_ids
                     .iter()
@@ -514,28 +552,32 @@ impl BrokerService {
                     RenderTarget::Markdown,
                 )
             });
+            let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
             let count = matched_ids.len();
-            return Ok(SendMessageResponse {
-                message: None,
-                pushed_via_claude_channel: None,
-                recipient_status: None,
-                recipient_last_seen_at: None,
-                recipient_warning: None,
-                deliveries: Some(Vec::new()),
-                matched_sessions: Some(matched_ids),
-                recipients_count: Some(count),
-                dry_run: true,
-                deduplicated: false,
-                reply: None,
-                reply_timed_out: false,
-                echo_rendered,
-                rendered,
-            });
+            return Ok(CommandEnvelope::with_awareness(
+                SendMessageResponse {
+                    message: None,
+                    pushed_via_claude_channel: None,
+                    recipient_status: None,
+                    recipient_last_seen_at: None,
+                    recipient_warning: None,
+                    deliveries: Some(Vec::new()),
+                    matched_sessions: Some(matched_ids),
+                    recipients_count: Some(count),
+                    dry_run: true,
+                    deduplicated: false,
+                    reply: None,
+                    reply_timed_out: false,
+                    echo_rendered,
+                    rendered,
+                },
+                awareness,
+            ));
         }
 
         let mut deliveries = Vec::with_capacity(enqueued.len());
         let mut warnings = Vec::new();
-        for (message, recipient_last_seen_at) in enqueued {
+        for (message, recipient_last_seen_at, initial_status) in enqueued {
             let had_waiter = self.hub.has_active_waiter(&message.to_session);
             let woke_reply = self.hub.notify_reply_waiters(
                 &message.to_session,
@@ -555,8 +597,11 @@ impl BrokerService {
                 || woke_reply
                 || push_outcome.is_pushed()
                 || self.channels.has_subscriber(&message.to_session);
-            let recipient_status =
-                RecipientStatus::classify(has_listener, recipient_last_seen_at, now, effective_ttl);
+            let recipient_status = if !has_listener && initial_status == RecipientStatus::Stale {
+                RecipientStatus::Stale
+            } else {
+                RecipientStatus::classify(has_listener, recipient_last_seen_at, now, effective_ttl)
+            };
             let recipient_warning = format_recipient_warning(
                 message.to_session.as_str(),
                 recipient_status,
@@ -576,6 +621,10 @@ impl BrokerService {
             });
         }
 
+        let awareness_now = self.clock.now_ms()?;
+        let awareness = self
+            .compute_caller_awareness(&from_session, awareness_now)
+            .await?;
         let rendered = echo_rendered.then(|| {
             let items: Vec<MultiRecipientItem<'_>> = deliveries
                 .iter()
@@ -599,24 +648,28 @@ impl BrokerService {
                 format!("{base_rendered}\n\n{}", warnings.join("\n"))
             }
         });
+        let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
         let count = matched_ids.len();
 
-        Ok(SendMessageResponse {
-            message: None,
-            pushed_via_claude_channel: None,
-            recipient_status: None,
-            recipient_last_seen_at: None,
-            recipient_warning: None,
-            deliveries: Some(deliveries),
-            matched_sessions: Some(matched_ids),
-            recipients_count: Some(count),
-            dry_run: false,
-            deduplicated: false,
-            reply: None,
-            reply_timed_out: false,
-            echo_rendered,
-            rendered,
-        })
+        Ok(CommandEnvelope::with_awareness(
+            SendMessageResponse {
+                message: None,
+                pushed_via_claude_channel: None,
+                recipient_status: None,
+                recipient_last_seen_at: None,
+                recipient_warning: None,
+                deliveries: Some(deliveries),
+                matched_sessions: Some(matched_ids),
+                recipients_count: Some(count),
+                dry_run: false,
+                deduplicated: false,
+                reply: None,
+                reply_timed_out: false,
+                echo_rendered,
+                rendered,
+            },
+            awareness,
+        ))
     }
 
     /// Revokes a pending message previously sent by the authorized caller.
@@ -624,7 +677,7 @@ impl BrokerService {
         &self,
         params: RevokeMessageParams,
         bound_session: Option<&SessionId>,
-    ) -> Result<RevokeMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<RevokeMessageResponse>, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -639,6 +692,7 @@ impl BrokerService {
             let mut store = self.store.lock().await;
             store.revoke_message(&from_session, message_id, now)?
         };
+        let awareness = self.compute_caller_awareness(&from_session, now).await?;
         let echo_rendered = self.echo_rendered_for(&from_session).await?;
         let rendered = echo_rendered.then(|| {
             format_revoke_with_style(
@@ -648,11 +702,15 @@ impl BrokerService {
                 RenderTarget::Markdown,
             )
         });
-        Ok(RevokeMessageResponse {
-            message,
-            echo_rendered,
-            rendered,
-        })
+        let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
+        Ok(CommandEnvelope::with_awareness(
+            RevokeMessageResponse {
+                message,
+                echo_rendered,
+                rendered,
+            },
+            awareness,
+        ))
     }
 }
 

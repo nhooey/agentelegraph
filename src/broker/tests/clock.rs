@@ -121,7 +121,8 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(reg_alpha.created);
     assert!(reg_alpha.echo_rendered);
     assert_eq!(
@@ -190,7 +191,8 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(reclaimed.created);
     assert_ne!(reclaimed.session_secret, reg_alpha.session_secret);
     assert_eq!(
@@ -215,7 +217,8 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // Send two messages at t = 70_500 and t = 70_600; revoke the second at t = 70_700.
     clock.set_millis(70_500).unwrap();
@@ -243,7 +246,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
         .await
         .unwrap();
     assert_eq!(
-        sent_keep.message.as_ref().unwrap().created_at,
+        sent_keep.data.message.as_ref().unwrap().created_at,
         TimestampMs::new(70_500).unwrap()
     );
 
@@ -276,12 +279,13 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
             RevokeMessageParams {
                 from_session: Some("beta".to_owned()),
                 session_secret: Some(reg_beta.session_secret),
-                message_id: sent_revoke.message.as_ref().unwrap().id.as_i64(),
+                message_id: sent_revoke.data.message.as_ref().unwrap().id.as_i64(),
             },
             Some(&beta_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(
         revoked.message.status,
         DeliveryStatus::Revoked {
@@ -308,9 +312,9 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
         )
         .await
         .unwrap();
-    assert_eq!(drained.messages.len(), 1);
+    assert_eq!(drained.data.messages.len(), 1);
     assert_eq!(
-        drained.messages[0].status,
+        drained.data.messages[0].status,
         DeliveryStatus::Delivered {
             at: TimestampMs::new(70_900).unwrap()
         }

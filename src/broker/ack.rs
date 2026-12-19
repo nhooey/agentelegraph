@@ -1,6 +1,6 @@
 //! Explicit recipient acknowledgment and single-message status inspection operations.
 
-use crate::core::{AckMessageInput, MessageId, SessionId};
+use crate::core::{AckMessageInput, CommandEnvelope, MessageId, SessionId};
 use crate::protocol::http::MessageStatusResponse;
 use crate::protocol::mcp::{AckMessageParams, AckMessageResponse};
 
@@ -16,7 +16,7 @@ impl BrokerService {
         &self,
         params: AckMessageParams,
         bound_session: Option<&SessionId>,
-    ) -> Result<AckMessageResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<AckMessageResponse>, BrokerError> {
         let caller_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -30,15 +30,19 @@ impl BrokerService {
         let message = {
             let mut store = self.store.lock().await;
             store.ack_message(AckMessageInput {
-                caller_session,
+                caller_session: caller_session.clone(),
                 message_id,
                 status: params.status,
                 note: params.note,
                 now,
             })?
         };
+        let awareness = self.compute_caller_awareness(&caller_session, now).await?;
 
-        Ok(AckMessageResponse { message })
+        Ok(CommandEnvelope::with_awareness(
+            AckMessageResponse { message },
+            awareness,
+        ))
     }
 
     /// Non-destructively retrieves a single message's delivery and acknowledgment status strictly

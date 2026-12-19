@@ -1,10 +1,17 @@
 ---
-state: proposed
+state: implemented
 needs:
   - indexed-query-and-awareness-store
 touches:
   - src/broker/
-observed-commit: 9c9f6b6
+  - src/channels/mod.rs
+  - src/server/mcp.rs
+  - src/cli/daemon/push_bridge.rs
+  - src/hooks/antigravity/
+  - src/launch/pty/tests.rs
+  - tests/integration/e2e_broker/delivery.rs
+  - tests/integration/launch_cli.rs
+  - tests/integration/push_channels.rs
 ---
 
 # Uniform broker query execution and piggybacked awareness

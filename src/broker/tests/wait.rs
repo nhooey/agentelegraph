@@ -33,7 +33,8 @@ async fn wait_for_message_wakes_immediately_on_send() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let codex_reg = broker
         .register(
             RegisterParams {
@@ -50,7 +51,8 @@ async fn wait_for_message_wakes_immediately_on_send() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let waiter_broker = broker.clone();
     let agy_id = agy_reg.session.session_id.clone();
@@ -87,6 +89,7 @@ async fn wait_for_message_wakes_immediately_on_send() {
         .await
         .unwrap()
         .unwrap();
+    let resp = resp.data;
     assert_eq!(resolved_id, agy_reg.session.session_id);
     assert!(!resp.timed_out);
     assert!(!resp.echo_rendered);
@@ -114,7 +117,8 @@ async fn wait_for_message_returns_timed_out_when_empty() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let (_, resp) = broker
         .wait_for_message(
@@ -129,6 +133,7 @@ async fn wait_for_message_returns_timed_out_when_empty() {
         )
         .await
         .unwrap();
+    let resp = resp.data;
     assert!(resp.timed_out);
     assert!(!resp.cancelled);
     assert!(resp.messages.is_empty());
@@ -153,7 +158,8 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let codex = broker
         .register(
             RegisterParams {
@@ -170,7 +176,8 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let cancel = CancellationToken::new();
     let waiter_cancel = cancel.clone();
@@ -199,6 +206,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
         .await
         .expect("cancelled waiter must exit immediately")
         .unwrap();
+    let cancelled_resp = cancelled_resp.data;
     assert!(cancelled_resp.cancelled);
     assert!(!cancelled_resp.timed_out);
     assert!(cancelled_resp.messages.is_empty());
@@ -229,6 +237,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
         )
         .await
         .unwrap();
+    let next_resp = next_resp.data;
     assert!(!next_resp.cancelled);
     assert!(!next_resp.timed_out);
     assert!(!next_resp.echo_rendered);
@@ -259,7 +268,8 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let codex = broker
         .register(
             RegisterParams {
@@ -276,7 +286,8 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // Park an older waiter (simulating a stale connection that never sent cancel).
     let first_broker = broker.clone();
@@ -322,6 +333,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
         .await
         .expect("superseded waiter must exit immediately")
         .unwrap();
+    let first_resp = first_resp.data;
     assert!(first_resp.cancelled);
     assert!(!first_resp.timed_out);
     assert!(first_resp.messages.is_empty());
@@ -343,6 +355,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
         .await
         .expect("live waiter should receive the message")
         .unwrap();
+    let second_resp = second_resp.data;
     assert!(!second_resp.cancelled);
     assert!(!second_resp.timed_out);
     assert!(!second_resp.echo_rendered);
@@ -373,7 +386,8 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let codex = broker
         .register(
             RegisterParams {
@@ -390,7 +404,8 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let active_broker = broker.clone();
     let active_id = agy.session.session_id.clone();
@@ -427,6 +442,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
         )
         .await
         .unwrap();
+    let cancelled_resp = cancelled_resp.data;
     assert!(cancelled_resp.cancelled);
     assert!(cancelled_resp.messages.is_empty());
 
@@ -447,6 +463,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
         .await
         .expect("active waiter should remain active and receive message")
         .unwrap();
+    let active_resp = active_resp.data;
     assert!(!active_resp.cancelled);
     assert!(!active_resp.echo_rendered);
     assert_eq!(active_resp.rendered, None);
@@ -494,7 +511,8 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let initial_last_seen = reg.session.last_seen_at;
 
     let cancel = CancellationToken::new();
@@ -547,6 +565,7 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
         .await
         .unwrap()
         .unwrap();
+    let resp = resp.data;
     assert!(resp.cancelled);
     assert_eq!(resp.rendered, None);
 }
@@ -572,6 +591,7 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
         )
         .await
         .unwrap();
+    let drain_resp = drain_resp.data;
     assert_eq!(resolved_id.as_str(), "agy-auto");
     assert!(drain_resp.timed_out);
     assert!(!drain_resp.echo_rendered);
@@ -593,7 +613,8 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(claude.mode, RegisterMode::OnDemand);
     assert!(!claude.echo_rendered);
     assert!(!claude.echo_inbound_rendered);
@@ -636,7 +657,8 @@ async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let waiter_broker = broker.clone();
     let secret = reg.session_secret.clone();
@@ -667,6 +689,7 @@ async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
         .await
         .expect("parked waiter must unblock immediately on begin_shutdown")
         .unwrap();
+    let resp = resp.data;
     assert_eq!(resolved_id.as_str(), "agy-shutdown");
     assert!(resp.cancelled);
     assert!(resp.broker_restarting);
@@ -688,6 +711,7 @@ async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
         )
         .await
         .unwrap();
+    let after = after.data;
     assert!(after.cancelled);
     assert!(after.broker_restarting);
     assert_eq!(broker.active_waiter_count(), 0);
@@ -712,7 +736,8 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let agy = broker
         .register(
             RegisterParams {
@@ -729,7 +754,8 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let claude = broker
         .register(
             RegisterParams {
@@ -746,7 +772,8 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. Single 8 KB message to Antigravity (echo_rendered == true): body appears once in `rendered`.
     let single_body = format!("SINGLE_8K_START_{}_END", "x".repeat(8_172));
@@ -776,6 +803,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
         )
         .await
         .unwrap();
+    let agy_single = agy_single.data;
     assert!(agy_single.echo_rendered);
     assert_eq!(agy_single.messages.len(), 1);
     assert_eq!(agy_single.messages[0].body, None);
@@ -824,6 +852,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
         )
         .await
         .unwrap();
+    let agy_batch = agy_batch.data;
     assert_eq!(agy_batch.messages.len(), 3);
     assert!(agy_batch.messages.iter().all(|m| m.body.is_none()));
     let agy_batch_json = serde_json::to_string(&agy_batch).unwrap();
@@ -854,6 +883,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
         )
         .await
         .unwrap();
+    let claude_batch = claude_batch.data;
     assert!(!claude_batch.echo_rendered);
     assert_eq!(claude_batch.rendered, None);
     assert_eq!(claude_batch.messages.len(), 3);
@@ -967,6 +997,7 @@ async fn wait_for_message_with_on_bind_awaits_async_bind_before_parking_waiter()
         .await
         .expect("cancelled waiter must exit promptly")
         .unwrap();
+    let resp = resp.data;
     assert_eq!(resolved_id.as_str(), "agy-async-bind");
     assert!(resp.cancelled);
     assert!(resp.session_secret.is_some());
@@ -991,7 +1022,8 @@ async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflictin
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // Matching session_id + vendor + workspace on an already-bound connection takes WaitAuthPlan::Bound.
     let (resolved_id, resp) = broker
@@ -1010,6 +1042,7 @@ async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflictin
         )
         .await
         .unwrap();
+    let resp = resp.data;
     assert_eq!(resolved_id, reg.session.session_id);
     assert!(resp.timed_out);
     assert_eq!(resp.session_secret, None);
