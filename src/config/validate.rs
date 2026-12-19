@@ -125,6 +125,13 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             source: None,
         });
     }
+    if config.display.outbound_unread_max_items == 0 {
+        return Err(invalid_value(
+            "display.outbound_unread_max_items",
+            "0",
+            "must be >= 1",
+        ));
+    }
     if config.proxy.reconnect_timeout_seconds == 0 {
         return Err(ConfigError::InvalidValue {
             key: "proxy.reconnect_timeout_seconds".to_owned(),
