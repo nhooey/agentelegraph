@@ -460,12 +460,14 @@ fn build_sessions_table_maps_empty_ascii_and_unicode_rows() {
             vendor: "antigravity",
             unread_count: 0,
             workspace: "🚀/repo-✨",
+            conversation_id: None,
         },
         SessionRow {
             session_id: "cafe\u{0301}-ops",
             vendor: "codex",
             unread_count: 42,
             workspace: "中文/workspace",
+            conversation_id: None,
         },
     ];
     let table = build_sessions_table(&rows, &fmt);
@@ -474,8 +476,49 @@ fn build_sessions_table_maps_empty_ascii_and_unicode_rows() {
     assert_eq!(table.rows[0].session_id, "claude-1");
     assert_eq!(table.rows[0].vendor, "claude-code");
     assert_eq!(table.rows[0].unread_count, 2);
+    assert_eq!(table.rows[0].conversation_id, None);
     assert_eq!(table.rows[1].session_id, "peer-日本語");
     assert_eq!(table.rows[2].workspace, "中文/workspace");
+
+    // Verbose SessionsTable IR adds Conversation column while compact mode preserves 4 columns.
+    let peer_with_conv = PeerSummary {
+        conversation_id: Some("conv-uuid-42".to_owned()),
+        ..peer
+    };
+    let verbose_rows = [
+        SessionRow::from(&peer_with_conv),
+        SessionRow {
+            session_id: "plain-peer",
+            vendor: "codex",
+            unread_count: 0,
+            workspace: "repo",
+            conversation_id: Some("   "),
+        },
+    ];
+    let compact = build_sessions_table(&verbose_rows, &fmt);
+    assert_eq!(compact.columns.len(), 4);
+    assert_eq!(
+        compact.rows[0].conversation_id.as_deref(),
+        Some("conv-uuid-42")
+    );
+    assert_eq!(compact.rows[1].conversation_id, None);
+    assert!(!render_table(&compact, &fmt, RenderTarget::Plain).contains("conv-uuid-42"));
+
+    let verbose = build_sessions_table_with_options(&verbose_rows, &fmt, true);
+    assert_eq!(
+        verbose.columns.iter().map(|c| c.label).collect::<Vec<_>>(),
+        vec!["Session", "Vendor", "Unread", "Workspace", "Conversation"]
+    );
+    let verbose_md = render_table(&verbose, &fmt, RenderTarget::Markdown);
+    assert!(verbose_md.contains("| Session | Vendor | Unread | Workspace | Conversation |"));
+    assert!(
+        verbose_md
+            .contains("| `claude-1` | `claude-code` | 2 | `agentelegraph` | `conv-uuid-42` |")
+    );
+    assert!(verbose_md.contains("| `plain-peer` | `codex` | 0 | `repo` | - |"));
+    let verbose_plain = render_table(&verbose, &fmt, RenderTarget::Plain);
+    assert!(verbose_plain.contains("Conversation"));
+    assert!(verbose_plain.contains("conv-uuid-42"));
 }
 
 // ---------------------------------------------------------------------------
@@ -544,18 +587,21 @@ fn render_sessions_table_unicode_matches_golden_snapshot() {
             vendor: "antigravity",
             unread_count: 0,
             workspace: "🚀/repo-✨",
+            conversation_id: None,
         },
         SessionRow {
             session_id: "cafe\u{0301}-ops",
             vendor: "claude-code",
             unread_count: 42,
             workspace: "中文/workspace",
+            conversation_id: None,
         },
         SessionRow {
             session_id: "plain-ascii",
             vendor: "codex",
             unread_count: 3,
             workspace: "agentelegraph",
+            conversation_id: None,
         },
     ];
     let table = build_sessions_table(&rows, &fmt);

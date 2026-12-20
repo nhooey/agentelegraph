@@ -1124,6 +1124,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..crate::protocol::http::RegisterParams::default()
                 },
                 None,
                 None,

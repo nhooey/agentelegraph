@@ -49,6 +49,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -67,6 +68,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -195,6 +197,7 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -213,6 +216,7 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

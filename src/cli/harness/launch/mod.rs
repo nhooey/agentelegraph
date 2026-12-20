@@ -134,6 +134,7 @@ async fn pre_register_codex_session(
         session_secret: cached_secret,
         mode: Some(mode),
         include_recent_messages: None,
+        ..RegisterParams::default()
     };
     let Ok(resp) = client.register_session(&params).await else {
         return false;

@@ -32,6 +32,11 @@ const SESSION_TABLE_COLUMNS: [TableColumn; 4] = [
     },
 ];
 
+const SESSION_TABLE_CONVERSATION_COLUMN: TableColumn = TableColumn {
+    label: "Conversation",
+    align: ColumnAlign::Left,
+};
+
 /// Minimal borrowed fields needed to render a row in an active-sessions listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRow<'a> {
@@ -39,6 +44,7 @@ pub struct SessionRow<'a> {
     pub vendor: &'a str,
     pub unread_count: usize,
     pub workspace: &'a str,
+    pub conversation_id: Option<&'a str>,
 }
 
 impl<'a> From<&'a PeerSummary> for SessionRow<'a> {
@@ -48,12 +54,26 @@ impl<'a> From<&'a PeerSummary> for SessionRow<'a> {
             vendor: peer.vendor.as_label(),
             unread_count: peer.unread_count,
             workspace: peer.workspace.as_str(),
+            conversation_id: peer.conversation_id.as_deref(),
         }
     }
 }
 
-/// Builds a pure [`SessionsTable`] IR from active-session rows and [`DisplayFormat`].
+/// Builds a pure compact [`SessionsTable`] IR from active-session rows and [`DisplayFormat`].
 pub fn build_sessions_table(rows: &[SessionRow<'_>], fmt: &DisplayFormat) -> SessionsTable {
+    build_sessions_table_with_options(rows, fmt, false)
+}
+
+/// Builds a pure [`SessionsTable`] IR, optionally including the `Conversation` column when `verbose` is `true`.
+pub fn build_sessions_table_with_options(
+    rows: &[SessionRow<'_>],
+    fmt: &DisplayFormat,
+    verbose: bool,
+) -> SessionsTable {
+    let mut columns = SESSION_TABLE_COLUMNS.to_vec();
+    if verbose {
+        columns.push(SESSION_TABLE_CONVERSATION_COLUMN);
+    }
     SessionsTable {
         prefix: fmt.sessions_prefix.clone(),
         count_badge: DisplayBadge {
@@ -61,7 +81,7 @@ pub fn build_sessions_table(rows: &[SessionRow<'_>], fmt: &DisplayFormat) -> Ses
             value: rows.len().to_string(),
             style: BadgeStyle::Code,
         },
-        columns: SESSION_TABLE_COLUMNS.to_vec(),
+        columns,
         rows: rows
             .iter()
             .map(|row| SessionsTableRow {
@@ -69,6 +89,11 @@ pub fn build_sessions_table(rows: &[SessionRow<'_>], fmt: &DisplayFormat) -> Ses
                 vendor: row.vendor.to_owned(),
                 unread_count: row.unread_count,
                 workspace: row.workspace.to_owned(),
+                conversation_id: row
+                    .conversation_id
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned),
             })
             .collect(),
     }
@@ -99,14 +124,33 @@ pub fn render_table(table: &SessionsTable, fmt: &DisplayFormat, target: RenderTa
                 })
                 .collect::<Vec<_>>()
                 .join(" | ");
+            let include_conversation = table
+                .columns
+                .iter()
+                .any(|col| col.label == SESSION_TABLE_CONVERSATION_COLUMN.label);
             let md_rows = table
                 .rows
                 .iter()
                 .map(|row| {
-                    format!(
-                        "| `{}` | `{}` | {} | `{}` |",
-                        row.session_id, row.vendor, row.unread_count, row.workspace
-                    )
+                    if include_conversation {
+                        let conversation = match row.conversation_id.as_deref() {
+                            Some(id) => format!("`{id}`"),
+                            None => "-".to_owned(),
+                        };
+                        format!(
+                            "| `{}` | `{}` | {} | `{}` | {} |",
+                            row.session_id,
+                            row.vendor,
+                            row.unread_count,
+                            row.workspace,
+                            conversation
+                        )
+                    } else {
+                        format!(
+                            "| `{}` | `{}` | {} | `{}` |",
+                            row.session_id, row.vendor, row.unread_count, row.workspace
+                        )
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -147,6 +191,10 @@ fn build_comfy_sessions_table(ir: &SessionsTable, color: bool) -> Table {
     if color {
         table.enforce_styling();
     }
+    let include_conversation = ir
+        .columns
+        .iter()
+        .any(|col| col.label == SESSION_TABLE_CONVERSATION_COLUMN.label);
     table.set_header(ir.columns.iter().map(|&col| header_cell(col, color)));
     for row in &ir.rows {
         let session_cell = if color {
@@ -154,12 +202,16 @@ fn build_comfy_sessions_table(ir: &SessionsTable, color: bool) -> Table {
         } else {
             Cell::new(&row.session_id)
         };
-        table.add_row([
+        let mut cells = vec![
             session_cell,
             Cell::new(&row.vendor),
             Cell::new(row.unread_count).set_alignment(CellAlignment::Right),
             Cell::new(&row.workspace),
-        ]);
+        ];
+        if include_conversation {
+            cells.push(Cell::new(row.conversation_id.as_deref().unwrap_or("-")));
+        }
+        table.add_row(cells);
     }
     table
 }
@@ -277,18 +329,21 @@ pub fn render_example_exchange_with_width(
                 vendor: "antigravity",
                 unread_count: 0,
                 workspace: "agentelegraph",
+                conversation_id: None,
             },
             SessionRow {
                 session_id: "reviewer-agy",
                 vendor: "antigravity",
                 unread_count: 0,
                 workspace: "api-service",
+                conversation_id: None,
             },
             SessionRow {
                 session_id: "ops-agent",
                 vendor: "claude-code",
                 unread_count: 1,
                 workspace: "infra-config",
+                conversation_id: None,
             },
         ],
         fmt,

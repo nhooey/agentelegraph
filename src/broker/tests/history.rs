@@ -59,6 +59,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
                 session_secret: Some(hank_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -80,6 +81,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: Some(0),
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -100,6 +102,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -194,6 +197,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
                 session_secret: Some("wrong-secret".to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: Some(10),
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -220,6 +224,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
                 session_secret: Some(hank_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: Some(100),
+                ..RegisterParams::default()
             },
             None,
             None,

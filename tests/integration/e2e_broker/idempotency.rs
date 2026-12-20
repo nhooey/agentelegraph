@@ -33,6 +33,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
             session_secret: None,
             mode: None,
             include_recent_messages: None,
+            ..RegisterParams::default()
         })
         .await
         .unwrap()
@@ -48,6 +49,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
             session_secret: None,
             mode: None,
             include_recent_messages: None,
+            ..RegisterParams::default()
         })
         .await
         .unwrap()

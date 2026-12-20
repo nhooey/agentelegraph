@@ -28,6 +28,7 @@ async fn wait_for_message_wakes_immediately_on_send() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -46,6 +47,7 @@ async fn wait_for_message_wakes_immediately_on_send() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -112,6 +114,7 @@ async fn wait_for_message_returns_timed_out_when_empty() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -153,6 +156,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -171,6 +175,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -263,6 +268,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -281,6 +287,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -381,6 +388,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -399,6 +407,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -506,6 +515,7 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -608,6 +618,7 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -652,6 +663,7 @@ async fn begin_shutdown_unblocks_parked_waiter_with_broker_restarting() {
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -731,6 +743,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 session_secret: None,
                 mode: Some(RegisterMode::SendOnly),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -749,6 +762,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -767,6 +781,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1017,6 +1032,7 @@ async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflictin
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

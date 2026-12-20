@@ -116,6 +116,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -154,6 +155,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -186,6 +188,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -212,6 +215,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

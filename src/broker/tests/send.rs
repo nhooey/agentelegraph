@@ -48,6 +48,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -66,6 +67,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -172,6 +174,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -190,6 +193,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -305,6 +309,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 session_secret: None,
                 mode: Some(RegisterMode::SendOnly),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -323,6 +328,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -341,6 +347,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -359,6 +366,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -675,6 +683,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
                 session_secret: None,
                 mode: Some(RegisterMode::SendOnly),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -694,6 +703,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -805,6 +815,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -823,6 +834,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -841,6 +853,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1005,6 +1018,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1023,6 +1037,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1041,6 +1056,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1220,6 +1236,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1238,6 +1255,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1397,6 +1415,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1415,6 +1434,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

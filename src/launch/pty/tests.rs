@@ -45,6 +45,7 @@ async fn register_and_park(
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

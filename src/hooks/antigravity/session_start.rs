@@ -327,6 +327,7 @@ pub(super) async fn attempt_http_pre_register(
         session_secret: matching_secret,
         mode,
         include_recent_messages: None,
+        ..RegisterParams::default()
     };
     let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let resp = client.register_session(&params).await.ok()?;
