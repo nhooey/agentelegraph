@@ -1,13 +1,16 @@
 ---
-state: proposed
+state: implemented
 needs:
   - http-query-endpoint
 touches:
   - src/cli/mod.rs
   - src/cli/broker/mod.rs
   - src/cli/broker/query.rs
+  - src/cli/broker/activity.rs
+  - src/cli/broker/messages.rs
   - src/cli/broker/sessions.rs
-observed-commit: 9c9f6b6
+  - nix/harness-permissions.nix
+  - docs/cli-and-mcp.md
 ---
 
 # Uniform CLI query subcommand and ergonomic aliases

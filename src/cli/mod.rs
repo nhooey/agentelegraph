@@ -12,7 +12,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use agentelegraph::client::DEFAULT_LAUNCH_HEALTHZ_TIMEOUT_MS;
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy};
-use agentelegraph::core::{AckStatus, Harness, PreviewMode, RegisterMode};
+use agentelegraph::core::{
+    AckState, AckStatus, DeliveryState, Harness, PreviewMode, QuerySort, QueryView,
+    RecipientStatus, RegisterMode, SummaryGroupBy,
+};
 use agentelegraph::setup::SetupClient;
 
 #[derive(Debug, Parser)]
@@ -135,6 +138,240 @@ impl From<&BrokerUrlArgs> for FlagOverrides {
     }
 }
 
+/// Shared message/query filter, sort, pagination, and body-inclusion flags flattened across
+/// `query`, `unread`, and `messages`.
+#[derive(Debug, Args)]
+pub struct MessageFilterArgs {
+    /// Filter messages/threads by recipient session ID or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    to: Option<String>,
+    /// Filter messages/threads by thread subject or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    thread: Option<String>,
+    /// Filter by live liveness status (`listening`, `idle`, `stale`; applies to session status on session views and recipient status on message/thread views).
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "STATUS")]
+    status: Vec<RecipientStatusArg>,
+    /// Filter messages/threads by sender live liveness status (`listening`, `idle`, `stale`).
+    #[arg(
+        long = "sender-status",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "STATUS"
+    )]
+    sender_status: Vec<RecipientStatusArg>,
+    /// Filter messages/threads by acknowledgment state (`unacked`, `accepted`, `started`, `finished`, `failed`).
+    #[arg(
+        long = "ack-state",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "ACK_STATE"
+    )]
+    ack_state: Vec<AckStateArg>,
+    /// Filter messages/threads by whether their `require_ack` lease has expired (`true` or `false`).
+    #[arg(
+        long = "ack-expired",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_name = "BOOL"
+    )]
+    ack_expired: Option<bool>,
+    /// Minimum message age (seconds or human duration, e.g. `30s`, `5m`, `1h`).
+    #[arg(long = "min-age", value_name = "DURATION")]
+    min_age: Option<String>,
+    /// Maximum message age (seconds or human duration, e.g. `30s`, `5m`, `1h`).
+    #[arg(long = "max-age", value_name = "DURATION")]
+    max_age: Option<String>,
+    /// Inclusive lower bound on message creation timestamp (RFC 3339 or Unix milliseconds).
+    #[arg(long = "created-after", value_name = "TIMESTAMP")]
+    created_after: Option<String>,
+    /// Inclusive upper bound on message creation timestamp (RFC 3339 or Unix milliseconds).
+    #[arg(long = "created-before", value_name = "TIMESTAMP")]
+    created_before: Option<String>,
+    /// Explicit deterministic sort order for returned rows.
+    #[arg(long, value_enum, value_name = "SORT")]
+    sort: Option<QuerySortArg>,
+    /// Maximum number of rows returned (`1..=1000`, default `100`).
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+    /// Omit message bodies on `messages` views so queries run unauthenticated and metadata-only.
+    #[arg(long = "no-body")]
+    no_body: bool,
+}
+
+impl MessageFilterArgs {
+    fn into_query_cli_args(
+        self,
+        view: QueryView,
+        from: Option<String>,
+        state: Vec<DeliveryState>,
+        auth: QueryAuthArgs,
+    ) -> broker::query::QueryCliArgs {
+        broker::query::QueryCliArgs {
+            view,
+            from,
+            to: self.to,
+            thread: self.thread,
+            state,
+            status: self.status.into_iter().map(RecipientStatus::from).collect(),
+            sender_status: self
+                .sender_status
+                .into_iter()
+                .map(RecipientStatus::from)
+                .collect(),
+            ack_state: self.ack_state.into_iter().map(AckState::from).collect(),
+            ack_expired: self.ack_expired,
+            min_age: self.min_age,
+            max_age: self.max_age,
+            created_after: self.created_after,
+            created_before: self.created_before,
+            sort: self.sort.map(QuerySort::from),
+            limit: self.limit,
+            no_body: self.no_body,
+            session_id: auth.session_id,
+            session_secret: auth.session_secret,
+            json: auth.json,
+            ..broker::query::QueryCliArgs::default()
+        }
+    }
+}
+
+/// Shared caller credential and JSON formatting flags flattened across `query` and `unread`.
+#[derive(Debug, Args)]
+pub struct QueryAuthArgs {
+    /// Caller session ID for authenticated message-body reads and caller awareness (defaults to env or local cache).
+    #[arg(long = "session-id", value_name = "SESSION_ID")]
+    session_id: Option<String>,
+    /// Caller `session_secret` for authenticated message-body reads and caller awareness (defaults to env or local cache).
+    #[arg(long = "session-secret", alias = "secret", value_name = "SECRET")]
+    session_secret: Option<String>,
+    /// Output pretty-formatted JSON from the broker's `POST /query` endpoint.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QueryCommandArgs {
+    #[command(flatten)]
+    broker: BrokerEndpointArgs,
+    /// Query view to project (`sessions`, `messages`, `threads`, or `summary`; defaults to `sessions`).
+    #[arg(value_enum, default_value_t = QueryViewArg::Sessions)]
+    view: QueryViewArg,
+    /// Filter messages/threads by sender session ID or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    from: Option<String>,
+    /// Filter sessions by session ID or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    session: Option<String>,
+    /// Filter sessions by vendor (repeatable or comma-delimited).
+    #[arg(long, value_delimiter = ',', value_name = "VENDOR")]
+    vendor: Vec<String>,
+    /// Filter sessions by workspace path or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    workspace: Option<String>,
+    /// Filter sessions by registration mode (`listen`, `on-demand`, `send-only`).
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "MODE")]
+    mode: Vec<RegisterModeArg>,
+    /// Filter messages/threads by delivery state (`pending`, `delivered`, `revoked`).
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "STATE")]
+    state: Vec<DeliveryStateArg>,
+    /// Filter sessions seen within the last duration (seconds or human duration, e.g. `60s`, `5m`).
+    #[arg(long = "last-seen-within", value_name = "DURATION")]
+    last_seen_within: Option<String>,
+    /// Exclude the caller's own session from session views.
+    #[arg(long = "exclude-self")]
+    exclude_self: bool,
+    /// Explicit session ID to exclude from session views (repeatable or comma-delimited).
+    #[arg(
+        long = "exclude-session",
+        value_delimiter = ',',
+        value_name = "SESSION_ID"
+    )]
+    exclude_sessions: Vec<String>,
+    /// Summary grouping dimension (valid only for `summary` view).
+    #[arg(long = "group-by", value_enum, value_name = "GROUP_BY")]
+    group_by: Option<SummaryGroupByArg>,
+    #[command(flatten)]
+    filter: MessageFilterArgs,
+    #[command(flatten)]
+    auth: QueryAuthArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct UnreadCommandArgs {
+    #[command(flatten)]
+    broker: BrokerEndpointArgs,
+    /// Filter pending messages by sender session ID or `*`/`?` glob.
+    #[arg(long, value_name = "GLOB")]
+    from: Option<String>,
+    #[command(flatten)]
+    filter: MessageFilterArgs,
+    #[command(flatten)]
+    auth: QueryAuthArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct MessagesCommandArgs {
+    #[command(flatten)]
+    broker: BrokerEndpointArgs,
+    /// Filter history to messages exchanged with a specific peer session (either direction).
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with_all = [
+            "to",
+            "state",
+            "status",
+            "sender_status",
+            "ack_state",
+            "ack_expired",
+            "min_age",
+            "max_age",
+            "created_after",
+            "created_before",
+            "sort",
+            "no_body",
+        ]
+    )]
+    peer: Option<String>,
+    /// Return messages with ID strictly greater than `<ID>` for forward pagination.
+    #[arg(
+        long = "since-id",
+        value_name = "ID",
+        conflicts_with_all = [
+            "to",
+            "state",
+            "status",
+            "sender_status",
+            "ack_state",
+            "ack_expired",
+            "min_age",
+            "max_age",
+            "created_after",
+            "created_before",
+            "sort",
+            "no_body",
+        ]
+    )]
+    since_id: Option<i64>,
+    /// Sender filter glob in query mode, or caller session ID in legacy history mode.
+    #[arg(long, value_name = "SESSION_ID")]
+    from: Option<String>,
+    /// Filter messages by delivery state (`pending`, `delivered`, `revoked`; routes via `POST /query`).
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "STATE")]
+    state: Vec<DeliveryStateArg>,
+    #[command(flatten)]
+    filter: MessageFilterArgs,
+    /// Caller session ID for authenticated reads (defaults to env or local conversation/surface cache).
+    #[arg(long = "session-id", value_name = "SESSION_ID")]
+    session_id: Option<String>,
+    /// Caller `session_secret` (defaults to env or local conversation/surface cache).
+    #[arg(long, alias = "session-secret", value_name = "SECRET")]
+    secret: Option<String>,
+    /// Output raw JSON from the broker's `/messages` or `POST /query` endpoint.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct SendCommandArgs {
     #[command(flatten)]
@@ -236,7 +473,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect active peer conversations and requests waiting for acknowledgment or reply.
+    /// Inspect active peer conversations and requests waiting for acknowledgment or reply over `POST /query`.
     Activity {
         #[command(flatten)]
         broker: BrokerEndpointArgs,
@@ -249,19 +486,14 @@ pub enum Command {
         /// Maximum number of rows returned per section (default 50, capped at 200).
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-        /// Output raw JSON from the broker's `GET /activity` endpoint.
+        /// Output pretty-formatted `ActivitySnapshot` JSON projected from `POST /query`.
         #[arg(long)]
         json: bool,
     },
-    /// List active registered sessions from the local broker.
-    #[command(visible_alias = "list")]
-    Sessions {
-        #[command(flatten)]
-        broker: BrokerEndpointArgs,
-        /// Output raw JSON from the broker's /sessions endpoint.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Query sessions, messages, threads, or summary aggregations over `POST /query`.
+    Query(Box<QueryCommandArgs>),
+    /// List pending (unread) messages (`query messages --state pending`).
+    Unread(Box<UnreadCommandArgs>),
     /// Send a peer message over loopback HTTP in zero LLM turns.
     Send(Box<SendCommandArgs>),
     /// Drain or wait for inbound messages over loopback HTTP in zero LLM turns.
@@ -324,32 +556,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Retrieve conversation history scoped to the caller session over loopback HTTP.
-    Messages {
-        #[command(flatten)]
-        broker: BrokerEndpointArgs,
-        /// Filter to messages exchanged with a specific peer session (either direction).
-        #[arg(long, value_name = "SESSION_ID")]
-        peer: Option<String>,
-        /// Filter to messages matching an exact thread subject.
-        #[arg(long, value_name = "SUBJECT")]
-        thread: Option<String>,
-        /// Return messages with ID strictly greater than `<ID>` for forward pagination.
-        #[arg(long = "since-id", value_name = "ID")]
-        since_id: Option<i64>,
-        /// Maximum number of messages to return (default 50, capped at 200).
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
-        /// Caller session ID (defaults to env or local conversation/surface cache).
-        #[arg(long, value_name = "SESSION_ID")]
-        from: Option<String>,
-        /// Caller `session_secret` (defaults to env or local conversation/surface cache).
-        #[arg(long, value_name = "SECRET")]
-        secret: Option<String>,
-        /// Output raw JSON from the broker's `GET /messages` endpoint.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Retrieve conversation history or filter messages over loopback HTTP.
+    Messages(Box<MessagesCommandArgs>),
     /// Cancel parked `wait_for_message` listeners on the local broker.
     CancelWaiter {
         #[command(flatten)]
@@ -571,6 +779,129 @@ impl From<RegisterModeArg> for RegisterMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum QueryViewArg {
+    Sessions,
+    Messages,
+    Threads,
+    Summary,
+}
+
+impl From<QueryViewArg> for QueryView {
+    fn from(value: QueryViewArg) -> Self {
+        match value {
+            QueryViewArg::Sessions => Self::Sessions,
+            QueryViewArg::Messages => Self::Messages,
+            QueryViewArg::Threads => Self::Threads,
+            QueryViewArg::Summary => Self::Summary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DeliveryStateArg {
+    Pending,
+    Delivered,
+    Revoked,
+}
+
+impl From<DeliveryStateArg> for DeliveryState {
+    fn from(value: DeliveryStateArg) -> Self {
+        match value {
+            DeliveryStateArg::Pending => Self::Pending,
+            DeliveryStateArg::Delivered => Self::Delivered,
+            DeliveryStateArg::Revoked => Self::Revoked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RecipientStatusArg {
+    Listening,
+    Idle,
+    Stale,
+}
+
+impl From<RecipientStatusArg> for RecipientStatus {
+    fn from(value: RecipientStatusArg) -> Self {
+        match value {
+            RecipientStatusArg::Listening => Self::Listening,
+            RecipientStatusArg::Idle => Self::Idle,
+            RecipientStatusArg::Stale => Self::Stale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AckStateArg {
+    Unacked,
+    Accepted,
+    Started,
+    Finished,
+    Failed,
+}
+
+impl From<AckStateArg> for AckState {
+    fn from(value: AckStateArg) -> Self {
+        match value {
+            AckStateArg::Unacked => Self::Unacked,
+            AckStateArg::Accepted => Self::Accepted,
+            AckStateArg::Started => Self::Started,
+            AckStateArg::Finished => Self::Finished,
+            AckStateArg::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SummaryGroupByArg {
+    #[value(name = "unread-by-sender", alias = "unread_by_sender")]
+    UnreadBySender,
+    #[value(name = "unread-by-recipient", alias = "unread_by_recipient")]
+    UnreadByRecipient,
+    #[value(name = "counts-by-state", alias = "counts_by_state")]
+    CountsByState,
+    #[value(name = "counts-by-vendor", alias = "counts_by_vendor")]
+    CountsByVendor,
+}
+
+impl From<SummaryGroupByArg> for SummaryGroupBy {
+    fn from(value: SummaryGroupByArg) -> Self {
+        match value {
+            SummaryGroupByArg::UnreadBySender => Self::UnreadBySender,
+            SummaryGroupByArg::UnreadByRecipient => Self::UnreadByRecipient,
+            SummaryGroupByArg::CountsByState => Self::CountsByState,
+            SummaryGroupByArg::CountsByVendor => Self::CountsByVendor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum QuerySortArg {
+    #[value(name = "created-asc", alias = "created_asc")]
+    CreatedAsc,
+    #[value(name = "created-desc", alias = "created_desc")]
+    CreatedDesc,
+    #[value(name = "age-desc", alias = "age_desc")]
+    AgeDesc,
+    #[value(name = "session-id-asc", alias = "session_id_asc")]
+    SessionIdAsc,
+    #[value(name = "last-seen-desc", alias = "last_seen_desc")]
+    LastSeenDesc,
+}
+
+impl From<QuerySortArg> for QuerySort {
+    fn from(value: QuerySortArg) -> Self {
+        match value {
+            QuerySortArg::CreatedAsc => Self::CreatedAsc,
+            QuerySortArg::CreatedDesc => Self::CreatedDesc,
+            QuerySortArg::AgeDesc => Self::AgeDesc,
+            QuerySortArg::SessionIdAsc => Self::SessionIdAsc,
+            QuerySortArg::LastSeenDesc => Self::LastSeenDesc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AckStatusArg {
     Accepted,
     Started,
@@ -773,9 +1104,55 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             broker::activity::run(broker.config.as_deref(), &flags, &args).await
         }
-        Some(Command::Sessions { broker, json }) => {
+        Some(Command::Query(query_cmd)) => {
+            let QueryCommandArgs {
+                broker,
+                view,
+                from,
+                session,
+                vendor,
+                workspace,
+                mode,
+                state,
+                last_seen_within,
+                exclude_self,
+                exclude_sessions,
+                group_by,
+                filter,
+                auth,
+            } = *query_cmd;
             let flags = FlagOverrides::from(&broker);
-            broker::sessions::run(broker.config.as_deref(), &flags, json).await
+            let mut args = filter.into_query_cli_args(
+                view.into(),
+                from,
+                state.into_iter().map(DeliveryState::from).collect(),
+                auth,
+            );
+            args.session = session;
+            args.vendor = vendor;
+            args.workspace = workspace;
+            args.mode = mode.into_iter().map(RegisterMode::from).collect();
+            args.last_seen_within = last_seen_within;
+            args.exclude_self = exclude_self;
+            args.exclude_sessions = exclude_sessions;
+            args.group_by = group_by.map(SummaryGroupBy::from);
+            broker::query::run(broker.config.as_deref(), &flags, &args).await
+        }
+        Some(Command::Unread(unread_cmd)) => {
+            let UnreadCommandArgs {
+                broker,
+                from,
+                filter,
+                auth,
+            } = *unread_cmd;
+            let flags = FlagOverrides::from(&broker);
+            let args = filter.into_query_cli_args(
+                QueryView::Messages,
+                from,
+                vec![DeliveryState::Pending],
+                auth,
+            );
+            broker::query::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Send(send_cmd)) => {
             let SendCommandArgs {
@@ -888,24 +1265,47 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             broker::ack::run(broker.config.as_deref(), &flags, &args).await
         }
-        Some(Command::Messages {
-            broker,
-            peer,
-            thread,
-            since_id,
-            limit,
-            from,
-            secret,
-            json,
-        }) => {
+        Some(Command::Messages(msg_cmd)) => {
+            let MessagesCommandArgs {
+                broker,
+                peer,
+                since_id,
+                from,
+                state,
+                filter,
+                session_id,
+                secret,
+                json,
+            } = *msg_cmd;
             let flags = FlagOverrides::from(&broker);
             let args = broker::messages::MessagesCliArgs {
                 peer,
-                thread,
+                thread: filter.thread,
                 since_id,
-                limit,
+                limit: filter.limit,
                 from,
+                session_id,
                 secret,
+                to: filter.to,
+                state: state.into_iter().map(DeliveryState::from).collect(),
+                status: filter
+                    .status
+                    .into_iter()
+                    .map(RecipientStatus::from)
+                    .collect(),
+                sender_status: filter
+                    .sender_status
+                    .into_iter()
+                    .map(RecipientStatus::from)
+                    .collect(),
+                ack_state: filter.ack_state.into_iter().map(AckState::from).collect(),
+                ack_expired: filter.ack_expired,
+                min_age: filter.min_age,
+                max_age: filter.max_age,
+                created_after: filter.created_after,
+                created_before: filter.created_before,
+                sort: filter.sort.map(QuerySort::from),
+                no_body: filter.no_body,
                 json,
             };
             broker::messages::run(broker.config.as_deref(), &flags, &args).await
@@ -941,10 +1341,129 @@ mod tests {
         assert!(Cli::try_parse_from(["agentelegraph", "--port", "8080"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "serve", "--port", "8080"]).is_ok());
         assert!(Cli::try_parse_from(["agentelegraph", "status", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["agentelegraph", "sessions"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "list"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "query"]).is_ok());
         assert!(
-            Cli::try_parse_from(["agentelegraph", "sessions", "--port", "8080", "--json"]).is_ok()
+            Cli::try_parse_from([
+                "agentelegraph",
+                "query",
+                "sessions",
+                "--port",
+                "8080",
+                "--json"
+            ])
+            .is_ok()
         );
-        assert!(Cli::try_parse_from(["agentelegraph", "list", "--port", "8080"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "query",
+                "sessions",
+                "--session",
+                "agy-*",
+                "--vendor",
+                "antigravity,codex",
+                "--workspace",
+                "*/agentelegraph",
+                "--mode",
+                "listen,on-demand",
+                "--status",
+                "listening,idle",
+                "--last-seen-within",
+                "5m",
+                "--exclude-self",
+                "--exclude-session",
+                "old-1",
+                "--sort",
+                "last-seen-desc",
+                "--limit",
+                "25"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "query",
+                "messages",
+                "--from",
+                "hank",
+                "--to",
+                "agnes*",
+                "--thread",
+                "Deploy*",
+                "--state",
+                "pending,delivered",
+                "--status",
+                "idle,stale",
+                "--sender-status",
+                "listening",
+                "--ack-state",
+                "unacked,started",
+                "--ack-expired",
+                "--min-age",
+                "30s",
+                "--max-age",
+                "1h",
+                "--created-after",
+                "2026-01-01T00:00:00Z",
+                "--created-before",
+                "2026-01-02T00:00:00Z",
+                "--sort",
+                "age_desc",
+                "--limit",
+                "50",
+                "--no-body",
+                "--session-id",
+                "hank",
+                "--session-secret",
+                "sec-hank",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["agentelegraph", "query", "threads", "--thread", "Deploy*"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "query",
+                "summary",
+                "--group-by",
+                "unread-by-recipient"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "query",
+                "summary",
+                "--group-by",
+                "counts_by_vendor"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["agentelegraph", "query", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["agentelegraph", "unread"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "unread",
+                "--from",
+                "hank",
+                "--to",
+                "agnes",
+                "--min-age",
+                "60s",
+                "--no-body",
+                "--json"
+            ])
+            .is_ok()
+        );
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",
@@ -1390,6 +1909,38 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",
+                "messages",
+                "--from",
+                "hank",
+                "--to",
+                "agnes",
+                "--session-id",
+                "agnes",
+                "--session-secret",
+                "sec-agnes",
+                "--state",
+                "pending",
+                "--no-body",
+                "--sort",
+                "age-desc",
+                "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "messages",
+                "--peer",
+                "agnes",
+                "--state",
+                "pending"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
                 "activity",
                 "--window-seconds",
                 "300",
@@ -1402,5 +1953,18 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn query_subcommand_defaults_to_sessions_view_and_clap_spec_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from(["agentelegraph", "query", "--json"]).unwrap();
+        let Some(Command::Query(args)) = cli.command else {
+            panic!("expected Command::Query");
+        };
+        assert_eq!(args.view, QueryViewArg::Sessions);
+        assert!(args.auth.json);
     }
 }

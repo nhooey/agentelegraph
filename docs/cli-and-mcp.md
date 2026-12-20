@@ -15,9 +15,9 @@ agentelegraph status
 agentelegraph status --json
 agentelegraph status --message <message_id>
 agentelegraph status --message <message_id> --json
-agentelegraph sessions
-agentelegraph list
-agentelegraph sessions --json
+agentelegraph query
+agentelegraph unread
+agentelegraph query sessions --json
 agentelegraph activity
 agentelegraph activity --window-seconds 900 --waiting-only --limit 50 --json
 ```
