@@ -22,44 +22,39 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
         });
     }
     if config.server.port == 0 {
-        return Err(ConfigError::InvalidValue {
-            key: "server.port".to_owned(),
-            value: config.server.port.to_string(),
-            reason: "must be in 1..=65535".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "server.port",
+            config.server.port.to_string(),
+            "must be in 1..=65535",
+        ));
     }
     if !config.server.mcp_path.starts_with('/') || config.server.mcp_path.len() < 2 {
-        return Err(ConfigError::InvalidValue {
-            key: "server.mcp_path".to_owned(),
-            value: config.server.mcp_path.clone(),
-            reason: "must start with \"/\" and be non-empty".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "server.mcp_path",
+            config.server.mcp_path.clone(),
+            "must start with \"/\" and be non-empty",
+        ));
     }
     if config.storage.db_path.trim().is_empty() {
-        return Err(ConfigError::InvalidValue {
-            key: "storage.db_path".to_owned(),
-            value: config.storage.db_path.clone(),
-            reason: "must not be empty".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "storage.db_path",
+            config.storage.db_path.clone(),
+            "must not be empty",
+        ));
     }
     if config.storage.busy_timeout_ms == 0 {
-        return Err(ConfigError::InvalidValue {
-            key: "storage.busy_timeout_ms".to_owned(),
-            value: config.storage.busy_timeout_ms.to_string(),
-            reason: "must be >= 1".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "storage.busy_timeout_ms",
+            config.storage.busy_timeout_ms.to_string(),
+            "must be >= 1",
+        ));
     }
     if config.sessions.ttl_seconds == 0 {
-        return Err(ConfigError::InvalidValue {
-            key: "sessions.ttl_seconds".to_owned(),
-            value: config.sessions.ttl_seconds.to_string(),
-            reason: "must be >= 1".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "sessions.ttl_seconds",
+            config.sessions.ttl_seconds.to_string(),
+            "must be >= 1",
+        ));
     }
     validate_static_identities(&config.sessions.identities)?;
     if config.messages.default_ack_timeout_seconds == 0 {
@@ -107,30 +102,25 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     if (config.display.underline_headers || config.display.frame_body)
         && config.display.underline_char.chars().count() != 1
     {
-        return Err(ConfigError::InvalidValue {
-            key: "display.underline_char".to_owned(),
-            value: config.display.underline_char.clone(),
-            reason:
-                "must be a single character when display.underline_headers or display.frame_body is true"
-                    .to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "display.underline_char",
+            config.display.underline_char.clone(),
+            "must be a single character when display.underline_headers or display.frame_body is true",
+        ));
     }
     if config.display.rule_max_width < 20 {
-        return Err(ConfigError::InvalidValue {
-            key: "display.rule_max_width".to_owned(),
-            value: config.display.rule_max_width.to_string(),
-            reason: "must be >= 20".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "display.rule_max_width",
+            config.display.rule_max_width.to_string(),
+            "must be >= 20",
+        ));
     }
     if config.display.rule_fallback_width < 20 {
-        return Err(ConfigError::InvalidValue {
-            key: "display.rule_fallback_width".to_owned(),
-            value: config.display.rule_fallback_width.to_string(),
-            reason: "must be >= 20".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "display.rule_fallback_width",
+            config.display.rule_fallback_width.to_string(),
+            "must be >= 20",
+        ));
     }
     if config.display.outbound_unread_max_items == 0 {
         return Err(invalid_value(
@@ -140,28 +130,25 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
         ));
     }
     if config.proxy.reconnect_timeout_seconds == 0 {
-        return Err(ConfigError::InvalidValue {
-            key: "proxy.reconnect_timeout_seconds".to_owned(),
-            value: config.proxy.reconnect_timeout_seconds.to_string(),
-            reason: "must be >= 1".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "proxy.reconnect_timeout_seconds",
+            config.proxy.reconnect_timeout_seconds.to_string(),
+            "must be >= 1",
+        ));
     }
     if config.proxy.initial_backoff_ms == 0 {
-        return Err(ConfigError::InvalidValue {
-            key: "proxy.initial_backoff_ms".to_owned(),
-            value: config.proxy.initial_backoff_ms.to_string(),
-            reason: "must be >= 1".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "proxy.initial_backoff_ms",
+            config.proxy.initial_backoff_ms.to_string(),
+            "must be >= 1",
+        ));
     }
     if config.proxy.max_backoff_ms < config.proxy.initial_backoff_ms {
-        return Err(ConfigError::InvalidValue {
-            key: "proxy.max_backoff_ms".to_owned(),
-            value: config.proxy.max_backoff_ms.to_string(),
-            reason: "must be >= proxy.initial_backoff_ms".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            "proxy.max_backoff_ms",
+            config.proxy.max_backoff_ms.to_string(),
+            "must be >= proxy.initial_backoff_ms",
+        ));
     }
     validate_plugins_config(config)?;
     validate_policy_config(&config.policy)?;
@@ -352,20 +339,18 @@ fn validate_external_plugin_values(
     prefix: &str,
 ) -> Result<(), ConfigError> {
     if ext.command.trim().is_empty() {
-        return Err(ConfigError::InvalidValue {
-            key: format!("{prefix}.command"),
-            value: ext.command.clone(),
-            reason: "must not be empty".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            format!("{prefix}.command"),
+            ext.command.clone(),
+            "must not be empty",
+        ));
     }
     if ext.timeout_ms == Some(0) {
-        return Err(ConfigError::InvalidValue {
-            key: format!("{prefix}.timeout_ms"),
-            value: "0".to_owned(),
-            reason: "must be >= 1".to_owned(),
-            source: None,
-        });
+        return Err(invalid_value(
+            format!("{prefix}.timeout_ms"),
+            "0",
+            "must be >= 1",
+        ));
     }
     Ok(())
 }

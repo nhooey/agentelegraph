@@ -42,8 +42,8 @@ pub use session::{
     MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, PeerSummary, RecipientStatus,
     RegisterInput, RegisterMode, RegistrationDecision, RegistrationResolution, SessionRecord,
     StaticIdentityPolicy, authorize_registration, decide_registration, is_session_reclaimable,
-    resolve_registration, resolve_session_attributes, validate_conversation_id,
-    validate_session_metadata,
+    normalize_safe_metadata_value, resolve_registration, resolve_session_attributes,
+    validate_conversation_id, validate_session_metadata,
 };
 
 /// Trims an optional text field, collapsing blank strings to `None`.
@@ -113,6 +113,9 @@ pub enum DomainError {
         session_id: SessionId,
     },
     InvalidRegisterMode {
+        value: String,
+    },
+    InvalidRecipientStatus {
         value: String,
     },
     EmptyWorkspace,
@@ -238,6 +241,12 @@ impl fmt::Display for DomainError {
             ),
             Self::InvalidRegisterMode { value } => {
                 write!(f, "invalid register mode: \"{value}\"")
+            }
+            Self::InvalidRecipientStatus { value } => {
+                write!(
+                    f,
+                    "invalid recipient status: \"{value}\" (expected listening, idle, or stale)"
+                )
             }
             Self::EmptyWorkspace => f.write_str("workspace must not be empty"),
             Self::NixStoreWorkspace { workspace } => write!(

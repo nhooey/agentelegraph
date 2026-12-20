@@ -3,10 +3,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agentelegraph::client::{BrokerClient, DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::protocol::http::MessageStatusResponse;
 
 use super::credentials::resolve_credentials_from_env;
+use super::{BrokerCliContext, open_broker_client_with_timeout, report_client_error};
 
 /// Parsed arguments for `agentelegraph status`.
 #[derive(Debug, Clone, Default)]
@@ -68,29 +69,13 @@ pub async fn run(
     flags: &FlagOverrides,
     args: &StatusCliArgs,
 ) -> ExitCode {
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let client = match BrokerClient::from_socket_addr(
-        bind_addr,
+    let BrokerCliContext { client, .. } = match open_broker_client_with_timeout(
+        config_path,
+        flags,
         Duration::from_millis(DEFAULT_STATUS_HEALTHZ_TIMEOUT_MS),
     ) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     match args.message_id {
@@ -102,15 +87,7 @@ pub async fn run(
 async fn run_broker_health(client: &BrokerClient, json_output: bool) -> ExitCode {
     let reply = match client.healthz().await {
         Ok(reply) => reply,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     if json_output {
@@ -163,15 +140,7 @@ async fn run_message_status(
         .await
     {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let success = resp.is_success();

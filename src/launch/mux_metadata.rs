@@ -6,9 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::core::MAX_SESSION_METADATA_VALUE_BYTES;
 use crate::core::env::{ENV_CMUX_SURFACE_ID, ENV_CMUX_WORKSPACE_ID, ENV_TMUX_PANE};
-use crate::util::xdg::non_empty_trimmed;
+use crate::core::normalize_safe_metadata_value;
 
 /// Allowlisted multiplexer environment variables mapped to session `metadata` keys.
 ///
@@ -18,14 +17,6 @@ pub const MUX_PANE_METADATA_ENV_MAP: &[(&str, &str)] = &[
     (ENV_CMUX_WORKSPACE_ID, "cmux_workspace"),
     (ENV_TMUX_PANE, "tmux_pane"),
 ];
-
-fn normalize_safe_mux_value(raw: Option<&str>) -> Option<String> {
-    let trimmed = non_empty_trimmed(raw)?;
-    if trimmed.len() > MAX_SESSION_METADATA_VALUE_BYTES || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
 
 /// Collects safe multiplexer pane metadata (`cmux_pane`, `cmux_workspace`, `tmux_pane`)
 /// using an injectable environment lookup.
@@ -42,7 +33,7 @@ where
         .iter()
         .filter_map(|&(env_key, meta_key)| {
             let raw = lookup(env_key);
-            let value = normalize_safe_mux_value(raw.as_deref())?;
+            let value = normalize_safe_metadata_value(raw.as_deref())?;
             Some((meta_key.to_owned(), value))
         })
         .collect()
@@ -66,7 +57,7 @@ where
         .iter()
         .filter_map(|&(env_key, _)| {
             let raw = lookup(env_key);
-            let value = normalize_safe_mux_value(raw.as_deref())?;
+            let value = normalize_safe_metadata_value(raw.as_deref())?;
             Some((env_key.to_owned(), value))
         })
         .collect()
@@ -118,7 +109,7 @@ mod tests {
 
     #[test]
     fn omits_blank_control_char_and_oversized_pane_values() {
-        let oversized = "x".repeat(MAX_SESSION_METADATA_VALUE_BYTES + 1);
+        let oversized = "x".repeat(crate::core::MAX_SESSION_METADATA_VALUE_BYTES + 1);
         let env = BTreeMap::from([
             (ENV_CMUX_SURFACE_ID, "   ".to_owned()),
             (ENV_CMUX_WORKSPACE_ID, "ws\ninjected".to_owned()),

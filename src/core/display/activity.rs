@@ -8,7 +8,7 @@ use crate::core::model::{
     WaitingRequestRow,
 };
 
-use super::format::{RenderTarget, format_humantime_ms};
+use super::format::{RenderTarget, format_duration_seconds, format_humantime_ms};
 
 /// Formats an [`ActivitySnapshot`] for terminal, plain, or Markdown output.
 ///
@@ -22,14 +22,6 @@ pub fn format_activity_snapshot(snapshot: &ActivitySnapshot, target: RenderTarge
     }
     let conversations = render_conversations_section(snapshot, target);
     format!("{conversations}\n\n{waiting}")
-}
-
-fn format_window_seconds(window_seconds: u64) -> String {
-    if window_seconds == 0 {
-        "0s".to_owned()
-    } else {
-        format_humantime_ms(window_seconds.saturating_mul(1_000))
-    }
 }
 
 fn format_ack_cell(ack_state: AckState, ack_expired: bool) -> String {
@@ -61,7 +53,7 @@ fn header_cell(label: &str, alignment: Option<CellAlignment>, color: bool) -> Ce
 }
 
 fn render_conversations_section(snapshot: &ActivitySnapshot, target: RenderTarget) -> String {
-    let window = format_window_seconds(snapshot.window_seconds);
+    let window = format_duration_seconds(snapshot.window_seconds);
     let title = format!(
         "Active conversations ({}, window {window})",
         snapshot.conversations.len()

@@ -8,18 +8,19 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, MessageFilter,
     MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
-    RenderTarget, TimestampMs, append_awareness_footer, format_message_card, format_relative_age,
-    normalize_optional_text,
+    RenderTarget, TimestampMs, append_awareness_footer, build_unread_alert_card_parts,
+    format_message_card, format_relative_age, is_unread_timeout_alert_metadata,
+    normalize_optional_text, render_card,
 };
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
 use super::query::{self, QueryCliArgs};
+use super::{BrokerCliContext, open_broker_client, report_client_error};
 
 /// Parsed arguments for `agentelegraph messages`.
 #[derive(Debug, Clone, Default)]
@@ -161,6 +162,21 @@ pub fn format_message_rows(
     messages
         .iter()
         .map(|msg| {
+            let ctx = CardRenderContext {
+                fmt: display,
+                target,
+                terminal_width: None,
+            };
+            if is_unread_timeout_alert_metadata(&msg.metadata) {
+                let card = build_unread_alert_card_parts(
+                    msg.id.as_i64(),
+                    msg.thread_id.as_deref(),
+                    msg.body.as_deref().unwrap_or(""),
+                    &msg.metadata,
+                    display,
+                );
+                return render_card(&card, &ctx);
+            }
             let is_outbound =
                 caller_session.is_some_and(|caller| msg.from_session.as_str() == caller);
             let (prefix, peer_session) = if is_outbound {
@@ -178,11 +194,7 @@ pub fn format_message_rows(
                     sent_age: sent_age.as_deref(),
                     body: msg.body.as_deref().unwrap_or(""),
                 },
-                &CardRenderContext {
-                    fmt: display,
-                    target,
-                    terminal_width: None,
-                },
+                &ctx,
             );
             if let Some(lease_line) = format_message_lease_summary(msg) {
                 card.push('\n');
@@ -227,31 +239,13 @@ pub async fn run(
         }
     };
 
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
+    let BrokerCliContext { effective, client } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     let caller_id = args.session_id.as_deref().or(args.from.as_deref());
     let creds = resolve_credentials_from_env(caller_id, args.secret.as_deref());
-
-    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
 
     let resp = match client
         .query_with_auth(
@@ -262,15 +256,7 @@ pub async fn run(
         .await
     {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let success = resp.is_success();
@@ -344,7 +330,10 @@ pub async fn run(
 mod tests {
     use std::collections::BTreeMap;
 
-    use agentelegraph::core::{AckState, DeliveryState, MessageId, MessageQueryRow, SessionId};
+    use agentelegraph::core::{
+        AckState, BROKER_SYSTEM_SESSION_ID, DeliveryState, MessageId, MessageQueryRow, SessionId,
+        UnreadTimeoutAlertMeta,
+    };
 
     use super::*;
 
@@ -430,6 +419,62 @@ mod tests {
         assert!(rendered.contains("ack_expired: true"));
         assert!(rendered.contains("delivery_attempts: 1"));
         assert!(rendered.contains("ack_deadline_at_ms: 1700000009000"));
+    }
+
+    #[test]
+    fn format_message_rows_renders_unread_timeout_alerts_with_alert_card() {
+        let display = agentelegraph::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let now = TimestampMs::new(1_700_000_010_000).unwrap();
+
+        let alert_row = MessageQueryRow {
+            id: MessageId::new(99).unwrap(),
+            from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID).unwrap(),
+            to_session: SessionId::parse("hank").unwrap(),
+            thread_id: Some("Release".to_owned()),
+            idempotency_key: None,
+            body: Some(
+                "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: idle)."
+                    .to_owned(),
+            ),
+            metadata: UnreadTimeoutAlertMeta {
+                original_message_id: MessageId::new(42).unwrap(),
+                original_to_session: SessionId::parse("reviewer").unwrap(),
+                recipient_status: RecipientStatus::Idle,
+                waited_seconds: 300,
+            }
+            .to_metadata(),
+            state: DeliveryState::Delivered,
+            created_at: TimestampMs::new(1_700_000_005_000).unwrap(),
+            delivered_at: Some(now),
+            revoked_at: None,
+            age_seconds: 5,
+            sender_status: None,
+            recipient_status: None,
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
+            require_ack: false,
+            ack_timeout_seconds: None,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 1,
+            ack_expired: false,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
+        };
+
+        assert_eq!(
+            format_message_rows(
+                &[alert_row],
+                Some("hank"),
+                &display,
+                RenderTarget::Plain,
+                Some(now),
+            ),
+            "⏳ ❯ Unread after 5m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still pending, idle)"
+        );
     }
 
     #[test]

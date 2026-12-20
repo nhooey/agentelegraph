@@ -6,8 +6,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
-use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     ActivityQuery, ActivitySnapshot, ConversationActivityRow, DEFAULT_ACTIVITY_LIMIT,
     DEFAULT_ACTIVITY_WINDOW_SECONDS, DeliveryState, MAX_ACTIVITY_LIMIT, MAX_QUERY_LIMIT, MessageId,
@@ -15,6 +14,8 @@ use agentelegraph::core::{
     SessionId, TimestampMs, WaitingRequestRow, elapsed_ms_since, format_activity_snapshot,
 };
 use agentelegraph::util::now_unix_ms;
+
+use super::{BrokerCliContext, open_broker_client, report_client_error};
 
 /// Parsed arguments for `agentelegraph activity`.
 #[derive(Debug, Clone, Default)]
@@ -243,26 +244,9 @@ pub async fn run(
     flags: &FlagOverrides,
     args: &ActivityCliArgs,
 ) -> ExitCode {
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
+    let BrokerCliContext { client, .. } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     let activity_query = ActivityQuery {
@@ -279,15 +263,7 @@ pub async fn run(
 
     let resp = match client.query(&broker_query).await {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let fallback_now = match TimestampMs::new(now_unix_ms().max(0)) {

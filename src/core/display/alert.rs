@@ -13,15 +13,6 @@ use super::card::{CardRenderContext, render_card, thread_badge};
 use super::format::{DisplayFormat, RenderTarget, format_duration_seconds, normalized_body_lines};
 use super::ir::{BadgeStyle, DisplayBadge, DisplayCard};
 
-fn parse_recipient_status(raw: &str) -> Option<RecipientStatus> {
-    match raw.trim() {
-        "listening" => Some(RecipientStatus::Listening),
-        "idle" => Some(RecipientStatus::Idle),
-        "stale" => Some(RecipientStatus::Stale),
-        _ => None,
-    }
-}
-
 fn build_structured_unread_alert_card(
     meta: &UnreadTimeoutAlertMeta,
     thread_id: Option<&str>,
@@ -119,7 +110,7 @@ fn build_fallback_unread_alert_card(
 
     let suffix = metadata
         .get(ALERT_META_RECIPIENT_STATUS_KEY)
-        .and_then(|raw| parse_recipient_status(raw))
+        .and_then(|raw| RecipientStatus::parse(raw).ok())
         .map(|status| format!("(still pending, {})", status.as_str()));
 
     DisplayCard {

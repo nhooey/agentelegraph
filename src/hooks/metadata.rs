@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use crate::core::{
-    MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES,
+    MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES, normalize_safe_metadata_value,
     validate_conversation_id,
 };
-use crate::util::xdg::non_empty_trimmed;
 
 /// Case-insensitive key substrings that must never be copied into session `metadata`.
 const FORBIDDEN_METADATA_KEY_SUBSTRINGS: &[&str] = &[
@@ -42,14 +41,6 @@ pub fn is_safe_metadata_key(key: &str) -> bool {
         .any(|forbidden| lower.contains(forbidden))
 }
 
-fn normalize_safe_metadata_value(raw: &str) -> Option<String> {
-    let trimmed = non_empty_trimmed(Some(raw))?;
-    if trimmed.len() > MAX_SESSION_METADATA_VALUE_BYTES || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
 /// Filters and normalizes candidate session metadata entries, dropping blank, oversized,
 /// control-character, or secret-like keys (such as `session_secret` or
 /// `ANTIGRAVITY_CSRF_TOKEN`) and capping output at [`MAX_SESSION_METADATA_ENTRIES`].
@@ -58,7 +49,7 @@ pub fn sanitize_safe_metadata(raw: &BTreeMap<String, String>) -> BTreeMap<String
     raw.iter()
         .filter(|(key, _)| is_safe_metadata_key(key))
         .filter_map(|(key, value)| {
-            normalize_safe_metadata_value(value).map(|clean| (key.clone(), clean))
+            normalize_safe_metadata_value(Some(value)).map(|clean| (key.clone(), clean))
         })
         .take(MAX_SESSION_METADATA_ENTRIES)
         .collect()
