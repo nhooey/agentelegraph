@@ -53,7 +53,7 @@ async fn register_and_park(
         .unwrap();
     let broker_clone = broker.clone();
     let sid = session_id.to_owned();
-    let secret = reg.session_secret;
+    let secret = reg.data.session_secret;
     tokio::spawn(async move {
         let (_, resp) = broker_clone
             .wait_for_message(
@@ -72,7 +72,7 @@ async fn register_and_park(
             )
             .await
             .unwrap();
-        resp.cancelled
+        resp.data.cancelled
     })
 }
 

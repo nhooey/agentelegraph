@@ -61,7 +61,7 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
         )
         .await
         .unwrap();
-    let msg_ops_id = hank_to_ops.message.as_ref().unwrap().id;
+    let msg_ops_id = hank_to_ops.data.message.as_ref().unwrap().id;
     let ops_sid = crate::core::SessionId::parse("ops").unwrap();
     broker
         .wait_for_message(
@@ -92,7 +92,7 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
         )
         .await
         .unwrap();
-    let msg_agnes_id = hank_to_agnes.message.as_ref().unwrap().id;
+    let msg_agnes_id = hank_to_agnes.data.message.as_ref().unwrap().id;
 
     // Park a live waiter for `ops` so WakeupHub marks `ops` as Listening.
     let cancel = CancellationToken::new();

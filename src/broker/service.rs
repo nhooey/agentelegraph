@@ -1,6 +1,6 @@
 //! `BrokerService` struct definition, constructors, health metrics, session listing, and shared helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,14 +11,15 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
-    ActivityQuery, ActivitySnapshot, ClientVendor, DEFAULT_HISTORY_LIMIT, DisplayFormat,
-    DomainError, Harness, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId,
-    ProgrammaticRenderPolicy, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings,
-    SessionFilter, SessionId, SessionRow, format_sessions_with_style, normalize_optional_text,
+    ActivityQuery, ActivitySnapshot, ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState,
+    DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MessageFilter,
+    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, Query, QueryResponse, QueryView,
+    RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings, SessionFilter, SessionId,
+    SessionRow, SummaryGroupBy, format_sessions_with_style, normalize_optional_text,
 };
 use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
-use crate::storage::{BrokerStore, StorageError, StoredMcpSession};
+use crate::storage::{BrokerStore, StorageError, StorageQueryContext, StoredMcpSession};
 
 use super::clock::Clock;
 use super::hub::WakeupHub;
@@ -223,16 +224,62 @@ impl BrokerService {
     }
 
     /// Checks storage readiness and returns live session, pending message, and channel counts.
+    ///
+    /// Uses lightweight [`QueryView::Summary`] aggregations on relational stores instead of
+    /// materializing full session rows, falling back to `list_sessions` only when a store
+    /// reports [`StorageError::Unsupported`].
     pub async fn health_metrics(&self) -> Result<HealthMetrics, BrokerError> {
         let now = self.clock.now_ms()?;
         let ttl = self.sessions_config.ttl_seconds;
-        let sessions = {
+        let active_listeners = self.active_listeners();
+        let ctx = StorageQueryContext::new(now, ttl).with_active_listeners(&active_listeners);
+        let vendor_query = Query {
+            view: QueryView::Summary,
+            group_by: Some(SummaryGroupBy::CountsByVendor),
+            limit: Some(MAX_QUERY_LIMIT),
+            ..Query::default()
+        };
+        let pending_query = Query {
+            view: QueryView::Summary,
+            messages: Some(MessageFilter {
+                state: vec![DeliveryState::Pending],
+                ..MessageFilter::default()
+            }),
+            group_by: Some(SummaryGroupBy::CountsByState),
+            ..Query::default()
+        };
+
+        let (active_sessions, pending_messages) = {
             let store = self.store.lock().await;
             store.health_check()?;
-            store.list_sessions(now, ttl)?
+            match store.query(&vendor_query, &ctx) {
+                Ok(QueryResponse::Summary(vendor_buckets)) => {
+                    let active_sessions = vendor_buckets.iter().map(|b| b.count).sum();
+                    let pending_messages = match store.query(&pending_query, &ctx)? {
+                        QueryResponse::Summary(state_buckets) => state_buckets
+                            .iter()
+                            .find(|b| b.key == DeliveryState::Pending.as_str())
+                            .map_or(0, |b| b.count),
+                        QueryResponse::Sessions(_)
+                        | QueryResponse::Messages(_)
+                        | QueryResponse::Threads(_) => 0,
+                    };
+                    (active_sessions, pending_messages)
+                }
+                Ok(
+                    QueryResponse::Sessions(_)
+                    | QueryResponse::Messages(_)
+                    | QueryResponse::Threads(_),
+                ) => (0, 0),
+                Err(StorageError::Unsupported(_)) => {
+                    let sessions = store.list_sessions(now, ttl)?;
+                    let active_sessions = sessions.len();
+                    let pending_messages = sessions.iter().map(|s| s.unread_count).sum();
+                    (active_sessions, pending_messages)
+                }
+                Err(err) => return Err(BrokerError::Storage(err)),
+            }
         };
-        let active_sessions = sessions.len();
-        let pending_messages = sessions.iter().map(|s| s.unread_count).sum();
         Ok(HealthMetrics {
             active_sessions,
             pending_messages,
@@ -246,6 +293,15 @@ impl BrokerService {
     #[must_use]
     pub fn has_active_listener(&self, session_id: &SessionId) -> bool {
         self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
+    }
+
+    /// Returns a live snapshot of all session IDs currently holding an active parked
+    /// `wait_for_message` waiter or push channel subscription.
+    #[must_use]
+    pub fn active_listeners(&self) -> BTreeSet<SessionId> {
+        let mut listeners = self.hub.active_waiter_ids();
+        listeners.extend(self.channels.subscriber_session_ids());
+        listeners
     }
 
     pub(super) fn should_echo_rendered_for_vendor(&self, vendor: &ClientVendor) -> bool {
@@ -322,7 +378,7 @@ impl BrokerService {
                     now,
                     effective_ttl,
                 );
-                filter.matches(peer, status, bound_session, false)
+                filter.matches_at(peer, status, now, bound_session, false)
             });
         }
         let echo_rendered = self.echo_rendered_for_optional(bound_session).await?;

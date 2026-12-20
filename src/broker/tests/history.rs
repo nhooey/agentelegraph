@@ -65,7 +65,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         )
         .await
         .unwrap();
-    assert_eq!(hank_initial.recent_messages, None);
+    assert_eq!(hank_initial.data.recent_messages, None);
     let initial_json = serde_json::to_value(&hank_initial).unwrap();
     assert!(initial_json.get("recent_messages").is_none());
 
@@ -85,7 +85,8 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(agnes.recent_messages, None);
 
     let eve = broker
@@ -104,7 +105,8 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 2. Seed 55 messages between hank and agnes (plus 2 between agnes and eve) to test capping at 50.
     for idx in 1..=55_usize {
@@ -162,7 +164,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         )
         .await
         .unwrap();
-    assert_eq!(drained.messages.len(), 27);
+    assert_eq!(drained.data.messages.len(), 27);
 
     clock.advance_ms(10);
     broker
@@ -225,6 +227,7 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         .await
         .unwrap();
     let recent = takeover
+        .data
         .recent_messages
         .expect("include_recent_messages must populate recent_messages");
     assert_eq!(recent.len(), MAX_REGISTER_RECENT_MESSAGES);
@@ -297,10 +300,11 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         )
         .await
         .unwrap();
-    assert_eq!(drain_pending.messages.len(), 1);
-    assert_eq!(drain_pending.messages[0].id, recent.last().unwrap().id);
+    assert_eq!(drain_pending.data.messages.len(), 1);
+    assert_eq!(drain_pending.data.messages[0].id, recent.last().unwrap().id);
     assert!(
         drain_pending
+            .data
             .rendered
             .as_deref()
             .unwrap()
@@ -347,6 +351,6 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         .await
         .unwrap()
         .unwrap();
-    assert!(wait_done.timed_out);
-    assert!(wait_done.messages.is_empty());
+    assert!(wait_done.data.timed_out);
+    assert!(wait_done.data.messages.is_empty());
 }

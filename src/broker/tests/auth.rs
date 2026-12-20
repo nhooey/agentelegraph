@@ -25,7 +25,8 @@ async fn spoofing_another_session_is_rejected() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let codex = broker
         .register(
             RegisterParams {
@@ -42,7 +43,8 @@ async fn spoofing_another_session_is_rejected() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let err = broker
         .send_message(
@@ -116,7 +118,7 @@ async fn spoofing_another_session_is_rejected() {
         .await
         .unwrap();
     assert_eq!(switched.as_str(), "agy");
-    assert!(resp.timed_out);
+    assert!(resp.data.timed_out);
 }
 
 #[tokio::test]
@@ -142,8 +144,9 @@ async fn wait_for_message_recovers_missing_session_on_restart_without_weakening_
         .await
         .unwrap();
     assert_eq!(resolved.as_str(), "agy-recover");
-    assert!(recovered.timed_out);
+    assert!(recovered.data.timed_out);
     let fresh_secret = recovered
+        .data
         .session_secret
         .expect("re-registering a missing session must return a fresh session_secret");
     assert_ne!(fresh_secret, "stale-secret-from-before-wipe");
@@ -187,8 +190,8 @@ async fn wait_for_message_recovers_missing_session_on_restart_without_weakening_
         )
         .await
         .unwrap();
-    assert!(rebound.timed_out);
-    assert!(rebound.session_secret.is_none());
+    assert!(rebound.data.timed_out);
+    assert!(rebound.data.session_secret.is_none());
 }
 
 mod wait_auth_plan_proptests {

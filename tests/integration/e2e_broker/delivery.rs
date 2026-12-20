@@ -492,8 +492,12 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     );
     let sent_rendered = stale_sent["rendered"].as_str().unwrap();
     assert!(
-        sent_rendered.ends_with(&format!("\n\n{warning}")),
-        "rendered must place warning in a separate paragraph below blockquote: {sent_rendered:?}"
+        sent_rendered.contains(&format!("\n\n{warning}")),
+        "rendered must place warning in a separate paragraph below header: {sent_rendered:?}"
+    );
+    assert_eq!(
+        stale_sent["caller_awareness"]["pending_outbound_total"], 1,
+        "stale send must piggyback pending outbound awareness: {stale_sent:?}"
     );
     let stale_msg_id = stale_sent["message"]["id"].as_i64().unwrap();
 

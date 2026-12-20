@@ -65,7 +65,7 @@ async fn register_peer(
         )
         .await
         .unwrap();
-    (resp.session.session_id, resp.session_secret)
+    (resp.data.session.session_id, resp.data.session_secret)
 }
 
 async fn drain_inbox_count(broker: &BrokerService, sid: &SessionId, secret: &str) -> usize {
@@ -86,7 +86,7 @@ async fn drain_inbox_count(broker: &BrokerService, sid: &SessionId, secret: &str
         )
         .await
         .unwrap();
-    resp.messages.len()
+    resp.data.messages.len()
 }
 
 #[tokio::test]
@@ -462,7 +462,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
         )
         .await
         .unwrap();
-    assert_eq!(live_ok.recipients_count, Some(2));
+    assert_eq!(live_ok.data.recipients_count, Some(2));
     assert_eq!(drain_inbox_count(&broker, &agnes, &agnes_secret).await, 1);
     assert_eq!(drain_inbox_count(&broker, &codex, &codex_secret).await, 1);
     assert_eq!(drain_inbox_count(&broker, &vault, &vault_secret).await, 0);

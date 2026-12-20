@@ -53,7 +53,8 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let receiver = broker
         .register(
             RegisterParams {
@@ -70,7 +71,8 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     let listed = broker
         .list_sessions(ListSessionsParams::default(), None)
@@ -91,7 +93,8 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(sent.recipient_status, Some(RecipientStatus::Idle));
     let sent_msg = sent
         .message
@@ -125,6 +128,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         )
         .await
         .unwrap();
+    let received = received.data;
     assert!(received.echo_rendered);
     assert_eq!(received.messages.len(), 1);
     assert_eq!(received.messages[0].body, None);
@@ -151,7 +155,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         )
         .await
         .unwrap();
-    assert_eq!(empty.rendered, None);
+    assert_eq!(empty.data.rendered, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -173,7 +177,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let receiver = broker
         .register(
             RegisterParams {
@@ -190,7 +195,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. Sending to an idle peer emits Idle status + warning in rendered.
     let idle_sent = broker
@@ -203,7 +209,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(idle_sent.recipient_status, Some(RecipientStatus::Idle));
     assert!(idle_sent.recipient_warning.is_some());
     assert!(
@@ -229,7 +236,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(revoked.message.status.state(), DeliveryState::Revoked);
     assert!(revoked.echo_rendered);
     assert_eq!(
@@ -267,7 +275,8 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(live_sent.recipient_status, Some(RecipientStatus::Listening));
     assert_eq!(live_sent.recipient_warning, None);
 
@@ -275,6 +284,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
         .await
         .unwrap()
         .unwrap();
+    let wait_resp = wait_resp.data;
     assert_eq!(wait_resp.messages.len(), 1);
     assert_eq!(wait_resp.messages[0].body, None);
     assert!(wait_resp.rendered.as_deref().unwrap().contains("live ping"));
@@ -300,7 +310,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let w1 = broker
         .register(
             RegisterParams {
@@ -317,7 +328,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let w2 = broker
         .register(
             RegisterParams {
@@ -334,7 +346,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let _other = broker
         .register(
             RegisterParams {
@@ -474,7 +487,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         )
         .await
         .unwrap();
-    assert!(w2_empty.messages.is_empty());
+    assert!(w2_empty.data.messages.is_empty());
 
     // 4. dry_run returns matched sessions and rendered card without enqueueing.
     let dry = broker
@@ -497,7 +510,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             Some(&coord.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(dry.dry_run);
     assert_eq!(dry.recipients_count, Some(2));
     assert_eq!(
@@ -552,7 +566,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             Some(&coord.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(zero_ok.recipients_count, Some(0));
     assert!(zero_ok.deliveries.as_ref().unwrap().is_empty());
 
@@ -573,7 +588,8 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             Some(&coord.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(!sent.dry_run);
     assert_eq!(sent.recipients_count, Some(2));
     let deliveries = sent.deliveries.as_ref().unwrap();
@@ -609,6 +625,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         .await
         .unwrap()
         .unwrap();
+    let w1_resp = w1_resp.data;
     // worker-1 is claude-code (echo_rendered == false): body is in messages[].body, rendered is None.
     assert!(!w1_resp.echo_rendered);
     assert_eq!(w1_resp.rendered, None);
@@ -630,6 +647,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
         )
         .await
         .unwrap();
+    let w2_resp = w2_resp.data;
     // worker-2 is codex (echo_rendered == true): body is in rendered, messages[].body is None.
     assert!(w2_resp.echo_rendered);
     assert_eq!(w2_resp.messages.len(), 1);
@@ -662,7 +680,8 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     for peer in ["peer-1", "peer-2", "peer-3"] {
         broker
             .register(
@@ -791,7 +810,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let claude = broker
         .register(
             RegisterParams {
@@ -808,7 +828,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let responder = broker
         .register(
             RegisterParams {
@@ -825,7 +846,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. Echoing caller (antigravity): reply card is appended to `rendered` and `reply.body` is None.
     let responder_broker = broker.clone();
@@ -843,6 +865,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             )
             .await
             .unwrap();
+        let req = req.data;
         assert_eq!(req.messages.len(), 1);
         let from = req.messages[0].from_session.as_str().to_owned();
         let thread = req.messages[0].thread_id.clone();
@@ -858,6 +881,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             )
             .await
             .unwrap()
+            .data
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -873,7 +897,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             Some(&agy.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let reply_send = responder_task.await.unwrap();
     // Responder saw agy's scoped reply waiter as actively listening (no idle warning).
     assert_eq!(
@@ -915,6 +940,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             )
             .await
             .unwrap();
+        let req = req.data;
         assert_eq!(req.messages.len(), 1);
         responder_broker
             .send_message(
@@ -943,7 +969,8 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
             Some(&claude.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     responder_task.await.unwrap();
 
     assert!(!claude_resp.reply_timed_out);
@@ -983,7 +1010,8 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let peer_a = broker
         .register(
             RegisterParams {
@@ -1000,7 +1028,8 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let peer_b = broker
         .register(
             RegisterParams {
@@ -1017,7 +1046,8 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // Park a background `wait_for_message` listener on `sender` BEFORE calling `send_message(..., wait_reply_seconds)`.
     let bg_broker = broker.clone();
@@ -1083,7 +1113,8 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     peer_a_task.await.unwrap();
 
     assert!(!sync_resp.reply_timed_out);
@@ -1097,6 +1128,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
         .await
         .expect("background listener must complete with unrelated message")
         .unwrap();
+    let bg_resp = bg_resp.data;
     assert!(!bg_resp.cancelled);
     assert!(!bg_resp.timed_out);
     assert_eq!(bg_resp.messages.len(), 1);
@@ -1148,7 +1180,8 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     concurrent_senders.await.unwrap();
     assert_eq!(
         second_sync.reply.as_ref().unwrap().body.as_deref(),
@@ -1168,6 +1201,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
         )
         .await
         .unwrap();
+    let leftover = leftover.data;
     assert_eq!(leftover.messages.len(), 1);
     assert_eq!(leftover.messages[0].body.as_deref(), Some("from bystander"));
 }
@@ -1191,7 +1225,8 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let receiver = broker
         .register(
             RegisterParams {
@@ -1208,7 +1243,8 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. Validation rejects wait_reply_seconds > 0 with to_filter or dry_run before touching storage.
     let filter_err = broker
@@ -1260,7 +1296,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
         )
         .await
         .unwrap();
-    assert!(empty_inbox.messages.is_empty());
+    assert!(empty_inbox.data.messages.is_empty());
 
     // 2. wait_reply_seconds: Some(0) preserves immediate fire-and-forget behavior.
     let fire_and_forget = broker
@@ -1274,7 +1310,8 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(fire_and_forget.reply, None);
     assert!(!fire_and_forget.reply_timed_out);
     let faf_json = serde_json::to_string(&fire_and_forget).unwrap();
@@ -1293,7 +1330,8 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
             Some(&sender.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(timed_out.reply, None);
     assert!(timed_out.reply_timed_out);
     let timed_out_id = timed_out.message.as_ref().unwrap().id;
@@ -1320,7 +1358,8 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
     )
     .await
     .expect("cancelled reply wait must return promptly")
-    .unwrap();
+    .unwrap()
+    .data;
     assert_eq!(cancelled.reply, None);
     assert!(!cancelled.reply_timed_out);
     let cancelled_id = cancelled.message.as_ref().unwrap().id;
@@ -1338,6 +1377,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
         )
         .await
         .unwrap();
+    let inbox = inbox.data;
     assert_eq!(inbox.messages.len(), 3);
     assert!(inbox.messages.iter().any(|m| m.id == timed_out_id));
     assert!(inbox.messages.iter().any(|m| m.id == cancelled_id));
@@ -1362,7 +1402,8 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let receiver = broker
         .register(
             RegisterParams {
@@ -1379,7 +1420,8 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. to_filter + idempotency_key fails fast with IdempotencyKeyUnsupported.
     let filter_err = broker
@@ -1432,16 +1474,17 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
         )
         .await
         .unwrap();
-    assert!(!first.deduplicated);
+    assert!(!first.data.deduplicated);
     let first_json = serde_json::to_value(&first).unwrap();
     assert!(first_json.get("deduplicated").is_none());
     assert_eq!(first_json["message"]["idempotency_key"], "req-1");
-    let first_id = first.message.as_ref().unwrap().id;
+    let first_id = first.data.message.as_ref().unwrap().id;
 
     let (_, drained) = tokio::time::timeout(Duration::from_secs(1), first_waiter)
         .await
         .unwrap()
         .unwrap();
+    let drained = drained.data;
     assert_eq!(drained.messages.len(), 1);
     assert_eq!(drained.messages[0].id, first_id);
 
@@ -1478,9 +1521,9 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
         )
         .await
         .unwrap();
-    assert!(retry.deduplicated);
-    assert_eq!(retry.message.as_ref().unwrap().id, first_id);
-    assert_eq!(retry.pushed_via_claude_channel, Some(false));
+    assert!(retry.data.deduplicated);
+    assert_eq!(retry.data.message.as_ref().unwrap().id, first_id);
+    assert_eq!(retry.data.pushed_via_claude_channel, Some(false));
     let retry_json = serde_json::to_value(&retry).unwrap();
     assert_eq!(retry_json["deduplicated"], true);
     assert_eq!(retry_json["message"]["idempotency_key"], "req-1");
@@ -1514,10 +1557,10 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
         )
         .await
         .unwrap();
-    assert!(retry_with_reply.deduplicated);
-    assert_eq!(retry_with_reply.message.as_ref().unwrap().id, first_id);
+    assert!(retry_with_reply.data.deduplicated);
+    assert_eq!(retry_with_reply.data.message.as_ref().unwrap().id, first_id);
     assert_eq!(
-        retry_with_reply.reply.as_ref().unwrap().from_session,
+        retry_with_reply.data.reply.as_ref().unwrap().from_session,
         receiver.session.session_id
     );
 
@@ -1526,8 +1569,8 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
         .await
         .unwrap()
         .unwrap();
-    assert!(second_wait_resp.timed_out);
-    assert!(second_wait_resp.messages.is_empty());
+    assert!(second_wait_resp.data.timed_out);
+    assert!(second_wait_resp.data.messages.is_empty());
 
     // 5. Conflicting body returns IdempotencyConflict.
     let conflict = broker

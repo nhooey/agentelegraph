@@ -646,7 +646,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
                 from_session: Some("claude-peer".to_owned()),
                 to_session: Some("agy-pre-1".to_owned()),
                 body: "hello resumed peer".to_owned(),
-                session_secret: Some(peer_reg.session_secret),
+                session_secret: Some(peer_reg.data.session_secret),
                 ..Default::default()
             },
             None,

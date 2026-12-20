@@ -5,8 +5,9 @@ use uuid::Uuid;
 
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
-    ClientVendor, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery, RegisterInput, RenderTarget,
-    SessionId, SessionSecret, Workspace, format_registration_with_style, normalize_optional_text,
+    ClientVendor, CommandEnvelope, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
+    RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
+    format_registration_with_style, normalize_optional_text,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
@@ -20,7 +21,7 @@ impl BrokerService {
         params: RegisterParams,
         bound_session: Option<&SessionId>,
         peer: Option<Peer<RoleServer>>,
-    ) -> Result<RegisterResponse, BrokerError> {
+    ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
         let raw_id = params
             .session_id
             .filter(|s| !s.trim().is_empty())
@@ -110,6 +111,9 @@ impl BrokerService {
                 now.as_i64(),
             )
         });
+        let awareness = self
+            .compute_caller_awareness(&stored.session.session_id, now)
+            .await?;
         let echo_rendered = self.should_echo_rendered_for_vendor(&stored.session.vendor);
         let rendered = echo_rendered.then(|| {
             format_registration_with_style(
@@ -119,23 +123,27 @@ impl BrokerService {
                 RenderTarget::Markdown,
             )
         });
+        let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
         let unread_count = active_peers
             .iter()
             .find(|peer| peer.session_id == stored.session.session_id)
             .map_or(0, |peer| peer.unread_count);
 
-        Ok(RegisterResponse {
-            session: stored.session,
-            session_secret: stored.session_secret.as_str().to_owned(),
-            created: stored.created,
-            mode,
-            echo_rendered,
-            rendered,
-            echo_inbound_rendered: echo_rendered,
-            unread_count,
-            active_peers,
-            duration_ms,
-            recent_messages,
-        })
+        Ok(CommandEnvelope::with_awareness(
+            RegisterResponse {
+                session: stored.session,
+                session_secret: stored.session_secret.as_str().to_owned(),
+                created: stored.created,
+                mode,
+                echo_rendered,
+                rendered,
+                echo_inbound_rendered: echo_rendered,
+                unread_count,
+                active_peers,
+                duration_ms,
+                recent_messages,
+            },
+            awareness,
+        ))
     }
 }

@@ -9,6 +9,7 @@ mod clock;
 mod history;
 mod identities;
 mod policy;
+mod query;
 mod register;
 mod send;
 mod wait;

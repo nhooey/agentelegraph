@@ -1135,7 +1135,7 @@ mod tests {
             state_dir.path(),
             "conv-cont",
             "opt-alpha",
-            &initial_reg.session_secret,
+            &initial_reg.data.session_secret,
             1_050,
         )
         .unwrap();

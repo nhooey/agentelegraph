@@ -40,6 +40,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
                 )
                 .await
                 .unwrap()
+                .data
         }
     };
 
@@ -61,6 +62,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
         )
         .await
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -118,7 +120,8 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
             Some(&agnes_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(accepted.message.ack_state, AckState::Accepted);
     assert_eq!(
         accepted.message.ack_updated_at_ms,
@@ -139,7 +142,8 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(finished.message.ack_state, AckState::Finished);
     assert_eq!(
         finished.message.ack_updated_at_ms,
@@ -195,6 +199,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
         )
         .await
         .unwrap()
+        .data
         .message
         .unwrap();
     broker
@@ -266,7 +271,8 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
     let agnes = broker
         .register(
             RegisterParams {
@@ -279,7 +285,8 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data;
 
     // Validation rejects ack_timeout_seconds: 0 and ack_timeout_seconds without require_ack.
     let zero_err = broker
@@ -338,6 +345,7 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         )
         .await
         .unwrap()
+        .data
         .message
         .unwrap();
     assert!(sent.require_ack);
@@ -358,11 +366,11 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         )
         .await
         .unwrap();
-    assert_eq!(waited.messages.len(), 1);
-    assert!(waited.messages[0].require_ack);
-    assert_eq!(waited.messages[0].delivery_attempts, 1);
+    assert_eq!(waited.data.messages.len(), 1);
+    assert!(waited.data.messages[0].require_ack);
+    assert_eq!(waited.data.messages[0].delivery_attempts, 1);
     assert_eq!(
-        waited.messages[0].ack_deadline_at_ms,
+        waited.data.messages[0].ack_deadline_at_ms,
         Some(TimestampMs::new(35_000).unwrap())
     );
 
@@ -429,7 +437,7 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         )
         .await
         .unwrap();
-    let recent = after_register.recent_messages.unwrap();
+    let recent = after_register.data.recent_messages.unwrap();
     assert_eq!(recent.len(), 1);
     assert!(recent[0].ack_expired);
 }
