@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "agentelegraph"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Lightweight local Streamable HTTP MCP broker for peer-to-peer messaging across interactive AI coding agent sessions"
 license = "MIT"

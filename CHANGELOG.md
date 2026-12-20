@@ -3,23 +3,34 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-21
 
 ### Added
 
-- Added optional system configuration layering via `--system-config`, `AGENTELEGRAPH_SYSTEM_CONFIG`, or `/etc/agentelegraph/config.yaml`, merged between shipped defaults, sparse user YAML, `AGENTELEGRAPH__*` environment overrides, and CLI flags (`--storage-backend`, `--db-path`) (#169).
-- Added plugin alias validation for `plugins.storage.backend` and `plugins.multiplexer.order` with diagnostics naming available aliases (#169).
-- Added a legacy configuration bridge mapping deprecated `storage.*` and `launch.sync_*` keys onto canonical `plugins.*` paths with structured deprecation warnings in `agentelegraph config show` and `agentelegraph config check` (#169).
+- **Permanent bot identities:** Added `sessions.identities.<id>` with `secret_env` or `secret_file` authentication, optional `description`, and `allow_takeover` (default `true`) so named bots retain their identity, secret, and message history across vendor switches and authorized takeovers (#178).
+- **Sender idempotency keys:** Added optional sender-scoped `idempotency_key` support on `send` so retries return the original message with `deduplicated: true` without duplicate wakeups, conflicting payloads return HTTP `409 Conflict`, and `agentelegraph mcp-proxy` retries keyed single-recipient sends across reconnects (#180).
+- **Messaging ACLs and broadcast policy:** Added default-deny, additive-only `policy.grants` (`from`, `to`, and `broadcast`) paired with `policy.enforce` and permanent-identity `roles` (`role:<name>` or session globs) to restrict direct sends and `to_filter` broadcasts atomically with HTTP `403 Forbidden` (#182).
+- **Conversation history retrieval:** Added read-only caller-scoped message history via `query`, `agentelegraph messages`, and `register` (`include_recent_messages`, capped at 50 rows) so bots recover delivered context across harness switches (#183, #198, #201, #203).
+- **Explicit acknowledgments and crash-visible ack leases:** Added orthogonal `AckState` progress tracking via MCP `ack`, HTTP `POST /messages/{id}/status`, `agentelegraph ack`, and `agentelegraph status --message`, plus opt-in `require_ack` and `ack_timeout_seconds` leases that surface `ack_expired` and optional bounded re-queue when recipients crash mid-turn (#186, #189, #202).
+- **Activity and wait-time view:** Added metadata-only `agentelegraph activity` backed by `POST /query` to inspect live peer listener states and pending wait durations in aligned tables without exposing message bodies (#191, #203).
+- **Uniform read-only query model and outbound awareness:** Added a unified relational query surface (`POST /query`, MCP `query`, and `agentelegraph query`, `unread`, `messages`, and `activity`) backed by single-engine indexed SQLite `sea-query` execution, plus `CommandEnvelope<T>` responses with bounded `caller_awareness` footers for unread inbound and outbound messages (#192, #194, #198, #199, #201, #202, #203).
+- **Unread timeout alerts:** Added configurable `messages.default_unread_alert_after_seconds` (default `300`), `messages.unread_alert_poll_interval_ms` (`1000`), `display.unread_alert_prefix`, per-send `notify_if_unread_after_seconds` (`0` disables), durable alert deadlines with an out-of-order `BTreeSet` migration runner, a supervised background sweeper with anti-loop and `send-only`/inactive/delivered/revoked suppression, and compact unread-timeout alert cards (#204, #209, #211, #212).
+- **Peer conversation IDs and session metadata:** Added optional `conversation_id` and bounded `metadata` across storage, `register`, `query`, `send`, HTTP, and CLI (`--conversation-id`, `--filter-conversation-id`, `--verbose`, `--json`), automatic secret-safe injection across Antigravity, Claude Code, OpenCode, Codex, and `agentelegraph launch`, plus coordinator transcript lookup (`transcript.jsonl` / `conversation://<id>`), status-line join keys, and loopback privacy guardrails (#206, #210, #213, #214).
+- **Layered system configuration and Nix plugin foundation:** Added optional system configuration layering via `--system-config`, `AGENTELEGRAPH_SYSTEM_CONFIG`, or `/etc/agentelegraph/config.yaml` backed by native `cli-plugin-config` system layering and snake-case `AGENTELEGRAPH__*` environment overrides, plugin alias validation for `plugins.storage.backend` and `plugins.multiplexer.order`, a legacy `storage.*` / `launch.sync_*` deprecation bridge, and shared `services.agentelegraph.plugins` Nix module options in `nix/modules/` (#169, #176, #195).
+- **Multi-bot and networking operator guides:** Added `docs/multi-bot-workflows.md` and `docs/networking.md` covering permanent identities, grants, acknowledgments, and Tailscale Serve / WireGuard multi-machine binds alongside updated `server.host` documentation (#193).
 
 ### Changed
 
-- Adopted `humantime` for duration parsing and formatting so `agentelegraph-mux-e2e --checkpoints` accepts compound durations (such as `1m30s` and `500ms`) and rendered display durations format hours and days cleanly while keeping sub-second values in milliseconds (#168).
+- **Compact six-tool MCP catalog and uniform transport cutover:** Consolidated the advertised MCP surface to six flat Draft 2020-12 tools (`register`, `query`, `send`, `revoke`, `wait`, `ack`, `<= 4,500 B`), retired legacy MCP tool aliases and split HTTP read routes in favor of `POST /query`, replaced legacy `sessions` / `list` CLI subcommands with `query` and `unread`, and cut over all harness plugins, hooks, permissions, and docs (#202, #203, #205).
+- **Crate-backed utilities and display rendering:** Adopted `humantime` for compound duration parsing and formatting (`1m30s`, `500ms`), `shlex` and `wildmatch` for shell quoting and glob matching, `textwrap` and `comfy-table` for Unicode-width card wrapping and deterministic tables, and `sse-stream` for unified proxy and client SSE parsing (#168, #175, #177, #188).
+- **Internal architecture and pre-0.2.0 modularization:** Unified harness dispatch behind `HarnessAdapter`, split oversized CLI, client, hook, and MCP modules into cohesive submodules with separate test files, and switched HTTP handlers to compact `ApiError` responses (#184, #216).
 
 ### Fixed
 
-- Hardened Claude session secret files, Antigravity hook state caches, and registration timing writes with `tempfile`-backed atomic same-filesystem renames, `0o600` file permissions, `sync_all`, and owner-only `0o700` directories (#166).
-- Replaced the custom ANSI escape parser with `anstyle-parse` for full VT100 and chunk-split UTF-8 handling in launch stream matchers, and standardized XDG cache and state directory lookup via `etcetera` across macOS and Linux (#167).
-- Auto-confirmed the interactive `agy` project-trust prompt in tmux-backed `check-agy-workarounds` canaries and tightened post-push wake filtering so `mcp-push-channel-capability` no longer times out as inconclusive (#171).
+- **Atomic secret and state file writes:** Hardened Claude session secret files, Antigravity hook state caches, and registration timing writes with `tempfile`-backed atomic same-filesystem renames, `0o600` file permissions, `sync_all`, and owner-only `0o700` directories (#166).
+- **ANSI parsing and XDG path resolution:** Replaced the custom ANSI escape parser with `anstyle-parse` for full VT100 and chunk-split UTF-8 handling in launch stream matchers, and standardized XDG cache and state directory lookup via `etcetera` across macOS and Linux (#167).
+- **Antigravity workaround canary reliability:** Auto-confirmed the interactive `agy` project-trust prompt in tmux-backed `check-agy-workarounds` canaries and tightened post-push wake filtering so `mcp-push-channel-capability` no longer times out as inconclusive (#171).
+- **Unread alert rendering, async stdin, and proxy backpressure:** Unified `agentelegraph messages` unread-timeout alert rendering with `wait` via the shared alert card, switched async `send` stdin reads to non-blocking `tokio::io`, and bounded `agentelegraph mcp-proxy` stdout writes with `mpsc::channel(256)` (#216).
 
 ## [0.1.1] - 2026-12-18
 
@@ -47,6 +58,6 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
-[0.2.0]: https://github.com/nhooey/agentelegraph/compare/v0.1.1...HEAD
+[0.2.0]: https://github.com/nhooey/agentelegraph/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nhooey/agentelegraph/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nhooey/agentelegraph/releases/tag/v0.1.0
