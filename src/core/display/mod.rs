@@ -15,6 +15,7 @@
 //!   age formatting ([`format_relative_age`]) remains a small `std`-only helper.
 
 mod activity;
+mod alert;
 mod awareness;
 mod card;
 mod format;
@@ -26,11 +27,18 @@ mod wrap;
 #[cfg(test)]
 mod tests;
 
-use crate::core::model::{ClientVendor, MessageRecord, RecipientStatus, RegisterMode, TimestampMs};
+use crate::core::model::{
+    ClientVendor, MessageRecord, RecipientStatus, RegisterMode, TimestampMs,
+    is_unread_timeout_alert,
+};
 
 use self::format::format_denoted_field;
 
 pub use self::activity::format_activity_snapshot;
+pub use self::alert::{
+    build_unread_alert_card, build_unread_alert_card_parts, format_unread_alert,
+    format_unread_alert_plain_with_style, format_unread_alert_with_style,
+};
 pub use self::awareness::{
     CallerAwarenessFooter, OutboundAwarenessItem, OutboundAwarenessSection,
     append_awareness_footer, build_caller_awareness_footer, format_caller_awareness_footer,
@@ -45,7 +53,8 @@ pub use self::card::{
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,
-    format_humantime_ms, format_relative_age, format_utc_timestamp, parse_columns_env,
+    format_duration_seconds, format_humantime_ms, format_relative_age, format_utc_timestamp,
+    parse_columns_env,
 };
 pub use self::ir::{
     BadgeStyle, CardRecipient, CardRecipients, ColumnAlign, DisplayBadge, DisplayCard, DisplayView,
@@ -162,7 +171,12 @@ impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
 }
 
 /// Formats an inbound message as plain text using the provided [`DisplayFormat`].
+///
+/// Synthetic unread-timeout alert records are routed through [`format_unread_alert_plain_with_style`].
 pub fn format_inbound_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
+    if is_unread_timeout_alert(msg) {
+        return format_unread_alert_plain_with_style(msg, fmt);
+    }
     format_inbound_plain_summary_with_style(&InboundMessageSummary::from(msg), fmt)
 }
 
@@ -172,9 +186,16 @@ pub fn format_inbound_batch_plain_with_style(
     messages: &[MessageRecord],
     fmt: &DisplayFormat,
 ) -> Option<String> {
-    let summaries: Vec<InboundMessageSummary<'_>> =
-        messages.iter().map(InboundMessageSummary::from).collect();
-    format_inbound_batch_plain_summaries_with_style(&summaries, fmt)
+    if messages.is_empty() {
+        return None;
+    }
+    Some(
+        messages
+            .iter()
+            .map(|msg| format_inbound_plain_with_style(msg, fmt))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Formats an [`InboundMessageSummary`] as plain text using the provided [`DisplayFormat`].
@@ -206,6 +227,8 @@ pub fn format_inbound_plain_summary_with_style(
 /// Formats an inbound [`MessageRecord`] with its relative send-age (`created_at` to
 /// `delivered_at.unwrap_or(now)`) using [`DisplayFormat`], [`RenderTarget`], and an
 /// optional detected `terminal_width`.
+///
+/// Synthetic unread-timeout alert records are routed through [`format_unread_alert_with_style`].
 pub fn format_inbound_message_with_style(
     msg: &MessageRecord,
     now: TimestampMs,
@@ -213,6 +236,9 @@ pub fn format_inbound_message_with_style(
     target: RenderTarget,
     terminal_width: Option<u16>,
 ) -> String {
+    if is_unread_timeout_alert(msg) {
+        return format_unread_alert_with_style(msg, fmt, target, terminal_width);
+    }
     let sent_age = format_relative_age(msg.status.delivered_at().unwrap_or(now), msg.created_at);
     format_message_card(
         &MessageCard {

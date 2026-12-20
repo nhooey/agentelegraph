@@ -1,0 +1,208 @@
+//! Pure intermediate representation (IR) builder and compact formatter for delayed
+//! unread-timeout alert notifications.
+
+use std::collections::BTreeMap;
+
+use crate::core::model::{
+    ALERT_META_ORIGINAL_MESSAGE_ID_KEY, ALERT_META_ORIGINAL_TO_SESSION_KEY,
+    ALERT_META_RECIPIENT_STATUS_KEY, ALERT_META_WAITED_SECONDS_KEY, MessageId, MessageRecord,
+    RecipientStatus, SessionId, UnreadTimeoutAlertMeta,
+};
+
+use super::card::{CardRenderContext, render_card, thread_badge};
+use super::format::{DisplayFormat, RenderTarget, format_duration_seconds, normalized_body_lines};
+use super::ir::{BadgeStyle, DisplayBadge, DisplayCard};
+
+fn parse_recipient_status(raw: &str) -> Option<RecipientStatus> {
+    match raw.trim() {
+        "listening" => Some(RecipientStatus::Listening),
+        "idle" => Some(RecipientStatus::Idle),
+        "stale" => Some(RecipientStatus::Stale),
+        _ => None,
+    }
+}
+
+fn build_structured_unread_alert_card(
+    meta: &UnreadTimeoutAlertMeta,
+    thread_id: Option<&str>,
+    body: &str,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let waited = format_duration_seconds(meta.waited_seconds);
+    let prefix = format!("{} Unread after {waited}:", fmt.unread_alert_prefix);
+    let badges = [
+        Some(DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: meta.original_to_session.as_str().to_owned(),
+            style: BadgeStyle::Code,
+        }),
+        thread_badge(thread_id, fmt),
+        Some(DisplayBadge {
+            emoji: fmt.sequence_emoji.clone(),
+            value: meta.original_message_id.to_string(),
+            style: BadgeStyle::Code,
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    // Broker-generated synthetic alerts carry a single-line fallback summary repeating the
+    // structured header fields; keep structured banners single-line unless explicit multiline
+    // detail text is present, in which case newlines are preserved verbatim.
+    let raw_lines = normalized_body_lines(body);
+    let body_lines = if raw_lines.len() > 1 {
+        raw_lines.into_iter().map(ToOwned::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+
+    DisplayCard {
+        prefix,
+        badges,
+        suffix: Some(format!(
+            "(still pending, {})",
+            meta.recipient_status.as_str()
+        )),
+        recipients: None,
+        body_lines,
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+fn build_fallback_unread_alert_card(
+    message_id: i64,
+    thread_id: Option<&str>,
+    body: &str,
+    metadata: &BTreeMap<String, String>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let prefix = metadata
+        .get(ALERT_META_WAITED_SECONDS_KEY)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or_else(
+            || fmt.unread_alert_prefix.clone(),
+            |secs| {
+                format!(
+                    "{} Unread after {}:",
+                    fmt.unread_alert_prefix,
+                    format_duration_seconds(secs)
+                )
+            },
+        );
+
+    let session_badge = metadata
+        .get(ALERT_META_ORIGINAL_TO_SESSION_KEY)
+        .and_then(|raw| SessionId::parse(raw).ok())
+        .map(|session| DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: session.as_str().to_owned(),
+            style: BadgeStyle::Code,
+        });
+
+    let seq_id = metadata
+        .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .and_then(|id| MessageId::new(id).ok())
+        .map_or(message_id, MessageId::as_i64);
+    let seq_badge = DisplayBadge {
+        emoji: fmt.sequence_emoji.clone(),
+        value: seq_id.to_string(),
+        style: BadgeStyle::Code,
+    };
+
+    let badges = [session_badge, thread_badge(thread_id, fmt), Some(seq_badge)]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let suffix = metadata
+        .get(ALERT_META_RECIPIENT_STATUS_KEY)
+        .and_then(|raw| parse_recipient_status(raw))
+        .map(|status| format!("(still pending, {})", status.as_str()));
+
+    DisplayCard {
+        prefix,
+        badges,
+        suffix,
+        recipients: None,
+        body_lines: normalized_body_lines(body)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for a synthetic unread-timeout alert from raw message fields.
+///
+/// When structured [`UnreadTimeoutAlertMeta`] parses cleanly from `metadata`, produces a compact
+/// alert card using `fmt.unread_alert_prefix` and formatted wait duration (for example
+/// `⏳ ❯ Unread after 5m: 🤖·<to_session>  🔖·<id> (still pending, <recipient_status>)`).
+/// When metadata is partial or legacy, gracefully falls back to available metadata badges and
+/// preserves `body` newlines verbatim.
+#[must_use]
+pub fn build_unread_alert_card_parts(
+    message_id: i64,
+    thread_id: Option<&str>,
+    body: &str,
+    metadata: &BTreeMap<String, String>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    if let Some(meta) = UnreadTimeoutAlertMeta::from_metadata(metadata) {
+        return build_structured_unread_alert_card(&meta, thread_id, body, fmt);
+    }
+
+    build_fallback_unread_alert_card(message_id, thread_id, body, metadata, fmt)
+}
+
+/// Builds a pure [`DisplayCard`] IR for a synthetic unread-timeout alert [`MessageRecord`].
+#[must_use]
+pub fn build_unread_alert_card(msg: &MessageRecord, fmt: &DisplayFormat) -> DisplayCard {
+    build_unread_alert_card_parts(
+        msg.id.as_i64(),
+        msg.thread_id.as_deref(),
+        &msg.body,
+        &msg.metadata,
+        fmt,
+    )
+}
+
+/// Formats a synthetic unread-timeout alert [`MessageRecord`] using [`DisplayFormat`],
+/// [`RenderTarget`], and an optional detected `terminal_width`.
+#[must_use]
+pub fn format_unread_alert_with_style(
+    msg: &MessageRecord,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    render_card(
+        &build_unread_alert_card(msg, fmt),
+        &CardRenderContext {
+            fmt,
+            target,
+            terminal_width,
+        },
+    )
+}
+
+/// Formats a synthetic unread-timeout alert [`MessageRecord`] using [`DisplayFormat`] and
+/// [`RenderTarget`] with unknown terminal width (uses `fmt.rule_fallback_width`).
+#[must_use]
+pub fn format_unread_alert(
+    msg: &MessageRecord,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    format_unread_alert_with_style(msg, fmt, target, None)
+}
+
+/// Formats a synthetic unread-timeout alert [`MessageRecord`] as compact plain text using
+/// [`DisplayFormat`] (used for MCP Channels and local event bridges).
+#[must_use]
+pub fn format_unread_alert_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
+    format_unread_alert_with_style(msg, fmt, RenderTarget::Plain, None)
+}

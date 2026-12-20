@@ -8,7 +8,9 @@ use serde_json::json;
 use crate::config::load_shipped_defaults;
 use crate::core::harness::Harness;
 use crate::core::model::{
-    AckState, DeliveryStatus, MessageId, PeerSummary, SessionId, TimestampMs,
+    ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+    ALERT_META_ORIGINAL_TO_SESSION_KEY, AckState, BROKER_SYSTEM_SESSION_ID, DeliveryStatus,
+    MessageId, PeerSummary, SessionId, TimestampMs, UnreadTimeoutAlertMeta,
 };
 use crate::util::ansi::strip_ansi;
 
@@ -272,6 +274,256 @@ fn build_outbound_multi_revoke_and_registration_cards_capture_semantics() {
 }
 
 #[test]
+fn build_unread_alert_card_handles_structured_metadata_custom_prefix_and_fallbacks() {
+    let fmt = shipped_display_format();
+
+    let make_alert = |meta: UnreadTimeoutAlertMeta, thread_id: Option<&str>, body: &str| {
+        let mut msg = sample_message(99, BROKER_SYSTEM_SESSION_ID, thread_id, body);
+        msg.metadata = meta.to_metadata();
+        msg
+    };
+
+    // Structured metadata across all recipient statuses and duration shapes.
+    let status_cases = [
+        (RecipientStatus::Listening, 0_u64, "0s", "listening"),
+        (RecipientStatus::Idle, 300, "5m", "idle"),
+        (RecipientStatus::Stale, 90, "1m 30s", "stale"),
+        (RecipientStatus::Idle, 3_600, "1h", "idle"),
+    ];
+    for (status, waited_seconds, expected_dur, expected_status) in status_cases {
+        let meta = UnreadTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: SessionId::parse("reviewer").unwrap(),
+            recipient_status: status,
+            waited_seconds,
+        };
+        let msg = make_alert(
+            meta,
+            Some("  PR review  "),
+            "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: idle).",
+        );
+        let card = build_unread_alert_card(&msg, &fmt);
+        assert_eq!(
+            card.prefix,
+            format!("{} Unread after {expected_dur}:", fmt.unread_alert_prefix)
+        );
+        assert_eq!(
+            card.badges,
+            vec![
+                badge(&fmt.session_emoji, "reviewer", BadgeStyle::Code),
+                badge(&fmt.thread_emoji, "PR review", BadgeStyle::Quoted),
+                badge(&fmt.sequence_emoji, "42", BadgeStyle::Code),
+            ]
+        );
+        assert_eq!(
+            card.suffix.as_deref(),
+            Some(format!("(still pending, {expected_status})").as_str())
+        );
+        assert!(card.body_lines.is_empty());
+        assert!(!card.underline_when_empty);
+    }
+
+    // Custom unread_alert_prefix and blank thread omission.
+    let custom_fmt = DisplayFormat {
+        unread_alert_prefix: "ALERT >".to_owned(),
+        quote_thread: false,
+        ..fmt.clone()
+    };
+    let structured = make_alert(
+        UnreadTimeoutAlertMeta {
+            original_message_id: MessageId::new(15).unwrap(),
+            original_to_session: SessionId::parse("ops").unwrap(),
+            recipient_status: RecipientStatus::Idle,
+            waited_seconds: 300,
+        },
+        Some("   "),
+        "Single-line summary",
+    );
+    let custom_card = build_unread_alert_card(&structured, &custom_fmt);
+    assert_eq!(custom_card.prefix, "ALERT > Unread after 5m:");
+    assert_eq!(
+        custom_card.badges,
+        vec![
+            badge(&custom_fmt.session_emoji, "ops", BadgeStyle::Code),
+            badge(&custom_fmt.sequence_emoji, "15", BadgeStyle::Code),
+        ]
+    );
+    assert!(custom_card.body_lines.is_empty());
+
+    // Explicit multiline body on a structured alert preserves newlines verbatim.
+    let multiline_structured = make_alert(
+        UnreadTimeoutAlertMeta {
+            original_message_id: MessageId::new(16).unwrap(),
+            original_to_session: SessionId::parse("ops").unwrap(),
+            recipient_status: RecipientStatus::Stale,
+            waited_seconds: 120,
+        },
+        None,
+        "First detail line\n\nSecond detail line\n",
+    );
+    let multiline_card = build_unread_alert_card(&multiline_structured, &fmt);
+    assert_eq!(
+        multiline_card.body_lines,
+        vec!["First detail line", "", "Second detail line"]
+    );
+
+    // Partial/legacy synthetic alert metadata degrades gracefully and preserves body lines.
+    let mut legacy = sample_message(
+        88,
+        BROKER_SYSTEM_SESSION_ID,
+        Some("Deploy"),
+        "Message #7 is still unread.\n\nCall revoke to cancel.\n",
+    );
+    legacy.metadata = BTreeMap::from([(
+        ALERT_META_KIND_KEY.to_owned(),
+        ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+    )]);
+    let legacy_card = build_unread_alert_card(&legacy, &fmt);
+    assert_eq!(legacy_card.prefix, fmt.unread_alert_prefix);
+    assert_eq!(
+        legacy_card.badges,
+        vec![
+            badge(&fmt.thread_emoji, "Deploy", BadgeStyle::Quoted),
+            badge(&fmt.sequence_emoji, "88", BadgeStyle::Code),
+        ]
+    );
+    assert_eq!(legacy_card.suffix, None);
+    assert_eq!(
+        legacy_card.body_lines,
+        vec!["Message #7 is still unread.", "", "Call revoke to cancel."]
+    );
+
+    // Partial metadata with original recipient and message ID lifts valid badges.
+    let mut partial = sample_message(89, BROKER_SYSTEM_SESSION_ID, None, "Still waiting.");
+    partial.metadata = BTreeMap::from([
+        (
+            ALERT_META_KIND_KEY.to_owned(),
+            ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+        ),
+        (
+            ALERT_META_ORIGINAL_TO_SESSION_KEY.to_owned(),
+            "backend".to_owned(),
+        ),
+        (
+            ALERT_META_ORIGINAL_MESSAGE_ID_KEY.to_owned(),
+            "7".to_owned(),
+        ),
+    ]);
+    let partial_card = build_unread_alert_card(&partial, &fmt);
+    assert_eq!(partial_card.prefix, fmt.unread_alert_prefix);
+    assert_eq!(
+        partial_card.badges,
+        vec![
+            badge(&fmt.session_emoji, "backend", BadgeStyle::Code),
+            badge(&fmt.sequence_emoji, "7", BadgeStyle::Code),
+        ]
+    );
+    assert_eq!(partial_card.body_lines, vec!["Still waiting."]);
+}
+
+#[test]
+fn format_unread_alert_projects_markdown_plain_terminal_rule_cap_and_inbound_routing() {
+    let fmt = shipped_display_format();
+    let now = TimestampMs::new(1_796_574_012_000).unwrap();
+
+    let mut alert = sample_message(
+        99,
+        BROKER_SYSTEM_SESSION_ID,
+        None,
+        "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: idle).",
+    );
+    alert.metadata = UnreadTimeoutAlertMeta {
+        original_message_id: MessageId::new(42).unwrap(),
+        original_to_session: SessionId::parse("reviewer").unwrap(),
+        recipient_status: RecipientStatus::Idle,
+        waited_seconds: 300,
+    }
+    .to_metadata();
+
+    // Compact Markdown and Plain projections.
+    assert_eq!(
+        format_unread_alert(&alert, &fmt, RenderTarget::Plain),
+        "⏳ ❯ Unread after 5m: 🤖·reviewer  🔖·42 (still pending, idle)"
+    );
+    assert_eq!(
+        format_unread_alert(&alert, &fmt, RenderTarget::Markdown),
+        "⏳ ❯ Unread after 5m: 🤖·`reviewer`  🔖·`42` (still pending, idle)"
+    );
+    assert_eq!(
+        format_unread_alert_plain_with_style(&alert, &fmt),
+        "⏳ ❯ Unread after 5m: 🤖·reviewer  🔖·42 (still pending, idle)"
+    );
+
+    // Inbound helpers automatically dispatch synthetic unread-timeout alerts.
+    assert_eq!(
+        format_inbound_message_with_style(&alert, now, &fmt, RenderTarget::Markdown, None),
+        "⏳ ❯ Unread after 5m: 🤖·`reviewer`  🔖·`42` (still pending, idle)"
+    );
+    assert_eq!(
+        format_inbound_plain_with_style(&alert, &fmt),
+        "⏳ ❯ Unread after 5m: 🤖·reviewer  🔖·42 (still pending, idle)"
+    );
+    let peer_msg = sample_message(100, "ops", None, "Build green");
+    assert_eq!(
+        format_inbound_batch_plain_with_style(&[alert.clone(), peer_msg], &fmt).unwrap(),
+        "⏳ ❯ Unread after 5m: 🤖·reviewer  🔖·42 (still pending, idle)\n📩 ❮❮❮ 🤖·ops  🔖·100\nBuild green"
+    );
+
+    // Multiline fallback alert honors 80-column fallback rule cap and preserves newlines verbatim.
+    let mut legacy_multiline = sample_message(
+        101,
+        BROKER_SYSTEM_SESSION_ID,
+        None,
+        "Line one stays intact\n\n  Indented line three\n",
+    );
+    legacy_multiline.metadata = BTreeMap::from([(
+        ALERT_META_KIND_KEY.to_owned(),
+        ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+    )]);
+
+    let unframed_fmt = DisplayFormat {
+        frame_body: false,
+        underline_headers: true,
+        ..fmt.clone()
+    };
+    let unframed_md = format_unread_alert_with_style(
+        &legacy_multiline,
+        &unframed_fmt,
+        RenderTarget::Markdown,
+        None,
+    );
+    let unframed_lines: Vec<&str> = unframed_md.lines().collect();
+    assert_eq!(unframed_lines[1].trim_end(), "─".repeat(80));
+    assert_eq!(
+        &unframed_lines[2..],
+        &["Line one stays intact", "", "  Indented line three"]
+    );
+
+    let framed_term = format_unread_alert_with_style(
+        &legacy_multiline,
+        &fmt,
+        RenderTarget::Terminal { color: false },
+        None,
+    );
+    for line in framed_term.lines() {
+        assert_eq!(
+            visible_width_ansi(line),
+            80,
+            "expected 80-col fallback box: {line:?}"
+        );
+    }
+    assert!(framed_term.contains("Line one stays intact"));
+    assert!(framed_term.contains("  Indented line three"));
+
+    // Plain target preserves newlines without backticks, underlines, or ANSI escapes.
+    let plain_multiline = format_unread_alert_plain_with_style(&legacy_multiline, &fmt);
+    assert_eq!(
+        plain_multiline,
+        "⏳ ❯ 🔖·101\nLine one stays intact\n\n  Indented line three"
+    );
+}
+
+#[test]
 fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
     let fmt = shipped_display_format();
     let now_ms = 1_796_574_012_000_i64;
@@ -394,6 +646,46 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
         DisplayView::CardBatch { ref cards, plain_compact: true }
             if cards[0].badges.len() == 2
     ));
+
+    // Wait batch routes synthetic unread-timeout alerts through the unread-alert DisplayCard IR.
+    let alert_wait_envelope = json!({
+        "messages": [
+            {
+                "id": 99,
+                "from_session": "agentelegraph",
+                "thread_id": "Release",
+                "body": "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: stale).",
+                "metadata": {
+                    "agentelegraph.kind": "unread_timeout_alert",
+                    "agentelegraph.original_message_id": "42",
+                    "agentelegraph.original_to_session": "reviewer",
+                    "agentelegraph.recipient_status": "stale",
+                    "agentelegraph.waited_seconds": "300"
+                },
+                "created_at": now_ms - 5_000
+            }
+        ]
+    });
+    let alert_wait_view =
+        build_tool_result_view("wait", &alert_wait_envelope, &fmt, Some(now_ms)).unwrap();
+    match alert_wait_view {
+        DisplayView::CardBatch {
+            cards,
+            plain_compact,
+        } => {
+            assert!(plain_compact);
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].prefix, "⏳ ❯ Unread after 5m:");
+            assert_eq!(cards[0].badges[0].value, "reviewer");
+            assert_eq!(cards[0].badges[1].value, "Release");
+            assert_eq!(cards[0].badges[2].value, "42");
+            assert_eq!(cards[0].suffix.as_deref(), Some("(still pending, stale)"));
+            assert!(cards[0].body_lines.is_empty());
+        }
+        other @ (DisplayView::Card(_) | DisplayView::Table(_)) => {
+            panic!("expected CardBatch for unread alert wait view, got {other:?}")
+        }
+    }
 
     // Unknown tool, malformed/error envelopes, and empty wait timeouts suppress rendering.
     for (tool, env) in [
@@ -978,6 +1270,19 @@ fn format_humantime_ms_formats_milliseconds_whole_seconds_minutes_and_hours() {
         format_humantime_ms(u64::MAX),
         humantime::format_duration(std::time::Duration::from_secs(expected_max_secs)).to_string()
     );
+
+    let sec_cases = [
+        (0_u64, "0s"),
+        (45, "45s"),
+        (60, "1m"),
+        (90, "1m 30s"),
+        (300, "5m"),
+        (3_600, "1h"),
+        (3_725, "1h 2m 5s"),
+    ];
+    for (secs, expected) in sec_cases {
+        assert_eq!(format_duration_seconds(secs), expected, "secs={secs}");
+    }
 }
 
 #[test]

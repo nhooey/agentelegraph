@@ -1,12 +1,12 @@
 ---
-state: proposed
+state: implemented
 needs:
   - alert-defaults
   - send-and-schema-budget
   - durable-alert-state
   - sweeper-and-anti-loop
   - alert-rendering-and-docs
-observed-commit: 9c9f6b6
+observed-commit: ed48fbc
 ---
 
 # Unread timeout alerts

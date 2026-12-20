@@ -319,3 +319,14 @@ pub fn format_humantime_ms(ms: u64) -> String {
     };
     humantime::format_duration(duration).to_string()
 }
+
+/// Formats a whole-second duration into a compact human-readable string via `humantime`
+/// (for example `0` → `"0s"`, `45` → `"45s"`, `90` → `"1m 30s"`, `300` → `"5m"`, `3600` → `"1h"`).
+#[must_use]
+pub fn format_duration_seconds(seconds: u64) -> String {
+    if seconds == 0 {
+        "0s".to_owned()
+    } else {
+        humantime::format_duration(Duration::from_secs(seconds)).to_string()
+    }
+}

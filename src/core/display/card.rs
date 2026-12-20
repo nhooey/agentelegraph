@@ -66,7 +66,7 @@ pub(super) fn format_badge(
     )
 }
 
-fn thread_badge(thread_id: Option<&str>, fmt: &DisplayFormat) -> Option<DisplayBadge> {
+pub(super) fn thread_badge(thread_id: Option<&str>, fmt: &DisplayFormat) -> Option<DisplayBadge> {
     normalized_thread_id(thread_id).map(|thread| DisplayBadge {
         emoji: fmt.thread_emoji.clone(),
         value: thread.to_owned(),

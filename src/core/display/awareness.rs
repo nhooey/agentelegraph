@@ -4,7 +4,7 @@
 use crate::core::model::{MessageId, RecipientStatus, SessionId};
 use crate::core::query::{CallerAwareness, PendingOutboundSummary};
 
-use super::format::{DisplayFormat, format_humantime_ms, normalized_thread_id};
+use super::format::{DisplayFormat, format_duration_seconds, normalized_thread_id};
 
 /// One pending outbound message projected for the caller awareness footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +115,6 @@ pub fn build_caller_awareness_footer(
         outbound,
         pending_inbound_count,
     })
-}
-
-fn format_duration_seconds(seconds: u64) -> String {
-    if seconds == 0 {
-        "0s".to_owned()
-    } else {
-        format_humantime_ms(seconds.saturating_mul(1_000))
-    }
 }
 
 fn render_outbound_item(item: &OutboundAwarenessItem) -> String {
@@ -475,6 +467,38 @@ mod tests {
             Some(
                 "⏳ Unread outbound (5): #225 → peer-a: research (idle, 42s ago, alert in 2m 18s) · #228 → peer-b (stale, 5m ago, alert due) · +3 more | 📬 1 unread inbound waiting"
             )
+        );
+    }
+
+    #[test]
+    fn caller_awareness_ir_and_projection_surface_unread_alert_countdowns_cleanly() {
+        let fmt = shipped_display_format();
+        let awareness = CallerAwareness {
+            pending_outbound: vec![
+                pending(101, "peer-a", None, RecipientStatus::Idle, 10, Some(290)),
+                pending(102, "peer-b", None, RecipientStatus::Stale, 300, Some(0)),
+                pending(
+                    103,
+                    "peer-c",
+                    Some("Deploy"),
+                    RecipientStatus::Listening,
+                    15,
+                    None,
+                ),
+            ],
+            pending_outbound_total: 3,
+            pending_inbound_count: 0,
+        };
+
+        let footer = build_caller_awareness_footer(&awareness, &fmt).unwrap();
+        let outbound = footer.outbound.as_ref().unwrap();
+        assert_eq!(outbound.items[0].unread_alert_in_seconds, Some(290));
+        assert_eq!(outbound.items[1].unread_alert_in_seconds, Some(0));
+        assert_eq!(outbound.items[2].unread_alert_in_seconds, None);
+
+        assert_eq!(
+            render_caller_awareness_footer(&footer),
+            "⏳ Unread outbound (3): #101 → peer-a (idle, 10s ago, alert in 4m 50s) · #102 → peer-b (stale, 5m ago, alert due) · #103 → peer-c: Deploy (listening, 15s ago)"
         );
     }
 

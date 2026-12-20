@@ -12,7 +12,10 @@ use rmcp::service::{Peer, RoleServer};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::core::{DisplayFormat, MessageRecord, SessionId, format_inbound_plain_with_style};
+use crate::core::{
+    DisplayFormat, MessageRecord, RenderTarget, SessionId, format_inbound_plain_with_style,
+    format_unread_alert_with_style, is_unread_timeout_alert,
+};
 
 /// MCP notification method emitted to connected Claude Code channel peers.
 pub const CLAUDE_CHANNEL_METHOD: &str = "notifications/claude/channel";
@@ -262,10 +265,7 @@ impl PushChannelRegistry {
             PushDriver::LocalEventBridge(tx) => {
                 let event = PushEvent {
                     message: message.clone(),
-                    formatted_content: format_inbound_plain_with_style(
-                        message,
-                        &self.display_format,
-                    ),
+                    formatted_content: format_channel_content(message, &self.display_format),
                 };
                 match tx.send(event).await {
                     Ok(()) => PushOutcome::Pushed(PushDriverKind::LocalEventBridge),
@@ -285,6 +285,14 @@ impl PushChannelRegistry {
                 }
             }
         }
+    }
+}
+
+fn format_channel_content(message: &MessageRecord, fmt: &DisplayFormat) -> String {
+    if is_unread_timeout_alert(message) {
+        format_unread_alert_with_style(message, fmt, RenderTarget::Plain, None)
+    } else {
+        format_inbound_plain_with_style(message, fmt)
     }
 }
 
@@ -313,7 +321,7 @@ pub fn build_mcp_channel_notification(
     }
 
     let params = json!({
-        "content": format_inbound_plain_with_style(message, fmt),
+        "content": format_channel_content(message, fmt),
         "meta": meta,
     });
     CustomNotification::new(method, Some(params))
@@ -330,7 +338,10 @@ pub fn build_channel_notification_with_style(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use crate::core::{AckState, DeliveryStatus, MessageId, TimestampMs};
+    use crate::core::{
+        AckState, BROKER_SYSTEM_SESSION_ID, DeliveryStatus, MessageId, RecipientStatus,
+        TimestampMs, UnreadTimeoutAlertMeta,
+    };
 
     use super::*;
 
@@ -456,5 +467,65 @@ mod tests {
         assert!(!disconnected.is_pushed());
         assert!(!registry.has_subscriber(&target));
         assert_eq!(registry.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn push_channel_renders_synthetic_unread_timeout_alerts_with_alert_formatter() {
+        let default_fmt = default_display_format();
+        let meta = UnreadTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: SessionId::parse("reviewer").unwrap(),
+            recipient_status: RecipientStatus::Idle,
+            waited_seconds: 300,
+        };
+        let alert = MessageRecord {
+            id: MessageId::new(99).unwrap(),
+            from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID).unwrap(),
+            to_session: SessionId::parse("claude-sender").unwrap(),
+            thread_id: Some("PR review".to_owned()),
+            idempotency_key: None,
+            body: "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: idle).".to_owned(),
+            metadata: meta.to_metadata(),
+            status: DeliveryStatus::Pending,
+            created_at: TimestampMs::new(12345).unwrap(),
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
+            require_ack: false,
+            ack_timeout_seconds: None,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 0,
+            ack_expired: false,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
+        };
+
+        let expected =
+            "⏳ ❯ Unread after 5m: 🤖·reviewer  🧵·\"PR review\"  🔖·42 (still pending, idle)";
+
+        // MCP channel payload uses the alert formatter and preserves structured alert metadata.
+        let notif = build_channel_notification_with_style(&alert, &default_fmt);
+        let params = notif.params.unwrap();
+        assert_eq!(params["content"], expected);
+        assert_eq!(params["meta"]["agentelegraph.kind"], "unread_timeout_alert");
+        assert_eq!(params["meta"]["agentelegraph.original_message_id"], "42");
+        assert_eq!(
+            params["meta"]["agentelegraph.original_to_session"],
+            "reviewer"
+        );
+
+        // LocalEventBridge receives the same formatted alert card.
+        let registry = PushChannelRegistry::with_display_format(default_fmt);
+        let target = SessionId::parse("claude-sender").unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        registry.register(target, PushDriver::LocalEventBridge(tx));
+
+        let outcome = registry.push_message(&alert).await;
+        assert_eq!(
+            outcome,
+            PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+        );
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.formatted_content, expected);
     }
 }
