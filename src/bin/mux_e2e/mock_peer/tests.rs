@@ -23,12 +23,12 @@ fn validate_tool_definitions_detects_missing_tools() {
 
     let incomplete: Vec<McpToolDefinitionDto> = complete
         .into_iter()
-        .filter(|t| t.name != "revoke_message")
+        .filter(|t| t.name != "revoke")
         .collect();
     let res2 = validate_tool_definitions(&incomplete);
     assert!(!res2.ok);
-    assert_eq!(res2.missing, vec!["revoke_message"]);
-    assert!(res2.error.unwrap().contains("revoke_message"));
+    assert_eq!(res2.missing, vec!["revoke"]);
+    assert!(res2.error.unwrap().contains("revoke"));
 }
 
 #[test]

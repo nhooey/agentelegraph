@@ -1,19 +1,26 @@
 ---
-state: proposed
+state: implemented
 needs:
   - uniform-query-and-piggyback
 touches:
+  - src/bin/mux_e2e/mock_peer/protocol.rs
+  - src/bin/mux_e2e/mock_peer/tests.rs
   - src/protocol/mcp.rs
+  - src/protocol/snapshots/agentelegraph__protocol__mcp__tests__mcp_tool_catalog.snap
   - src/server/mcp.rs
-observed-commit: 9c9f6b6
+  - tests/integration/e2e_broker/ack.rs
+  - tests/integration/e2e_broker/delivery.rs
+  - tests/integration/e2e_broker/display.rs
+  - tests/integration/mux_e2e_driver/regressions.rs
+  - tests/integration/mux_e2e_driver/tmux.rs
 ---
 
 # Compact MCP catalog and uniform response envelope
 
 ## Observed state
 
-`src/protocol/mcp.rs` and `src/server/mcp.rs` register six MCP tools (`register`, `list_sessions`, `send_message`, `revoke_message`, `wait_for_message`, `ack_message`) with a total serialized catalog cap enforced by `serialized_tool_catalog_stays_within_compact_byte_caps`.
-`list_sessions` exposes only `CompactSessionFilterSchema`, `send_message` duplicates `CompactSessionFilterSchema` as `to_filter`, and each tool returns a bespoke JSON payload without a shared `CommandEnvelope`.
+`src/protocol/mcp.rs` and `src/server/mcp.rs` now advertise the consolidated six-tool compact MCP catalog (`register`, `query`, `send`, `revoke`, `wait`, `ack`) with flat Draft 2020-12 JSON Schemas (`4,464` serialized bytes total), quoted-metadata `toolSummary` templates, `QueryParams` / `CompactQuerySchema` conversion, participant-scoped `query` body privacy, and `CommandEnvelope<T>` JSON responses.
+Temporary internal legacy tool-name dispatch aliases (`list_sessions`, `send_message`, `revoke_message`, `wait_for_message`, `ack_message`, unadvertised in `tools/list`) and `ListSessionsParams` / `ListSessionsResponse` remain in `src/server/mcp.rs` and `src/protocol/mcp.rs` so existing plugins, hooks, and E2E callers stay green until `plugins-hooks-docs-and-tests` migrates every caller and retires them cleanly.
 
 ## Desired state
 

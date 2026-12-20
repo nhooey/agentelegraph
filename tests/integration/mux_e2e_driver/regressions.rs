@@ -103,14 +103,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     tool_names.sort_unstable();
     assert_eq!(
         tool_names,
-        vec![
-            "ack_message",
-            "list_sessions",
-            "register",
-            "revoke_message",
-            "send_message",
-            "wait_for_message"
-        ]
+        vec!["ack", "query", "register", "revoke", "send", "wait"]
     );
     for tool in tools {
         let schema = &tool["inputSchema"];

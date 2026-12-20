@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::channels::advertised_mcp_capabilities;
-use crate::core::SessionId;
+use crate::core::{DomainError, Query, SessionId};
 use crate::protocol::mcp::{
-    AckMessageParams, ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
-    WaitForMessageParams, tool_definitions,
+    AckMessageParams, ListSessionsParams, QueryParams, RegisterParams, RevokeMessageParams,
+    SendMessageParams, WaitForMessageParams, tool_definitions,
 };
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
@@ -260,6 +260,351 @@ impl BrokerMcpHandler {
         self.bind_barrier.wait_if_in_flight(cancel).await;
         self.resolve_bound_session(mcp_session_id).await
     }
+
+    async fn resolve_query_caller(
+        &self,
+        params: &QueryParams,
+        bound: Option<&SessionId>,
+    ) -> Result<Option<SessionId>, BrokerError> {
+        if has_non_empty(params.caller_session.as_deref())
+            || has_non_empty(params.session_secret.as_deref())
+        {
+            let candidate = resolve_query_caller_candidate(params, bound);
+            let authorized = self
+                .broker
+                .resolve_authorized_session(bound, candidate, params.session_secret.as_deref())
+                .await?;
+            Ok(Some(authorized))
+        } else {
+            Ok(bound.cloned())
+        }
+    }
+
+    async fn dispatch_tool(
+        &self,
+        tool_name: &str,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        peer: Option<rmcp::service::Peer<RoleServer>>,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        match tool_name {
+            "register" => {
+                self.handle_register(args, mcp_session_id, peer, &cancel)
+                    .await
+            }
+            "query" => self.handle_query(args, mcp_session_id, &cancel).await,
+            // Temporary internal dispatch aliases kept until `04/plugins-hooks-docs-and-tests`
+            // migrates plugins, hooks, and E2E callers and retires them cleanly.
+            "list_sessions" => self.handle_legacy_list_sessions(args, mcp_session_id).await,
+            "send" | "send_message" => self.handle_send(args, mcp_session_id, cancel).await,
+            "revoke" | "revoke_message" => self.handle_revoke(args, mcp_session_id, &cancel).await,
+            "ack" | "ack_message" => self.handle_ack(args, mcp_session_id, &cancel).await,
+            "wait" | "wait_for_message" => {
+                self.handle_wait(args, mcp_session_id, peer, cancel).await
+            }
+            other => Err(McpError::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                format!("unknown tool \"{other}\""),
+                None,
+            )),
+        }
+    }
+
+    async fn handle_register(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        peer: Option<rmcp::service::Peer<RoleServer>>,
+        cancel: &CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: RegisterParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        if self.current_bound_session().is_none() {
+            self.bind_barrier.wait_if_in_flight(cancel).await;
+        }
+        let _register_guard = self.bind_barrier.begin_register();
+        let bound = self.resolve_bound_session(mcp_session_id.as_deref()).await;
+        match self.broker.register(params, bound.as_ref(), peer).await {
+            Ok(resp) => {
+                self.persist_bound_session(
+                    mcp_session_id.as_deref(),
+                    resp.data.session.session_id.clone(),
+                )
+                .await;
+                drop(_register_guard);
+                ok_json_result(&resp)
+            }
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_query(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: QueryParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let query = match params.try_into_query() {
+            Ok(q) => q,
+            Err(err) => return Ok(tool_error_result(&err.to_string())),
+        };
+        let bound = self
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .await;
+        let caller = match self.resolve_query_caller(&params, bound.as_ref()).await {
+            Ok(caller) => caller,
+            Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
+        };
+        if let Err(err) = enforce_query_body_privacy(&query, caller.as_ref()) {
+            return Ok(tool_error_result(&format_broker_error(&err)));
+        }
+        match self.broker.query(query, caller.as_ref()).await {
+            Ok(resp) => ok_json_result(&resp),
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_legacy_list_sessions(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+    ) -> Result<CallToolResult, McpError> {
+        let params: ListSessionsParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let bound = self.resolve_bound_session(mcp_session_id.as_deref()).await;
+        match self.broker.list_sessions(params, bound.as_ref()).await {
+            Ok(resp) => ok_json_result(&resp),
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_send(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: SendMessageParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let bound = self
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &cancel)
+            .await;
+        let requested_from = params.from_session.clone();
+        match self
+            .broker
+            .send_message_with_cancel(params, bound.as_ref(), cancel)
+            .await
+        {
+            Ok(resp) => {
+                if let Some(ref msg) = resp.data.message {
+                    if bound.as_ref() != Some(&msg.from_session) {
+                        self.persist_bound_session(
+                            mcp_session_id.as_deref(),
+                            msg.from_session.clone(),
+                        )
+                        .await;
+                    }
+                } else if let Some(ref raw) = requested_from
+                    && let Ok(parsed) = SessionId::parse(raw)
+                    && bound.as_ref() != Some(&parsed)
+                {
+                    self.persist_bound_session(mcp_session_id.as_deref(), parsed)
+                        .await;
+                }
+                ok_json_result(&resp)
+            }
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_revoke(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: RevokeMessageParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let bound = self
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .await;
+        match self.broker.revoke_message(params, bound.as_ref()).await {
+            Ok(resp) => {
+                if bound.as_ref() != Some(&resp.data.message.from_session) {
+                    self.persist_bound_session(
+                        mcp_session_id.as_deref(),
+                        resp.data.message.from_session.clone(),
+                    )
+                    .await;
+                }
+                ok_json_result(&resp)
+            }
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_ack(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: AckMessageParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let bound = self
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .await;
+        match self.broker.ack_message(params, bound.as_ref()).await {
+            Ok(resp) => {
+                if bound.as_ref() != Some(&resp.data.message.to_session) {
+                    self.persist_bound_session(
+                        mcp_session_id.as_deref(),
+                        resp.data.message.to_session.clone(),
+                    )
+                    .await;
+                }
+                ok_json_result(&resp)
+            }
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+
+    async fn handle_wait(
+        &self,
+        args: serde_json::Value,
+        mcp_session_id: Option<String>,
+        peer: Option<rmcp::service::Peer<RoleServer>>,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: WaitForMessageParams = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
+        };
+        let mcp_session_guard = mcp_session_id
+            .as_deref()
+            .map(|id| self.session_cancellations.register(id.to_owned()));
+
+        let bound = if let Some(ref guard) = mcp_session_guard {
+            tokio::select! {
+                biased;
+                () = guard.token().cancelled() => {
+                    return Ok(tool_error_result("MCP session closed"));
+                }
+                resolved = self.resolve_bound_session_after_barrier(
+                    mcp_session_id.as_deref(),
+                    &cancel,
+                ) => resolved,
+            }
+        } else {
+            self.resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &cancel)
+                .await
+        };
+
+        let was_unbound = bound.is_none();
+        let mut bind_guard = (was_unbound
+            && matches!(
+                WaitAuthPlan::plan(None, &params),
+                WaitAuthPlan::AutoRegister
+                    | WaitAuthPlan::AuthenticateOrRecover {
+                        can_recover_missing: true
+                    }
+            ))
+        .then(|| self.bind_barrier.begin_register());
+
+        let handler_for_bind = self.clone();
+        let mcp_id_for_bind = mcp_session_id.clone();
+        let bound_for_bind = bound.clone();
+        let wait_fut = self.broker.wait_for_message_with_on_bind(
+            params,
+            bound.as_ref(),
+            peer,
+            cancel,
+            move |session_id| async move {
+                if bound_for_bind.as_ref() != Some(&session_id) {
+                    handler_for_bind
+                        .persist_bound_session(mcp_id_for_bind.as_deref(), session_id)
+                        .await;
+                }
+                drop(bind_guard.take());
+            },
+        );
+        let wait_result = match mcp_session_guard {
+            Some(ref guard) => {
+                tokio::select! {
+                    biased;
+                    () = guard.token().cancelled() => {
+                        return Ok(tool_error_result("MCP session closed"));
+                    }
+                    res = wait_fut => res,
+                }
+            }
+            None => wait_fut.await,
+        };
+        match wait_result {
+            Ok((_session_id, resp)) => ok_json_result(&resp),
+            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
+        }
+    }
+}
+
+fn has_non_empty(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| !raw.trim().is_empty())
+}
+
+fn non_glob_value(value: Option<&str>) -> Option<&str> {
+    value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && !raw.contains('*') && !raw.contains('?'))
+}
+
+/// Resolves the acting session identity candidate for an explicitly authenticated `query` call.
+fn resolve_query_caller_candidate<'a>(
+    params: &'a QueryParams,
+    bound: Option<&'a SessionId>,
+) -> Option<&'a str> {
+    if let Some(explicit) = params
+        .caller_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    bound
+        .map(SessionId::as_str)
+        .or_else(|| non_glob_value(params.session_id.as_deref()))
+        .or_else(|| non_glob_value(params.from_session.as_deref()))
+        .or_else(|| non_glob_value(params.to_session.as_deref()))
+}
+
+/// Rejects unauthenticated `query` calls requesting message bodies (`view: "messages"` with
+/// `include_body: true`), matching HTTP/broker body privacy rules.
+///
+/// When `caller` is authenticated and `include_body` is `true`, SQLite enforces participant
+/// scoping (`from_session = caller OR to_session = caller`) directly in SQL before `LIMIT`.
+fn enforce_query_body_privacy(
+    query: &Query,
+    caller: Option<&SessionId>,
+) -> Result<(), BrokerError> {
+    if query.effective_include_body() && caller.is_none() {
+        return Err(BrokerError::Domain(DomainError::SessionNotBound));
+    }
+    Ok(())
 }
 
 fn extract_mcp_session_id(context: &RequestContext<RoleServer>) -> Option<String> {
@@ -284,7 +629,7 @@ impl ServerHandler for BrokerMcpHandler {
         let mut info = ServerInfo::new(capabilities);
         info.server_info = Implementation::new("agentelegraph", crate::VERSION);
         info.instructions = Some(
-            "Local peer MCP broker: register, list_sessions, send_message, revoke_message, wait_for_message, ack_message (or Claude Channels)."
+            "Local peer MCP broker: register, query, send, revoke, wait, ack (or Claude Channels)."
                 .to_owned(),
         );
         info
@@ -311,228 +656,19 @@ impl ServerHandler for BrokerMcpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
-        let broker = self.broker.clone();
         let handler = self.clone();
         async move {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let mcp_session_id = extract_mcp_session_id(&context);
-            match request.name.as_ref() {
-                "register" => {
-                    let params: RegisterParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    if handler.current_bound_session().is_none() {
-                        handler.bind_barrier.wait_if_in_flight(&context.ct).await;
-                    }
-                    let _register_guard = handler.bind_barrier.begin_register();
-                    let bound = handler
-                        .resolve_bound_session(mcp_session_id.as_deref())
-                        .await;
-                    match broker
-                        .register(params, bound.as_ref(), Some(context.peer))
-                        .await
-                    {
-                        Ok(resp) => {
-                            handler
-                                .persist_bound_session(
-                                    mcp_session_id.as_deref(),
-                                    resp.data.session.session_id.clone(),
-                                )
-                                .await;
-                            drop(_register_guard);
-                            ok_json_result(&resp)
-                        }
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                "list_sessions" => {
-                    let params: ListSessionsParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    let bound = handler
-                        .resolve_bound_session(mcp_session_id.as_deref())
-                        .await;
-                    match broker.list_sessions(params, bound.as_ref()).await {
-                        Ok(resp) => ok_json_result(&resp),
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                "send_message" => {
-                    let params: SendMessageParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    let bound = handler
-                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
-                        .await;
-                    let requested_from = params.from_session.clone();
-                    match broker
-                        .send_message_with_cancel(params, bound.as_ref(), context.ct)
-                        .await
-                    {
-                        Ok(resp) => {
-                            if let Some(ref msg) = resp.data.message {
-                                if bound.as_ref() != Some(&msg.from_session) {
-                                    handler
-                                        .persist_bound_session(
-                                            mcp_session_id.as_deref(),
-                                            msg.from_session.clone(),
-                                        )
-                                        .await;
-                                }
-                            } else if let Some(ref raw) = requested_from
-                                && let Ok(parsed) = SessionId::parse(raw)
-                                && bound.as_ref() != Some(&parsed)
-                            {
-                                handler
-                                    .persist_bound_session(mcp_session_id.as_deref(), parsed)
-                                    .await;
-                            }
-                            ok_json_result(&resp)
-                        }
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                "revoke_message" => {
-                    let params: RevokeMessageParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    let bound = handler
-                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
-                        .await;
-                    match broker.revoke_message(params, bound.as_ref()).await {
-                        Ok(resp) => {
-                            if bound.as_ref() != Some(&resp.data.message.from_session) {
-                                handler
-                                    .persist_bound_session(
-                                        mcp_session_id.as_deref(),
-                                        resp.data.message.from_session.clone(),
-                                    )
-                                    .await;
-                            }
-                            ok_json_result(&resp)
-                        }
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                "ack_message" => {
-                    let params: AckMessageParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    let bound = handler
-                        .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &context.ct)
-                        .await;
-                    match broker.ack_message(params, bound.as_ref()).await {
-                        Ok(resp) => {
-                            if bound.as_ref() != Some(&resp.data.message.to_session) {
-                                handler
-                                    .persist_bound_session(
-                                        mcp_session_id.as_deref(),
-                                        resp.data.message.to_session.clone(),
-                                    )
-                                    .await;
-                            }
-                            ok_json_result(&resp)
-                        }
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                "wait_for_message" => {
-                    let params: WaitForMessageParams = match serde_json::from_value(args) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            return Ok(tool_error_result(&format!("invalid arguments: {err}")));
-                        }
-                    };
-                    let mcp_session_guard = mcp_session_id
-                        .as_deref()
-                        .map(|id| handler.session_cancellations.register(id.to_owned()));
-
-                    let bound = if let Some(ref guard) = mcp_session_guard {
-                        tokio::select! {
-                            biased;
-                            () = guard.token().cancelled() => {
-                                return Ok(tool_error_result("MCP session closed"));
-                            }
-                            resolved = handler.resolve_bound_session_after_barrier(
-                                mcp_session_id.as_deref(),
-                                &context.ct,
-                            ) => resolved,
-                        }
-                    } else {
-                        handler
-                            .resolve_bound_session_after_barrier(
-                                mcp_session_id.as_deref(),
-                                &context.ct,
-                            )
-                            .await
-                    };
-
-                    let was_unbound = bound.is_none();
-                    let mut bind_guard = (was_unbound
-                        && matches!(
-                            WaitAuthPlan::plan(None, &params),
-                            WaitAuthPlan::AutoRegister
-                                | WaitAuthPlan::AuthenticateOrRecover {
-                                    can_recover_missing: true
-                                }
-                        ))
-                    .then(|| handler.bind_barrier.begin_register());
-
-                    let handler_for_bind = handler.clone();
-                    let mcp_id_for_bind = mcp_session_id.clone();
-                    let bound_for_bind = bound.clone();
-                    let wait_fut = broker.wait_for_message_with_on_bind(
-                        params,
-                        bound.as_ref(),
-                        Some(context.peer),
-                        context.ct,
-                        move |session_id| async move {
-                            if bound_for_bind.as_ref() != Some(&session_id) {
-                                handler_for_bind
-                                    .persist_bound_session(mcp_id_for_bind.as_deref(), session_id)
-                                    .await;
-                            }
-                            drop(bind_guard.take());
-                        },
-                    );
-                    let wait_result = match mcp_session_guard {
-                        Some(ref guard) => {
-                            tokio::select! {
-                                biased;
-                                () = guard.token().cancelled() => {
-                                    return Ok(tool_error_result("MCP session closed"));
-                                }
-                                res = wait_fut => res,
-                            }
-                        }
-                        None => wait_fut.await,
-                    };
-                    match wait_result {
-                        Ok((_session_id, resp)) => ok_json_result(&resp),
-                        Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-                    }
-                }
-                other => Err(McpError::new(
-                    ErrorCode::METHOD_NOT_FOUND,
-                    format!("unknown tool \"{other}\""),
-                    None,
-                )),
-            }
+            handler
+                .dispatch_tool(
+                    request.name.as_ref(),
+                    args,
+                    mcp_session_id,
+                    Some(context.peer),
+                    context.ct,
+                )
+                .await
         }
     }
 }
@@ -557,11 +693,62 @@ fn format_broker_error(err: &BrokerError) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use rmcp::ServerHandler;
+    use rmcp::model::{CallToolResult, ErrorCode};
+    use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
-    use super::BindBarrier;
+    use crate::broker::{BrokerOptions, BrokerService, ManualClock};
+    use crate::storage::sqlite::SqliteStore;
+
+    use super::{BindBarrier, BrokerMcpHandler, McpSessionCancellations};
+
+    fn test_broker(clock: &ManualClock) -> BrokerService {
+        let mut config = crate::config::load_shipped_defaults().unwrap().config;
+        config.display.outbound_unread_min_age_seconds = 0;
+        let options = BrokerOptions::new(config.sessions, config.display)
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None);
+        BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options)
+    }
+
+    fn parse_tool_json(result: &CallToolResult) -> Value {
+        assert_ne!(
+            result.is_error,
+            Some(true),
+            "expected successful tool result, got error: {result:?}"
+        );
+        let text = result.content[0].as_text().unwrap().text.as_str();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn tool_error_text(result: &CallToolResult) -> &str {
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "expected tool error result, got success: {result:?}"
+        );
+        result.content[0].as_text().unwrap().text.as_str()
+    }
+
+    async fn call_ok(handler: &BrokerMcpHandler, tool: &str, args: Value) -> Value {
+        let result = handler
+            .dispatch_tool(tool, args, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        parse_tool_json(&result)
+    }
+
+    async fn call_err(handler: &BrokerMcpHandler, tool: &str, args: Value) -> String {
+        let result = handler
+            .dispatch_tool(tool, args, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        tool_error_text(&result).to_owned()
+    }
 
     #[tokio::test]
     async fn bind_barrier_returns_immediately_when_idle() {
@@ -644,5 +831,386 @@ mod tests {
         )
         .await
         .expect("timed wait must exit after its configured timeout");
+    }
+
+    #[test]
+    fn get_info_and_catalog_advertise_only_six_compact_tools() {
+        let clock = ManualClock::from_millis(1_000_000).unwrap();
+        let handler = BrokerMcpHandler::new(test_broker(&clock));
+
+        let info = handler.get_info();
+        let instructions = info.instructions.as_deref().unwrap();
+        assert!(
+            instructions.contains("register, query, send, revoke, wait, ack"),
+            "unexpected instructions: {instructions}"
+        );
+
+        for expected in ["register", "query", "send", "revoke", "wait", "ack"] {
+            assert!(
+                handler.get_tool(expected).is_some(),
+                "expected tool {expected} to be advertised"
+            );
+        }
+        for legacy in [
+            "list_sessions",
+            "send_message",
+            "revoke_message",
+            "wait_for_message",
+            "ack_message",
+        ] {
+            assert!(
+                handler.get_tool(legacy).is_none(),
+                "legacy tool {legacy} must not be advertised in tool catalog"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_dispatch_covers_all_views_and_enforces_body_privacy_and_auth() {
+        let clock = ManualClock::from_millis(1_000_000).unwrap();
+        let broker = test_broker(&clock);
+
+        let alice = BrokerMcpHandler::new(broker.clone());
+        let bob = BrokerMcpHandler::new(broker.clone());
+        let eve = BrokerMcpHandler::new(broker.clone());
+        let unbound = BrokerMcpHandler::new(broker.clone());
+
+        let alice_reg = call_ok(
+            &alice,
+            "register",
+            json!({ "session_id": "alice", "vendor": "codex", "workspace": "/repo/app" }),
+        )
+        .await;
+        let alice_secret = alice_reg["session_secret"].as_str().unwrap().to_owned();
+        call_ok(
+            &bob,
+            "register",
+            json!({ "session_id": "bob", "vendor": "claude-code", "workspace": "/repo/app" }),
+        )
+        .await;
+        call_ok(
+            &eve,
+            "register",
+            json!({ "session_id": "eve", "vendor": "codex", "workspace": "/repo/app" }),
+        )
+        .await;
+
+        call_ok(
+            &alice,
+            "send",
+            json!({
+                "to_session": "bob",
+                "thread_id": "plan-04",
+                "body": "SECRET_FOR_BOB"
+            }),
+        )
+        .await;
+        call_ok(
+            &alice,
+            "send",
+            json!({
+                "to_session": "eve",
+                "thread_id": "plan-04",
+                "body": "HELLO_EVE"
+            }),
+        )
+        .await;
+
+        // 1. Sessions view as bound alice includes caller_awareness for her 2 pending outbound msgs.
+        let sessions = call_ok(&alice, "query", json!({ "view": "sessions" })).await;
+        assert_eq!(sessions["view"], "sessions");
+        assert_eq!(sessions["items"].as_array().unwrap().len(), 3);
+        assert_eq!(sessions["caller_awareness"]["pending_outbound_total"], 2);
+
+        // 2. Threads & summary views work unbound and omit empty caller_awareness.
+        let threads = call_ok(&unbound, "query", json!({ "view": "threads" })).await;
+        assert_eq!(threads["view"], "threads");
+        assert_eq!(threads["items"].as_array().unwrap().len(), 1);
+        assert!(threads.get("caller_awareness").is_none());
+
+        let summary = call_ok(
+            &unbound,
+            "query",
+            json!({ "view": "summary", "group_by": "counts_by_state" }),
+        )
+        .await;
+        assert_eq!(summary["view"], "summary");
+        assert_eq!(summary["items"], json!([{ "key": "pending", "count": 2 }]));
+        assert!(summary.get("caller_awareness").is_none());
+
+        // 3. Unauthenticated messages query with default or explicit include_body: true is rejected.
+        let err_default = call_err(&unbound, "query", json!({ "view": "messages" })).await;
+        assert!(err_default.contains("not bound"), "got: {err_default}");
+
+        let err_explicit = call_err(
+            &unbound,
+            "query",
+            json!({ "view": "messages", "include_body": true }),
+        )
+        .await;
+        assert!(err_explicit.contains("not bound"), "got: {err_explicit}");
+
+        // 4. Unauthenticated metadata-only messages query (include_body: false) succeeds with no bodies.
+        let meta_msgs = call_ok(
+            &unbound,
+            "query",
+            json!({ "view": "messages", "include_body": false }),
+        )
+        .await;
+        assert_eq!(meta_msgs["view"], "messages");
+        let meta_items = meta_msgs["items"].as_array().unwrap();
+        assert_eq!(meta_items.len(), 2);
+        assert!(meta_items.iter().all(|row| row.get("body").is_none()));
+
+        // 5. Bound participant (eve) with include_body: true only receives her own messages via
+        //    SQL participant scoping, while include_body: false still inspects cross-peer metadata.
+        let eve_msgs = call_ok(
+            &eve,
+            "query",
+            json!({ "view": "messages", "include_body": true }),
+        )
+        .await;
+        let eve_items = eve_msgs["items"].as_array().unwrap();
+        assert_eq!(
+            eve_items.len(),
+            1,
+            "SQL participant scoping must exclude third-party rows when include_body is true: {eve_items:?}"
+        );
+        assert_eq!(eve_items[0]["to_session"], "eve");
+        assert_eq!(eve_items[0]["body"], "HELLO_EVE");
+
+        let eve_meta = call_ok(
+            &eve,
+            "query",
+            json!({ "view": "messages", "include_body": false }),
+        )
+        .await;
+        let eve_meta_items = eve_meta["items"].as_array().unwrap();
+        assert_eq!(eve_meta_items.len(), 2);
+        assert!(eve_meta_items.iter().all(|row| row.get("body").is_none()));
+
+        // 6. Unbound caller authenticating via session_id + session_secret sees own bodies + awareness.
+        let auth_msgs = call_ok(
+            &unbound,
+            "query",
+            json!({
+                "view": "messages",
+                "session_id": "alice",
+                "session_secret": alice_secret,
+            }),
+        )
+        .await;
+        let auth_items = auth_msgs["items"].as_array().unwrap();
+        assert_eq!(auth_items.len(), 2);
+        assert!(auth_items.iter().all(|row| row.get("body").is_some()));
+        assert_eq!(auth_msgs["caller_awareness"]["pending_outbound_total"], 2);
+
+        // 7. Invalid secret and invalid query parameters return clean tool errors.
+        let bad_secret = call_err(
+            &unbound,
+            "query",
+            json!({
+                "view": "messages",
+                "session_id": "alice",
+                "session_secret": "wrong-secret",
+            }),
+        )
+        .await;
+        assert!(bad_secret.contains("unauthorized"), "got: {bad_secret}");
+
+        let bad_view = call_err(&alice, "query", json!({ "view": "bogus" })).await;
+        assert!(bad_view.contains("invalid query view"), "got: {bad_view}");
+    }
+
+    #[tokio::test]
+    async fn six_tools_serialize_command_envelopes_and_temporary_legacy_aliases_work() {
+        let clock = ManualClock::from_millis(2_000_000).unwrap();
+        let broker = test_broker(&clock);
+
+        let alice = BrokerMcpHandler::new(broker.clone());
+        let bob = BrokerMcpHandler::new(broker.clone());
+
+        // Fresh register has no pending messages -> caller_awareness is omitted.
+        let reg_alice = call_ok(
+            &alice,
+            "register",
+            json!({ "session_id": "alice", "vendor": "codex", "workspace": "/repo/app" }),
+        )
+        .await;
+        assert!(reg_alice.get("caller_awareness").is_none());
+
+        let reg_bob = call_ok(
+            &bob,
+            "register",
+            json!({ "session_id": "bob", "vendor": "codex", "workspace": "/repo/app" }),
+        )
+        .await;
+        assert!(reg_bob.get("caller_awareness").is_none());
+
+        // `send` creates a pending outbound message -> caller_awareness is present on send & rendered footer.
+        let sent1 = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "bob", "thread_id": "t1", "body": "msg-1" }),
+        )
+        .await;
+        let msg1_id = sent1["message"]["id"].as_i64().unwrap();
+        assert_eq!(sent1["caller_awareness"]["pending_outbound_total"], 1);
+        assert!(
+            sent1["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("Unread outbound (1): #1 → bob: t1"),
+            "rendered={:?}",
+            sent1["rendered"]
+        );
+
+        // Second `send` via new name, then `revoke` via new name keeps caller_awareness for msg1.
+        let sent2 = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "bob", "body": "msg-2-revoke" }),
+        )
+        .await;
+        let msg2_id = sent2["message"]["id"].as_i64().unwrap();
+        assert_eq!(sent2["caller_awareness"]["pending_outbound_total"], 2);
+
+        let revoked = call_ok(&alice, "revoke", json!({ "message_id": msg2_id })).await;
+        assert_eq!(revoked["message"]["state"], "revoked");
+        assert_eq!(revoked["caller_awareness"]["pending_outbound_total"], 1);
+
+        // `wait` on bob drains msg1; bob has 0 pending outbound/inbound after drain -> awareness omitted.
+        let waited = call_ok(&bob, "wait", json!({ "timeout_seconds": 0 })).await;
+        assert_eq!(waited["messages"].as_array().unwrap().len(), 1);
+        assert!(waited.get("caller_awareness").is_none());
+
+        // Bob sends a pending message to alice, then calls `ack` on msg1 -> ack envelope carries awareness.
+        call_ok(
+            &bob,
+            "send",
+            json!({ "to_session": "alice", "body": "reply-pending" }),
+        )
+        .await;
+        let acked = call_ok(
+            &bob,
+            "ack",
+            json!({ "message_id": msg1_id, "status": "accepted" }),
+        )
+        .await;
+        assert_eq!(acked["message"]["ack_state"], "accepted");
+        assert_eq!(acked["caller_awareness"]["pending_outbound_total"], 1);
+
+        // Temporary internal legacy aliases continue dispatching seamlessly.
+        let legacy_list = call_ok(&alice, "list_sessions", json!({})).await;
+        assert_eq!(legacy_list["sessions"].as_array().unwrap().len(), 2);
+
+        let legacy_send = call_ok(
+            &alice,
+            "send_message",
+            json!({ "to_session": "bob", "body": "legacy-msg" }),
+        )
+        .await;
+        let legacy_msg_id = legacy_send["message"]["id"].as_i64().unwrap();
+
+        let legacy_send_revoke = call_ok(
+            &alice,
+            "send_message",
+            json!({ "to_session": "bob", "body": "legacy-revoke" }),
+        )
+        .await;
+        let legacy_revoke_id = legacy_send_revoke["message"]["id"].as_i64().unwrap();
+        let legacy_revoked = call_ok(
+            &alice,
+            "revoke_message",
+            json!({ "message_id": legacy_revoke_id }),
+        )
+        .await;
+        assert_eq!(legacy_revoked["message"]["state"], "revoked");
+
+        let legacy_wait = call_ok(&bob, "wait_for_message", json!({ "timeout_seconds": 0 })).await;
+        assert_eq!(legacy_wait["messages"].as_array().unwrap().len(), 1);
+
+        let legacy_ack = call_ok(
+            &bob,
+            "ack_message",
+            json!({ "message_id": legacy_msg_id, "status": "finished" }),
+        )
+        .await;
+        assert_eq!(legacy_ack["message"]["ack_state"], "finished");
+
+        // Unknown tool still returns METHOD_NOT_FOUND.
+        let unknown = alice
+            .dispatch_tool(
+                "nonexistent",
+                json!({}),
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wait_and_legacy_wait_for_message_share_session_cancellation() {
+        let clock = ManualClock::from_millis(3_000_000).unwrap();
+        let broker = test_broker(&clock);
+        let cancellations = McpSessionCancellations::new();
+
+        for (idx, tool_name) in ["wait", "wait_for_message"].into_iter().enumerate() {
+            let handler =
+                BrokerMcpHandler::with_session_cancellations(broker.clone(), cancellations.clone());
+            let session_name = format!("listener-{idx}");
+            let mcp_id = format!("mcp-session-{idx}");
+
+            call_ok(
+                &handler,
+                "register",
+                json!({
+                    "session_id": session_name,
+                    "vendor": "codex",
+                    "workspace": "/repo/app",
+                    "mode": "listen"
+                }),
+            )
+            .await;
+
+            let waiter_handler = handler.clone();
+            let waiter_mcp_id = mcp_id.clone();
+            let task = tokio::spawn(async move {
+                waiter_handler
+                    .dispatch_tool(
+                        tool_name,
+                        json!({ "timeout_seconds": -1 }),
+                        Some(waiter_mcp_id),
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            });
+
+            // Wait until the parked waiter registers its cancellation token.
+            let mut cancelled = 0;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                cancelled = cancellations.cancel_session(&mcp_id);
+                if cancelled > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                cancelled, 1,
+                "{tool_name} must register a session cancellation token"
+            );
+
+            let result = tokio::time::timeout(Duration::from_millis(200), task)
+                .await
+                .expect("cancelled waiter must exit promptly")
+                .unwrap();
+            assert_eq!(tool_error_text(&result), "MCP session closed");
+        }
     }
 }

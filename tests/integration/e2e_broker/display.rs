@@ -82,13 +82,13 @@ display:
     let tools = listed_tools["tools"].as_array().unwrap();
     let send_tool = tools
         .iter()
-        .find(|t| t["name"] == "send_message")
-        .expect("send_message tool must be listed");
+        .find(|t| t["name"] == "send")
+        .expect("send tool must be listed");
     assert!(
         send_tool["description"]
             .as_str()
             .unwrap()
-            .contains("OUT >> agentelegraph: Sending message"),
+            .contains("OUT >> agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")"),
         "expected dynamic display.outbound_prefix in tool description, got: {}",
         send_tool["description"]
     );
