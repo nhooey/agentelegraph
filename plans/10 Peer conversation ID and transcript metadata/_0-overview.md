@@ -18,7 +18,7 @@ Because peers do not advertise their local conversation IDs through the broker, 
 
 ## Non-goals
 
-- Replacing `list_sessions` with the unified `query` tool and `CommandEnvelope<T>` belongs to [Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md); this plan works cleanly on the current `register` / `list_sessions` surface and defines fields that carry straight into `04`'s `SessionQueryRow` and `SessionSelector` once consolidated.
+- The unified `query` tool and `CommandEnvelope<T>` are already landed (`docs/cli-and-mcp.md`, `src/core/query/`); this plan exposes `conversation_id` and `metadata` cleanly across `register`, `query` (`SessionQueryRow` and `SessionSelector`), HTTP `POST /query`, and `agentelegraph query`.
 - External storage plugin supervision and `storage/*` wire framing belong to [Storage plugins](../08%20Storage%20plugins/_0-overview.md); this plan keeps `conversation_id` and `metadata` as plain serializable primitives on `SessionRecord` and `PeerSummary` so `08`'s `storage/*` DTOs inherit them with zero impedance mismatch.
 - Streaming transcript contents through `agentelegraph` messages or indexing full transcript bodies inside SQLite is out of scope; the broker shares only compact local identifiers and bounded string metadata so local coordinators can open transcripts directly on disk.
 - Exposing broker session metadata publicly beyond `127.0.0.1` (or a private Tailscale/WireGuard VPN explicitly configured per `docs/networking.md`) or propagating conversation IDs into git commits, pull requests, or remote services is strictly out of scope.

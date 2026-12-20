@@ -29,7 +29,7 @@ Although `skills/agentelegraph/SKILL.md` advises agents in `listen` mode to batc
 ## Desired state
 
 - **Loopback HTTP write and wait endpoints (clean boundary with Plan `04`):**
-  - `src/server/http.rs`, `src/protocol/http.rs`, and `BrokerClient` (`src/client/mod.rs`) expose loopback endpoints for authenticated write and wait operations while leaving `POST /query` and `agentelegraph query` / `messages` / `unread` strictly to [Uniform query and outbound status](../../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md):
+  - `src/server/http.rs`, `src/protocol/http.rs`, and `BrokerClient` (`src/client/mod.rs`) expose loopback endpoints for authenticated write and wait operations while leaving `POST /query` and `agentelegraph query` / `messages` / `unread` strictly to the uniform query surface (`docs/cli-and-mcp.md`):
     - `POST /messages/send`: delegates to `BrokerService::send_message` (supporting `to_session`, `to_filter`, `dry_run`, and `wait_reply_seconds`).
     - `POST /messages/wait`: delegates to `BrokerService::wait_for_message` with request-drop cancellation.
     - `POST /messages/revoke`: delegates to `BrokerService::revoke_message`.

@@ -2,7 +2,6 @@
 state: proposed
 needs:
   - 06 Plugin runtime and config/goal
-  - 04 Uniform query and outbound status/goal
   - 05 Unread timeout alerts/goal
   - storage-capability-contract
   - broker-store-boundary
@@ -38,7 +37,7 @@ Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/
 
 ## Architecture and domain split
 
-This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md), and [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md) so the external storage RPC wire contract and conformance suite are defined once against the final `BrokerStore` surface:
+This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) and [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md) (on top of the uniform `query` and `caller_awareness` store boundary in `src/storage/mod.rs`) so the external storage RPC wire contract and conformance suite are defined once against the final `BrokerStore` surface:
 
 - **Protocol:** v1 `storage/*` JSON-RPC 2.0 wire contract covering `health_metrics`, `register` (with `mode` and any optional Plan `10` session metadata), `mark_session_exited`, `verify_session_secret`, `get_session`, `query`, `caller_awareness`, `send_message` (with `unread_alert_at` plus idempotency and ack-lease fields), `drain_unread`, `drain_matching_reply`, `revoke_message`, `claim_due_unread_alerts`, `prune_expired`, `mcp_sessions` persistence, and multi-bot operations (`list_messages`, `ack_message`, `get_message`, ack leases, `activity_snapshot`).
 - **Runtime:** backend-agnostic `StorageError` and async `StorageBackend` boundary keeping built-in SQLite at zero IPC via `spawn_blocking`, plus `ExternalPluginStore` adapting `SupervisedPluginClient` to `StorageBackend`.
@@ -49,7 +48,6 @@ This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin
 ```mermaid
 flowchart LR
   runtime["Plugin runtime and config"]
-  query["Uniform query and outbound status"]
   alerts["Unread timeout alerts"]
   contract["Protocol (storage/* contract)"]
   boundary["Runtime (async StorageBackend and SQLite)"]
@@ -59,7 +57,6 @@ flowchart LR
   packaging["Packaging (Nix module and plugin guide)"]
 
   runtime --> contract
-  query --> contract
   alerts --> contract
   contract --> boundary
   boundary --> external

@@ -54,7 +54,7 @@ Synchronous peer queries (`ask` a peer and await its answer) currently consume t
 
 Verbatim echoing of `rendered` Markdown cards wastes LLM output tokens on every broker action.
 
-- **Ownership split with [Uniform query and outbound status](../04%20Uniform%20query%20and%20outbound%20status/_0-overview.md):** Plan `04` owns quoted-metadata `toolSummary` templates on the consolidated five-tool catalog (`register`, `query`, `send`, `revoke`, `wait`) and `CommandEnvelope<T>` / `caller_awareness`.
+- **Ownership split with uniform query and outbound status (`docs/cli-and-mcp.md`):** The landed uniform query surface owns quoted-metadata `toolSummary` templates on the consolidated MCP tool catalog (`register`, `query`, `send`, `revoke`, `wait`, `ack`) and `CommandEnvelope<T>` / `caller_awareness`.
   Plan `11` owns `echo_rendered: false` suppression of redundant `rendered` Markdown strings plus harness-native card rendering in Antigravity (`metadata.user_markdown`), Claude Code (`PostToolUse` `systemMessage`), and OpenCode (TUI toast).
 - **Why Antigravity uses a local display side-buffer read by `PostInvocation` / `PreInvocation`:** documented Antigravity `PostToolUse` hooks do not receive the original tool result on stdin and support only `overwriteResult`, not `injectSteps`.
   `SessionStart`, `PreInvocation`, and `PostInvocation` do support `injectSteps` with `systemMessage: ""` and `metadata.user_markdown`, so hooks and `mcp-proxy` write completed cards to an owner-only per-conversation pending-display queue that `PostInvocation` / `PreInvocation` flushes inline with zero model tokens.

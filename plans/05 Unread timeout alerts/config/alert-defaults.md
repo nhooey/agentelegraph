@@ -1,7 +1,5 @@
 ---
 state: implemented
-needs:
-  - 04 Uniform query and outbound status/command-envelope-and-awareness
 touches:
   - config/defaults.yaml
   - config/schema.yaml
