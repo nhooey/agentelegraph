@@ -207,6 +207,8 @@ mod tests {
             vendor: ClientVendor::parse("antigravity").unwrap(),
             workspace: "/repo".to_owned(),
             description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
             supports_claude_channel: false,
             mode,
             status,
