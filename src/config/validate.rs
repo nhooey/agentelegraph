@@ -7,8 +7,9 @@ use crate::core::{
 };
 
 use super::model::{
-    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MultiplexerPluginConfig,
-    PolicyConfig, StaticIdentityConfig, StorageBackendConfig,
+    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig,
+    MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig, PolicyConfig, StaticIdentityConfig,
+    StorageBackendConfig,
 };
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
@@ -82,19 +83,25 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             "must be >= 1",
         ));
     }
+    if config.messages.unread_alert_poll_interval_ms < MIN_UNREAD_ALERT_POLL_INTERVAL_MS {
+        return Err(invalid_value(
+            "messages.unread_alert_poll_interval_ms",
+            config.messages.unread_alert_poll_interval_ms.to_string(),
+            format!("must be >= {MIN_UNREAD_ALERT_POLL_INTERVAL_MS}"),
+        ));
+    }
     for (key, value) in [
         ("display.register_prefix", &config.display.register_prefix),
         ("display.inbound_prefix", &config.display.inbound_prefix),
         ("display.outbound_prefix", &config.display.outbound_prefix),
         ("display.sessions_prefix", &config.display.sessions_prefix),
+        (
+            "display.unread_alert_prefix",
+            &config.display.unread_alert_prefix,
+        ),
     ] {
         if value.trim().is_empty() {
-            return Err(ConfigError::InvalidValue {
-                key: key.to_owned(),
-                value: value.clone(),
-                reason: "must not be empty".to_owned(),
-                source: None,
-            });
+            return Err(invalid_value(key, value.clone(), "must not be empty"));
         }
     }
     if (config.display.underline_headers || config.display.frame_body)

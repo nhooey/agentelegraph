@@ -253,6 +253,7 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         default_ack_timeout_seconds: 25,
         redeliver_on_ack_timeout: false,
         max_delivery_attempts: 3,
+        ..MessagesConfig::default()
     };
     let options = BrokerOptions::new(sessions_config, shipped_display_format())
         .with_messages_config(messages_config)

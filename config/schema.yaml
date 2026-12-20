@@ -16,7 +16,7 @@ properties:
     description: Broker logging settings.
     $ref: '#/$defs/LoggingConfig'
   messages:
-    description: Message delivery, acknowledgment lease, and redelivery settings.
+    description: Message delivery, acknowledgment lease, redelivery, and unread-alert settings.
     $ref: '#/$defs/MessagesConfig'
   plugins:
     description: Unified plugin configuration for storage backends and multiplexer integrations.
@@ -128,12 +128,17 @@ $defs:
       underline_headers:
         description: Render a decorative underline beneath message headers when `display.frame_body` is false or the body is empty.
         type: boolean
+      unread_alert_prefix:
+        description: Non-empty prefix rendered before unread-timeout alert banners.
+        type: string
+        minLength: 1
     additionalProperties: false
     required:
     - register_prefix
     - inbound_prefix
     - outbound_prefix
     - sessions_prefix
+    - unread_alert_prefix
     - session_emoji
     - thread_emoji
     - sequence_emoji
@@ -219,7 +224,7 @@ $defs:
     required:
     - level
   MessagesConfig:
-    description: Message delivery, acknowledgment lease, and redelivery configuration under `messages`.
+    description: Message delivery, acknowledgment lease, redelivery, and unread-alert configuration under `messages`.
     type: object
     properties:
       default_ack_timeout_seconds:
@@ -227,6 +232,11 @@ $defs:
         type: integer
         format: uint64
         minimum: 1
+      default_unread_alert_after_seconds:
+        description: Default unread-timeout alert delay in seconds applied when `notify_if_unread_after_seconds` is omitted (`0` disables default unread timeout alerts broker-wide).
+        type: integer
+        format: uint64
+        minimum: 0
       max_delivery_attempts:
         description: 'Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).'
         type: integer
@@ -235,11 +245,18 @@ $defs:
       redeliver_on_ack_timeout:
         description: Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait_for_message` (capped by `max_delivery_attempts`).
         type: boolean
+      unread_alert_poll_interval_ms:
+        description: Upper bound in milliseconds on how often the background unread-alert sweeper polls storage for due deadlines (>= 100).
+        type: integer
+        format: uint64
+        minimum: 100
     additionalProperties: false
     required:
     - default_ack_timeout_seconds
     - redeliver_on_ack_timeout
     - max_delivery_attempts
+    - default_unread_alert_after_seconds
+    - unread_alert_poll_interval_ms
   MultiplexerFallback:
     description: Fallback terminal title mechanism used when no multiplexer plugin matches `detect`.
     oneOf:

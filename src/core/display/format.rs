@@ -58,6 +58,9 @@ pub struct DisplayFormat {
     /// Non-empty prefix rendered before active session listings.
     #[schemars(length(min = 1))]
     pub sessions_prefix: String,
+    /// Non-empty prefix rendered before unread-timeout alert banners.
+    #[schemars(length(min = 1))]
+    pub unread_alert_prefix: String,
     /// Emoji denoter placed before session identifiers and session counts (empty disables the denoter).
     pub session_emoji: String,
     /// Emoji denoter placed before thread subjects (empty disables the denoter).

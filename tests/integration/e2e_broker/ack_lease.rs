@@ -30,6 +30,7 @@ async fn e2e_ack_lease_crash_visibility_default_no_redelivery_and_cli_surfaces()
         default_ack_timeout_seconds: 30,
         redeliver_on_ack_timeout: false,
         max_delivery_attempts: 3,
+        ..MessagesConfig::default()
     };
     let options = TestServer::default_broker_options()
         .with_clock(clock.clone())
@@ -367,6 +368,7 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         default_ack_timeout_seconds: 20,
         redeliver_on_ack_timeout: true,
         max_delivery_attempts: 3,
+        ..MessagesConfig::default()
     };
     let options = TestServer::default_broker_options()
         .with_clock(clock.clone())
