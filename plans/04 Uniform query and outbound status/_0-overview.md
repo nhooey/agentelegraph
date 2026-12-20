@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - query-model-and-predicates
   - command-envelope-and-awareness
@@ -9,7 +9,6 @@ needs:
   - http-query-endpoint
   - uniform-query-cli
   - plugins-hooks-docs-and-tests
-observed-commit: 9c9f6b6
 ---
 
 # Uniform query and outbound status

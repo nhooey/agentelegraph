@@ -397,7 +397,9 @@ impl QueryParams {
         let messages = has_message_filter.then_some(MessageFilter {
             from_session,
             to_session,
+            peer: None,
             thread_id,
+            since_id: None,
             state,
             created_after_ms,
             created_before_ms,
@@ -479,7 +481,7 @@ const fn is_zero_u32(value: &u32) -> bool {
 
 /// Lean delivery metadata for an outbound message in [`SendMessageResponse`].
 ///
-/// Omits `body` because the caller just supplied it in the `send_message` request.
+/// Omits `body` because the caller just supplied it in the `send` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessageSummary {
     pub id: MessageId,

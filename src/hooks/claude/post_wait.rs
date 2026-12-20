@@ -1,22 +1,21 @@
-//! Claude Code `PostToolUse` programmatic display hook handler (`wait_for_message`,
-//! `send_message`, `revoke_message`, and `list_sessions`).
+//! Claude Code `PostToolUse` programmatic display hook handler (`wait`, `send`,
+//! `revoke`, `query`, and `ack`).
 
 use serde_json::{Value, json};
 
 use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
-use crate::hooks::{
-    is_wait_for_message_tool_name, matches_mcp_tool_name, unwrap_tool_response_json_matching,
-};
+use crate::hooks::{is_wait_tool_name, matches_mcp_tool_name, unwrap_tool_response_json_matching};
 use crate::util::now_unix_ms;
 
 use super::ClaudePostToolUsePayload;
 
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait_for_message`, `send_message`,
-/// `revoke_message`, or `list_sessions` using `fmt`.
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `wait`, `send`, `revoke`,
+/// `query`, or `ack` using `fmt`.
 ///
 /// Returns `Some({"systemMessage": "..."})` when a programmatic confirmation or inbound
-/// message card should be displayed, or `None` for timeouts, empty batches, `echo_rendered: true`,
-/// unknown tools, or unparseable payloads so the hook never fails a tool call.
+/// message card should be displayed (including any piggybacked `caller_awareness` footer),
+/// or `None` for timeouts, empty batches, `echo_rendered: true`, unknown tools, or
+/// unparseable payloads so the hook never fails a tool call.
 pub fn evaluate_post_wait_for_message_with_style(
     raw_json: &str,
     fmt: &DisplayFormat,
@@ -24,27 +23,23 @@ pub fn evaluate_post_wait_for_message_with_style(
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
     let tool = payload.tool_name.as_str();
 
-    if tool.is_empty() || is_wait_for_message_tool_name(tool) {
+    if tool.is_empty() || is_wait_tool_name(tool) {
         let envelope = unwrap_tool_response_json_matching(&payload.tool_response, |map| {
             map.contains_key("messages")
         })?;
         if envelope.get("echo_rendered").and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let formatted = format_tool_result_card(
-            "wait_for_message",
-            &envelope,
-            fmt,
-            RenderTarget::Plain,
-            now_unix_ms(),
-        )?;
+        let formatted =
+            format_tool_result_card("wait", &envelope, fmt, RenderTarget::Plain, now_unix_ms())?;
         return Some(json!({ "systemMessage": formatted }));
     }
 
-    let is_send = matches_mcp_tool_name(tool, "send_message");
-    let is_revoke = matches_mcp_tool_name(tool, "revoke_message");
-    let is_list = matches_mcp_tool_name(tool, "list_sessions");
-    if !is_send && !is_revoke && !is_list {
+    let is_send = matches_mcp_tool_name(tool, "send");
+    let is_revoke = matches_mcp_tool_name(tool, "revoke");
+    let is_query = matches_mcp_tool_name(tool, "query");
+    let is_ack = matches_mcp_tool_name(tool, "ack");
+    if !is_send && !is_revoke && !is_query && !is_ack {
         return None;
     }
 
@@ -53,10 +48,10 @@ pub fn evaluate_post_wait_for_message_with_style(
             map.contains_key("message")
                 || map.contains_key("deliveries")
                 || map.contains_key("matched_sessions")
-        } else if is_revoke {
+        } else if is_revoke || is_ack {
             map.contains_key("message")
         } else {
-            map.contains_key("sessions")
+            map.contains_key("view") && map.contains_key("items")
         }
     })?;
 
@@ -79,7 +74,7 @@ mod tests {
     #[test]
     fn post_wait_for_message_formats_direct_object_and_thread_id() {
         let payload = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "timed_out": false,
                 "messages": [
@@ -143,7 +138,7 @@ mod tests {
             .config
             .display;
         let wrapped_object = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "content": [
                     { "type": "text", "text": inner }
@@ -157,7 +152,7 @@ mod tests {
         );
 
         let wrapped_array = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": [
                 { "type": "text", "text": inner }
             ]
@@ -176,7 +171,7 @@ mod tests {
             .config
             .display;
         let timed_out = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "timed_out": true,
                 "messages": []
@@ -189,7 +184,7 @@ mod tests {
         );
 
         let other_tool = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__list_sessions",
+            "tool_name": "mcp__other__wait",
             "tool_response": {
                 "messages": [{ "id": 1, "from_session": "a", "body": "b" }]
             }
@@ -246,7 +241,7 @@ mod tests {
         assert_eq!(wire_json["messages"][0]["body"], "Single copy body");
 
         let payload = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "content": [
                     { "type": "text", "text": serde_json::to_string(&response).unwrap() }
@@ -270,7 +265,7 @@ mod tests {
             .display;
 
         let send_payload = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__send_message",
+            "tool_name": "mcp__agentelegraph__send",
             "tool_response": {
                 "message": {
                     "id": 5,
@@ -292,7 +287,7 @@ mod tests {
         assert_eq!(send_out, "📤 ❯❯❯ 🤖·agy-1  🧵·\"Status\"  🔖·5");
 
         let revoke_payload = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__revoke_message",
+            "tool_name": "mcp__agentelegraph__revoke",
             "tool_response": {
                 "message": {
                     "id": 5,
@@ -314,9 +309,10 @@ mod tests {
         assert_eq!(revoke_out, "↩️ ❯ 🤖·agy-1  🔖·5 revoked");
 
         let list_payload = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__list_sessions",
+            "tool_name": "mcp__agentelegraph__query",
             "tool_response": {
-                "sessions": [
+                "view": "sessions",
+                "items": [
                     {
                         "session_id": "agy-1",
                         "vendor": "antigravity",
@@ -324,7 +320,11 @@ mod tests {
                         "workspace": "/repo"
                     }
                 ],
-                "echo_rendered": false
+                "echo_rendered": false,
+                "caller_awareness": {
+                    "pending_outbound_total": 0,
+                    "pending_inbound_count": 2
+                }
             }
         })
         .to_string();
@@ -335,10 +335,33 @@ mod tests {
             .to_owned();
         assert!(list_out.contains("📋 ❯ 🤖·1"), "got: {list_out}");
         assert!(list_out.contains("agy-1"), "got: {list_out}");
+        assert!(
+            list_out.contains("2 unread"),
+            "expected caller_awareness footer, got: {list_out}"
+        );
+
+        let ack_payload = serde_json::json!({
+            "tool_name": "mcp__agentelegraph__ack",
+            "tool_response": {
+                "message": {
+                    "id": 9,
+                    "ack_state": "finished",
+                    "ack_note": "done"
+                },
+                "echo_rendered": false
+            }
+        })
+        .to_string();
+        let ack_out = evaluate_post_wait_for_message_with_style(&ack_payload, &default_fmt)
+            .unwrap()["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(ack_out, "✅ ❯ 🔖·9 finished (done)");
 
         // echo_rendered: true suppresses duplicate hook systemMessage.
         let echo_true_send = serde_json::json!({
-            "tool_name": "mcp__agentelegraph__send_message",
+            "tool_name": "mcp__agentelegraph__send",
             "tool_response": {
                 "message": {
                     "id": 6,

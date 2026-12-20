@@ -68,7 +68,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
         let resp = cancel_waiter_client
             .post_tool_call_stream(
                 wait_request_id,
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-cancel",
                     "session_secret": secret_for_cancel,
@@ -98,7 +98,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
     // Send a message after cancellation; it must remain unread and be delivered to the next waiter.
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-cancel",
                 "body": "after mcp cancel"
@@ -108,7 +108,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 
     let drained_after_cancel = agy
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "timeout_seconds": 0
             }),
@@ -127,7 +127,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
     let stale_task = tokio::spawn(async move {
         stale_client
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-cancel",
                     "session_secret": secret_for_stale,
@@ -146,7 +146,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
     let live_task = tokio::spawn(async move {
         live_client
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-cancel",
                     "session_secret": secret_for_live,
@@ -165,7 +165,7 @@ async fn e2e_wait_for_message_cancellation_and_superseding() {
 
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-cancel",
                 "body": "delivered to reconnected waiter"
@@ -225,7 +225,7 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         let resp = waiter_client
             .post_tool_call_stream(
                 99,
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-delete-mcp",
                     "session_secret": agy_secret,
@@ -262,7 +262,7 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
     // Messages sent after DELETE /mcp must stay queued in SQLite for the next drain.
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-delete-mcp",
                 "body": "intact after delete mcp"
@@ -270,9 +270,7 @@ async fn e2e_delete_mcp_session_cancels_parked_wait_for_message_and_clears_hub()
         )
         .await;
 
-    let drained = agy
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
-        .await;
+    let drained = agy.call_tool("wait", json!({ "timeout_seconds": 0 })).await;
     assert_eq!(drained["timed_out"], false);
     assert_eq!(drained["echo_rendered"], false);
     assert_eq!(drained["messages"][0]["body"], "intact after delete mcp");
@@ -327,7 +325,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     let wait_task = tokio::spawn(async move {
         agy_waiter
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-exit",
                     "session_secret": secret_for_wait,
@@ -361,7 +359,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
 
     // Messages sent after cancellation must remain intact in SQLite for the next drain.
     peer.call_tool(
-        "send_message",
+        "send",
         json!({
             "to_session": "agy-exit",
             "body": "intact after http cancel"
@@ -369,9 +367,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     )
     .await;
 
-    let drained = agy
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
-        .await;
+    let drained = agy.call_tool("wait", json!({ "timeout_seconds": 0 })).await;
     assert_ne!(drained["cancelled"], true);
     assert_eq!(drained["timed_out"], false);
     assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
@@ -384,7 +380,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     let task_a = tokio::spawn(async move {
         waiter_a
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-exit",
                     "session_secret": agy_secret,
@@ -396,7 +392,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     let task_b = tokio::spawn(async move {
         waiter_b
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "codex-peer",
                     "session_secret": peer_secret,
@@ -491,7 +487,7 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     let resp = waiter
         .post_tool_call_stream(
             99,
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "agy-idle",
                 "session_secret": agy_secret,
@@ -520,7 +516,7 @@ async fn e2e_idle_streams_receive_sse_keep_alive_and_stay_open() {
     // Now deliver a message and confirm the same parked SSE stream finishes cleanly with it.
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-idle",
                 "body": "arrived after keep-alive frames"

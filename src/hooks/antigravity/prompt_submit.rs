@@ -285,7 +285,7 @@ async fn attempt_retire_previous_session(broker_base_url: &str, previous_session
 ///
 /// - Fast-exits with `{}` whenever `invocationNum > 0`.
 /// - On `invocationNum == 0`, atomically drains any pending Markdown display cards queued for
-///   this conversation (for example from a completed background `wait_for_message` via
+///   this conversation (for example from a completed background `wait` via
 ///   `mcp-proxy`) and emits `injectSteps` carrying `systemMessage: ""` + `metadata.user_markdown`.
 /// - For `/agentelegraph register` prompts (deduplicated per turn window), synchronizes
 ///   `ConversationService`, updates `state_cache.rs`, records timing + surface mapping, calls
@@ -1170,13 +1170,10 @@ mod tests {
             msg.contains("skip running `agentelegraph session-title`"),
             "cached matching title should skip session-title on --continue: {msg}"
         );
-        assert!(
-            msg.contains("wait_for_message(timeout_seconds: -1)"),
-            "got: {msg}"
-        );
+        assert!(msg.contains("wait(timeout_seconds: -1)"), "got: {msg}");
 
         // 2. Explicit rename via plugin-namespaced slash command clears stale cached title
-        // so parallel session-title --set and wait_for_message do not conflict in PreToolUse.
+        // so parallel session-title --set and wait do not conflict in PreToolUse.
         let rename_payload = json!({
             "conversationId": "conv-cont",
             "cwd": ws.path().to_string_lossy(),
@@ -1243,7 +1240,7 @@ mod tests {
             "got: {stale_msg}"
         );
         assert!(
-            stale_msg.contains("wait_for_message(timeout_seconds: -1)"),
+            stale_msg.contains("wait(timeout_seconds: -1)"),
             "got: {stale_msg}"
         );
 

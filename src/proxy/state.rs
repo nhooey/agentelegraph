@@ -54,24 +54,21 @@ pub enum ToolRetryPolicy {
 #[must_use]
 pub fn classify_tool_retry_policy(tool_name: &str) -> ToolRetryPolicy {
     match tool_name {
-        "wait_for_message" | "wait" | "register" | "list_sessions" | "query" | "revoke_message"
-        | "revoke" => ToolRetryPolicy::AlwaysRetry,
-        "send_message" | "send" | "ack_message" | "ack" => ToolRetryPolicy::PreSendOnly,
+        "wait" | "register" | "query" | "revoke" => ToolRetryPolicy::AlwaysRetry,
+        "send" | "ack" => ToolRetryPolicy::PreSendOnly,
         _ => ToolRetryPolicy::Never,
     }
 }
 
 /// Classifies the safe retry boundary for an MCP `tools/call` invocation, upgrading
-/// single-recipient `send_message` / `send` calls carrying a valid `idempotency_key`
+/// single-recipient `send` calls carrying a valid `idempotency_key`
 /// (and no `to_filter`) to [`ToolRetryPolicy::AlwaysRetry`].
 #[must_use]
 pub fn classify_tool_call_retry_policy(
     tool_name: &str,
     arguments: Option<&Value>,
 ) -> ToolRetryPolicy {
-    if matches!(tool_name, "send_message" | "send")
-        && is_idempotent_single_recipient_send(arguments)
-    {
+    if tool_name == "send" && is_idempotent_single_recipient_send(arguments) {
         return ToolRetryPolicy::AlwaysRetry;
     }
     classify_tool_retry_policy(tool_name)
@@ -111,10 +108,10 @@ pub fn classify_method_retry_policy(method: &str, params: Option<&Value>) -> Too
     }
 }
 
-/// Returns `true` when `tool_name` is `wait_for_message` (or future Plan 04 alias `wait`).
+/// Returns `true` when `tool_name` is `wait`.
 #[must_use]
 pub fn is_wait_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "wait_for_message" | "wait")
+    tool_name == "wait"
 }
 
 /// Returns `true` when `tool_name` is `register`.
@@ -198,7 +195,7 @@ impl UpstreamFailure {
     }
 }
 
-/// Disposition of an upstream `wait_for_message` / `wait` `tools/call` result.
+/// Disposition of an upstream `wait` `tools/call` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitResponseDisposition {
     /// Broker is shutting down/restarting (`broker_restarting: true` with no delivered messages);
@@ -209,7 +206,7 @@ pub enum WaitResponseDisposition {
     ForwardDownstream,
 }
 
-/// Classifies a `tools/call` JSON-RPC `"result"` object for `wait_for_message` / `wait`.
+/// Classifies a `tools/call` JSON-RPC `"result"` object for `wait`.
 #[must_use]
 pub fn classify_wait_tool_result(result: &Value) -> WaitResponseDisposition {
     let Ok(payload) = unwrap_tool_call_result(result) else {
@@ -231,7 +228,7 @@ pub fn classify_wait_tool_result(result: &Value) -> WaitResponseDisposition {
     }
 }
 
-/// Adjusts a `wait_for_message` `timeout_seconds` argument by `elapsed` wall-clock time
+/// Adjusts a `wait` `timeout_seconds` argument by `elapsed` wall-clock time
 /// when resuming after a broker restart.
 ///
 /// - `None` stays `None` (broker default).
@@ -361,7 +358,7 @@ impl SessionIdentity {
         update_opt_string(&mut self.session_secret, payload.get("session_secret"));
     }
 
-    /// Captures fields from an outgoing `wait_for_message` / `wait` tool call.
+    /// Captures fields from an outgoing `wait` tool call.
     pub fn observe_wait_request(&mut self, args: &Value) {
         update_opt_string(&mut self.session_id, args.get("session_id"));
         update_opt_string(&mut self.session_secret, args.get("session_secret"));
@@ -371,7 +368,7 @@ impl SessionIdentity {
         update_opt_string(&mut self.mode, args.get("mode"));
     }
 
-    /// Captures `session_secret` returned by an auto-registering `wait_for_message` call.
+    /// Captures `session_secret` returned by an auto-registering `wait` call.
     pub fn observe_wait_response(&mut self, tool_result: &Value) {
         let Ok(payload) = unwrap_tool_call_result(tool_result) else {
             return;
@@ -379,15 +376,21 @@ impl SessionIdentity {
         update_opt_string(&mut self.session_secret, payload.get("session_secret"));
     }
 
-    /// Captures `from_session` and `session_secret` from `send_message` / `revoke_message`.
+    /// Captures `from_session` and `session_secret` from `send` / `revoke`.
     pub fn observe_sender_request(&mut self, args: &Value) {
         update_opt_string(&mut self.session_id, args.get("from_session"));
         update_opt_string(&mut self.session_secret, args.get("session_secret"));
     }
 
-    /// Captures `session_id` and `session_secret` from `ack_message` / `ack`.
+    /// Captures `session_id` and `session_secret` from `ack`.
     pub fn observe_ack_request(&mut self, args: &Value) {
         update_opt_string(&mut self.session_id, args.get("session_id"));
+        update_opt_string(&mut self.session_secret, args.get("session_secret"));
+    }
+
+    /// Captures `caller_session` and `session_secret` from `query`.
+    pub fn observe_query_request(&mut self, args: &Value) {
+        update_opt_string(&mut self.session_id, args.get("caller_session"));
         update_opt_string(&mut self.session_secret, args.get("session_secret"));
     }
 
@@ -413,7 +416,7 @@ impl SessionIdentity {
     /// Builds `register` tool arguments for re-binding or re-registering after a broker restart.
     ///
     /// Returns `None` when `vendor` and `workspace` have not been observed yet (for example,
-    /// a session pre-registered via HTTP before the first MCP `wait_for_message`).
+    /// a session pre-registered via HTTP before the first MCP `wait`).
     #[must_use]
     pub fn rebind_register_arguments(&self) -> Option<Value> {
         let vendor = self.vendor.as_deref()?;
@@ -439,7 +442,7 @@ impl SessionIdentity {
         Some(Value::Object(map))
     }
 
-    /// Rewrites `wait_for_message` arguments for a post-restart resume:
+    /// Rewrites `wait` arguments for a post-restart resume:
     /// adjusts finite `timeout_seconds` by `elapsed` and fills missing identity fields
     /// so the resumed call authenticates and re-binds cleanly on a fresh `Mcp-Session-Id`.
     #[must_use]
@@ -508,17 +511,13 @@ impl ProxyState {
 
     /// Updates cached session identity from an outgoing `tools/call` request.
     pub fn observe_tool_call_request(&mut self, tool_name: &str, args: &Value) {
-        if is_register_tool(tool_name) {
-            self.identity.observe_register_request(args);
-        } else if is_wait_tool(tool_name) {
-            self.identity.observe_wait_request(args);
-        } else if matches!(
-            tool_name,
-            "send_message" | "send" | "revoke_message" | "revoke"
-        ) {
-            self.identity.observe_sender_request(args);
-        } else if matches!(tool_name, "ack_message" | "ack") {
-            self.identity.observe_ack_request(args);
+        match tool_name {
+            "register" => self.identity.observe_register_request(args),
+            "wait" => self.identity.observe_wait_request(args),
+            "send" | "revoke" => self.identity.observe_sender_request(args),
+            "ack" => self.identity.observe_ack_request(args),
+            "query" => self.identity.observe_query_request(args),
+            _ => {}
         }
     }
 
@@ -719,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_boundary_blocks_mid_flight_send_message_and_allows_idempotent_tools() {
+    fn retry_boundary_blocks_mid_flight_send_and_allows_idempotent_tools() {
         let pre_connect = UpstreamFailure::PreConnect {
             message: "connection refused".to_owned(),
         };
@@ -739,8 +738,8 @@ mod tests {
             body_preview: "forbidden".to_owned(),
         };
 
-        // send_message / send / ack_message / ack: retry ONLY on PreConnect, never mid-flight or HTTP status.
-        for pre_send_tool in ["send_message", "send", "ack_message", "ack"] {
+        // send / ack: retry ONLY on PreConnect, never mid-flight or HTTP status.
+        for pre_send_tool in ["send", "ack"] {
             let policy = classify_tool_retry_policy(pre_send_tool);
             assert_eq!(policy, ToolRetryPolicy::PreSendOnly);
             assert!(pre_connect.is_retryable(policy));
@@ -752,15 +751,7 @@ mod tests {
 
         // Idempotent / read-only tools: retry on PreConnect, MidFlightDisconnect, 404/502/503,
         // but never on permanent 403.
-        for safe_tool in [
-            "wait_for_message",
-            "wait",
-            "register",
-            "list_sessions",
-            "query",
-            "revoke_message",
-            "revoke",
-        ] {
+        for safe_tool in ["wait", "register", "query", "revoke"] {
             let policy = classify_tool_retry_policy(safe_tool);
             assert_eq!(policy, ToolRetryPolicy::AlwaysRetry);
             assert!(pre_connect.is_retryable(policy));
@@ -770,17 +761,17 @@ mod tests {
             assert!(!http_403.is_retryable(policy));
         }
 
-        // Unknown tools: never retry.
-        assert_eq!(
-            classify_tool_retry_policy("custom_side_effect"),
-            ToolRetryPolicy::Never
-        );
+        // Unknown / retired legacy tools: never retry.
+        for unknown in ["custom_side_effect", "send_message", "wait_for_message"] {
+            assert_eq!(classify_tool_retry_policy(unknown), ToolRetryPolicy::Never);
+        }
         assert!(!pre_connect.is_retryable(ToolRetryPolicy::Never));
     }
 
     #[test]
     fn method_retry_policy_upgrades_keyed_single_send_only() {
-        for send_tool in ["send_message", "send"] {
+        let send_tool = "send";
+        {
             // Single-recipient with valid idempotency_key -> AlwaysRetry.
             let keyed = json!({
                 "name": send_tool,

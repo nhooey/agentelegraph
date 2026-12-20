@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Mock `agy` binary used by `tests/mux_e2e_driver.rs` inside a real `tmux` pane to
 # verify that `agentelegraph launch agy` detects `agy`'s exit banner over the PTY,
-# cancels a real parked `wait_for_message(timeout_seconds: -1)` call on the broker,
+# cancels a real parked `wait(timeout_seconds: -1)` call on the broker,
 # and lets the pane exit promptly with status 0 instead of hanging.
 
 broker_url="${MOCK_AGY_BROKER_URL:?MOCK_AGY_BROKER_URL must be set}"
@@ -53,12 +53,12 @@ curl --silent --show-error --fail --noproxy '*' \
 	--data "$register_payload" \
 	"$broker_url/mcp"
 
-# Park a real infinite `wait_for_message(timeout_seconds: -1)` call in the background.
+# Park a real infinite `wait(timeout_seconds: -1)` call in the background.
 curl --silent --show-error --noproxy '*' --max-time 8 \
 	--header 'Accept: application/json, text/event-stream' \
 	--header 'Content-Type: application/json' \
 	--header "Mcp-Session-Id: $mcp_sid" \
-	--data '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait_for_message","arguments":{"timeout_seconds":-1}}}' \
+	--data '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait","arguments":{"timeout_seconds":-1}}}' \
 	"$broker_url/mcp" >"$wait_output" &
 wait_pid="$!"
 

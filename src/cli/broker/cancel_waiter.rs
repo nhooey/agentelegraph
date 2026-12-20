@@ -81,10 +81,7 @@ pub async fn run(
             }
         },
         (false, Ok(payload)) => {
-            println!(
-                "Cancelled {} parked wait_for_message listener(s).",
-                payload.cancelled
-            );
+            println!("Cancelled {} parked wait listener(s).", payload.cancelled);
         }
         (false, Err(api_err)) => {
             eprintln!(

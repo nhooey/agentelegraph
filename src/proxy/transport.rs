@@ -307,7 +307,7 @@ impl UpstreamTransport {
 }
 
 /// Maps a [`reqwest::Error`] into [`UpstreamFailure`], distinguishing pre-connect
-/// errors (`is_connect()`) from mid-flight disconnects so non-idempotent `send_message`
+/// errors (`is_connect()`) from mid-flight disconnects so non-idempotent `send`
 /// retries remain strictly pre-send only.
 pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamFailure {
     if err.is_connect() {
@@ -921,7 +921,7 @@ mod tests {
             now_ms: 2_000,
         };
         assert!(!enqueue_antigravity_display_card_with_context(
-            "send_message",
+            "send",
             &send_result,
             &claude_ctx,
         ));
@@ -952,14 +952,14 @@ mod tests {
             now_ms: 2_001,
         };
         assert!(!enqueue_antigravity_display_card_with_context(
-            "send_message",
+            "send",
             &echo_true_result,
             &agy_ctx,
         ));
 
         // Antigravity with echo_rendered: false enqueues Markdown card.
         assert!(enqueue_antigravity_display_card_with_context(
-            "send_message",
+            "send",
             &send_result,
             &agy_ctx,
         ));
@@ -1010,7 +1010,7 @@ mod tests {
         let mut legacy_result = make_send_result();
         assert_eq!(
             handle_antigravity_display_with_context(
-                "send_message",
+                "send",
                 &mut legacy_result,
                 &ctx,
                 Some("cli-1.5.26"),
@@ -1029,7 +1029,7 @@ mod tests {
         let mut modern_result = make_send_result();
         assert_eq!(
             handle_antigravity_display_with_context(
-                "send_message",
+                "send",
                 &mut modern_result,
                 &ctx,
                 Some("cli-1.5.29"),
@@ -1042,7 +1042,7 @@ mod tests {
         let drained = drain_display_cards(&state_dir, "conv-ver").unwrap();
         assert!(drained.contains("📤 ❯❯❯"), "got: {drained}");
 
-        // Empty wait_for_message timeout/cancel is left untouched even pre-1.5.29.
+        // Empty wait timeout/cancel is left untouched even pre-1.5.29.
         let mut empty_wait = json!({
             "content": [{
                 "type": "text",
@@ -1056,7 +1056,7 @@ mod tests {
         });
         assert_eq!(
             handle_antigravity_display_with_context(
-                "wait_for_message",
+                "wait",
                 &mut empty_wait,
                 &ctx,
                 Some("cli-1.5.26"),

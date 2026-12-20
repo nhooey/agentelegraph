@@ -6,8 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
-use agentelegraph::core::RecipientStatus;
-use agentelegraph::protocol::http::SessionSummaryDto;
+use agentelegraph::core::{Query, QueryResponse, RecipientStatus, SessionQueryRow};
 use agentelegraph::util::path::{find_on_path, is_executable_file};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -270,11 +269,30 @@ pub(crate) fn query_sqlite_delivered_message_timing(
     .ok()
 }
 
-/// Returns true if `session_id` currently reports `status == RecipientStatus::Listening` on `GET /sessions`.
-pub(crate) fn session_is_listening(sessions: &[SessionSummaryDto], session_id: &str) -> bool {
-    sessions.iter().any(|s| {
-        s.session_id.as_str() == session_id && s.status == Some(RecipientStatus::Listening)
-    })
+/// Fetches active sessions from the broker via `POST /query`.
+pub(crate) async fn query_active_sessions(
+    client: &BrokerClient,
+) -> Result<Vec<SessionQueryRow>, String> {
+    let resp = client
+        .query(&Query::default())
+        .await
+        .map_err(|err| format!("POST /query failed: {err}"))?;
+    let envelope = resp
+        .body
+        .map_err(|err| format!("POST /query error: {}", err.error))?;
+    match envelope.data {
+        QueryResponse::Sessions(sessions) => Ok(sessions),
+        other @ (QueryResponse::Messages(_)
+        | QueryResponse::Threads(_)
+        | QueryResponse::Summary(_)) => Err(format!("unexpected POST /query view: {other:?}")),
+    }
+}
+
+/// Returns true if `session_id` currently reports `status == RecipientStatus::Listening` on `POST /query`.
+pub(crate) fn session_is_listening(sessions: &[SessionQueryRow], session_id: &str) -> bool {
+    sessions
+        .iter()
+        .any(|s| s.session_id.as_str() == session_id && s.status == RecipientStatus::Listening)
 }
 
 pub(crate) fn mux_observe_for(cfg: &RunConfig) -> MuxObservedState {
@@ -307,10 +325,7 @@ pub(crate) async fn observe_state(cfg: &RunConfig, desired: &DesiredSpec) -> Obs
         if let Ok(client) = BrokerClient::from_base_url(base_url, Duration::from_secs(2)) {
             match client.healthz().await {
                 Ok(reply) if reply.is_healthy() => {
-                    let sessions = match client.sessions().await {
-                        Ok(resp) => resp.body.map(|b| b.sessions).unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    };
+                    let sessions = query_active_sessions(&client).await.unwrap_or_default();
                     (true, Some(reply.body), sessions)
                 }
                 _ => (false, None, Vec::new()),

@@ -7,7 +7,7 @@ mod tests;
 mod types;
 
 pub(crate) use observe::{
-    elapsed_ms, mux_observe_for, observe_state, pid_is_alive,
+    elapsed_ms, mux_observe_for, observe_state, pid_is_alive, query_active_sessions,
     query_sqlite_delivered_message_timing, query_sqlite_session_liveness, read_broker_port,
     read_pid_file, read_pid_state, read_process_cmdline, require_broker_bin_ready,
     resolve_broker_bin_optional, send_signal_to_pid, session_is_listening, to_compact_json,

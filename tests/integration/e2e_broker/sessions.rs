@@ -92,7 +92,7 @@ async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listen
 
     claude
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "shared-name",
                 "body": "queued before expiry"
@@ -177,7 +177,7 @@ async fn e2e_expired_session_reclaim_rotates_secret_while_live_and_active_listen
 
     // 5. Historical pending message remains drainable by the reclaimed session.
     let inbox = challenger
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
     assert!(
@@ -281,7 +281,7 @@ async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_r
     // 2. `wait_for_message` auto-register rejects `/nix/store/...` (including surrounding whitespace).
     let wait_err = client
         .call_tool_raw(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "bad-auto-register",
                 "vendor": "antigravity",
@@ -300,13 +300,13 @@ async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_r
     );
 
     // 3. Neither rejected attempt registered a session.
-    let listed = client.call_tool("list_sessions", json!({})).await;
-    assert!(listed["sessions"].as_array().unwrap().is_empty());
+    let listed = client.call_tool("query", json!({})).await;
+    assert!(listed["items"].as_array().unwrap().is_empty());
 
     // 4. Passing a real checkout path containing `nix` elsewhere succeeds via auto-register.
     let ok = client
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "good-auto-register",
                 "vendor": "antigravity",
@@ -317,8 +317,8 @@ async fn e2e_rejects_nix_store_workspace_in_register_and_wait_for_message_auto_r
         .await;
     assert_eq!(ok["timed_out"], true);
 
-    let listed_after = client.call_tool("list_sessions", json!({})).await;
-    let sessions = listed_after["sessions"].as_array().unwrap();
+    let listed_after = client.call_tool("query", json!({})).await;
+    let sessions = listed_after["items"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["session_id"], "good-auto-register");
     assert_eq!(sessions[0]["workspace"], "/repo/nix-skills");
@@ -354,7 +354,7 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
         let resp = agy_wait
             .post_tool_call_stream(
                 wait_req_id,
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-parked-auto",
                     "vendor": "antigravity",
@@ -371,8 +371,8 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
     // completed and the waiter is now parked).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let listed = recipient.call_tool("list_sessions", json!({})).await;
-        let found = listed["sessions"]
+        let listed = recipient.call_tool("query", json!({})).await;
+        let found = listed["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -396,7 +396,7 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
     //    (previously failed with `MCP connection is not bound to a session`).
     let sent = agy
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "recipient-peer",
                 "thread_id": "Bound while parked",
@@ -409,14 +409,14 @@ async fn e2e_wait_for_message_auto_register_binds_connection_immediately_while_p
 
     // 4. Recipient receives the message and replies, waking the parked `wait_for_message`.
     let drained = recipient
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
     assert_eq!(drained["messages"][0]["from_session"], "agy-parked-auto");
 
     recipient
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-parked-auto",
                 "body": "Ack!"
@@ -496,7 +496,7 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
     // Beta skips `register` and switches via `wait_for_message` with `opt-beta`'s valid secret.
     let switched_wait = beta
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "opt-beta",
                 "session_secret": opt_beta_secret,
@@ -512,7 +512,7 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
     // Subsequent `send_message` without `from_session` MUST default to `opt-beta` (not `work-beta`).
     let default_from = beta
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "peer-alpha",
                 "body": "reply after rename"
@@ -524,7 +524,7 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
     // Explicit `from_session: "opt-beta"` without `session_secret` also succeeds on the rebound connection.
     let explicit_from = beta
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "from_session": "opt-beta",
                 "to_session": "peer-alpha",
@@ -537,7 +537,7 @@ async fn bound_mcp_connection_rebinds_on_secret_verified_wait_for_message_rename
     // Calling `send_message` as the old `work-beta` without `work-beta`'s secret is rejected.
     let old_from_raw = beta
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "from_session": "work-beta",
                 "to_session": "peer-alpha",
@@ -668,7 +668,7 @@ sessions:
     // 3. Exchange messages between hank (claude-code) and agnes.
     hank_claude
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agnes",
                 "thread_id": "status",
@@ -677,7 +677,7 @@ sessions:
         )
         .await;
     let agnes_inbox = agnes
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(agnes_inbox["messages"].as_array().unwrap().len(), 1);
     assert_eq!(agnes_inbox["messages"][0]["from_session"], "hank");
@@ -692,11 +692,7 @@ sessions:
     let hank_wait_client = hank_claude.clone();
     let parked_claude_wait = tokio::spawn(async move {
         let resp = hank_wait_client
-            .post_tool_call_stream(
-                wait_req_id,
-                "wait_for_message",
-                json!({ "timeout_seconds": -1 }),
-            )
+            .post_tool_call_stream(wait_req_id, "wait", json!({ "timeout_seconds": -1 }))
             .await;
         let body = resp.text().await.unwrap();
         parse_mcp_envelope(&body).unwrap()
@@ -771,7 +767,7 @@ sessions:
     //    and inherits the pending message intact.
     agnes
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "hank",
                 "thread_id": "handoff",
@@ -799,7 +795,7 @@ sessions:
     assert_eq!(opencode_reg["unread_count"], 1);
 
     let inherited = hank_opencode
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(inherited["messages"].as_array().unwrap().len(), 1);
     assert_eq!(inherited["messages"][0]["from_session"], "agnes");

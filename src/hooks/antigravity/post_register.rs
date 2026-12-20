@@ -1,4 +1,4 @@
-//! Antigravity `PostToolUse` register and `wait_for_message` hook handler.
+//! Antigravity `PostToolUse` register and `wait` hook handler.
 
 use std::path::Path;
 
@@ -6,9 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::core::SessionId;
-use crate::hooks::{
-    is_register_tool_name, is_wait_for_message_tool_name, unwrap_tool_response_json_matching,
-};
+use crate::hooks::{is_register_tool_name, is_wait_tool_name, unwrap_tool_response_json_matching};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
@@ -59,7 +57,7 @@ pub struct AntigravityPostRegisterOutcome {
     pub hook_output: Value,
 }
 
-/// Evaluates an Antigravity `PostToolUse` payload for `register` or `wait_for_message`
+/// Evaluates an Antigravity `PostToolUse` payload for `register` or `wait`
 /// at timestamp `now_ms`, extracting `session_secret` and the resolved session ID and
 /// persisting them under `conversationId` (falling back to `fallback_conversation_id`),
 /// and — when `surface_key` and a workspace path are present — updating the per-surface
@@ -183,14 +181,13 @@ fn is_post_register_or_wait_tool(payload: &AntigravityPostToolUsePayload) -> boo
                 .or_else(|| tc.args.get("tool_name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            return is_broker_server_name(server)
-                && matches!(tool, "register" | "wait_for_message");
+            return is_broker_server_name(server) && matches!(tool, "register" | "wait");
         }
-        return is_register_tool_name(&tc.name) || is_wait_for_message_tool_name(&tc.name);
+        return is_register_tool_name(&tc.name) || is_wait_tool_name(&tc.name);
     }
     payload.tool_name.is_empty()
         || is_register_tool_name(&payload.tool_name)
-        || is_wait_for_message_tool_name(&payload.tool_name)
+        || is_wait_tool_name(&payload.tool_name)
 }
 
 fn extract_registered_session_id(value: &Value) -> Option<&str> {
@@ -356,7 +353,7 @@ mod tests {
                 "name": "call_mcp_tool",
                 "args": {
                     "ServerName": "agentelegraph_broker",
-                    "ToolName": "list_sessions",
+                    "ToolName": "query",
                     "Arguments": {}
                 }
             },
@@ -520,19 +517,19 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_post_register_caches_secret_from_auto_registering_wait_for_message() {
+    fn antigravity_post_register_caches_secret_from_auto_registering_wait() {
         let state_dir = tempfile::tempdir().unwrap();
         record_conversation_title(state_dir.path(), "conv-wait-auto", "agy-wait-auto", 1_000)
             .unwrap();
 
-        // 1. call_mcp_tool wait_for_message with timed-out WaitForMessageResponse carrying session_secret.
+        // 1. call_mcp_tool wait with timed-out WaitForMessageResponse carrying session_secret.
         let wait_call_mcp = json!({
             "conversationId": "conv-wait-auto",
             "toolCall": {
                 "name": "call_mcp_tool",
                 "args": {
                     "ServerName": "agentelegraph_broker",
-                    "ToolName": "wait_for_message",
+                    "ToolName": "wait",
                     "Arguments": {
                         "session_id": "agy-wait-auto",
                         "vendor": "antigravity",
@@ -577,10 +574,10 @@ mod tests {
         );
         assert_eq!(cached.updated_at_ms, 2_000);
 
-        // 2. Direct wait_for_message omitting tool_input resolves session_id from messages[0].to_session.
+        // 2. Direct wait omitting tool_input resolves session_id from messages[0].to_session.
         let wait_direct = json!({
             "conversationId": "conv-wait-direct",
-            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_name": "mcp_agentelegraph_broker_wait",
             "tool_response": {
                 "messages": [{
                     "id": 7,
@@ -608,10 +605,10 @@ mod tests {
             Some("sec-w2")
         );
 
-        // 3. wait_for_message without session_secret is ignored cleanly.
+        // 3. wait without session_secret is ignored cleanly.
         let wait_no_secret = json!({
             "conversationId": "conv-wait-auto",
-            "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+            "tool_name": "mcp_agentelegraph_broker_wait",
             "tool_response": {
                 "messages": [],
                 "timed_out": true,

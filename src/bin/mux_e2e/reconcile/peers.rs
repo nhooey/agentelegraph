@@ -19,8 +19,8 @@ use crate::live_verify::{
     matches_ink_trust_prompt,
 };
 use crate::state::{
-    DesiredPeerSpec, DesiredSpec, PeerStartupTiming, elapsed_ms, mux_observe_for, read_broker_port,
-    read_pid_file, session_is_listening,
+    DesiredPeerSpec, DesiredSpec, PeerStartupTiming, elapsed_ms, mux_observe_for,
+    query_active_sessions, read_broker_port, read_pid_file, session_is_listening,
 };
 
 use super::config::{
@@ -350,10 +350,8 @@ pub(crate) async fn op_ensure_pane_peer(
         maybe_handle_live_startup_prompts(cfg, peer, &mut prompt_state, false).await;
 
         if read_pid_file(pid_file).is_some()
-            && let Ok(resp) = client.sessions().await
-            && let Ok(body) = resp.body
-            && body
-                .sessions
+            && let Ok(sessions) = query_active_sessions(&client).await
+            && sessions
                 .iter()
                 .any(|s| s.session_id.as_str() == peer.session_id)
             && sqlite_session_registered(db_path, &peer.session_id)
@@ -366,7 +364,7 @@ pub(crate) async fn op_ensure_pane_peer(
 
             if ready_for_registration {
                 let reg_ms = *registered_ms.get_or_insert_with(|| elapsed_ms(peer_started));
-                let is_listening = session_is_listening(&body.sessions, &peer.session_id);
+                let is_listening = session_is_listening(&sessions, &peer.session_id);
                 if is_listening {
                     return Ok(PeerStartupTiming {
                         role: peer.role.clone(),

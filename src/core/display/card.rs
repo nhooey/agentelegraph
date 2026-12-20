@@ -30,7 +30,7 @@ pub struct MessageCard<'a> {
     pub body: &'a str,
 }
 
-/// One recipient entry in a multi-recipient `send_message` rendered card.
+/// One recipient entry in a multi-recipient `send` rendered card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiRecipientItem<'a> {
     pub session_id: &'a str,

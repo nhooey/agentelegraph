@@ -7,10 +7,10 @@
 //! - `UserPromptSubmit` (`claude-prompt-submit`): records registration timing and pre-registers
 //!   `/agentelegraph register` prompts over loopback HTTP `POST /sessions/register`.
 //! - `PreToolUse` (`claude-pre-register`): enforces `custom-title` parity on `register` and
-//!   `wait_for_message` and auto-populates missing `session_id`, `vendor`, `workspace`, `mode`,
+//!   `wait` and auto-populates missing `session_id`, `vendor`, `workspace`, `mode`,
 //!   and cached `session_secret` via `updatedInput`.
 //! - `PostToolUse` (`claude-post-register`): caches `session_secret` from `register` and
-//!   auto-registering `wait_for_message` responses in owner-only local state and surfaces
+//!   auto-registering `wait` responses in owner-only local state and surfaces
 //!   reconnect `unread_count > 0` via `systemMessage`.
 //! - `PostToolUse` (`claude-post-wait-for-message`): surfaces inbound messages via `systemMessage`.
 

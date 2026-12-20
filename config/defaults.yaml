@@ -22,7 +22,7 @@ storage:
 sessions:
   # Duration in seconds after a session's last heartbeat before it is pruned from active listings.
   ttl_seconds: 3600
-  # Upper bound in seconds on wait_for_message blocking duration; 0 disables the cap.
+  # Upper bound in seconds on wait blocking duration; 0 disables the cap.
   max_wait_seconds: 0
   # Permanent named bot identities keyed by session_id with pre-provisioned secret sources.
   identities: {}
@@ -30,7 +30,7 @@ sessions:
 messages:
   # Default acknowledgment lease timeout in seconds applied when require_ack is true and ack_timeout_seconds is omitted (>= 1).
   default_ack_timeout_seconds: 60
-  # Opt-in flag to atomically re-queue expired unacknowledged require_ack messages ahead of draining on wait_for_message.
+  # Opt-in flag to atomically re-queue expired unacknowledged require_ack messages ahead of draining on wait.
   redeliver_on_ack_timeout: false
   # Maximum total delivery attempts before opt-in ack-timeout redelivery stops and ack_expired stays surfaced (>= 1).
   max_delivery_attempts: 3

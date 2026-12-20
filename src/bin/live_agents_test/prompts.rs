@@ -19,7 +19,7 @@ pub(crate) fn build_continue_prompt(
         "You are resuming an automated agentelegraph MCP integration test with --continue. \
          Preserve your existing session identity ({sid:?}) and perform these exact steps in order:\n\
          1. Call `register` with session_id={sid:?}, vendor={:?}, workspace={:?}.\n\
-         2. Call `list_sessions` to confirm you are active on the broker.\n\
+         2. Call `query` to confirm you are active on the broker.\n\
          3. Respond with `CONTINUE_OK {continue_nonce}` and stop immediately.",
         adapter.canonical_vendor_label(),
         workspace.display().to_string(),
@@ -39,8 +39,8 @@ pub(crate) fn build_relay_prompt(
         "You are running an automated agentelegraph MCP integration test. \
          Use ONLY the agentelegraph MCP tools and perform these exact steps in order:\n\
          1. Call `register` with session_id={sid:?}, vendor={:?}, workspace={:?}.\n\
-         2. Call `wait_for_message` with session_id={sid:?} and timeout_seconds={wait_secs}.\n\
-         3. Take the `body` of the first message you receive and call `send_message` with \
+         2. Call `wait` with session_id={sid:?} and timeout_seconds={wait_secs}.\n\
+         3. Take the `body` of the first message you receive and call `send` with \
             from_session={sid:?}, to_session={next_sid:?}, and body set to `<received_body> -> {sid}`.\n\
          4. Respond with `DONE` and stop immediately.",
         adapter.canonical_vendor_label(),
@@ -64,9 +64,9 @@ pub(crate) fn build_initiator_prompt(
         "You are running an automated agentelegraph MCP integration test as the ring initiator. \
          Use ONLY the agentelegraph MCP tools and perform these exact steps in order:\n\
          1. Call `register` with session_id={sid:?}, vendor={:?}, workspace={:?}.\n\
-         2. Call `list_sessions` to confirm peers ({}) are registered.\n\
-         3. Call `send_message` with from_session={sid:?}, to_session={target_sid:?}, and body={:?}.\n\
-         4. Call `wait_for_message` with session_id={sid:?} and timeout_seconds={wait_secs} to receive the relayed message back.\n\
+         2. Call `query` to confirm peers ({}) are registered.\n\
+         3. Call `send` with from_session={sid:?}, to_session={target_sid:?}, and body={:?}.\n\
+         4. Call `wait` with session_id={sid:?} and timeout_seconds={wait_secs} to receive the relayed message back.\n\
          5. Print the final received message body and stop immediately.",
         adapter.canonical_vendor_label(),
         workspace.display().to_string(),

@@ -10,8 +10,7 @@ use agentelegraph::core::{
     AckState, AckStatus, ActivitySnapshot, DeliveryState, RecipientStatus, TimestampMs,
 };
 use agentelegraph::protocol::http::{
-    AckMessageParams, ActivityQueryParams, RevokeMessageParams, SendMessageParams,
-    WaitForMessageParams,
+    AckMessageParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
 };
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
@@ -331,13 +330,21 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
     // Freeze clock at t_final for deterministic assertions across HTTP and CLI calls.
     clock.set(TimestampMs::new(t_final).unwrap());
 
-    // 6. Verify GET /activity JSON via BrokerClient.
-    let resp = http
-        .activity(&ActivityQueryParams::default())
+    // 6. Verify compiled `agentelegraph activity --json` (backed by POST /query) matches exact snapshot.
+    let cli_json_out = TokioCommand::new(bin_path())
+        .args(["activity", "--host", "127.0.0.1", "--port", &port, "--json"])
+        .output()
         .await
         .unwrap();
-    assert!(resp.is_success());
-    let snap = resp.body.unwrap();
+    assert!(
+        cli_json_out.status.success(),
+        "activity --json failed: {}",
+        String::from_utf8_lossy(&cli_json_out.stderr)
+    );
+    let cli_json_stdout = String::from_utf8(cli_json_out.stdout).unwrap();
+    assert!(!cli_json_stdout.contains("TOP_SECRET_BODY_"));
+    assert!(!cli_json_stdout.contains("TOP_SECRET_ACK_NOTE_"));
+    let snap: ActivitySnapshot = serde_json::from_str(&cli_json_stdout).unwrap();
     assert_eq!(snap.generated_at, TimestampMs::new(t_final).unwrap());
     assert_eq!(snap.window_seconds, 3_600);
     assert!(!snap.waiting_only);
@@ -424,10 +431,12 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
     assert_eq!(ops_hank.latest_status, DeliveryState::Revoked);
     assert_eq!(ops_hank.idle_ms, 12_000);
 
-    // 7. Verify raw GET /activity JSON has zero message-body or ack-note leakage, and rejects invalid query params.
+    // 7. Verify metadata-only POST /query JSON has zero message-body leakage, retired GET /activity returns 404,
+    //    and malformed POST /query returns 400.
     let raw_client = localhost_http_client();
     let raw_text = raw_client
-        .get(format!("{}/activity", server.base_url))
+        .post(format!("{}/query", server.base_url))
+        .json(&serde_json::json!({ "view": "messages", "include_body": false }))
         .send()
         .await
         .unwrap()
@@ -435,34 +444,21 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .await
         .unwrap();
     assert!(!raw_text.contains("TOP_SECRET_BODY_"));
-    assert!(!raw_text.contains("TOP_SECRET_ACK_NOTE_"));
+
+    let retired_activity = raw_client
+        .get(format!("{}/activity", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_activity.status(), reqwest::StatusCode::NOT_FOUND);
 
     let bad_query = raw_client
-        .get(format!(
-            "{}/activity?window_seconds=not-a-number",
-            server.base_url
-        ))
+        .post(format!("{}/query", server.base_url))
+        .json(&serde_json::json!({ "view": "messages", "include_body": false, "limit": 0 }))
         .send()
         .await
         .unwrap();
     assert_eq!(bad_query.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    // 8. Verify compiled `agentelegraph activity --json` matches GET /activity cleanly.
-    let cli_json_out = TokioCommand::new(bin_path())
-        .args(["activity", "--host", "127.0.0.1", "--port", &port, "--json"])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        cli_json_out.status.success(),
-        "activity --json failed: {}",
-        String::from_utf8_lossy(&cli_json_out.stderr)
-    );
-    let cli_json_stdout = String::from_utf8(cli_json_out.stdout).unwrap();
-    assert!(!cli_json_stdout.contains("TOP_SECRET_BODY_"));
-    assert!(!cli_json_stdout.contains("TOP_SECRET_ACK_NOTE_"));
-    let cli_snap: ActivitySnapshot = serde_json::from_str(&cli_json_stdout).unwrap();
-    assert_eq!(cli_snap, snap);
 
     // 9. Verify compiled `agentelegraph activity` aligned human output renders exact durations and highlights.
     let cli_human_out = TokioCommand::new(bin_path())

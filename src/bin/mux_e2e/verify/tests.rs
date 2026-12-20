@@ -40,10 +40,8 @@ fn live_prompts_never_contain_checked_sentinels_or_tool_names() {
         "PONG e2e-nonce-unit-h0",
         "SYNC_PING e2e-nonce-unit-h0",
         "SYNC_PONG e2e-nonce-unit-h0",
-        "list_sessions",
-        "send_message",
-        "revoke_message",
-        "wait_for_message",
+        "query",
+        "revoke",
         "register",
     ];
     for prompt in &prompts {
@@ -103,7 +101,7 @@ fn ack_wait_state_machine_handles_complete_grace_timeout_and_missing_prefix() {
     let step1 = step_ack_wait(
         AckWaitPhase::WaitingForAck,
         AckScreenState::Incomplete {
-            error: "missing revoke_message".to_owned(),
+            error: "missing revoke".to_owned(),
         },
         t0,
         overall,
@@ -130,13 +128,13 @@ fn ack_wait_state_machine_handles_complete_grace_timeout_and_missing_prefix() {
         step_ack_wait(
             phase_grace,
             AckScreenState::Incomplete {
-                error: "missing revoke_message".to_owned(),
+                error: "missing revoke".to_owned(),
             },
             t0 + Duration::from_secs(9),
             overall,
             grace,
         ),
-        AckWaitStep::Failed("missing revoke_message".to_owned())
+        AckWaitStep::Failed("missing revoke".to_owned())
     );
 
     // 3. AckScreenState::from_check classifies live_verify output accurately.
@@ -145,14 +143,12 @@ fn ack_wait_state_machine_handles_complete_grace_timeout_and_missing_prefix() {
         AckScreenState::from_check(&missing_check),
         AckScreenState::MissingPrefix
     );
-    let partial_check = check_ack_tools_screen("ACK_TOOLS=register, list_sessions\n");
+    let partial_check = check_ack_tools_screen("ACK_TOOLS=register, query\n");
     assert!(matches!(
         AckScreenState::from_check(&partial_check),
         AckScreenState::Incomplete { .. }
     ));
-    let ok_check = check_ack_tools_screen(
-        "ACK_TOOLS=register, list_sessions, send_message, revoke_message, wait_for_message\n",
-    );
+    let ok_check = check_ack_tools_screen("ACK_TOOLS=register, query, send, revoke, wait, ack\n");
     assert_eq!(
         AckScreenState::from_check(&ok_check),
         AckScreenState::Complete

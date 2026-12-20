@@ -167,7 +167,7 @@ async fn antigravity_hook_syncs_unset_title_and_blocks_mismatch() {
             "name": "call_mcp_tool",
             "args": {
                 "ServerName": "agentelegraph",
-                "ToolName": "list_sessions",
+                "ToolName": "query",
                 "Arguments": {}
             }
         }
@@ -314,7 +314,7 @@ async fn evaluate_pre_register_resolves_title_on_allow_and_omits_on_deny_or_othe
             "name": "call_mcp_tool",
             "args": {
                 "ServerName": "agentelegraph_broker",
-                "ToolName": "list_sessions",
+                "ToolName": "query",
                 "Arguments": {}
             }
         }
@@ -486,7 +486,7 @@ async fn pre_register_prefers_live_conversation_service_over_stale_cache() {
 }
 
 #[tokio::test]
-async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() {
+async fn pre_register_injects_cached_secret_for_register_and_wait() {
     let state_dir = tempfile::tempdir().unwrap();
     record_conversation_title(state_dir.path(), "conv-sec", "agy-peer", 1_000).unwrap();
     record_registration_credentials(
@@ -598,10 +598,10 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
     .unwrap();
     assert_eq!(explicit_out.decision, HookDecision::Allow);
 
-    // 4. wait_for_message (direct and call_mcp_tool) injects vendor and session_secret when session_id matches.
+    // 4. wait (direct and call_mcp_tool) injects vendor and session_secret when session_id matches.
     let wait_direct = json!({
         "conversationId": "conv-sec",
-        "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+        "tool_name": "mcp_agentelegraph_broker_wait",
         "tool_input": {
             "session_id": "agy-peer",
             "timeout_seconds": -1
@@ -629,7 +629,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
             "name": "call_mcp_tool",
             "args": {
                 "ServerName": "agentelegraph_broker",
-                "ToolName": "wait_for_message",
+                "ToolName": "wait",
                 "Arguments": {
                     "session_id": "agy-peer",
                     "timeout_seconds": 0
@@ -646,7 +646,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
         wait_wrapped_out.decision,
         HookDecision::AllowWithUpdatedInput(json!({
             "ServerName": "agentelegraph_broker",
-            "ToolName": "wait_for_message",
+            "ToolName": "wait",
             "Arguments": {
                 "session_id": "agy-peer",
                 "timeout_seconds": 0,
@@ -656,10 +656,10 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
         }))
     );
 
-    // 5. wait_for_message with a divergent session_id against a cached title is denied for parity.
+    // 5. wait with a divergent session_id against a cached title is denied for parity.
     let wait_other = json!({
         "conversationId": "conv-sec",
-        "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+        "tool_name": "mcp_agentelegraph_broker_wait",
         "tool_input": { "session_id": "other-peer", "timeout_seconds": 0 }
     })
     .to_string();
@@ -671,7 +671,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
     assert_eq!(wait_other_out.resolved_title, None);
 
     // 6. On an untitled conversation with only cached credentials, a non-auto-registering
-    //    wait_for_message targeting a different session_id is allowed without leaking the secret.
+    //    wait targeting a different session_id is allowed without leaking the secret.
     record_registration_credentials(
         state_dir.path(),
         "conv-untitled-sec",
@@ -682,7 +682,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
     .unwrap();
     let wait_untitled_other = json!({
         "conversationId": "conv-untitled-sec",
-        "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+        "tool_name": "mcp_agentelegraph_broker_wait",
         "tool_input": { "session_id": "other-peer", "timeout_seconds": 0 }
     })
     .to_string();
@@ -700,7 +700,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait_for_message() 
 }
 
 #[tokio::test]
-async fn auto_registering_wait_for_message_syncs_unset_title_and_enforces_parity() {
+async fn auto_registering_wait_syncs_unset_title_and_enforces_parity() {
     let stored_title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let state_dir = tempfile::tempdir().unwrap();
 
@@ -752,10 +752,10 @@ async fn auto_registering_wait_for_message_syncs_unset_title_and_enforces_parity
         launch_mode: Some("listen"),
     };
 
-    // 1. Auto-registering wait_for_message sets unset title via ConversationService and injects missing fields.
+    // 1. Auto-registering wait sets unset title via ConversationService and injects missing fields.
     let auto_wait = json!({
         "conversationId": "conv-wait-sync",
-        "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+        "tool_name": "mcp_agentelegraph_broker_wait",
         "tool_input": {
             "session_id": "agy-auto",
             "vendor": "antigravity",
@@ -791,14 +791,14 @@ async fn auto_registering_wait_for_message_syncs_unset_title_and_enforces_parity
     let cached = load_conversation_state(state_dir.path(), "conv-wait-sync").unwrap();
     assert_eq!(cached.title.as_deref(), Some("agy-auto"));
 
-    // 2. Subsequent wait_for_message with divergent session_id is denied.
+    // 2. Subsequent wait with divergent session_id is denied.
     let mismatch_wait = json!({
         "conversationId": "conv-wait-sync",
         "toolCall": {
             "name": "call_mcp_tool",
             "args": {
                 "ServerName": "agentelegraph_broker",
-                "ToolName": "wait_for_message",
+                "ToolName": "wait",
                 "Arguments": {
                     "session_id": "agy-wrong",
                     "workspace": "/work/repo",
@@ -875,7 +875,7 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
         })
     );
 
-    // 2. CallMcpTool wait_for_message omitting session_id/vendor/workspace/mode/secret
+    // 2. CallMcpTool wait omitting session_id/vendor/workspace/mode/secret
     //    populates all 5 inside Arguments while preserving explicit timeout_seconds.
     let wait_minimal = json!({
         "conversationId": "conv-full",
@@ -884,7 +884,7 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
             "name": "call_mcp_tool",
             "args": {
                 "ServerName": "agentelegraph_broker",
-                "ToolName": "wait_for_message",
+                "ToolName": "wait",
                 "Arguments": { "timeout_seconds": -1, "mode": "listen" }
             }
         }
@@ -906,7 +906,7 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
             "decision": "allow",
             "overwrite": {
                 "ServerName": "agentelegraph_broker",
-                "ToolName": "wait_for_message",
+                "ToolName": "wait",
                 "Arguments": {
                     "timeout_seconds": -1,
                     "mode": "listen",
@@ -1019,13 +1019,13 @@ fn decide_pre_register_pure_core_handles_live_cached_and_wait_paths() {
     ));
     assert_eq!(mismatch.title_effect, PreRegisterTitleEffect::None);
 
-    // 3. Untitled wait_for_message targeting a different session_id does not inject cached secret.
+    // 3. Untitled wait targeting a different session_id does not inject cached secret.
     let untitled_cached = AntigravityConversationState {
         title: None,
         ..cached
     };
     let wait_other = json!({
-        "tool_name": "mcp_agentelegraph_broker_wait_for_message",
+        "tool_name": "mcp_agentelegraph_broker_wait",
         "tool_input": { "session_id": "different-peer" }
     })
     .to_string();

@@ -16,16 +16,16 @@ use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::channels::advertised_mcp_capabilities;
 use crate::core::{DomainError, Query, SessionId};
 use crate::protocol::mcp::{
-    AckMessageParams, ListSessionsParams, QueryParams, RegisterParams, RevokeMessageParams,
-    SendMessageParams, WaitForMessageParams, tool_definitions,
+    AckMessageParams, QueryParams, RegisterParams, RevokeMessageParams, SendMessageParams,
+    WaitForMessageParams, tool_definitions,
 };
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const BIND_BARRIER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`Mcp-Session-Id` registration barrier that serializes concurrent sibling tool calls
-/// (`wait_for_message`, `send_message`, `revoke_message`, `ack_message`) behind an in-flight
-/// `register` (or auto-registering `wait_for_message`) until `bound_session` and SQLite
+/// (`wait`, `send`, `revoke`, `ack`) behind an in-flight
+/// `register` (or auto-registering `wait`) until `bound_session` and SQLite
 /// persistence finish.
 #[derive(Clone)]
 struct BindBarrier {
@@ -90,7 +90,7 @@ impl Drop for RegisterFlightGuard {
     }
 }
 
-/// Tracks per-`Mcp-Session-Id` cancellation tokens for in-flight `wait_for_message` calls
+/// Tracks per-`Mcp-Session-Id` cancellation tokens for in-flight `wait` calls
 /// so `DELETE /mcp` immediately cancels and drops parked listeners instead of leaving
 /// orphaned tasks in `WakeupHub`.
 #[derive(Clone, Default)]
@@ -104,7 +104,7 @@ impl McpSessionCancellations {
     }
 
     /// Registers a fresh cancellation token for `mcp_session_id`, returning an RAII guard
-    /// that removes the token when the in-flight `wait_for_message` completes or drops.
+    /// that removes the token when the in-flight `wait` completes or drops.
     pub fn register(&self, mcp_session_id: String) -> McpSessionCancelGuard {
         let token = CancellationToken::new();
         {
@@ -153,7 +153,7 @@ impl McpSessionCancellations {
     }
 }
 
-/// RAII registration for a single in-flight `wait_for_message` call under an HTTP `Mcp-Session-Id`.
+/// RAII registration for a single in-flight `wait` call under an HTTP `Mcp-Session-Id`.
 pub struct McpSessionCancelGuard {
     registry: McpSessionCancellations,
     mcp_session_id: String,
@@ -294,15 +294,10 @@ impl BrokerMcpHandler {
                     .await
             }
             "query" => self.handle_query(args, mcp_session_id, &cancel).await,
-            // Temporary internal dispatch aliases kept until `04/plugins-hooks-docs-and-tests`
-            // migrates plugins, hooks, and E2E callers and retires them cleanly.
-            "list_sessions" => self.handle_legacy_list_sessions(args, mcp_session_id).await,
-            "send" | "send_message" => self.handle_send(args, mcp_session_id, cancel).await,
-            "revoke" | "revoke_message" => self.handle_revoke(args, mcp_session_id, &cancel).await,
-            "ack" | "ack_message" => self.handle_ack(args, mcp_session_id, &cancel).await,
-            "wait" | "wait_for_message" => {
-                self.handle_wait(args, mcp_session_id, peer, cancel).await
-            }
+            "send" => self.handle_send(args, mcp_session_id, cancel).await,
+            "revoke" => self.handle_revoke(args, mcp_session_id, &cancel).await,
+            "ack" => self.handle_ack(args, mcp_session_id, &cancel).await,
+            "wait" => self.handle_wait(args, mcp_session_id, peer, cancel).await,
             other => Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 format!("unknown tool \"{other}\""),
@@ -366,22 +361,6 @@ impl BrokerMcpHandler {
             return Ok(tool_error_result(&format_broker_error(&err)));
         }
         match self.broker.query(query, caller.as_ref()).await {
-            Ok(resp) => ok_json_result(&resp),
-            Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
-        }
-    }
-
-    async fn handle_legacy_list_sessions(
-        &self,
-        args: serde_json::Value,
-        mcp_session_id: Option<String>,
-    ) -> Result<CallToolResult, McpError> {
-        let params: ListSessionsParams = match serde_json::from_value(args) {
-            Ok(p) => p,
-            Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
-        };
-        let bound = self.resolve_bound_session(mcp_session_id.as_deref()).await;
-        match self.broker.list_sessions(params, bound.as_ref()).await {
             Ok(resp) => ok_json_result(&resp),
             Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
         }
@@ -1100,117 +1079,83 @@ mod tests {
         assert_eq!(acked["message"]["ack_state"], "accepted");
         assert_eq!(acked["caller_awareness"]["pending_outbound_total"], 1);
 
-        // Temporary internal legacy aliases continue dispatching seamlessly.
-        let legacy_list = call_ok(&alice, "list_sessions", json!({})).await;
-        assert_eq!(legacy_list["sessions"].as_array().unwrap().len(), 2);
-
-        let legacy_send = call_ok(
-            &alice,
+        // Retired legacy MCP tool names and unknown tools return METHOD_NOT_FOUND.
+        for retired in [
+            "list_sessions",
             "send_message",
-            json!({ "to_session": "bob", "body": "legacy-msg" }),
-        )
-        .await;
-        let legacy_msg_id = legacy_send["message"]["id"].as_i64().unwrap();
-
-        let legacy_send_revoke = call_ok(
-            &alice,
-            "send_message",
-            json!({ "to_session": "bob", "body": "legacy-revoke" }),
-        )
-        .await;
-        let legacy_revoke_id = legacy_send_revoke["message"]["id"].as_i64().unwrap();
-        let legacy_revoked = call_ok(
-            &alice,
             "revoke_message",
-            json!({ "message_id": legacy_revoke_id }),
-        )
-        .await;
-        assert_eq!(legacy_revoked["message"]["state"], "revoked");
-
-        let legacy_wait = call_ok(&bob, "wait_for_message", json!({ "timeout_seconds": 0 })).await;
-        assert_eq!(legacy_wait["messages"].as_array().unwrap().len(), 1);
-
-        let legacy_ack = call_ok(
-            &bob,
+            "wait_for_message",
             "ack_message",
-            json!({ "message_id": legacy_msg_id, "status": "finished" }),
-        )
-        .await;
-        assert_eq!(legacy_ack["message"]["ack_state"], "finished");
-
-        // Unknown tool still returns METHOD_NOT_FOUND.
-        let unknown = alice
-            .dispatch_tool(
-                "nonexistent",
-                json!({}),
-                None,
-                None,
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(unknown.code, ErrorCode::METHOD_NOT_FOUND);
+            "nonexistent",
+        ] {
+            let err = alice
+                .dispatch_tool(retired, json!({}), None, None, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::METHOD_NOT_FOUND,
+                "expected METHOD_NOT_FOUND for retired tool {retired}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn wait_and_legacy_wait_for_message_share_session_cancellation() {
+    async fn wait_registers_and_honors_session_cancellation() {
         let clock = ManualClock::from_millis(3_000_000).unwrap();
         let broker = test_broker(&clock);
         let cancellations = McpSessionCancellations::new();
+        let handler =
+            BrokerMcpHandler::with_session_cancellations(broker.clone(), cancellations.clone());
+        let session_name = "listener-0";
+        let mcp_id = "mcp-session-0";
 
-        for (idx, tool_name) in ["wait", "wait_for_message"].into_iter().enumerate() {
-            let handler =
-                BrokerMcpHandler::with_session_cancellations(broker.clone(), cancellations.clone());
-            let session_name = format!("listener-{idx}");
-            let mcp_id = format!("mcp-session-{idx}");
+        call_ok(
+            &handler,
+            "register",
+            json!({
+                "session_id": session_name,
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
 
-            call_ok(
-                &handler,
-                "register",
-                json!({
-                    "session_id": session_name,
-                    "vendor": "codex",
-                    "workspace": "/repo/app",
-                    "mode": "listen"
-                }),
-            )
-            .await;
-
-            let waiter_handler = handler.clone();
-            let waiter_mcp_id = mcp_id.clone();
-            let task = tokio::spawn(async move {
-                waiter_handler
-                    .dispatch_tool(
-                        tool_name,
-                        json!({ "timeout_seconds": -1 }),
-                        Some(waiter_mcp_id),
-                        None,
-                        CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap()
-            });
-
-            // Wait until the parked waiter registers its cancellation token.
-            let mut cancelled = 0;
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-                cancelled = cancellations.cancel_session(&mcp_id);
-                if cancelled > 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert_eq!(
-                cancelled, 1,
-                "{tool_name} must register a session cancellation token"
-            );
-
-            let result = tokio::time::timeout(Duration::from_millis(200), task)
+        let waiter_handler = handler.clone();
+        let waiter_mcp_id = mcp_id.to_owned();
+        let task = tokio::spawn(async move {
+            waiter_handler
+                .dispatch_tool(
+                    "wait",
+                    json!({ "timeout_seconds": -1 }),
+                    Some(waiter_mcp_id),
+                    None,
+                    CancellationToken::new(),
+                )
                 .await
-                .expect("cancelled waiter must exit promptly")
-                .unwrap();
-            assert_eq!(tool_error_text(&result), "MCP session closed");
+                .unwrap()
+        });
+
+        // Wait until the parked waiter registers its cancellation token.
+        let mut cancelled = 0;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            cancelled = cancellations.cancel_session(mcp_id);
+            if cancelled > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            cancelled, 1,
+            "wait must register a session cancellation token"
+        );
+
+        let result = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancelled waiter must exit promptly")
+            .unwrap();
+        assert_eq!(tool_error_text(&result), "MCP session closed");
     }
 }

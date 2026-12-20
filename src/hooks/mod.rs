@@ -120,12 +120,15 @@ pub fn validate_session_name_parity(
 }
 
 /// Returns true when `tool_name` matches `canonical` either directly or with a
-/// namespaced MCP separator (`_`, `__`, `:`, or `/`).
+/// broker-namespaced MCP prefix (`agentelegraph` or `broker`) and separator (`_`, `__`, `:`, or `/`).
 pub fn matches_mcp_tool_name(tool_name: &str, canonical: &str) -> bool {
     tool_name == canonical
-        || tool_name
-            .strip_suffix(canonical)
-            .is_some_and(|prefix| prefix.ends_with(['_', ':', '/']))
+        || tool_name.strip_suffix(canonical).is_some_and(|prefix| {
+            prefix.ends_with(['_', ':', '/']) && {
+                let lower = prefix.to_ascii_lowercase();
+                lower.contains("agentelegraph") || lower.contains("broker")
+            }
+        })
 }
 
 /// Returns true when a hook's `tool_name` targets `agentelegraph`'s `register` tool.
@@ -133,9 +136,9 @@ pub fn is_register_tool_name(tool_name: &str) -> bool {
     matches_mcp_tool_name(tool_name, "register")
 }
 
-/// Returns true when a hook's `tool_name` targets `agentelegraph`'s `wait_for_message` tool.
-pub fn is_wait_for_message_tool_name(tool_name: &str) -> bool {
-    matches_mcp_tool_name(tool_name, "wait_for_message")
+/// Returns true when a hook's `tool_name` targets `agentelegraph`'s `wait` tool.
+pub fn is_wait_tool_name(tool_name: &str) -> bool {
+    matches_mcp_tool_name(tool_name, "wait")
 }
 
 #[cfg(test)]
@@ -183,5 +186,17 @@ mod tests {
                 "overwrite": { "session_id": "my-session" },
             })
         );
+    }
+
+    #[test]
+    fn wait_tool_matcher_accepts_broker_names_and_rejects_unrelated_servers() {
+        assert!(is_wait_tool_name("wait"));
+        assert!(is_wait_tool_name("mcp__agentelegraph__wait"));
+        assert!(is_wait_tool_name("mcp_agentelegraph_broker_wait"));
+        assert!(is_wait_tool_name("broker:wait"));
+        assert!(is_wait_tool_name("agentelegraph/wait"));
+        assert!(!is_wait_tool_name("mcp__other__wait"));
+        assert!(!is_wait_tool_name("mcp__agentelegraph__await"));
+        assert!(!is_wait_tool_name("mcp__agentelegraph__wait_for_message"));
     }
 }

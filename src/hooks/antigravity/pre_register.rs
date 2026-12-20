@@ -1,4 +1,4 @@
-//! Antigravity `PreToolUse` register and `wait_for_message` hook handler.
+//! Antigravity `PreToolUse` register and `wait` hook handler.
 
 #[cfg(test)]
 mod tests;
@@ -11,8 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::core::{Harness, RegisterMode, SessionId, SessionSecret};
 use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
-    validate_session_name_parity,
+    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, validate_session_name_parity,
 };
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -98,7 +97,7 @@ pub fn decide_title_sync_action(
     }
 }
 
-/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register` or `wait_for_message`.
+/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register` or `wait`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRegisterOutcome {
     pub decision: HookDecision,
@@ -315,7 +314,7 @@ fn decide_parsed_pre_register<'a>(
     }
 }
 
-/// Pure decision core for Antigravity `PreToolUse` `register` and `wait_for_message` hooks.
+/// Pure decision core for Antigravity `PreToolUse` `register` and `wait` hooks.
 ///
 /// Performs zero I/O: callers supply the parsed or fetched [`LiveTitleLookup`] and optional
 /// cached [`AntigravityConversationState`], then execute the returned [`PreRegisterTitleEffect`].
@@ -360,7 +359,7 @@ pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
 ///   - When allowed, injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching
 ///     cached `session_secret` via Antigravity `"overwrite"` while preserving explicit non-empty
 ///     values.
-/// - For `wait_for_message`:
+/// - For `wait`:
 ///   - Enforces title parity (and sets an unset conversation title via `ConversationService`
 ///     when available) whenever the call carries registration metadata (`vendor` or `workspace`)
 ///     or the conversation has cached title state.
@@ -588,7 +587,7 @@ fn has_registration_metadata(args: &Value) -> bool {
     })
 }
 
-/// Extracts `register` or `wait_for_message` arguments if the hook payload targets `agentelegraph`.
+/// Extracts `register` or `wait` arguments if the hook payload targets `agentelegraph`.
 fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> BrokerPreToolInput<'_> {
     let (name, args) = match &payload.tool_call {
         Some(tc) => (tc.name.as_str(), &tc.args),
@@ -621,7 +620,7 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
         let shape = ToolInputShape::CallMcpTool(args.as_object().cloned().unwrap_or_default());
         return match tool {
             "register" => BrokerPreToolInput::Register { session_id, shape },
-            "wait_for_message" => BrokerPreToolInput::WaitForMessage {
+            "wait" => BrokerPreToolInput::WaitForMessage {
                 session_id,
                 has_registration_metadata: has_reg_meta,
                 shape,
@@ -631,7 +630,7 @@ fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> Brok
     }
 
     let is_register = is_register_tool_name(name);
-    let is_wait = is_wait_for_message_tool_name(name);
+    let is_wait = is_wait_tool_name(name);
     if !is_register && !is_wait {
         return BrokerPreToolInput::NotBrokerTool;
     }

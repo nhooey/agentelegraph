@@ -1,7 +1,7 @@
 //! Safe Unix PTY proxy for `agentelegraph launch agy`.
 //!
 //! Antigravity CLI (`agy`) awaits in-flight `background: always` MCP tool calls
-//! (`wait_for_message(timeout_seconds: -1)`) on `/exit` and `Ctrl+D Ctrl+D`
+//! (`wait(timeout_seconds: -1)`) on `/exit` and `Ctrl+D Ctrl+D`
 //! before sending `DELETE /mcp` or firing any hook. Wrapping `agy` in a PTY
 //! lets `agentelegraph launch` detect `agy`'s immediate exit banner
 //! (`Resume with -c (or command below):`) — as well as `SIGTERM`/`SIGHUP` —
@@ -36,7 +36,7 @@ pub const DEFAULT_MCP_READY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ENV_MCP_READY_FALLBACK_MS: &str = "AGENTELEGRAPH_MCP_READY_FALLBACK_MS";
 
 /// Context needed by the PTY proxy to cancel the launched `agy` session's
-/// parked `wait_for_message` listener on exit.
+/// parked `wait` listener on exit.
 #[derive(Debug, Clone)]
 pub struct PtyCancelContext {
     pub broker_addr: SocketAddr,

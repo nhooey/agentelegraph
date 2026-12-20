@@ -233,7 +233,7 @@ $defs:
         format: uint32
         minimum: 1
       redeliver_on_ack_timeout:
-        description: Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait_for_message` (capped by `max_delivery_attempts`).
+        description: Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
         type: boolean
     additionalProperties: false
     required:
@@ -469,7 +469,7 @@ $defs:
     - port
     - mcp_path
   SessionsConfig:
-    description: Session liveness, `wait_for_message`, and permanent bot identity configuration.
+    description: Session liveness, `wait`, and permanent bot identity configuration.
     type: object
     properties:
       identities:
@@ -479,7 +479,7 @@ $defs:
           $ref: '#/$defs/StaticIdentityConfig'
         default: {}
       max_wait_seconds:
-        description: Upper bound in seconds on `wait_for_message` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
+        description: Upper bound in seconds on `wait` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
         type: integer
         format: uint64
         minimum: 0

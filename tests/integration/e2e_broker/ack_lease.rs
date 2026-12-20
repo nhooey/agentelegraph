@@ -7,10 +7,10 @@ use tokio::process::Command as TokioCommand;
 use agentelegraph::broker::ManualClock;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::MessagesConfig;
-use agentelegraph::core::{AckState, DeliveryState, TimestampMs};
-use agentelegraph::protocol::http::{
-    ListMessagesQueryParams, SendMessageParams, WaitForMessageParams,
+use agentelegraph::core::{
+    AckState, DeliveryState, MessageFilter, Query, QueryResponse, QuerySort, TimestampMs,
 };
+use agentelegraph::protocol::http::{SendMessageParams, WaitForMessageParams};
 use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
 use super::support::{McpHttpClient, TestServer};
@@ -108,7 +108,7 @@ async fn e2e_ack_lease_crash_visibility_default_no_redelivery_and_cli_surfaces()
     //    - m_cli via `agentelegraph send --require-ack --ack-timeout-seconds 15`
     let m_default_resp = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agnes",
                 "thread_id": "DefaultLease",
@@ -156,7 +156,7 @@ async fn e2e_ack_lease_crash_visibility_default_no_redelivery_and_cli_surfaces()
 
     // 4. Agnes drains both messages at t0 and then crashes/drops without acknowledging.
     let drained = agnes
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     let items = drained["messages"].as_array().unwrap();
     assert_eq!(items.len(), 2);
@@ -210,18 +210,19 @@ async fn e2e_ack_lease_crash_visibility_default_no_redelivery_and_cli_surfaces()
         .message;
     assert!(!m_default_live.ack_expired);
 
-    // GET /messages projects ack_expired accurately for both records.
-    let history = http
-        .list_messages(
-            Some("hank"),
-            Some(&hank_secret),
-            &ListMessagesQueryParams::default(),
-        )
+    // POST /query projects ack_expired accurately for both records.
+    let mut history_query = Query::messages(MessageFilter::default());
+    history_query.sort = Some(QuerySort::CreatedAsc);
+    let QueryResponse::Messages(history) = http
+        .query_with_auth(&history_query, Some("hank"), Some(&hank_secret))
         .await
         .unwrap()
         .body
         .unwrap()
-        .messages;
+        .data
+    else {
+        panic!("expected messages view");
+    };
     assert_eq!(history.len(), 2);
     assert!(!history[0].ack_expired);
     assert!(history[1].ack_expired);
@@ -409,7 +410,7 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
     // - m_acked: agnes will acknowledge `accepted` before the lease expires
     let m_crash_id = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agnes",
                 "thread_id": "CrashLoop",
@@ -423,7 +424,7 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .unwrap();
     let m_acked_id = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agnes",
                 "thread_id": "HealthyJob",
@@ -438,7 +439,7 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
 
     // Attempt 1: agnes drains both at t0.
     let d1 = agnes
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     let items1 = d1["messages"].as_array().unwrap();
     assert_eq!(items1.len(), 2);
@@ -451,7 +452,7 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
     clock.set_millis(t0 + 2_000).unwrap();
     agnes
         .call_tool(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_acked_id,
                 "status": "accepted",

@@ -8,21 +8,23 @@
 use serde_json::Value;
 
 use crate::core::model::{RegisterMode, TimestampMs};
+use crate::core::query::CallerAwareness;
 
 use super::InboundMessageSummary;
+use super::awareness::append_awareness_footer;
 use super::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
     build_multi_message_card, build_outbound_confirmation_card, build_registration_card,
     build_revoke_card, render_card,
 };
 use super::format::{DisplayFormat, RenderTarget, format_relative_age};
-use super::ir::{DisplayCard, DisplayView};
+use super::ir::{BadgeStyle, DisplayBadge, DisplayCard, DisplayView};
 use super::table::{SessionRow, build_sessions_table, render_table};
 
 /// Builds a pure [`DisplayView`] IR from a broker MCP tool response JSON envelope.
 ///
-/// `tool_name` may be either the bare tool name (`"send_message"`) or a harness-prefixed
-/// name (`"mcp__agentelegraph__send_message"`). Returns `None` for empty `wait_for_message`
+/// `tool_name` may be either the bare tool name (`"send"`) or a harness-prefixed
+/// name (`"mcp__agentelegraph__send"`). Returns `None` for empty `wait`
 /// timeouts/cancellations, unknown tools, or malformed envelopes.
 #[must_use]
 pub fn build_tool_result_view(
@@ -34,10 +36,11 @@ pub fn build_tool_result_view(
     let canonical = canonical_tool_name(tool_name)?;
     match canonical {
         "register" => build_register_view(envelope, fmt),
-        "list_sessions" => build_list_sessions_view(envelope, fmt),
-        "send_message" => build_send_message_view(envelope, fmt, fallback_now_ms),
-        "revoke_message" => build_revoke_message_view(envelope, fmt),
-        "wait_for_message" => build_wait_for_message_view(envelope, fmt, fallback_now_ms),
+        "query" => build_query_view(envelope, fmt),
+        "send" => build_send_view(envelope, fmt, fallback_now_ms),
+        "revoke" => build_revoke_view(envelope, fmt),
+        "wait" => build_wait_view(envelope, fmt, fallback_now_ms),
+        "ack" => build_ack_view(envelope, fmt),
         _ => None,
     }
 }
@@ -77,10 +80,10 @@ pub fn render_view(
 }
 
 /// Formats a structured broker MCP tool response JSON envelope into a human-readable
-/// card for `target` using `fmt`.
+/// card for `target` using `fmt`, appending any piggybacked `caller_awareness` footer.
 ///
-/// `tool_name` may be either the bare tool name (`"send_message"`) or a harness-prefixed
-/// name (`"mcp__agentelegraph__send_message"`). Returns `None` for empty `wait_for_message`
+/// `tool_name` may be either the bare tool name (`"send"`) or a harness-prefixed
+/// name (`"mcp__agentelegraph__send"`). Returns `None` for empty `wait`
 /// timeouts/cancellations, unknown tools, or malformed envelopes.
 #[must_use]
 pub fn format_tool_result_card(
@@ -91,24 +94,22 @@ pub fn format_tool_result_card(
     now_ms: i64,
 ) -> Option<String> {
     let fallback_now = if matches!(target, RenderTarget::Plain)
-        && canonical_tool_name(tool_name) == Some("wait_for_message")
+        && canonical_tool_name(tool_name) == Some("wait")
     {
         None
     } else {
         Some(now_ms)
     };
     let view = build_tool_result_view(tool_name, envelope, fmt, fallback_now)?;
-    Some(render_view(&view, fmt, target, None))
+    let rendered = render_view(&view, fmt, target, None);
+    let awareness = envelope
+        .get("caller_awareness")
+        .and_then(|val| serde_json::from_value::<CallerAwareness>(val.clone()).ok());
+    Some(append_awareness_footer(&rendered, awareness.as_ref(), fmt))
 }
 
 fn canonical_tool_name(tool_name: &str) -> Option<&'static str> {
-    const KNOWN: [&str; 5] = [
-        "register",
-        "list_sessions",
-        "send_message",
-        "revoke_message",
-        "wait_for_message",
-    ];
+    const KNOWN: [&str; 6] = ["register", "query", "send", "revoke", "wait", "ack"];
     KNOWN.into_iter().find(|&canonical| {
         tool_name == canonical
             || tool_name
@@ -139,31 +140,53 @@ fn build_register_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayV
     )))
 }
 
-fn build_list_sessions_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
-    let sessions = envelope.get("sessions")?.as_array()?;
-    let rows: Vec<SessionRow<'_>> = sessions
-        .iter()
-        .filter_map(|entry| {
-            let session_id = non_empty_str(entry.get("session_id"))?;
-            let vendor = non_empty_str(entry.get("vendor")).unwrap_or("unknown");
-            let unread_count = entry
-                .get("unread_count")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            let workspace = non_empty_str(entry.get("workspace")).unwrap_or("");
-            Some(SessionRow {
-                session_id,
-                vendor,
-                unread_count,
-                workspace,
+fn build_query_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
+    let view = non_empty_str(envelope.get("view"));
+    let items = envelope.get("items").and_then(Value::as_array);
+    if matches!(view, Some("sessions"))
+        && let Some(sessions) = items
+    {
+        let rows: Vec<SessionRow<'_>> = sessions
+            .iter()
+            .filter_map(|entry| {
+                let session_id = non_empty_str(entry.get("session_id"))?;
+                let vendor = non_empty_str(entry.get("vendor")).unwrap_or("unknown");
+                let unread_count = entry
+                    .get("unread_count")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let workspace = non_empty_str(entry.get("workspace")).unwrap_or("");
+                Some(SessionRow {
+                    session_id,
+                    vendor,
+                    unread_count,
+                    workspace,
+                })
             })
-        })
-        .collect();
-    Some(DisplayView::Table(build_sessions_table(&rows, fmt)))
+            .collect();
+        return Some(DisplayView::Table(build_sessions_table(&rows, fmt)));
+    }
+
+    let (count, noun) = match (view, items) {
+        (Some("messages"), Some(arr)) => (arr.len(), "message"),
+        (Some("threads"), Some(arr)) => (arr.len(), "thread"),
+        (Some("summary"), Some(arr)) => (arr.len(), "summary bucket"),
+        _ => return None,
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    Some(DisplayView::Card(DisplayCard {
+        prefix: fmt.sessions_prefix.clone(),
+        badges: Vec::new(),
+        suffix: Some(format!("{count} {noun}{plural}")),
+        recipients: None,
+        body_lines: Vec::new(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }))
 }
 
-fn build_send_message_view(
+fn build_send_view(
     envelope: &Value,
     fmt: &DisplayFormat,
     fallback_now_ms: Option<i64>,
@@ -253,14 +276,38 @@ fn build_send_message_view(
     Some(DisplayView::Card(outbound))
 }
 
-fn build_revoke_message_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
+fn build_revoke_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
     let msg = envelope.get("message")?.as_object()?;
     let to_session = non_empty_str(msg.get("to_session"))?;
     let id = msg.get("id").and_then(Value::as_i64)?;
     Some(DisplayView::Card(build_revoke_card(to_session, id, fmt)))
 }
 
-fn build_wait_for_message_view(
+fn build_ack_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
+    let msg = envelope.get("message")?.as_object()?;
+    let id = msg.get("id").and_then(Value::as_i64)?;
+    let ack_state = non_empty_str(msg.get("ack_state"))?;
+    let note = non_empty_str(msg.get("ack_note"));
+    let suffix = match note {
+        Some(n) => format!("{ack_state} ({n})"),
+        None => ack_state.to_owned(),
+    };
+    Some(DisplayView::Card(DisplayCard {
+        prefix: "✅ ❯".to_owned(),
+        badges: vec![DisplayBadge {
+            emoji: fmt.sequence_emoji.clone(),
+            value: id.to_string(),
+            style: BadgeStyle::Code,
+        }],
+        suffix: Some(suffix),
+        recipients: None,
+        body_lines: Vec::new(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }))
+}
+
+fn build_wait_view(
     envelope: &Value,
     fmt: &DisplayFormat,
     fallback_now_ms: Option<i64>,

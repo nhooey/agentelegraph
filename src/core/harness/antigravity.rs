@@ -34,7 +34,7 @@ pub struct AntigravityAdapter;
 /// Builds the headless `agy --print` MCP configuration JSON for `agentelegraph-live-test`.
 ///
 /// Aligns with `plugins/antigravity/mcp_config.json` (`"broker"` server key,
-/// `timeoutSeconds: -1`, and all 5 eager tools) while keeping `wait_for_message`
+/// `timeoutSeconds: -1`, and all 6 eager tools) while keeping `wait`
 /// synchronous (no `background: "always"`) so headless `--print` mode blocks until
 /// delivery and exits cleanly.
 #[must_use]
@@ -46,10 +46,11 @@ pub fn build_headless_agy_mcp_config(mcp_url: &str) -> serde_json::Value {
                 "timeoutSeconds": -1,
                 "tools": {
                     "register": { "eager": true },
-                    "list_sessions": { "eager": true },
-                    "send_message": { "eager": true },
-                    "revoke_message": { "eager": true },
-                    "wait_for_message": { "eager": true }
+                    "query": { "eager": true },
+                    "send": { "eager": true },
+                    "revoke": { "eager": true },
+                    "wait": { "eager": true },
+                    "ack": { "eager": true }
                 }
             }
         }

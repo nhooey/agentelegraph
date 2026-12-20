@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use agentelegraph::client::BrokerClient;
 use agentelegraph::config::LaunchConfig;
+use agentelegraph::core::{Query, QueryResponse};
 use agentelegraph::launch::{
     LaunchInputs, NameSource, PromptDecision, PromptEligibilityInput, ResolvedName,
     SessionNamePrompt, TtyPromptOutcome, should_prompt_for_name, should_query_broker_for_prompt,
@@ -59,7 +60,7 @@ async fn fetch_active_session_names(
             return None;
         }
     };
-    let response = match client.sessions().await {
+    let response = match client.query(&Query::default()).await {
         Ok(response) => response,
         Err(err) => {
             tracing::debug!(%bind_addr, error = %err, "broker unreachable during pre-launch session lookup");
@@ -67,19 +68,23 @@ async fn fetch_active_session_names(
         }
     };
     if !response.is_success() {
-        tracing::debug!(%bind_addr, status = response.status_code, "broker /sessions returned non-success");
+        tracing::debug!(%bind_addr, status = response.status_code, "broker POST /query returned non-success");
         return None;
     }
     match response.body {
-        Ok(payload) => Some(
-            payload
-                .sessions
-                .into_iter()
-                .map(|session| session.session_id.as_str().to_owned())
-                .collect(),
-        ),
+        Ok(envelope) => match envelope.data {
+            QueryResponse::Sessions(sessions) => Some(
+                sessions
+                    .into_iter()
+                    .map(|session| session.session_id.as_str().to_owned())
+                    .collect(),
+            ),
+            QueryResponse::Messages(_) | QueryResponse::Threads(_) | QueryResponse::Summary(_) => {
+                None
+            }
+        },
         Err(err) => {
-            tracing::debug!(%bind_addr, error = %err.error, "broker /sessions returned error body");
+            tracing::debug!(%bind_addr, error = %err.error, "broker POST /query returned error body");
             None
         }
     }
@@ -192,26 +197,30 @@ mod tests {
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         use axum::Router;
         use axum::http::StatusCode;
-        use axum::routing::get;
+        use axum::routing::post;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let payload = serde_json::json!({
-            "sessions": session_ids.into_iter().map(|id| {
+            "view": "sessions",
+            "items": session_ids.into_iter().map(|id| {
                 serde_json::json!({
                     "session_id": id,
                     "vendor": "antigravity",
                     "workspace": "/tmp/my-repo",
                     "description": null,
-                    "unread_count": 0,
+                    "supports_claude_channel": false,
+                    "mode": "listen",
+                    "status": "idle",
+                    "registered_at": 1_699_999_900_000_u64,
                     "last_seen_at": 1_700_000_000_000_u64,
-                    "expires_at": 1_700_000_300_000_u64,
+                    "unread_count": 0,
                 })
-            }).collect::<Vec<_>>()
+            }).collect::<Vec<_>>(),
         });
         let app = Router::new().route(
-            "/sessions",
-            get(move || {
+            "/query",
+            post(move || {
                 let body = payload.clone();
                 async move { (StatusCode::OK, axum::Json(body)) }
             }),

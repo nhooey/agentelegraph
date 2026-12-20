@@ -129,7 +129,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
     // 4. Default wait_for_message auto-drain stays intact: drains m_mcp and m_cli as `delivered`,
     //    leaving ack_state = `unacked`.
     let drained = agnes
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     let drained_ids: Vec<i64> = drained["messages"]
         .as_array()
@@ -154,7 +154,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
     //    while Hank inspects progress via GET /messages/{id} and `agentelegraph status --message`.
     let mcp_accepted = agnes
         .call_tool(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_mcp.id.as_i64(),
                 "status": "accepted",
@@ -180,7 +180,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
 
     let mcp_started = agnes
         .call_tool(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_mcp.id.as_i64(),
                 "status": "started"
@@ -218,7 +218,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
 
     let mcp_finished = agnes
         .call_tool(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_mcp.id.as_i64(),
                 "status": "finished",
@@ -328,7 +328,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
 
     let mcp_conflict = agnes
         .call_tool_raw(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_cli.id.as_i64(),
                 "status": "finished"
@@ -365,7 +365,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
 
     let sender_ack_mcp = hank
         .call_tool_raw(
-            "ack_message",
+            "ack",
             json!({
                 "message_id": m_mcp.id.as_i64(),
                 "status": "accepted"

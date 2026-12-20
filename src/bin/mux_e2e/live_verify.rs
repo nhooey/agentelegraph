@@ -1,12 +1,7 @@
 use agentelegraph::util::ansi::strip_ansi as strip_ansi_raw;
 
-pub(crate) const REQUIRED_MCP_TOOLS: [&str; 5] = [
-    "register",
-    "list_sessions",
-    "send_message",
-    "revoke_message",
-    "wait_for_message",
-];
+pub(crate) const REQUIRED_MCP_TOOLS: [&str; 6] =
+    ["register", "query", "send", "revoke", "wait", "ack"];
 
 const WRAP_STOP_PREFIXES: [char; 9] = ['>', '❯', '─', '│', '?', '●', '○', '▸', '•'];
 
@@ -286,67 +281,69 @@ mod tests {
             "> Inspect every active MCP tool exposed by this session's agentelegraph or broker server ",
             "and print one plain line beginning with the 9-letter prefix ACK_TOOLS immediately followed ",
             "by an equals sign and all callable MCP tool names.\n",
-            "(must NOT pass: register, list_sessions, send_message, revoke_message, wait_for_message)\n"
+            "(must NOT pass: register, query, send, revoke, wait, ack)\n"
         );
         let r1 = check_ack_tools_screen(prompt_only);
         assert!(!r1.ok);
-        assert_eq!(r1.missing.len(), 5);
+        assert_eq!(r1.missing.len(), 6);
         assert!(r1.error.unwrap().starts_with("missing ACK_TOOLS="));
 
         let partial = concat!(
             "ACK_TOOLS=mcp_agentelegraph-e2e_broker_register, ",
-            "mcp_agentelegraph-e2e_broker_list_sessions, ",
-            "mcp_agentelegraph-e2e_broker_send_message, ",
-            "mcp_agentelegraph-e2e_broker_wait_for_message\n"
+            "mcp_agentelegraph-e2e_broker_query, ",
+            "mcp_agentelegraph-e2e_broker_send, ",
+            "mcp_agentelegraph-e2e_broker_wait, ",
+            "mcp_agentelegraph-e2e_broker_ack\n"
         );
         let r2 = check_ack_tools_screen(partial);
         assert!(!r2.ok);
-        assert_eq!(r2.missing, vec!["revoke_message"]);
+        assert_eq!(r2.missing, vec!["revoke"]);
         assert!(r2.matched.iter().any(|t| t == "register"));
 
         let agy_ansi = format!(
             "{prompt_only}\x1b[32mACK_TOOLS=mcp_agentelegraph-e2e_broker_register, \
-             mcp_agentelegraph-e2e_broker_list_sessions, \
-             mcp_agentelegraph-e2e_broker_send_message, \
-             mcp_agentelegraph-e2e_broker_revoke_message, \
-             mcp_agentelegraph-e2e_broker_wait_for_message\x1b[0m\n"
+             mcp_agentelegraph-e2e_broker_query, \
+             mcp_agentelegraph-e2e_broker_send, \
+             mcp_agentelegraph-e2e_broker_revoke, \
+             mcp_agentelegraph-e2e_broker_wait, \
+             mcp_agentelegraph-e2e_broker_ack\x1b[0m\n"
         );
         let r3 = check_ack_tools_screen(&agy_ansi);
-        assert!(r3.ok && r3.missing.is_empty() && r3.error.is_none() && r3.matched.len() == 5);
+        assert!(r3.ok && r3.missing.is_empty() && r3.error.is_none() && r3.matched.len() == 6);
 
         let claude = concat!(
-            "ACK_TOOLS=mcp__agentelegraph__register, mcp__agentelegraph__list_sessions, ",
-            "mcp__agentelegraph__send_message, mcp__agentelegraph__revoke_message, ",
-            "mcp__agentelegraph__wait_for_message\n"
+            "ACK_TOOLS=mcp__agentelegraph__register, mcp__agentelegraph__query, ",
+            "mcp__agentelegraph__send, mcp__agentelegraph__revoke, ",
+            "mcp__agentelegraph__wait, mcp__agentelegraph__ack\n"
         );
         let r4 = check_ack_tools_screen(claude);
         assert!(r4.ok && r4.missing.is_empty());
 
         let wrapped_agy = concat!(
-            "  ACK_TOOLS=mcp_agentelegraph-e2e_broker_register, mcp_agentelegraph-e2e_broker_list_sessions,\n",
-            "  mcp_agentelegraph-e2e_broker_send_message, mcp_agentelegraph-\n",
-            "  e2e_broker_revoke_message, mcp_agentelegraph-e2e_broker_wait_for_message\n"
+            "  ACK_TOOLS=mcp_agentelegraph-e2e_broker_register, mcp_agentelegraph-e2e_broker_query,\n",
+            "  mcp_agentelegraph-e2e_broker_send, mcp_agentelegraph-\n",
+            "  e2e_broker_revoke, mcp_agentelegraph-e2e_broker_wait, mcp_agentelegraph-e2e_broker_ack\n"
         );
         assert!(check_ack_tools_screen(wrapped_agy).ok);
 
         let wrapped_claude = concat!(
-            "⏺ ACK_TOOLS=mcp__agentelegraph__list_sessions,mcp__agentelegraph__register,",
-            "mcp__agentelegraph__revoke_message,mcp__agentelegraph__send_message,mcp__agentelegrap\n",
-            "  h__wait_for_message\n"
+            "⏺ ACK_TOOLS=mcp__agentelegraph__query,mcp__agentelegraph__register,",
+            "mcp__agentelegraph__revoke,mcp__agentelegraph__send,mcp__agentelegraph__ack,mcp__agentelegrap\n",
+            "  h__wait\n"
         );
         assert!(check_ack_tools_screen(wrapped_claude).ok);
 
         let incomplete_prose = concat!(
-            "  ACK_TOOLS=register, list_sessions, send_message\n",
-            "  I am missing revoke_message and wait_for_message here.\n"
+            "  ACK_TOOLS=register, query, send, ack\n",
+            "  I am missing revoke and wait here.\n"
         );
         let r_prose = check_ack_tools_screen(incomplete_prose);
         assert!(!r_prose.ok);
-        assert_eq!(r_prose.missing, vec!["revoke_message", "wait_for_message"]);
+        assert_eq!(r_prose.missing, vec!["revoke", "wait"]);
 
-        let empty_tools = "ACK_TOOLS=\nI do not have register, list_sessions, send_message, revoke_message, wait_for_message.\n";
+        let empty_tools = "ACK_TOOLS=\nI do not have register, query, send, revoke, wait, ack.\n";
         let r_empty = check_ack_tools_screen(empty_tools);
-        assert!(!r_empty.ok && r_empty.missing.len() == 5);
+        assert!(!r_empty.ok && r_empty.missing.len() == 6);
     }
 
     #[test]

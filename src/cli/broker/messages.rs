@@ -1,9 +1,9 @@
-//! Zero-LLM `agentelegraph messages` CLI subcommand.
+//! Zero-LLM `agentelegraph messages` CLI subcommand over `POST /query`.
 //!
-//! Preserves backwards-compatible session history retrieval (`--peer`, `--since-id`, `--from`,
-//! `--secret`, `GET /messages`) while routing uniform query filter flags (`--to`, `--state`,
-//! `--status`, `--min-age`, `--max-age`, `--created-after`, `--created-before`, `--sort`,
-//! `--no-body`) directly through `POST /query`.
+//! Supports both conversation-history retrieval (`--peer`, `--since-id`, `--thread`, `--from`,
+//! `--secret`) and uniform message query filters (`--to`, `--state`, `--status`, `--min-age`,
+//! `--max-age`, `--created-after`, `--created-before`, `--sort`, `--no-body`) via the single
+//! `POST /query` endpoint.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -11,10 +11,11 @@ use std::process::ExitCode;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, QuerySort, QueryView,
-    RecipientStatus, RenderTarget, TimestampMs, format_message_card, format_relative_age,
+    AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, MessageFilter,
+    MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
+    RenderTarget, TimestampMs, append_awareness_footer, format_message_card, format_relative_age,
+    normalize_optional_text,
 };
-use agentelegraph::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
@@ -89,7 +90,9 @@ impl MessagesCliArgs {
             view: QueryView::Messages,
             from: from_filter,
             to: self.to.clone(),
+            peer: self.peer.clone(),
             thread: self.thread.clone(),
+            since_id: self.since_id,
             state: self.state.clone(),
             status: self.status.clone(),
             sender_status: self.sender_status.clone(),
@@ -108,22 +111,54 @@ impl MessagesCliArgs {
             ..QueryCliArgs::default()
         }
     }
+
+    /// Builds a `POST /query` payload for conversation-history retrieval (`--peer`, `--thread`,
+    /// `--since-id`, `--limit`).
+    pub fn to_history_query(&self) -> Result<Query, String> {
+        let since_id = self
+            .since_id
+            .map(|raw| MessageId::new(raw).map_err(|err| format!("invalid --since-id: {err}")))
+            .transpose()?;
+        let filter = MessageFilter {
+            peer: normalize_optional_text(self.peer.as_deref()),
+            thread_id: normalize_optional_text(self.thread.as_deref()),
+            since_id,
+            ..MessageFilter::default()
+        };
+        let messages = (filter != MessageFilter::default()).then_some(filter);
+        let sort = if since_id.is_some() {
+            Some(QuerySort::CreatedAsc)
+        } else {
+            Some(QuerySort::CreatedDesc)
+        };
+        let query = Query {
+            view: QueryView::Messages,
+            sessions: None,
+            messages,
+            group_by: None,
+            sort,
+            limit: self.limit,
+            include_body: true,
+        };
+        query.validate().map_err(|err| err.to_string())?;
+        Ok(query)
+    }
 }
 
-/// Renders a [`MessageHistoryResponse`] for human terminal output using `display` and `target`.
+/// Renders [`MessageQueryRow`] history rows as bidirectional message cards for human terminal output.
 #[must_use]
-pub fn format_messages_response(
-    resp: &MessageHistoryResponse,
+pub fn format_message_rows(
+    messages: &[MessageQueryRow],
     caller_session: Option<&str>,
     display: &DisplayFormat,
     target: RenderTarget,
     now: Option<TimestampMs>,
 ) -> String {
-    if resp.messages.is_empty() {
+    if messages.is_empty() {
         return "No matching messages.".to_owned();
     }
 
-    resp.messages
+    messages
         .iter()
         .map(|msg| {
             let is_outbound =
@@ -141,7 +176,7 @@ pub fn format_messages_response(
                     thread_id: msg.thread_id.as_deref(),
                     id: msg.id.as_i64(),
                     sent_age: sent_age.as_deref(),
-                    body: &msg.body,
+                    body: msg.body.as_deref().unwrap_or(""),
                 },
                 &CardRenderContext {
                     fmt: display,
@@ -159,7 +194,7 @@ pub fn format_messages_response(
         .join("\n\n")
 }
 
-fn format_message_lease_summary(msg: &agentelegraph::core::MessageRecord) -> Option<String> {
+fn format_message_lease_summary(msg: &MessageQueryRow) -> Option<String> {
     if !msg.require_ack && !msg.ack_expired {
         return None;
     }
@@ -180,15 +215,17 @@ pub async fn run(
     args: &MessagesCliArgs,
 ) -> ExitCode {
     if args.uses_uniform_query() {
-        if args.peer.is_some() || args.since_id.is_some() {
-            eprintln!(
-                "messages error: --peer and --since-id cannot be combined with uniform query filters (--state, --status, --min-age, --max-age, --created-after, --created-before, --sort, --no-body, --to)"
-            );
-            return ExitCode::FAILURE;
-        }
         let query_args = args.to_query_args();
         return query::run(config_path, flags, &query_args).await;
     }
+
+    let query = match args.to_history_query() {
+        Ok(query) => query,
+        Err(err) => {
+            eprintln!("messages error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let effective = match load_from_environment(config_path, flags) {
         Ok(effective) => effective,
@@ -207,12 +244,6 @@ pub async fn run(
 
     let caller_id = args.session_id.as_deref().or(args.from.as_deref());
     let creds = resolve_credentials_from_env(caller_id, args.secret.as_deref());
-    let query = ListMessagesQueryParams {
-        peer: args.peer.clone(),
-        thread_id: args.thread.clone(),
-        since_id: args.since_id,
-        limit: args.limit,
-    };
 
     let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
         Ok(client) => client,
@@ -223,10 +254,10 @@ pub async fn run(
     };
 
     let resp = match client
-        .list_messages(
+        .query_with_auth(
+            &query,
             creds.session_id.as_deref(),
             creds.session_secret.as_deref(),
-            &query,
         )
         .await
     {
@@ -243,34 +274,55 @@ pub async fn run(
     };
 
     let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
+    match (args.json, resp.body) {
+        (true, Ok(mut envelope)) => {
+            if args.since_id.is_none()
+                && let QueryResponse::Messages(ref mut messages) = envelope.data
+            {
+                messages.reverse();
+            }
+            match serde_json::to_string_pretty(&envelope.data) {
+                Ok(rendered) => println!("{rendered}"),
+                Err(err) => {
+                    eprintln!("messages error: failed to format JSON: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (true, Err(api_err)) => match serde_json::to_string_pretty(&api_err) {
             Ok(rendered) => println!("{rendered}"),
             Err(err) => {
                 eprintln!("messages error: failed to format JSON: {err}");
                 return ExitCode::FAILURE;
             }
         },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("messages error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
+        (false, Ok(mut envelope)) => {
             let target = detect_cli_render_target();
             let now = TimestampMs::new(now_unix_ms()).ok();
-            println!(
-                "{}",
-                format_messages_response(
-                    payload,
-                    creds.session_id.as_deref(),
-                    &effective.config.display,
-                    target,
-                    now,
-                )
+            let messages = match &mut envelope.data {
+                QueryResponse::Messages(messages) => {
+                    if args.since_id.is_none() {
+                        messages.reverse();
+                    }
+                    messages.as_slice()
+                }
+                QueryResponse::Sessions(_)
+                | QueryResponse::Threads(_)
+                | QueryResponse::Summary(_) => &[],
+            };
+            let base = format_message_rows(
+                messages,
+                creds.session_id.as_deref(),
+                &effective.config.display,
+                target,
+                now,
             );
+            let rendered = append_awareness_footer(
+                &base,
+                envelope.caller_awareness.as_ref(),
+                &effective.config.display,
+            );
+            println!("{rendered}");
         }
         (false, Err(api_err)) => {
             eprintln!(
@@ -292,75 +344,74 @@ pub async fn run(
 mod tests {
     use std::collections::BTreeMap;
 
-    use agentelegraph::core::{AckState, DeliveryStatus, MessageId, MessageRecord, SessionId};
+    use agentelegraph::core::{AckState, DeliveryState, MessageId, MessageQueryRow, SessionId};
 
     use super::*;
 
     #[test]
-    fn format_messages_response_renders_empty_and_bidirectional_cards() {
+    fn format_message_rows_renders_empty_and_bidirectional_cards() {
         let display = agentelegraph::config::load_shipped_defaults()
             .unwrap()
             .config
             .display;
         let now = TimestampMs::new(1_700_000_010_000).unwrap();
 
-        let empty = MessageHistoryResponse {
-            messages: Vec::new(),
-        };
         assert_eq!(
-            format_messages_response(
-                &empty,
-                Some("hank"),
-                &display,
-                RenderTarget::Plain,
-                Some(now),
-            ),
+            format_message_rows(&[], Some("hank"), &display, RenderTarget::Plain, Some(now)),
             "No matching messages."
         );
 
-        let history = MessageHistoryResponse {
-            messages: vec![
-                MessageRecord {
-                    id: MessageId::new(1).unwrap(),
-                    from_session: SessionId::parse("hank").unwrap(),
-                    to_session: SessionId::parse("agnes").unwrap(),
-                    thread_id: Some("Deploy".to_owned()),
-                    idempotency_key: None,
-                    body: "checking release".to_owned(),
-                    metadata: BTreeMap::new(),
-                    status: DeliveryStatus::Delivered { at: now },
-                    created_at: TimestampMs::new(1_700_000_001_000).unwrap(),
-                    ack_state: AckState::Unacked,
-                    ack_updated_at_ms: None,
-                    ack_note: None,
-                    require_ack: true,
-                    ack_timeout_seconds: Some(30),
-                    ack_deadline_at_ms: Some(TimestampMs::new(1_700_000_009_000).unwrap()),
-                    delivery_attempts: 1,
-                    ack_expired: true,
-                },
-                MessageRecord {
-                    id: MessageId::new(2).unwrap(),
-                    from_session: SessionId::parse("agnes").unwrap(),
-                    to_session: SessionId::parse("hank").unwrap(),
-                    thread_id: Some("Deploy".to_owned()),
-                    idempotency_key: None,
-                    body: "looks green".to_owned(),
-                    metadata: BTreeMap::new(),
-                    status: DeliveryStatus::Delivered { at: now },
-                    created_at: TimestampMs::new(1_700_000_005_000).unwrap(),
-                    ack_state: AckState::Unacked,
-                    ack_updated_at_ms: None,
-                    ack_note: None,
-                    require_ack: false,
-                    ack_timeout_seconds: None,
-                    ack_deadline_at_ms: None,
-                    delivery_attempts: 1,
-                    ack_expired: false,
-                },
-            ],
-        };
-        let rendered = format_messages_response(
+        let history = vec![
+            MessageQueryRow {
+                id: MessageId::new(1).unwrap(),
+                from_session: SessionId::parse("hank").unwrap(),
+                to_session: SessionId::parse("agnes").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                idempotency_key: None,
+                body: Some("checking release".to_owned()),
+                metadata: BTreeMap::new(),
+                state: DeliveryState::Delivered,
+                created_at: TimestampMs::new(1_700_000_001_000).unwrap(),
+                delivered_at: Some(now),
+                revoked_at: None,
+                age_seconds: 9,
+                sender_status: None,
+                recipient_status: None,
+                ack_state: AckState::Unacked,
+                ack_updated_at_ms: None,
+                ack_note: None,
+                require_ack: true,
+                ack_timeout_seconds: Some(30),
+                ack_deadline_at_ms: Some(TimestampMs::new(1_700_000_009_000).unwrap()),
+                delivery_attempts: 1,
+                ack_expired: true,
+            },
+            MessageQueryRow {
+                id: MessageId::new(2).unwrap(),
+                from_session: SessionId::parse("agnes").unwrap(),
+                to_session: SessionId::parse("hank").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                idempotency_key: None,
+                body: Some("looks green".to_owned()),
+                metadata: BTreeMap::new(),
+                state: DeliveryState::Delivered,
+                created_at: TimestampMs::new(1_700_000_005_000).unwrap(),
+                delivered_at: Some(now),
+                revoked_at: None,
+                age_seconds: 5,
+                sender_status: None,
+                recipient_status: None,
+                ack_state: AckState::Unacked,
+                ack_updated_at_ms: None,
+                ack_note: None,
+                require_ack: false,
+                ack_timeout_seconds: None,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 1,
+                ack_expired: false,
+            },
+        ];
+        let rendered = format_message_rows(
             &history,
             Some("hank"),
             &display,

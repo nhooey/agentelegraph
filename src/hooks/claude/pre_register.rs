@@ -1,4 +1,4 @@
-//! Claude Code `PreToolUse` register and `wait_for_message` hook handler.
+//! Claude Code `PreToolUse` register and `wait` hook handler.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,8 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::core::{Harness, RegisterMode};
 use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_for_message_tool_name,
-    validate_session_name_parity,
+    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, validate_session_name_parity,
 };
 use crate::util::xdg::non_empty_trimmed;
 
@@ -36,7 +35,7 @@ pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
     evaluate_pre_register_with_env(raw_json, &ClaudeHookEnv::default())
 }
 
-/// Evaluates a Claude Code `PreToolUse` JSON payload for `register` or `wait_for_message`,
+/// Evaluates a Claude Code `PreToolUse` JSON payload for `register` or `wait`,
 /// enforcing `custom-title` parity while auto-populating missing `session_id`, `vendor`,
 /// `workspace`, `mode`, and cached `session_secret` via `updatedInput`.
 pub fn evaluate_pre_register_with_env(
@@ -45,7 +44,7 @@ pub fn evaluate_pre_register_with_env(
 ) -> Result<HookDecision, HookError> {
     let payload: ClaudePreToolUsePayload = serde_json::from_str(raw_json)?;
     let is_register = is_register_tool_name(&payload.tool_name);
-    let is_wait = is_wait_for_message_tool_name(&payload.tool_name);
+    let is_wait = is_wait_tool_name(&payload.tool_name);
     if !is_register && !is_wait {
         return Ok(HookDecision::Allow);
     }
@@ -458,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_register_handles_wait_for_message_parity_and_field_injection() {
+    fn pre_register_handles_wait_parity_and_field_injection() {
         let mut transcript = NamedTempFile::new().unwrap();
         std::io::Write::write_all(
             &mut transcript,
@@ -473,10 +472,10 @@ mod tests {
             broker_base_url: None,
         };
 
-        // Cache secret via PostToolUse on an auto-registering wait_for_message response.
+        // Cache secret via PostToolUse on an auto-registering wait response.
         let post_wait_payload = serde_json::json!({
             "session_id": "claude-uuid-wait",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": {
                 "session_id": "claude-listener",
                 "vendor": "claude-code",
@@ -502,11 +501,11 @@ mod tests {
             None
         );
 
-        // 1. Minimal wait_for_message(timeout_seconds: -1) injects session_id, vendor, workspace, mode, session_secret.
+        // 1. Minimal wait(timeout_seconds: -1) injects session_id, vendor, workspace, mode, session_secret.
         let pre_wait = serde_json::json!({
             "session_id": "claude-uuid-wait",
             "cwd": "/work/repo",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": { "timeout_seconds": -1 },
             "transcript_path": transcript.path().display().to_string(),
         })
@@ -524,10 +523,10 @@ mod tests {
             }))
         );
 
-        // 2. Divergent session_id on wait_for_message is denied against transcript title.
+        // 2. Divergent session_id on wait is denied against transcript title.
         let bad_wait = serde_json::json!({
             "session_id": "claude-uuid-wait",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": { "session_id": "wrong-peer", "timeout_seconds": 0 },
             "transcript_path": transcript.path().display().to_string(),
         })
@@ -537,10 +536,10 @@ mod tests {
             HookDecision::Deny { .. }
         ));
 
-        // 3. Auto-registering wait_for_message without a native transcript title is denied.
+        // 3. Auto-registering wait without a native transcript title is denied.
         let untitled_auto_wait = serde_json::json!({
             "session_id": "claude-uuid-new",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": {
                 "session_id": "claude-new",
                 "vendor": "claude-code",
@@ -554,12 +553,12 @@ mod tests {
             HookDecision::Deny { .. }
         ));
 
-        // 4. Plain wait_for_message without transcript_path injects cached secret when session matches
+        // 4. Plain wait without transcript_path injects cached secret when session matches
         //    and allows without leaking when targeting another session.
         let no_transcript_cached = serde_json::json!({
             "session_id": "claude-uuid-wait",
             "cwd": "/work/repo",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": { "timeout_seconds": 0 }
         })
         .to_string();
@@ -577,7 +576,7 @@ mod tests {
 
         let no_transcript_other = serde_json::json!({
             "session_id": "claude-uuid-wait",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": { "session_id": "other-peer", "timeout_seconds": 0 }
         })
         .to_string();

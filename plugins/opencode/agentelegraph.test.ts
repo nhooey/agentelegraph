@@ -171,21 +171,21 @@ describe("OpenCode agentelegraph plugin pre-registration", () => {
     assert.equal(mock.toasts[0].title, "agentelegraph: registered");
     assert.equal(mock.toasts[0].message, "oc-listen (listen)");
 
-    // 3. Background listener invoked MCP wait_for_message with cached secret.
+    // 3. Background listener invoked MCP wait with cached secret.
     const waitCall = calls.find(
       (c) =>
         c.body.method === "tools/call" &&
-        (c.body.params as { name?: string })?.name === "wait_for_message",
+        (c.body.params as { name?: string })?.name === "wait",
     );
-    assert.ok(waitCall, "expected background wait_for_message listener to start");
+    assert.ok(waitCall, "expected background wait listener to start");
     const waitArgs = (waitCall.body.params as { arguments: Record<string, unknown> }).arguments;
     assert.equal(waitArgs.session_id, "oc-listen");
     assert.equal(waitArgs.session_secret, "sec-oc-123");
 
-    // 4. Subsequent tool.execute.before calls inject cached identity & secret.
+    // 4. Subsequent tool.execute.before calls inject cached identity & secret across send, wait, ack, query.
     const sendOutput = { args: { to_session: "peer-b", body: "hello" } as Record<string, unknown> };
     await plugin["tool.execute.before"](
-      { tool: "agentelegraph_send_message", sessionID: "oc-1", callID: "call-1" },
+      { tool: "agentelegraph_send", sessionID: "oc-1", callID: "call-1" },
       sendOutput,
     );
     assert.equal(sendOutput.args.from_session, "oc-listen");
@@ -193,12 +193,36 @@ describe("OpenCode agentelegraph plugin pre-registration", () => {
 
     const waitOutput = { args: { timeout_seconds: 0 } as Record<string, unknown> };
     await plugin["tool.execute.before"](
-      { tool: "agentelegraph_wait_for_message", sessionID: "oc-1", callID: "call-2" },
+      { tool: "agentelegraph_wait", sessionID: "oc-1", callID: "call-2" },
       waitOutput,
     );
     assert.equal(waitOutput.args.session_id, "oc-listen");
     assert.equal(waitOutput.args.session_secret, "sec-oc-123");
     assert.equal(waitOutput.args.vendor, "opencode");
+
+    const ackOutput = { args: { message_id: 7, status: "accepted" } as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_ack", sessionID: "oc-1", callID: "call-2b" },
+      ackOutput,
+    );
+    assert.equal(ackOutput.args.session_id, "oc-listen");
+    assert.equal(ackOutput.args.session_secret, "sec-oc-123");
+
+    const queryOutput = { args: { view: "messages" } as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_query", sessionID: "oc-1", callID: "call-2c" },
+      queryOutput,
+    );
+    assert.equal(queryOutput.args.caller_session, "oc-listen");
+    assert.equal(queryOutput.args.session_secret, "sec-oc-123");
+
+    // Unrelated server tools ending in `_wait` must NOT receive agentelegraph secrets.
+    const unrelatedOutput = { args: {} as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "other_server_wait", sessionID: "oc-1", callID: "call-2d" },
+      unrelatedOutput,
+    );
+    assert.equal(unrelatedOutput.args.session_secret, undefined);
 
     // 5. session.deleted cleans up listener and cached registration.
     await plugin.event({
@@ -209,7 +233,7 @@ describe("OpenCode agentelegraph plugin pre-registration", () => {
     });
     const afterDeleteSend = { args: { to_session: "peer-b", body: "hi" } as Record<string, unknown> };
     await plugin["tool.execute.before"](
-      { tool: "agentelegraph_send_message", sessionID: "oc-1", callID: "call-3" },
+      { tool: "agentelegraph_send", sessionID: "oc-1", callID: "call-3" },
       afterDeleteSend,
     );
     assert.equal(afterDeleteSend.args.session_secret, undefined);

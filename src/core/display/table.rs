@@ -300,11 +300,16 @@ pub fn render_example_exchange_with_width(
             "{}\n\n{}\n\n{}",
             section_title("🧭", "1. Registering & parking listener"),
             stack(&[
-                tool_line("16:42:01", &fmt.register_prefix, "Registering session", ""),
+                tool_line(
+                    "16:42:01",
+                    &fmt.register_prefix,
+                    "Registering \"agentelegraph\" (mode=\"listen\", vendor=\"antigravity\")",
+                    ""
+                ),
                 tool_line(
                     "16:42:02",
                     &fmt.register_prefix,
-                    "Listening for inbound messages",
+                    "Listening as \"agentelegraph\"",
                     "running"
                 ),
             ]),
@@ -313,7 +318,12 @@ pub fn render_example_exchange_with_width(
         format!(
             "{}\n\n{}\n\n{outbound_threaded}",
             section_title("📝", "2. Sending a threaded message"),
-            tool_line("16:42:10", &fmt.outbound_prefix, "Sending message", ""),
+            tool_line(
+                "16:42:10",
+                &fmt.outbound_prefix,
+                "Sending to \"reviewer-agy\" (thread=\"Round-trip check\")",
+                ""
+            ),
         ),
         format!(
             "{}\n\n{}\n\n{inbound_threaded}",
@@ -322,13 +332,13 @@ pub fn render_example_exchange_with_width(
                 tool_line(
                     "16:42:14",
                     &fmt.inbound_prefix,
-                    "Listening for inbound messages",
+                    "Listening as \"agentelegraph\"",
                     "completed"
                 ),
                 tool_line(
                     "16:42:15",
                     &fmt.register_prefix,
-                    "Listening for inbound messages",
+                    "Listening as \"agentelegraph\"",
                     "running"
                 ),
             ]),
@@ -339,11 +349,11 @@ pub fn render_example_exchange_with_width(
         ),
         format!(
             "{}\n\n{}\n\n{sessions}",
-            section_title("🗂️", "5. Listing active sessions"),
+            section_title("🗂️", "5. Querying active sessions"),
             tool_line(
                 "16:42:30",
                 &fmt.sessions_prefix,
-                "Listing active sessions",
+                "Querying \"sessions\"",
                 ""
             ),
         ),

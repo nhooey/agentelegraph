@@ -55,8 +55,13 @@ let
           and .mcpServers.broker.args == ["mcp-proxy"]
           and (.mcpServers.broker | has("url") | not)
           and .mcpServers.broker.timeoutSeconds == -1
-          and .mcpServers.broker.tools.wait_for_message.eager == true
-          and .mcpServers.broker.tools.wait_for_message.background == "always"
+          and .mcpServers.broker.tools.register.eager == true
+          and .mcpServers.broker.tools.query.eager == true
+          and .mcpServers.broker.tools.send.eager == true
+          and .mcpServers.broker.tools.revoke.eager == true
+          and .mcpServers.broker.tools.wait.eager == true
+          and .mcpServers.broker.tools.wait.background == "always"
+          and .mcpServers.broker.tools.ack.eager == true
         ' "${pluginPackages.antigravity-plugin}/mcp_config.json" > /dev/null
 
         touch "$out"

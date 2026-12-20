@@ -22,12 +22,13 @@ use tokio_util::sync::CancellationToken;
 use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::core::{DisplayFormat, RecipientStatus, RegisterMode, SessionId};
+use agentelegraph::core::{
+    DisplayFormat, Query, QueryResponse, RecipientStatus, RegisterMode, SessionId, SessionQueryRow,
+};
 use agentelegraph::hooks::antigravity::{
     AntigravityConversationState, AntigravityHostRuntime, antigravity_app_data_dir_from_env,
     default_state_dir, detect_antigravity_host_runtime_from_env,
 };
-use agentelegraph::protocol::http::SessionSummaryDto;
 use agentelegraph::util::xdg::non_empty_trimmed;
 
 /// Executable name injected on `PATH` by Antigravity App's sidecar runtime.
@@ -438,12 +439,12 @@ pub fn load_antigravity_session_mappings(
 /// against local `conversation_id` mappings eligible for an Antigravity App push bridge.
 ///
 /// Excludes `on-demand`/`send-only` sessions, sessions with an active parked
-/// `wait_for_message` listener (`RecipientStatus::Listening`), sessions tagged as
+/// `wait` listener (`RecipientStatus::Listening`), sessions tagged as
 /// `cli`/`ide` host runtimes, and sessions whose recorded `app_data_dir` differs
 /// from `bridge_app_data_dir`.
 #[must_use]
 pub fn match_antigravity_targets(
-    sessions: &[SessionSummaryDto],
+    sessions: &[SessionQueryRow],
     mappings: &BTreeMap<SessionId, ConversationTarget>,
     bridge_app_data_dir: Option<&str>,
 ) -> Vec<BridgeTarget> {
@@ -451,10 +452,10 @@ pub fn match_antigravity_targets(
     sessions
         .iter()
         .filter(|session| {
-            session.vendor == "antigravity"
+            session.vendor.as_label() == "antigravity"
                 && session.unread_count > 0
-                && session.mode.unwrap_or(RegisterMode::Listen) == RegisterMode::Listen
-                && session.status != Some(RecipientStatus::Listening)
+                && session.mode == RegisterMode::Listen
+                && session.status != RecipientStatus::Listening
         })
         .filter_map(|session| {
             let target = mappings.get(&session.session_id)?;
@@ -481,7 +482,7 @@ pub fn match_antigravity_targets(
         .collect()
 }
 
-/// Formats a `wait_for_message` JSON tool response into a plain text payload suitable for
+/// Formats a `wait` JSON tool response into a plain text payload suitable for
 /// `agentapi send-message <conversation_id> <payload>`.
 ///
 /// Prefers the broker's `rendered` text when non-empty; otherwise formats each item in
@@ -636,7 +637,7 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
     {
         eprintln!(
             "agentelegraph push-bridge ({:?}): detected non-App Antigravity runtime ({:?}); \
-             exiting cleanly so CLI/IDE parked `wait_for_message` listeners are never drained",
+             exiting cleanly so CLI/IDE parked `wait` listeners are never drained",
             cfg.harness, cfg.bridge_host_runtime
         );
         return ExitCode::SUCCESS;
@@ -646,7 +647,7 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
         eprintln!(
             "agentelegraph push-bridge ({:?}): `{AGENTAPI_EXECUTABLE}` executable not found on PATH; \
              exiting cleanly (Antigravity App sidecars inject `{AGENTAPI_EXECUTABLE}` automatically, \
-             whereas `agy` CLI uses parked `wait_for_message`)",
+             whereas `agy` CLI uses parked `wait`)",
             cfg.harness
         );
         return ExitCode::SUCCESS;
@@ -707,14 +708,19 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
 ) -> CycleReport {
     let mut report = CycleReport::default();
 
-    let sessions_resp = match broker_client.sessions().await {
+    let sessions_resp = match broker_client.query(&Query::default()).await {
         Ok(resp) if resp.is_success() => match resp.body {
-            Ok(body) => body.sessions,
+            Ok(envelope) => match envelope.data {
+                QueryResponse::Sessions(sessions) => sessions,
+                QueryResponse::Messages(_)
+                | QueryResponse::Threads(_)
+                | QueryResponse::Summary(_) => Vec::new(),
+            },
             Err(api_err) => {
                 tracing::warn!(
                     status_code = resp.status_code,
                     error = %api_err.error,
-                    "push-bridge: broker /sessions returned error body"
+                    "push-bridge: broker POST /query returned error body"
                 );
                 report.failed += 1;
                 return report;
@@ -723,7 +729,7 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
         Ok(resp) => {
             tracing::warn!(
                 status_code = resp.status_code,
-                "push-bridge: broker /sessions returned non-success status"
+                "push-bridge: broker POST /query returned non-success status"
             );
             report.failed += 1;
             return report;
@@ -731,7 +737,7 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "push-bridge: failed to poll broker /sessions"
+                "push-bridge: failed to poll broker POST /query"
             );
             report.failed += 1;
             return report;
@@ -798,7 +804,7 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
 
         let wait_result = match client
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": target.session_id.as_str(),
                     "session_secret": target.session_secret,
@@ -813,7 +819,7 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
                     session_id = %target.session_id,
                     conversation_id = %target.conversation_id,
                     error = %err,
-                    "push-bridge: failed to drain unread messages via wait_for_message"
+                    "push-bridge: failed to drain unread messages via wait"
                 );
                 mcp_clients.remove(&target.session_id);
                 report.failed += 1;
@@ -891,7 +897,7 @@ mod tests {
     use agentelegraph::hooks::antigravity::record_registration_credentials;
     use agentelegraph::protocol::mcp::{RegisterParams, SendMessageParams};
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     use super::*;
 
@@ -1093,7 +1099,7 @@ mod tests {
             .unwrap()
             .config;
         let broker = BrokerService::new(
-            Box::new(InMemoryStore::new()),
+            Box::new(SqliteStore::open_in_memory().unwrap()),
             config.sessions.clone(),
             config.display.clone(),
         );
@@ -1269,7 +1275,7 @@ mod tests {
             .unwrap()
             .config;
         let broker = BrokerService::new(
-            Box::new(InMemoryStore::new()),
+            Box::new(SqliteStore::open_in_memory().unwrap()),
             config.sessions.clone(),
             config.display.clone(),
         );

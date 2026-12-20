@@ -272,9 +272,15 @@ pub struct MessageFilter {
     /// Exact recipient session ID or case-sensitive `*`/`?` glob pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_session: Option<String>,
+    /// Match messages where either `from_session` or `to_session` matches this session ID or `*`/`?` glob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     /// Exact thread ID or case-sensitive `*`/`?` glob pattern (never matches unthreaded messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// Exclusive lower bound on message ID (`id > since_id`) for forward cursor pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<MessageId>,
     /// Match messages whose delivery state is in this list (empty matches any state).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state: Vec<DeliveryState>,
@@ -313,6 +319,9 @@ pub struct MessageFilter {
 impl MessageFilter {
     /// Rejects contradictory time-interval or age bounds with typed [`DomainError`] variants.
     pub fn validate(&self) -> Result<(), DomainError> {
+        if let Some(since_id) = self.since_id {
+            MessageId::new(since_id.as_i64())?;
+        }
         if let (Some(after_ms), Some(before_ms)) = (self.created_after_ms, self.created_before_ms)
             && after_ms > before_ms
         {

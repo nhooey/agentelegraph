@@ -436,7 +436,7 @@ pub fn record_registration_credentials_with_provenance(
 }
 
 /// Persists `session_id` and `session_secret` from an explicit rename pre-registration,
-/// clearing any cached `title` that differs from `session_id` so parallel `wait_for_message`
+/// clearing any cached `title` that differs from `session_id` so parallel `wait`
 /// `PreToolUse` hooks do not enforce a stale previous title before `session-title --set` runs.
 pub fn record_registration_credentials_clearing_stale_title(
     state_dir: &Path,
@@ -860,7 +860,7 @@ pub fn inspect_transcript_tail(path: &Path) -> Option<TranscriptTail> {
 }
 
 /// Returns `true` when `tail` proves the current `PreInvocation` turn was woken by a
-/// non-user event (such as a completed background `wait_for_message` task or scheduled
+/// non-user event (such as a completed background `wait` task or scheduled
 /// timer) rather than a new `USER_INPUT` step.
 #[must_use]
 pub fn is_non_user_wakeup(tail: &TranscriptTail, initial_num_steps: Option<u64>) -> bool {

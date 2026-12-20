@@ -224,9 +224,9 @@ pub fn should_inject_register_prompt(
 fn build_codex_pre_registered_hint(session_name: Option<&str>) -> String {
     match session_name {
         Some(name) => format!(
-            "agentelegraph session {name:?} is pre-registered in listen mode; call `wait_for_message` when polling for inbound peer messages."
+            "agentelegraph session {name:?} is pre-registered in listen mode; call `wait` when polling for inbound peer messages."
         ),
-        None => "agentelegraph session is pre-registered in listen mode; call `wait_for_message` when polling for inbound peer messages.".to_owned(),
+        None => "agentelegraph session is pre-registered in listen mode; call `wait` when polling for inbound peer messages.".to_owned(),
     }
 }
 

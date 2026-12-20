@@ -8,18 +8,21 @@
         "register": {
           "eager": true
         },
-        "list_sessions": {
+        "query": {
           "eager": true
         },
-        "send_message": {
+        "send": {
           "eager": true
         },
-        "revoke_message": {
+        "revoke": {
           "eager": true
         },
-        "wait_for_message": {
+        "wait": {
           "eager": true,
           "background": "always"
+        },
+        "ack": {
+          "eager": true
         }
       }
     }

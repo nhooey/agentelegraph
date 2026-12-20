@@ -248,7 +248,7 @@ pub fn format_inbound_batch_plain_summaries_with_style(
     )
 }
 
-/// Formats a liveness warning for `send_message` when the target recipient is not actively listening.
+/// Formats a liveness warning for `send` when the target recipient is not actively listening.
 pub fn format_recipient_warning(
     to_session: &str,
     status: RecipientStatus,
@@ -275,7 +275,7 @@ pub fn format_recipient_warning(
             "ℹ️ {session_label} is not currently listening (last seen {relative} · {absolute}) — message queued."
         )),
         RecipientStatus::Stale => Some(format!(
-            "⚠️ {session_label} is not active (last seen {relative} · {absolute}) — message queued; call revoke_message to cancel."
+            "⚠️ {session_label} is not active (last seen {relative} · {absolute}) — message queued; call revoke to cancel."
         )),
     }
 }

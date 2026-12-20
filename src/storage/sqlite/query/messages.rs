@@ -91,11 +91,29 @@ pub(super) fn apply_message_filter(
         ));
     }
 
+    if let Some(pattern) = filter.peer.as_deref() {
+        stmt.cond_where(
+            Condition::any()
+                .add(text_match_expr(
+                    Expr::col((TableAlias::Messages, Messages::FromSession)),
+                    pattern,
+                ))
+                .add(text_match_expr(
+                    Expr::col((TableAlias::Messages, Messages::ToSession)),
+                    pattern,
+                )),
+        );
+    }
+
     if let Some(pattern) = filter.thread_id.as_deref() {
         stmt.and_where(text_match_expr(
             Expr::col((TableAlias::Messages, Messages::ThreadId)),
             pattern,
         ));
+    }
+
+    if let Some(since_id) = filter.since_id {
+        stmt.and_where(Expr::col((TableAlias::Messages, Messages::Id)).gt(since_id.as_i64()));
     }
 
     if let Some(after_ms) = filter.created_after_ms {

@@ -8,10 +8,9 @@
  *    mode, and cleans up listeners when an OpenCode session is deleted.
  * 2. `tool.execute.before`: enforces session-name parity before `register`, derives a
  *    default session title when unset, and auto-populates missing session identity and
- *    cached `session_secret` for `register`, `wait_for_message`, `send_message`, and
- *    `revoke_message`.
+ *    cached `session_secret` for `register`, `wait`, `send`, `revoke`, `ack`, and `query`.
  * 3. `tool.execute.after`: caches registration credentials, runs a background secondary
- *    MCP `wait_for_message` listener in `listen` mode, and displays inbound messages
+ *    MCP `wait` listener in `listen` mode, and displays inbound messages
  *    programmatically via an OpenCode TUI toast (formatted locally from structured messages).
  */
 
@@ -360,34 +359,42 @@ function pathBasename(dirPath: string | undefined): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
-function matchesToolSuffix(toolName: string, shortName: string): boolean {
-  return (
-    toolName === shortName ||
-    toolName.endsWith(`__${shortName}`) ||
-    toolName.endsWith(`_${shortName}`) ||
-    toolName.endsWith(`:${shortName}`) ||
-    toolName.endsWith(`/${shortName}`)
-  );
+function matchesBrokerTool(toolName: string, shortName: string): boolean {
+  if (toolName === shortName) {
+    return true;
+  }
+  const suffixes = [`__${shortName}`, `_${shortName}`, `:${shortName}`, `/${shortName}`];
+  for (const suffix of suffixes) {
+    if (toolName.endsWith(suffix)) {
+      const prefix = toolName.slice(0, -suffix.length).toLowerCase();
+      return prefix.includes("agentelegraph") || prefix.includes("broker");
+    }
+  }
+  return false;
 }
 
 function isRegisterTool(toolName: string): boolean {
-  return matchesToolSuffix(toolName, "register");
+  return matchesBrokerTool(toolName, "register");
 }
 
-function isWaitForMessageTool(toolName: string): boolean {
-  return matchesToolSuffix(toolName, "wait_for_message");
+function isWaitTool(toolName: string): boolean {
+  return matchesBrokerTool(toolName, "wait");
 }
 
-function isSendMessageTool(toolName: string): boolean {
-  return matchesToolSuffix(toolName, "send_message");
+function isSendTool(toolName: string): boolean {
+  return matchesBrokerTool(toolName, "send");
 }
 
-function isRevokeMessageTool(toolName: string): boolean {
-  return matchesToolSuffix(toolName, "revoke_message");
+function isRevokeTool(toolName: string): boolean {
+  return matchesBrokerTool(toolName, "revoke");
 }
 
-function isListSessionsTool(toolName: string): boolean {
-  return matchesToolSuffix(toolName, "list_sessions");
+function isQueryTool(toolName: string): boolean {
+  return matchesBrokerTool(toolName, "query");
+}
+
+function isAckTool(toolName: string): boolean {
+  return matchesBrokerTool(toolName, "ack");
 }
 
 function parseJsonSafe(raw: string): unknown {
@@ -566,23 +573,61 @@ function formatRevokeToast(envelope: Record<string, unknown>): { title: string; 
   };
 }
 
-function formatListSessionsToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
-  if (!Array.isArray(envelope.sessions)) {
+function formatQueryToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
+  if (!Array.isArray(envelope.items)) {
     return undefined;
   }
-  const names: string[] = [];
-  for (const entry of envelope.sessions) {
-    if (typeof entry === "object" && entry !== null) {
-      const rec = entry as Record<string, unknown>;
-      if (typeof rec.session_id === "string") {
-        const vendor = typeof rec.vendor === "string" ? ` (${rec.vendor})` : "";
-        names.push(`${rec.session_id}${vendor}`);
+  const view = typeof envelope.view === "string" ? envelope.view : "";
+  if (view === "sessions") {
+    const names: string[] = [];
+    for (const entry of envelope.items) {
+      if (typeof entry === "object" && entry !== null) {
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.session_id === "string") {
+          const vendor = typeof rec.vendor === "string" ? ` (${rec.vendor})` : "";
+          names.push(`${rec.session_id}${vendor}`);
+        }
       }
     }
+    return {
+      title: `agentelegraph: ${names.length} active session${names.length === 1 ? "" : "s"}`,
+      message: names.length > 0 ? names.join(", ") : "No active sessions",
+    };
   }
+  const count = envelope.items.length;
+  if (view === "messages") {
+    return {
+      title: `agentelegraph: ${count} message${count === 1 ? "" : "s"}`,
+      message: count > 0 ? `Matched ${count} message${count === 1 ? "" : "s"}` : "No matching messages",
+    };
+  }
+  if (view === "threads") {
+    return {
+      title: `agentelegraph: ${count} thread${count === 1 ? "" : "s"}`,
+      message: count > 0 ? `Matched ${count} thread${count === 1 ? "" : "s"}` : "No matching threads",
+    };
+  }
+  if (view === "summary") {
+    return {
+      title: `agentelegraph: summary (${count} bucket${count === 1 ? "" : "s"})`,
+      message: count > 0 ? `Matched ${count} summary bucket${count === 1 ? "" : "s"}` : "No summary buckets",
+    };
+  }
+  return undefined;
+}
+
+function formatAckToast(envelope: Record<string, unknown>): { title: string; message: string } | undefined {
+  const msg = envelope.message as Record<string, unknown> | null | undefined;
+  if (!msg || typeof msg.id !== "number") {
+    return undefined;
+  }
+  const ackState = typeof msg.ack_state === "string" ? msg.ack_state : "updated";
+  const note = typeof msg.ack_note === "string" && msg.ack_note.trim().length > 0
+    ? ` (${msg.ack_note.trim()})`
+    : "";
   return {
-    title: `agentelegraph: ${names.length} active session${names.length === 1 ? "" : "s"}`,
-    message: names.length > 0 ? names.join(", ") : "No active sessions",
+    title: `agentelegraph: ack ${ackState}`,
+    message: `✅ ❯ 🔖·${msg.id} ${ackState}${note}`,
   };
 }
 
@@ -782,7 +827,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
                   id: rpcId,
                   method: "tools/call",
                   params: {
-                    name: "wait_for_message",
+                    name: "wait",
                     arguments: waitArgs,
                   },
                 }),
@@ -946,7 +991,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
       input: ToolExecuteBeforeInput,
       output: ToolExecuteBeforeOutput,
     ) => {
-      if (isWaitForMessageTool(input.tool)) {
+      if (isWaitTool(input.tool)) {
         const cached = registrations.get(input.sessionID);
         if (cached) {
           if (
@@ -983,7 +1028,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
-      if (isSendMessageTool(input.tool) || isRevokeMessageTool(input.tool)) {
+      if (isSendTool(input.tool) || isRevokeTool(input.tool)) {
         const cached = registrations.get(input.sessionID);
         if (cached) {
           if (
@@ -991,6 +1036,46 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
             output.args.from_session.trim().length === 0
           ) {
             output.args.from_session = cached.session_id;
+          }
+          if (
+            (typeof output.args.session_secret !== "string" ||
+              output.args.session_secret.trim().length === 0) &&
+            cached.session_secret.length > 0
+          ) {
+            output.args.session_secret = cached.session_secret;
+          }
+        }
+        return;
+      }
+
+      if (isAckTool(input.tool)) {
+        const cached = registrations.get(input.sessionID);
+        if (cached) {
+          if (
+            typeof output.args.session_id !== "string" ||
+            output.args.session_id.trim().length === 0
+          ) {
+            output.args.session_id = cached.session_id;
+          }
+          if (
+            (typeof output.args.session_secret !== "string" ||
+              output.args.session_secret.trim().length === 0) &&
+            cached.session_secret.length > 0
+          ) {
+            output.args.session_secret = cached.session_secret;
+          }
+        }
+        return;
+      }
+
+      if (isQueryTool(input.tool)) {
+        const cached = registrations.get(input.sessionID);
+        if (cached) {
+          if (
+            typeof output.args.caller_session !== "string" ||
+            output.args.caller_session.trim().length === 0
+          ) {
+            output.args.caller_session = cached.session_id;
           }
           if (
             (typeof output.args.session_secret !== "string" ||
@@ -1095,7 +1180,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
-      if (isSendMessageTool(input.tool)) {
+      if (isSendTool(input.tool)) {
         const envelope = unwrapEnvelopeMatching(
           output.output,
           (obj) =>
@@ -1126,7 +1211,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
-      if (isRevokeMessageTool(input.tool)) {
+      if (isRevokeTool(input.tool)) {
         const envelope = unwrapEnvelopeMatching(
           output.output,
           (obj) => typeof obj.message === "object",
@@ -1151,15 +1236,15 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
-      if (isListSessionsTool(input.tool)) {
+      if (isAckTool(input.tool)) {
         const envelope = unwrapEnvelopeMatching(
           output.output,
-          (obj) => Array.isArray(obj.sessions),
+          (obj) => typeof obj.message === "object",
         );
         if (!envelope || envelope.echo_rendered === true) {
           return;
         }
-        const toast = formatListSessionsToast(envelope);
+        const toast = formatAckToast(envelope);
         if (toast) {
           try {
             await client.tui?.showToast?.({
@@ -1176,7 +1261,32 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         return;
       }
 
-      if (!isWaitForMessageTool(input.tool)) {
+      if (isQueryTool(input.tool)) {
+        const envelope = unwrapEnvelopeMatching(
+          output.output,
+          (obj) => typeof obj.view === "string" && Array.isArray(obj.items),
+        );
+        if (!envelope || envelope.echo_rendered === true) {
+          return;
+        }
+        const toast = formatQueryToast(envelope);
+        if (toast) {
+          try {
+            await client.tui?.showToast?.({
+              body: {
+                title: toast.title,
+                message: toast.message,
+                variant: "info",
+              },
+            });
+          } catch {
+            // Ignore TUI errors in headless mode.
+          }
+        }
+        return;
+      }
+
+      if (!isWaitTool(input.tool)) {
         return;
       }
 

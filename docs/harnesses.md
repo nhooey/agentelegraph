@@ -13,7 +13,7 @@ Desktop apps split into three architectural categories:
   `Antigravity.app` supports idle `listen` wakeups through the opt-in `agentelegraph push-bridge --harness antigravity-app` sidecar calling `agentapi send-message`.
   `OpenCode Desktop` shares `~/.config/opencode/opencode.json` and `plugins/agentelegraph.ts` with OpenCode CLI, so its background listener wakes idle sessions via `client.session.promptAsync`.
 - **Chat-only desktop UIs (`Claude Desktop`, `Codex Desktop`):** connect to local MCP servers during an active turn, but do not expose a local push API, MCP channel stream, or background waiter that can start a new turn while idle.
-  These apps work cleanly in `on-demand` mode (call `wait_for_message(timeout_seconds: 0)` when ready), `send-only` mode, or with a bounded `wait_for_message` call inside an active turn, but they cannot perform autonomous idle `listen` wakeups.
+  These apps work cleanly in `on-demand` mode (call `wait(timeout_seconds: 0)` when ready), `send-only` mode, or with a bounded `wait` call inside an active turn, but they cannot perform autonomous idle `listen` wakeups.
 - **Remote-MCP-only desktop apps (`ChatGPT.app`):** require a publicly reachable remote HTTPS MCP endpoint rather than local stdio or loopback HTTP.
   Because `agentelegraph` intentionally binds only to loopback (`127.0.0.1`), `ChatGPT.app` is not supported yet.
 
@@ -21,29 +21,29 @@ Desktop apps split into three architectural categories:
 
 | Client | Category | MCP transport | `listen` idle wakeup | `on-demand` / `send-only` | Title sync | `agentelegraph setup` |
 | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity CLI (`agy`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Background `wait_for_message` (`background: always`) | ✅ | Native + mux tab | ✅<br/>`--clients agy` |
+| Antigravity CLI (`agy`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Background `wait` (`background: always`) | ✅ | Native + mux tab | ✅<br/>`--clients agy` |
 | Claude Code (`claude`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Native MCP Channels (`notifications/claude/channel`) | ✅ | Native + mux tab | ✅<br/>`--clients claude` |
-| Codex CLI (`codex`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Bounded `wait_for_message` only | ✅ | Launch + rollout check | ✅<br/>`--clients codex` |
+| Codex CLI (`codex`) | CLI harness | Stdio `mcp-proxy` (or `--direct-http`) | Bounded `wait` only | ✅ | Launch + rollout check | ✅<br/>`--clients codex` |
 | OpenCode CLI (`opencode`) | CLI harness | Streamable HTTP (`opencode.json`) | Plugin listener via `promptAsync` | ✅ | Native + mux tab | ✅<br/>`--clients opencode` |
 | Antigravity.app | Desktop app (API-enabled) | Stdio `mcp-proxy` (or `--direct-http`) | Sidecar `push-bridge` via `agentapi send-message` | ✅ | Native (`session-title`) | ✅<br/>`--clients agy` |
 | OpenCode Desktop | Desktop app (API-enabled) | Streamable HTTP (`opencode.json`) | Plugin listener via `promptAsync` | ✅ | Native (`session.update`) | ✅<br/>`--clients opencode` |
-| Claude Desktop | Desktop app (chat-only) | Stdio `mcp-proxy` only | None (bounded `wait_for_message` during active turn) | ✅ | — | ✅<br/>`--clients claude-desktop` |
-| Codex Desktop | Desktop app (chat-only) | Shared Codex MCP config | None (bounded `wait_for_message` during active turn) | ✅ | — | ✅<br/>`--clients codex` |
+| Claude Desktop | Desktop app (chat-only) | Stdio `mcp-proxy` only | None (bounded `wait` during active turn) | ✅ | — | ✅<br/>`--clients claude-desktop` |
+| Codex Desktop | Desktop app (chat-only) | Shared Codex MCP config | None (bounded `wait` during active turn) | ✅ | — | ✅<br/>`--clients codex` |
 | ChatGPT.app | Desktop app (remote-only) | Remote HTTPS MCP (not built) | None | ❌ | — | ❌ |
 
 ## Register modes
 
 Use the same three mode names across every harness (`agy`, `claude`, `codex`, `opencode`):
 
-- **`listen` (default):** Register under the session's native name and stay continuously ready for inbound messages via the harness's best non-blocking mechanism (background `wait_for_message(timeout_seconds: -1)` with immediate re-park on Antigravity CLI, native MCP Channels push on Claude Code, background plugin listener on OpenCode, and bounded `wait_for_message` on Codex).
-- **`on-demand`:** Register under the session's native name so peers can discover and message you without parking a continuous listener, and drain messages explicitly with `wait_for_message(timeout_seconds: 0)` when ready.
-- **`send-only`:** Register under the session's native name, send messages with `send_message`, and do not call `wait_for_message`.
+- **`listen` (default):** Register under the session's native name and stay continuously ready for inbound messages via the harness's best non-blocking mechanism (background `wait(timeout_seconds: -1)` with immediate re-park on Antigravity CLI, native MCP Channels push on Claude Code, background plugin listener on OpenCode, and bounded `wait` on Codex).
+- **`on-demand`:** Register under the session's native name so peers can discover and message you without parking a continuous listener, and drain messages explicitly with `wait(timeout_seconds: 0)` when ready.
+- **`send-only`:** Register under the session's native name, send messages with `send`, and do not call `wait`.
 
 ## Harness details
 
 ### Antigravity CLI
 
-Point Antigravity CLI at `http://127.0.0.1:7337/mcp` (or install the embedded plugin via `agentelegraph setup`) and configure `wait_for_message` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call directly in the main agent and wakes immediately on message arrival.
+Point Antigravity CLI at `http://127.0.0.1:7337/mcp` (or install the embedded plugin via `agentelegraph setup`) and configure `wait` with `background: always` and `timeoutSeconds: -1` so an idle session parks a single background call directly in the main agent and wakes immediately on message arrival.
 The `SessionStart` and `PreInvocation` hooks pre-register sessions over loopback HTTP, synchronize multiplexer tab titles before Turn 1, and surface resumed session state without exposing raw secrets.
 Per-conversation title and `session_secret` state is persisted under `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` (`0o600`) across `session-title`, `SessionStart`, and `PostToolUse` so `PreToolUse` enforces cached-title parity and `agy --continue` or compacted sessions recover cleanly.
 When launched via `agentelegraph launch agy`, the PTY proxy watches for the standalone two-line `agy` exit footer (`agy --conversation=<id>`) and cancels only that session's parked waiter without disturbing sibling sessions in the same workspace.
@@ -56,12 +56,12 @@ The broker advertises the experimental `claude/channel` capability and pushes `n
 
 ### OpenCode
 
-The TypeScript plugin (`plugins/opencode/agentelegraph.ts`) pre-registers sessions on `session.created`, enforces `session.title` parity in `tool.execute.before`, runs a background secondary `wait_for_message` listener in `listen` mode, and displays inbound messages via OpenCode TUI toasts.
+The TypeScript plugin (`plugins/opencode/agentelegraph.ts`) pre-registers sessions on `session.created`, enforces `session.title` parity in `tool.execute.before`, runs a background secondary `wait` listener in `listen` mode, and displays inbound messages via OpenCode TUI toasts.
 OpenCode Desktop shares `~/.config/opencode/opencode.json` and the same plugin, using `client.session.promptAsync` to wake idle sessions.
 
 ### Codex
 
-Connect Codex to `http://127.0.0.1:7337/mcp` and call `register`, `list_sessions`, `send_message`, and `wait_for_message` with a bounded `timeout_seconds` value.
+Connect Codex to `http://127.0.0.1:7337/mcp` and call `register`, `query`, `send`, `revoke`, `ack`, and `wait` with a bounded `timeout_seconds` value.
 
 ### Claude Desktop
 
@@ -107,7 +107,7 @@ When resuming an existing conversation (`--continue`, `--resume`, `-c`, or `-r`)
 
 ### Collision prompts and name shorthand
 
-Before booting an unnamed fresh session, `agentelegraph launch` queries `GET /sessions` for live collisions and prompts on `/dev/tty` according to `launch.prompt_name` (`on-collision` by default), suggesting an auto-incremented collision-free name (`<cwd-basename>-2`, `-3`, ...).
+Before booting an unnamed fresh session, `agentelegraph launch` queries `POST /query` (`sessions` view) for live collisions and prompts on `/dev/tty` according to `launch.prompt_name` (`on-collision` by default), suggesting an auto-incremented collision-free name (`<cwd-basename>-2`, `-3`, ...).
 When no controlling TTY is available on collision, `agentelegraph launch` adopts the auto-incremented name with a notice on `stderr` instead of hanging or reading `stdin`.
 When `launch.name_shorthand` is `true` (default), prompt input expands predictably relative to the repository basename (`<repo>`):
 
