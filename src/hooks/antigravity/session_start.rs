@@ -19,6 +19,7 @@ use crate::core::{
     format_registration_with_style,
 };
 use crate::hooks::timing::parse_register_prompt;
+use crate::hooks::{normalize_injectable_conversation_id, sanitize_safe_metadata};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -304,6 +305,8 @@ pub(super) async fn attempt_http_pre_register(
     workspace: &Path,
     mode: Option<RegisterMode>,
     cached_state: Option<&AntigravityConversationState>,
+    conversation_id: Option<&str>,
+    surface_key: Option<&SurfaceKey>,
 ) -> Option<RegisterResponse> {
     let matching_secret = cached_state.and_then(|state| {
         if state.session_id.as_ref().map(SessionId::as_str) == Some(session_id) {
@@ -315,6 +318,9 @@ pub(super) async fn attempt_http_pre_register(
             None
         }
     });
+    let metadata = surface_key
+        .map(|key| sanitize_safe_metadata(&key.to_metadata()))
+        .unwrap_or_default();
     let params = RegisterParams {
         session_id: Some(session_id.to_owned()),
         vendor: Harness::Antigravity
@@ -323,11 +329,12 @@ pub(super) async fn attempt_http_pre_register(
             .to_owned(),
         workspace: workspace.to_string_lossy().into_owned(),
         description: None,
+        conversation_id: normalize_injectable_conversation_id(conversation_id),
+        metadata,
         supports_claude_channel: Some(false),
         session_secret: matching_secret,
         mode,
         include_recent_messages: None,
-        ..RegisterParams::default()
     };
     let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let resp = client.register_session(&params).await.ok()?;
@@ -737,8 +744,16 @@ pub async fn handle_session_start_at(
         plan.broker_base_url.as_deref(),
         candidate_session_id,
         plan_workspace,
-    ) && let Some(reg_resp) =
-        attempt_http_pre_register(broker_url, sid, ws, env.launch_mode, state.as_ref()).await
+    ) && let Some(reg_resp) = attempt_http_pre_register(
+        broker_url,
+        sid,
+        ws,
+        env.launch_mode,
+        state.as_ref(),
+        plan_conv_id,
+        env.surface_key.as_ref(),
+    )
+    .await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str();
         let effective_host_runtime = resolve_session_start_host_runtime(env, &payload);

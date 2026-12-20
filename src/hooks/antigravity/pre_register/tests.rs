@@ -65,7 +65,7 @@ async fn antigravity_hook_syncs_unset_title_and_blocks_mismatch() {
         conversation_id: "conv-1".to_owned(),
     };
 
-    // 1. Unset title auto-syncs to requested session_id and allows (injecting missing vendor).
+    // 1. Unset title auto-syncs to requested session_id and injects conversation_id from env.
     let first_payload = json!({
         "tool_name": "agentelegraph:register",
         "tool_input": { "session_id": "agy-alpha", "vendor": "antigravity" },
@@ -73,7 +73,11 @@ async fn antigravity_hook_syncs_unset_title_and_blocks_mismatch() {
     .to_string();
     assert_eq!(
         evaluate_payload(&first_payload, Some(&env)).await.unwrap(),
-        HookDecision::Allow
+        HookDecision::AllowWithUpdatedInput(json!({
+            "session_id": "agy-alpha",
+            "vendor": "antigravity",
+            "conversation_id": "conv-1",
+        }))
     );
     assert_eq!(stored_title.lock().unwrap().as_deref(), Some("agy-alpha"));
 
@@ -111,7 +115,15 @@ async fn antigravity_hook_syncs_unset_title_and_blocks_mismatch() {
         .to_string();
         assert_eq!(
             evaluate_payload(&call_mcp_match, Some(&env)).await.unwrap(),
-            HookDecision::Allow,
+            HookDecision::AllowWithUpdatedInput(json!({
+                "ServerName": server_name,
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agy-alpha",
+                    "vendor": "antigravity",
+                    "conversation_id": "conv-1",
+                }
+            })),
             "ServerName={server_name} must enforce parity and allow matching title"
         );
 
@@ -242,9 +254,51 @@ async fn antigravity_hook_allows_when_conversation_service_env_is_absent() {
     .to_string();
 
     let decision = evaluate_payload(&payload, None).await.unwrap();
-    assert_eq!(decision, HookDecision::Allow);
+    assert_eq!(
+        decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "ServerName": "agentelegraph_agentelegraph",
+            "ToolName": "register",
+            "Arguments": {
+                "session_id": "agentelegraph",
+                "vendor": "antigravity",
+                "conversation_id": "conv-1",
+            }
+        }))
+    );
     assert_eq!(
         decision.to_antigravity_pre_tool_use_json(),
+        json!({
+            "decision": "allow",
+            "overwrite": {
+                "ServerName": "agentelegraph_agentelegraph",
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agentelegraph",
+                    "vendor": "antigravity",
+                    "conversation_id": "conv-1",
+                }
+            }
+        })
+    );
+
+    // Without conversationId in payload or env, returns plain Allow.
+    let no_conv_payload = json!({
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "agentelegraph_agentelegraph",
+                "ToolName": "register",
+                "Arguments": { "session_id": "agentelegraph", "vendor": "antigravity" }
+            }
+        }
+    })
+    .to_string();
+    let plain_decision = evaluate_payload(&no_conv_payload, None).await.unwrap();
+    assert_eq!(plain_decision, HookDecision::Allow);
+    assert_eq!(
+        plain_decision.to_antigravity_pre_tool_use_json(),
         json!({ "decision": "allow" })
     );
 }
@@ -356,7 +410,18 @@ async fn pre_register_enforces_cached_title_parity_when_env_absent_and_allows_br
     )
     .await
     .unwrap();
-    assert_eq!(new_out.decision, HookDecision::Allow);
+    assert_eq!(
+        new_out.decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "ServerName": "agentelegraph_broker",
+            "ToolName": "register",
+            "Arguments": {
+                "session_id": "first-name",
+                "vendor": "antigravity",
+                "conversation_id": "conv-brand-new",
+            }
+        }))
+    );
     assert_eq!(new_out.resolved_title.as_deref(), Some("first-name"));
 
     // Persist cached title for conv-compacted, then verify drifted session_id is denied when env is None.
@@ -413,7 +478,14 @@ async fn pre_register_enforces_cached_title_parity_when_env_absent_and_allows_br
     )
     .await
     .unwrap();
-    assert_eq!(matched.decision, HookDecision::Allow);
+    assert_eq!(
+        matched.decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "session_id": "agy-real",
+            "vendor": "antigravity",
+            "conversation_id": "conv-compacted",
+        }))
+    );
     assert_eq!(matched.resolved_title.as_deref(), Some("agy-real"));
 }
 
@@ -476,7 +548,14 @@ async fn pre_register_prefers_live_conversation_service_over_stale_cache() {
     )
     .await
     .unwrap();
-    assert_eq!(live_out.decision, HookDecision::Allow);
+    assert_eq!(
+        live_out.decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "session_id": "live-renamed-title",
+            "vendor": "antigravity",
+            "conversation_id": "conv-live",
+        }))
+    );
     assert_eq!(
         live_out.resolved_title.as_deref(),
         Some("live-renamed-title")
@@ -525,6 +604,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait() {
             "vendor": "antigravity",
             "workspace": "/work/repo",
             "session_secret": "sec-cached-999",
+            "conversation_id": "conv-sec",
         }))
     );
     assert_eq!(
@@ -536,6 +616,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait() {
                 "vendor": "antigravity",
                 "workspace": "/work/repo",
                 "session_secret": "sec-cached-999",
+                "conversation_id": "conv-sec",
             }
         })
     );
@@ -572,6 +653,7 @@ async fn pre_register_injects_cached_secret_for_register_and_wait() {
                 "mode": "listen",
                 "vendor": "antigravity",
                 "session_secret": "sec-cached-999",
+                "conversation_id": "conv-sec",
             }
         }))
     );
@@ -583,7 +665,8 @@ async fn pre_register_injects_cached_secret_for_register_and_wait() {
         "tool_input": {
             "session_id": "agy-peer",
             "vendor": "antigravity",
-            "session_secret": "sec-explicit"
+            "session_secret": "sec-explicit",
+            "conversation_id": "conv-explicit"
         }
     })
     .to_string();
@@ -750,6 +833,7 @@ async fn auto_registering_wait_syncs_unset_title_and_enforces_parity() {
     let context = AntigravityPreRegisterContext {
         workspace: Some("/work/repo"),
         launch_mode: Some("listen"),
+        ..AntigravityPreRegisterContext::default()
     };
 
     // 1. Auto-registering wait sets unset title via ConversationService and injects missing fields.
@@ -838,10 +922,11 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
     let context = AntigravityPreRegisterContext {
         workspace: Some("/fallback/repo"),
         launch_mode: Some("on-demand"),
+        ..AntigravityPreRegisterContext::default()
     };
 
-    // 1. Direct register omitting session_id, vendor, workspace, mode, session_secret
-    //    populates all 5 fields (preferring payload cwd over context workspace).
+    // 1. Direct register omitting session_id, vendor, workspace, mode, session_secret, conversation_id
+    //    populates all fields (preferring payload cwd over context workspace).
     let direct_minimal = json!({
         "conversationId": "conv-full",
         "cwd": "/payload/repo",
@@ -871,6 +956,7 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
                 "workspace": "/payload/repo",
                 "mode": "on-demand",
                 "session_secret": "sec-full-123",
+                "conversation_id": "conv-full",
             }
         })
     );
@@ -952,6 +1038,7 @@ async fn pre_register_injects_all_missing_fields_across_direct_and_call_mcp_tool
                 "workspace": "/fallback/repo",
                 "mode": "send-only",
                 "session_secret": "sec-explicit",
+                "conversation_id": "conv-full",
             }
         })
     );
@@ -974,6 +1061,7 @@ fn decide_pre_register_pure_core_handles_live_cached_and_wait_paths() {
     let ctx = AntigravityPreRegisterContext {
         workspace: Some("/repo"),
         launch_mode: Some("listen"),
+        ..AntigravityPreRegisterContext::default()
     };
 
     // 1. Live title unset with requested session_id emits UpdateLiveAndCache and injects secret.
@@ -1038,4 +1126,161 @@ fn decide_pre_register_pure_core_handles_live_cached_and_wait_paths() {
     .unwrap();
     assert_eq!(wait_decision.outcome.decision, HookDecision::Allow);
     assert_eq!(wait_decision.title_effect, PreRegisterTitleEffect::None);
+}
+
+#[test]
+fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both_shapes() {
+    let ctx = AntigravityPreRegisterContext {
+        workspace: Some("/work/repo"),
+        launch_mode: Some("listen"),
+        conversation_id: Some("conv-env-preferred"),
+        metadata: BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:11".to_owned()),
+            ("cmux_workspace".to_owned(), "ws-main".to_owned()),
+            ("tmux_pane".to_owned(), "%3".to_owned()),
+            // Secret-like keys must NEVER leak into session metadata.
+            ("session_secret".to_owned(), "sec-leak".to_owned()),
+            ("ANTIGRAVITY_CSRF_TOKEN".to_owned(), "csrf-leak".to_owned()),
+        ]),
+    };
+
+    // 1. Direct register: prefers env conversation_id over payload conversationId and merges
+    //    safe pane metadata with existing caller metadata without overwriting explicit keys.
+    let direct_payload = json!({
+        "conversationId": "conv-payload-fallback",
+        "tool_name": "mcp_agentelegraph_broker_register",
+        "tool_input": {
+            "session_id": "agy-meta",
+            "metadata": {
+                "cmux_pane": "surface:explicit",
+                "role": "worker"
+            }
+        }
+    })
+    .to_string();
+    let direct =
+        decide_pre_register(&direct_payload, LiveTitleLookup::Unavailable, None, &ctx).unwrap();
+    assert_eq!(
+        direct.outcome.decision.to_antigravity_pre_tool_use_json(),
+        json!({
+            "decision": "allow",
+            "overwrite": {
+                "session_id": "agy-meta",
+                "vendor": "antigravity",
+                "workspace": "/work/repo",
+                "mode": "listen",
+                "conversation_id": "conv-env-preferred",
+                "metadata": {
+                    "cmux_pane": "surface:explicit",
+                    "cmux_workspace": "ws-main",
+                    "tmux_pane": "%3",
+                    "role": "worker"
+                }
+            }
+        })
+    );
+
+    // 2. CallMcpTool register: falls back to payload conversationId when env is absent,
+    //    preserves explicit non-empty conversation_id, and omits secrets from metadata.
+    let fallback_ctx = AntigravityPreRegisterContext {
+        workspace: None,
+        launch_mode: None,
+        conversation_id: Some("   "),
+        metadata: BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:22".to_owned()),
+            (
+                "ANTIGRAVITY_CSRF_TOKEN".to_owned(),
+                "csrf-secret".to_owned(),
+            ),
+        ]),
+    };
+    let wrapped_fallback = json!({
+        "conversationId": "conv-from-payload",
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "agentelegraph_broker",
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agy-wrapped",
+                    "vendor": "antigravity"
+                }
+            }
+        }
+    })
+    .to_string();
+    let wrapped = decide_pre_register(
+        &wrapped_fallback,
+        LiveTitleLookup::Unavailable,
+        None,
+        &fallback_ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        wrapped.outcome.decision.to_antigravity_pre_tool_use_json(),
+        json!({
+            "decision": "allow",
+            "overwrite": {
+                "ServerName": "agentelegraph_broker",
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agy-wrapped",
+                    "vendor": "antigravity",
+                    "conversation_id": "conv-from-payload",
+                    "metadata": {
+                        "cmux_pane": "surface:22"
+                    }
+                }
+            }
+        })
+    );
+
+    // 3. Explicit non-empty conversation_id and metadata keys are never overwritten.
+    let explicit_wrapped = json!({
+        "conversationId": "conv-from-payload",
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "agentelegraph_broker",
+                "ToolName": "register",
+                "Arguments": {
+                    "session_id": "agy-wrapped",
+                    "vendor": "antigravity",
+                    "conversation_id": "conv-user-supplied",
+                    "metadata": {
+                        "cmux_pane": "surface:user"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let explicit = decide_pre_register(
+        &explicit_wrapped,
+        LiveTitleLookup::Unavailable,
+        None,
+        &fallback_ctx,
+    )
+    .unwrap();
+    assert_eq!(explicit.outcome.decision, HookDecision::Allow);
+
+    // 4. Absent/blank conversation_id and empty metadata degrade gracefully to plain Allow.
+    let empty_ctx = AntigravityPreRegisterContext::default();
+    let sparse_payload = json!({
+        "conversationId": "   ",
+        "tool_name": "mcp_agentelegraph_broker_register",
+        "tool_input": {
+            "session_id": "agy-sparse",
+            "vendor": "antigravity"
+        }
+    })
+    .to_string();
+    let sparse = decide_pre_register(
+        &sparse_payload,
+        LiveTitleLookup::Unavailable,
+        None,
+        &empty_ctx,
+    )
+    .unwrap();
+    assert_eq!(sparse.outcome.decision, HookDecision::Allow);
 }

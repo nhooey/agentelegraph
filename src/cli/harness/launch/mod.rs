@@ -2,6 +2,7 @@
 
 mod name_prompt;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,14 +16,17 @@ use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::hooks::antigravity::{
     default_state_dir, load_surface_conversation_state, resolve_surface_key_from_env,
 };
+use agentelegraph::hooks::codex::resolve_codex_identity_from_env;
 use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
+use agentelegraph::hooks::{normalize_injectable_conversation_id, sanitize_safe_metadata};
 use agentelegraph::launch::{
     ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, ENV_LAUNCH_RESUME_TOKEN, LaunchPromptOptions,
     LaunchSpec, MuxTitleOptions, TtyPromptOutcome, build_direct_launch_spec,
-    build_launch_spec_from_inputs_with_options, exec_direct_launch, exec_launch,
-    extract_no_agentelegraph_from_extra_args, is_disable_env_value, is_tty_available,
+    build_launch_spec_from_inputs_with_options, collect_mux_pane_metadata_from_env,
+    exec_direct_launch, exec_launch, extract_no_agentelegraph_from_extra_args,
+    is_disable_env_value, is_tty_available, mux_pane_env_overrides_from_env,
     prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
     should_query_broker_for_prompt, sync_mux_title,
 };
@@ -115,6 +119,8 @@ async fn pre_register_codex_session(
     session_name: &str,
     mode: RegisterMode,
     state_dir: Option<&Path>,
+    conversation_id: Option<&str>,
+    metadata: &BTreeMap<String, String>,
 ) -> bool {
     let workspace_str = workspace.to_string_lossy().into_owned();
     let cached_secret = state_dir
@@ -130,11 +136,12 @@ async fn pre_register_codex_session(
         vendor: "codex".to_owned(),
         workspace: workspace_str.clone(),
         description: None,
+        conversation_id: normalize_injectable_conversation_id(conversation_id),
+        metadata: sanitize_safe_metadata(metadata),
         supports_claude_channel: Some(false),
         session_secret: cached_secret,
         mode: Some(mode),
         include_recent_messages: None,
-        ..RegisterParams::default()
     };
     let Ok(resp) = client.register_session(&params).await else {
         return false;
@@ -296,12 +303,21 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         && let Some(session_name) = final_name.session_name.as_deref()
     {
         let codex_state_dir = default_codex_state_dir();
+        let codex_identity = resolve_codex_identity_from_env();
+        let mut codex_metadata = collect_mux_pane_metadata_from_env();
+        if let Some(identity) = codex_identity.as_ref() {
+            codex_metadata.extend(identity.to_metadata());
+        }
         pre_register_codex_session(
             bind_addr,
             &workspace,
             session_name,
             effective_mode,
             codex_state_dir.as_deref(),
+            codex_identity
+                .as_ref()
+                .and_then(|id| id.conversation_id.as_deref()),
+            &codex_metadata,
         )
         .await
     } else {
@@ -334,6 +350,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
             format!("{}-{}", now_unix_ms(), std::process::id()),
         ));
     }
+    spec.propagate_mux_pane_env(&mux_pane_env_overrides_from_env());
 
     let launch_session_name = spec
         .env
@@ -603,7 +620,7 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_router(broker, &config);
+        let app = build_router(broker.clone(), &config);
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -612,6 +629,14 @@ mod tests {
         let ws = Path::new("/tmp/codex-repo");
 
         // 1. Pre-register against live broker and cache credentials.
+        let codex_meta = BTreeMap::from([
+            (
+                "rollout_path".to_owned(),
+                "/tmp/codex/rollout.jsonl".to_owned(),
+            ),
+            ("cmux_pane".to_owned(), "surface:5".to_owned()),
+            ("session_secret".to_owned(), "must-not-leak".to_owned()),
+        ]);
         assert!(
             pre_register_codex_session(
                 addr,
@@ -619,6 +644,8 @@ mod tests {
                 "codex-alpha",
                 RegisterMode::OnDemand,
                 Some(state_dir.path()),
+                Some("thr-codex-1"),
+                &codex_meta,
             )
             .await
         );
@@ -627,6 +654,30 @@ mod tests {
         assert_eq!(cached.mode, "on-demand");
         assert_eq!(cached.workspace, "/tmp/codex-repo");
         assert!(!cached.session_secret.is_empty());
+
+        let sessions = broker
+            .list_sessions(
+                agentelegraph::protocol::mcp::ListSessionsParams::default(),
+                None,
+            )
+            .await
+            .unwrap()
+            .sessions;
+        let codex_peer = sessions
+            .iter()
+            .find(|s| s.session_id.as_str() == "codex-alpha")
+            .unwrap();
+        assert_eq!(codex_peer.conversation_id.as_deref(), Some("thr-codex-1"));
+        assert_eq!(
+            codex_peer.metadata,
+            BTreeMap::from([
+                ("cmux_pane".to_owned(), "surface:5".to_owned()),
+                (
+                    "rollout_path".to_owned(),
+                    "/tmp/codex/rollout.jsonl".to_owned(),
+                ),
+            ])
+        );
 
         #[cfg(unix)]
         {
@@ -653,6 +704,8 @@ mod tests {
                 "codex-alpha",
                 RegisterMode::SendOnly,
                 Some(state_dir.path()),
+                None,
+                &BTreeMap::new(),
             )
             .await
         );
@@ -673,6 +726,8 @@ mod tests {
                 "codex-offline",
                 RegisterMode::OnDemand,
                 Some(state_dir.path()),
+                None,
+                &BTreeMap::new(),
             )
             .await
         );

@@ -915,3 +915,31 @@ fn build_direct_launch_spec_strips_bypass_and_session_title_without_injecting_pr
     assert_eq!(claude.args, ["--name", "native-claude", "--verbose"]);
     assert!(claude.env.is_empty());
 }
+
+#[test]
+fn propagate_mux_pane_env_appends_missing_safe_keys_without_duplicating_existing() {
+    let mut spec = build_launch_spec(
+        Harness::Antigravity,
+        Some("mux-peer"),
+        Path::new("/tmp/my-repo"),
+        RegisterMode::OnDemand,
+        &[],
+        None,
+    );
+    let overrides = vec![
+        (ENV_CMUX_SURFACE_ID.to_owned(), "surface:9".to_owned()),
+        (ENV_TMUX_PANE.to_owned(), "%2".to_owned()),
+    ];
+    spec.propagate_mux_pane_env(&overrides);
+    spec.propagate_mux_pane_env(&[(ENV_CMUX_SURFACE_ID.to_owned(), "surface:other".to_owned())]);
+
+    assert_eq!(
+        spec.env,
+        vec![
+            (ENV_LAUNCH_MODE.to_owned(), "on-demand".to_owned()),
+            (ENV_LAUNCH_NAME.to_owned(), "mux-peer".to_owned()),
+            (ENV_CMUX_SURFACE_ID.to_owned(), "surface:9".to_owned()),
+            (ENV_TMUX_PANE.to_owned(), "%2".to_owned()),
+        ]
+    );
+}

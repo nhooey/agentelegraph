@@ -926,6 +926,18 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), PRE_REGISTER_TIMEOUT_MS);
 
+        const registerPayload: Record<string, unknown> = {
+          session_id: resolvedName,
+          vendor: "opencode",
+          workspace,
+          mode,
+          supports_claude_channel: false,
+        };
+        const trimmedConversationId = openCodeSessionId.trim();
+        if (trimmedConversationId.length > 0) {
+          registerPayload.conversation_id = trimmedConversationId;
+        }
+
         let res: Response;
         try {
           res = await fetch(registerUrl, {
@@ -934,13 +946,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
               "Content-Type": "application/json",
               Accept: "application/json",
             },
-            body: JSON.stringify({
-              session_id: resolvedName,
-              vendor: "opencode",
-              workspace,
-              mode,
-              supports_claude_channel: false,
-            }),
+            body: JSON.stringify(registerPayload),
             signal: controller.signal,
           });
         } finally {
@@ -1090,6 +1096,16 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
 
       if (!isRegisterTool(input.tool)) {
         return;
+      }
+
+      const trimmedConversationId =
+        typeof input.sessionID === "string" ? input.sessionID.trim() : "";
+      if (
+        trimmedConversationId.length > 0 &&
+        (typeof output.args.conversation_id !== "string" ||
+          output.args.conversation_id.trim().length === 0)
+      ) {
+        output.args.conversation_id = trimmedConversationId;
       }
 
       if (typeof output.args.vendor !== "string" || output.args.vendor.trim().length === 0) {

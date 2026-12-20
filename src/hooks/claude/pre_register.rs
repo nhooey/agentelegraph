@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 
 use crate::core::{Harness, RegisterMode};
 use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, validate_session_name_parity,
+    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, merge_missing_metadata,
+    normalize_injectable_conversation_id, validate_session_name_parity,
 };
 use crate::util::xdg::non_empty_trimmed;
 
@@ -138,6 +139,17 @@ pub fn evaluate_pre_register_with_env(
         cwd: payload.cwd.as_deref(),
         launch_mode,
         cached_secret,
+        conversation_id: is_register
+            .then_some(payload.session_id.as_deref())
+            .flatten(),
+        transcript_path: is_register
+            .then_some(payload.transcript_path.as_deref())
+            .flatten(),
+        metadata: if is_register {
+            env.mux_metadata.clone()
+        } else {
+            BTreeMap::new()
+        },
     };
     let patch = compute_register_patch(&base_input, &context);
     if patch.is_empty() {
@@ -158,12 +170,18 @@ fn has_registration_metadata(map: &Map<String, Value>) -> bool {
 }
 
 /// Resolved context inputs used to derive missing fields for a Claude Code `register` call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegisterPatchContext<'a> {
     pub title: &'a str,
     pub cwd: Option<&'a str>,
     pub launch_mode: Option<&'a str>,
     pub cached_secret: Option<&'a str>,
+    /// Native Claude Code session UUID mapped to broker `conversation_id`.
+    pub conversation_id: Option<&'a str>,
+    /// Local Claude Code JSONL transcript path mapped to `metadata.transcript_path`.
+    pub transcript_path: Option<&'a str>,
+    /// Additional safe local metadata keys (for example `cmux_pane`, `tmux_pane`).
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// Computes the deterministic set of missing `register` fields to populate via `updatedInput`.
@@ -173,7 +191,8 @@ pub fn compute_register_patch(
     tool_input: &Map<String, Value>,
     context: &RegisterPatchContext<'_>,
 ) -> BTreeMap<&'static str, Value> {
-    let candidates: [(&'static str, Option<&str>); 5] = [
+    let conversation_id = normalize_injectable_conversation_id(context.conversation_id);
+    let candidates: [(&'static str, Option<&str>); 6] = [
         ("session_id", non_empty_trimmed(Some(context.title))),
         (
             "vendor",
@@ -188,13 +207,26 @@ pub fn compute_register_patch(
                 .map(RegisterMode::as_str),
         ),
         ("session_secret", non_empty_trimmed(context.cached_secret)),
+        ("conversation_id", conversation_id.as_deref()),
     ];
 
-    candidates
+    let mut patch: BTreeMap<&'static str, Value> = candidates
         .into_iter()
         .filter(|(key, _)| is_missing_string_field(tool_input, key))
         .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
-        .collect()
+        .collect();
+
+    let mut metadata_candidates = context.metadata.clone();
+    if let Some(clean_path) = non_empty_trimmed(context.transcript_path) {
+        metadata_candidates
+            .entry("transcript_path".to_owned())
+            .or_insert_with(|| clean_path.to_owned());
+    }
+    if let Some(merged_metadata) = merge_missing_metadata(tool_input, &metadata_candidates) {
+        patch.insert("metadata", merged_metadata);
+    }
+
+    patch
 }
 
 fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
@@ -268,7 +300,17 @@ mod tests {
             "transcript_path": transcript.path().display().to_string(),
         })
         .to_string();
-        assert_eq!(evaluate_payload(&ok_payload).unwrap(), HookDecision::Allow);
+        assert_eq!(
+            evaluate_payload(&ok_payload).unwrap(),
+            HookDecision::AllowWithUpdatedInput(serde_json::json!({
+                "session_id": "claude-reviewer",
+                "vendor": "claude-code",
+                "workspace": "/repo",
+                "metadata": {
+                    "transcript_path": transcript.path().display().to_string(),
+                }
+            }))
+        );
 
         let bad_payload = serde_json::json!({
             "tool_name": "mcp__agentelegraph__register",
@@ -296,6 +338,7 @@ mod tests {
             launch_name: Some("claude-reviewer".to_owned()),
             secrets_dir: Some(state_dir.path().to_path_buf()),
             broker_base_url: None,
+            ..ClaudeHookEnv::default()
         };
 
         // PostToolUse caches the secret and surfaces unread_count > 0.
@@ -341,6 +384,10 @@ mod tests {
                 "workspace": "/work/agentelegraph",
                 "mode": "on-demand",
                 "session_secret": "sec-abc-999",
+                "conversation_id": "claude-uuid-123",
+                "metadata": {
+                    "transcript_path": transcript.path().display().to_string(),
+                },
             }))
         );
 
@@ -394,6 +441,7 @@ mod tests {
             cwd: Some("  /work/repo  "),
             launch_mode: Some("on-demand"),
             cached_secret: Some("sec-123"),
+            ..RegisterPatchContext::default()
         };
 
         // Empty tool_input gets every available field populated.
@@ -446,6 +494,7 @@ mod tests {
             cwd: Some("   "),
             launch_mode: Some("invalid-mode"),
             cached_secret: Some(""),
+            ..RegisterPatchContext::default()
         };
         assert_eq!(
             compute_register_patch(&empty_input, &sparse_context),
@@ -470,6 +519,7 @@ mod tests {
             launch_name: Some("claude-listener".to_owned()),
             secrets_dir: Some(state_dir.path().to_path_buf()),
             broker_base_url: None,
+            ..ClaudeHookEnv::default()
         };
 
         // Cache secret via PostToolUse on an auto-registering wait response.
@@ -584,5 +634,97 @@ mod tests {
             evaluate_pre_register_with_env(&no_transcript_other, &env).unwrap(),
             HookDecision::Allow
         );
+    }
+
+    #[test]
+    fn compute_register_patch_injects_conversation_id_and_merges_safe_metadata_without_clobbering()
+    {
+        let context = RegisterPatchContext {
+            title: "claude-reviewer",
+            cwd: Some("/work/repo"),
+            launch_mode: Some("listen"),
+            cached_secret: Some("sec-123"),
+            conversation_id: Some("  claude-uuid-42  "),
+            transcript_path: Some("  /tmp/claude/uuid-42.jsonl  "),
+            metadata: BTreeMap::from([
+                ("cmux_pane".to_owned(), "surface:9".to_owned()),
+                // Secret-like keys must never be copied into session metadata.
+                ("session_secret".to_owned(), "sec-123".to_owned()),
+                (
+                    "ANTIGRAVITY_CSRF_TOKEN".to_owned(),
+                    "csrf-secret".to_owned(),
+                ),
+            ]),
+        };
+
+        // 1. Missing conversation_id and partial caller metadata merge cleanly.
+        let partial_meta = serde_json::json!({
+            "session_id": "claude-reviewer",
+            "vendor": "claude-code",
+            "workspace": "/work/repo",
+            "mode": "listen",
+            "session_secret": "sec-123",
+            "metadata": {
+                "role": "reviewer"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            compute_register_patch(&partial_meta, &context),
+            BTreeMap::from([
+                (
+                    "conversation_id",
+                    Value::String("claude-uuid-42".to_owned())
+                ),
+                (
+                    "metadata",
+                    serde_json::json!({
+                        "role": "reviewer",
+                        "cmux_pane": "surface:9",
+                        "transcript_path": "/tmp/claude/uuid-42.jsonl"
+                    })
+                ),
+            ])
+        );
+
+        // 2. Explicit non-empty conversation_id and metadata keys are preserved verbatim.
+        let explicit_all = serde_json::json!({
+            "session_id": "claude-reviewer",
+            "vendor": "claude-code",
+            "workspace": "/work/repo",
+            "mode": "listen",
+            "session_secret": "sec-123",
+            "conversation_id": "explicit-conv-id",
+            "metadata": {
+                "cmux_pane": "surface:explicit",
+                "transcript_path": "/explicit/transcript.jsonl"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(compute_register_patch(&explicit_all, &context).is_empty());
+
+        // 3. Blank conversation_id and transcript_path degrade gracefully without injecting empty fields.
+        let blank_context = RegisterPatchContext {
+            title: "claude-reviewer",
+            cwd: Some("/work/repo"),
+            launch_mode: None,
+            cached_secret: None,
+            conversation_id: Some("   "),
+            transcript_path: Some("   "),
+            metadata: BTreeMap::from([("session_secret".to_owned(), "sec-hidden".to_owned())]),
+        };
+        let minimal_input = serde_json::json!({
+            "session_id": "claude-reviewer",
+            "vendor": "claude-code",
+            "workspace": "/work/repo"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(compute_register_patch(&minimal_input, &blank_context).is_empty());
     }
 }

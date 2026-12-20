@@ -1,5 +1,6 @@
 //! Local per-conversation state cache persistence for Antigravity hooks.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -565,6 +566,23 @@ impl SurfaceKey {
             Self::Cmux(id) => format!("cmux:{id}"),
             Self::Tmux(pane) => format!("tmux:{pane}"),
         }
+    }
+
+    /// Maps this surface key to its safe session `metadata` `(key, value)` pair
+    /// (`cmux_pane` or `tmux_pane`).
+    #[must_use]
+    pub fn metadata_entry(&self) -> (&'static str, &str) {
+        match self {
+            Self::Cmux(id) => ("cmux_pane", id.as_str()),
+            Self::Tmux(pane) => ("tmux_pane", pane.as_str()),
+        }
+    }
+
+    /// Returns a single-entry safe session `metadata` map for this surface key.
+    #[must_use]
+    pub fn to_metadata(&self) -> BTreeMap<String, String> {
+        let (key, value) = self.metadata_entry();
+        BTreeMap::from([(key.to_owned(), value.to_owned())])
     }
 }
 
@@ -1586,5 +1604,22 @@ mod tests {
             Some(10),
             2_000,
         ));
+    }
+
+    #[test]
+    fn surface_key_maps_to_safe_pane_metadata_entries() {
+        let cmux = SurfaceKey::Cmux("surface:42".to_owned());
+        assert_eq!(cmux.metadata_entry(), ("cmux_pane", "surface:42"));
+        assert_eq!(
+            cmux.to_metadata(),
+            BTreeMap::from([("cmux_pane".to_owned(), "surface:42".to_owned())])
+        );
+
+        let tmux = SurfaceKey::Tmux("%7".to_owned());
+        assert_eq!(tmux.metadata_entry(), ("tmux_pane", "%7"));
+        assert_eq!(
+            tmux.to_metadata(),
+            BTreeMap::from([("tmux_pane".to_owned(), "%7".to_owned())])
+        );
     }
 }

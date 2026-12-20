@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use agentelegraph::client::BrokerClient;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity;
-use agentelegraph::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, sync_mux_title_from_env};
+use agentelegraph::launch::{
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env, sync_mux_title_from_env,
+};
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
 
@@ -39,9 +41,12 @@ pub(super) async fn run_pre_register() -> ExitCode {
         .ok()
         .and_then(|p| p.to_str().map(ToOwned::to_owned));
     let launch_mode = read_non_empty_env(ENV_LAUNCH_MODE);
+    let mux_metadata = collect_mux_pane_metadata_from_env();
     let context = antigravity::AntigravityPreRegisterContext {
         workspace: cwd.as_deref(),
         launch_mode: launch_mode.as_deref(),
+        conversation_id: env_conv_id.as_deref(),
+        metadata: mux_metadata,
     };
     match antigravity::evaluate_pre_register_with_context(
         &input,

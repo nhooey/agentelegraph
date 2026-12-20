@@ -135,9 +135,15 @@ pub async fn handle_prompt_submit_with_env(
     let mode = extract_prompt_mode(prompt).or_else(|| env.parsed_launch_mode());
 
     if let Some(sid) = session_id.as_deref()
-        && let Some(reg) =
-            pre_register_claude_session(env, payload.session_id.as_deref(), sid, workspace, mode)
-                .await
+        && let Some(reg) = pre_register_claude_session(
+            env,
+            payload.session_id.as_deref(),
+            payload.transcript_path.as_deref(),
+            sid,
+            workspace,
+            mode,
+        )
+        .await
     {
         let confirmed_id = reg.session.session_id.as_str().to_owned();
         let hook_output = build_pre_registered_hook_output("UserPromptSubmit", &reg, workspace);
@@ -254,6 +260,7 @@ mod tests {
             launch_name: None,
             secrets_dir: Some(secrets_dir.path().to_path_buf()),
             broker_base_url: Some(format!("http://{addr}")),
+            ..ClaudeHookEnv::default()
         };
 
         let matched = serde_json::json!({
