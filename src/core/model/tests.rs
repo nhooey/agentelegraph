@@ -212,9 +212,11 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         ack_deadline_at_ms: None,
         delivery_attempts: 0,
         ack_expired: false,
+        unread_alert_at: None,
+        unread_alert_sent_at: None,
     };
 
-    // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note (when None) and serializes delivered_at as null.
+    // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note, unread_alert_at, unread_alert_sent_at (when None) and serializes delivered_at as null.
     let pending = base(DeliveryStatus::Pending);
     let pending_val = serde_json::to_value(&pending).unwrap();
     assert_eq!(pending_val["state"], "pending");
@@ -224,9 +226,25 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
     assert!(pending_val.get("idempotency_key").is_none());
     assert!(pending_val.get("ack_updated_at_ms").is_none());
     assert!(pending_val.get("ack_note").is_none());
+    assert!(pending_val.get("unread_alert_at").is_none());
+    assert!(pending_val.get("unread_alert_sent_at").is_none());
     assert_eq!(
         serde_json::from_value::<MessageRecord>(pending_val).unwrap(),
         pending
+    );
+
+    // Populated unread_alert_at and unread_alert_sent_at round-trip cleanly.
+    let with_alert = MessageRecord {
+        unread_alert_at: Some(TimestampMs::new(301_000).unwrap()),
+        unread_alert_sent_at: Some(TimestampMs::new(302_000).unwrap()),
+        ..base(DeliveryStatus::Pending)
+    };
+    let alert_val = serde_json::to_value(&with_alert).unwrap();
+    assert_eq!(alert_val["unread_alert_at"], 301_000);
+    assert_eq!(alert_val["unread_alert_sent_at"], 302_000);
+    assert_eq!(
+        serde_json::from_value::<MessageRecord>(alert_val).unwrap(),
+        with_alert
     );
 
     // Acked message serializes ack_state, ack_updated_at_ms, and ack_note cleanly.
@@ -941,6 +959,8 @@ mod prop_tests {
             ack_deadline_at_ms: None,
             delivery_attempts: 0,
             ack_expired: false,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
         };
         assert!(!pending.is_ack_expired(t(999_999)));
 
@@ -1205,6 +1225,88 @@ mod prop_tests {
         assert_eq!(
             serde_json::from_value::<PeerSummary>(pop_json).unwrap(),
             populated_peer
+        );
+    }
+
+    #[test]
+    fn resolve_unread_alert_deadline_enforces_three_way_semantics_and_saturation() {
+        let now = TimestampMs::new(10_000).unwrap();
+
+        // 1. None falls back to configured default (non-zero schedules deadline, 0 disables).
+        assert_eq!(
+            resolve_unread_alert_deadline(None, 300, now),
+            Some(TimestampMs::new(310_000).unwrap())
+        );
+        assert_eq!(resolve_unread_alert_deadline(None, 0, now), None);
+
+        // 2. Some(0) explicitly disables even when broker default is non-zero.
+        assert_eq!(resolve_unread_alert_deadline(Some(0), 300, now), None);
+        assert_eq!(resolve_unread_alert_deadline(Some(0), 0, now), None);
+
+        // 3. Some(n) with n > 0 overrides both zero and non-zero broker defaults.
+        assert_eq!(
+            resolve_unread_alert_deadline(Some(45), 300, now),
+            Some(TimestampMs::new(55_000).unwrap())
+        );
+        assert_eq!(
+            resolve_unread_alert_deadline(Some(45), 0, now),
+            Some(TimestampMs::new(55_000).unwrap())
+        );
+
+        // 4. Extreme durations saturate safely without overflow.
+        assert_eq!(
+            resolve_unread_alert_deadline(Some(u64::MAX), 300, now),
+            Some(TimestampMs::new(i64::MAX).unwrap())
+        );
+    }
+
+    #[test]
+    fn compute_unread_alert_in_seconds_handles_missing_sent_future_subsecond_and_overdue() {
+        let t = |ms: i64| TimestampMs::new(ms).unwrap();
+
+        // No deadline -> None.
+        assert_eq!(compute_unread_alert_in_seconds(None, None, t(10_000)), None);
+
+        // Already alerted -> None regardless of whether now is before or after deadline.
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(50_000)), Some(t(50_100)), t(60_000)),
+            None
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(50_000)), Some(t(40_000)), t(45_000)),
+            None
+        );
+
+        // Exact remaining seconds and sub-second ceiling (so 0 only surfaces once now >= deadline).
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(148_000)), None, t(10_000)),
+            Some(138)
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(11_001)), None, t(10_000)),
+            Some(2)
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(11_000)), None, t(10_000)),
+            Some(1)
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(10_500)), None, t(10_000)),
+            Some(1)
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(10_001)), None, t(10_000)),
+            Some(1)
+        );
+
+        // Exact deadline and past deadline saturate at Some(0).
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(10_000)), None, t(10_000)),
+            Some(0)
+        );
+        assert_eq!(
+            compute_unread_alert_in_seconds(Some(t(10_000)), None, t(99_999)),
+            Some(0)
         );
     }
 }

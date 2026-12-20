@@ -636,6 +636,10 @@ pub struct MessageQueryRow {
     pub ack_deadline_at_ms: Option<TimestampMs>,
     pub delivery_attempts: u32,
     pub ack_expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_alert_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_alert_sent_at: Option<TimestampMs>,
 }
 
 impl MessageQueryRow {
@@ -673,6 +677,8 @@ impl MessageQueryRow {
             ack_deadline_at_ms: msg.ack_deadline_at_ms,
             delivery_attempts: msg.delivery_attempts,
             ack_expired: msg.is_ack_expired(now),
+            unread_alert_at: msg.unread_alert_at,
+            unread_alert_sent_at: msg.unread_alert_sent_at,
         }
     }
 }

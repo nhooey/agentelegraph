@@ -81,6 +81,7 @@ fn send_msg(
             metadata: BTreeMap::new(),
             require_ack: ack_timeout_seconds.is_some(),
             ack_timeout_seconds,
+            unread_alert_at: None,
             now: ts(now_ms),
         })
         .unwrap()
@@ -1567,4 +1568,141 @@ fn sessions_query_filters_conversation_id_exact_glob_and_returns_metadata() {
             "SessionSelector::matches_row mismatch for pattern {pattern:?}"
         );
     }
+}
+
+#[test]
+fn messages_query_and_caller_awareness_project_unread_alert_timestamps() {
+    let mut store = open_in_memory_store();
+    register_session(
+        &mut store,
+        "sender",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/a",
+        RegisterMode::Listen,
+        1_000,
+    );
+    register_session(
+        &mut store,
+        "receiver",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/a",
+        RegisterMode::OnDemand,
+        1_000,
+    );
+
+    let m_alert = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("alert-proj".to_owned()),
+            idempotency_key: None,
+            body: "with deadline".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(31_000)),
+            now: ts(1_000),
+        })
+        .unwrap()
+        .message
+        .id;
+    let m_none = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: Some("alert-proj".to_owned()),
+            idempotency_key: None,
+            body: "without deadline".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(2_000),
+        })
+        .unwrap()
+        .message
+        .id;
+
+    let sender_id = sid("sender");
+    let before_ctx = StorageQueryContext::new(ts(11_000), 300).with_caller(Some(&sender_id));
+    let QueryResponse::Messages(before_rows) = store
+        .query(
+            &Query {
+                view: QueryView::Messages,
+                sort: Some(QuerySort::CreatedAsc),
+                ..Query::default()
+            },
+            &before_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(before_rows.len(), 2);
+    assert_eq!(before_rows[0].id, m_alert);
+    assert_eq!(before_rows[0].unread_alert_at, Some(ts(31_000)));
+    assert_eq!(before_rows[0].unread_alert_sent_at, None);
+    assert_eq!(before_rows[1].id, m_none);
+    assert_eq!(before_rows[1].unread_alert_at, None);
+    assert_eq!(before_rows[1].unread_alert_sent_at, None);
+
+    let awareness_before = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &sender_id,
+            now: ts(11_000),
+            session_ttl_seconds: 300,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert_eq!(awareness_before.pending_outbound.len(), 2);
+    assert_eq!(awareness_before.pending_outbound[0].message_id, m_alert);
+    assert_eq!(
+        awareness_before.pending_outbound[0].unread_alert_at,
+        Some(ts(31_000))
+    );
+    assert_eq!(
+        awareness_before.pending_outbound[0].unread_alert_sent_at,
+        None
+    );
+    assert_eq!(awareness_before.pending_outbound[1].message_id, m_none);
+    assert_eq!(awareness_before.pending_outbound[1].unread_alert_at, None);
+
+    // Claim due alert at t = 35_000 and verify both QueryView::Messages and caller_awareness reflect unread_alert_sent_at.
+    let claimed = store.claim_due_unread_alerts(ts(35_000), 10).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, m_alert);
+
+    let after_ctx = StorageQueryContext::new(ts(36_000), 300).with_caller(Some(&sender_id));
+    let QueryResponse::Messages(after_rows) = store
+        .query(
+            &Query {
+                view: QueryView::Messages,
+                sort: Some(QuerySort::CreatedAsc),
+                ..Query::default()
+            },
+            &after_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(after_rows[0].unread_alert_at, Some(ts(31_000)));
+    assert_eq!(after_rows[0].unread_alert_sent_at, Some(ts(35_000)));
+
+    let awareness_after = store
+        .caller_awareness(&CallerAwarenessRequest {
+            session_id: &sender_id,
+            now: ts(36_000),
+            session_ttl_seconds: 300,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
+        })
+        .unwrap();
+    assert_eq!(
+        awareness_after.pending_outbound[0].unread_alert_sent_at,
+        Some(ts(35_000))
+    );
 }

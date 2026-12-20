@@ -408,6 +408,8 @@ mod tests {
             ack_deadline_at_ms: None,
             delivery_attempts: u32::from(delivered_at.is_some()),
             ack_expired,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
         }
     }
 

@@ -1,14 +1,16 @@
 ---
-state: proposed
+state: implemented
 needs:
   - send-and-schema-budget
 touches:
   - migrations/0012_unread_timeout_alerts.sql
   - src/core/model/
   - src/core/state.rs
+  - src/storage/contract_tests.rs
   - src/storage/mod.rs
   - src/storage/sqlite/
-observed-commit: 9c9f6b6
+  - tests/integration/store_differential/
+observed-commit: b03fc57
 ---
 
 # Durable alert state and atomic claim

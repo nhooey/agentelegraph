@@ -12,7 +12,8 @@ use crate::core::{
     check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
     format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
-    resolve_ack_lease, resolve_send_target, validate_idempotency_key, validate_wait_reply_seconds,
+    resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
+    validate_idempotency_key, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -37,6 +38,7 @@ struct SendSingleRequest {
     metadata: std::collections::BTreeMap<String, String>,
     require_ack: bool,
     ack_timeout_seconds: Option<u64>,
+    unread_alert_at: Option<TimestampMs>,
     wait_reply_duration: Option<Duration>,
     now: TimestampMs,
 }
@@ -71,6 +73,7 @@ struct SendFilteredRequest {
     metadata: std::collections::BTreeMap<String, String>,
     require_ack: bool,
     ack_timeout_seconds: Option<u64>,
+    unread_alert_at: Option<TimestampMs>,
     now: TimestampMs,
 }
 
@@ -115,6 +118,11 @@ impl BrokerService {
             self.messages_config.default_ack_timeout_seconds,
         )?;
         let now = self.clock.now_ms()?;
+        let unread_alert_at = resolve_unread_alert_deadline(
+            params.notify_if_unread_after_seconds,
+            self.messages_config.default_unread_alert_after_seconds,
+            now,
+        );
 
         match target {
             SendTarget::Single(to_session) => {
@@ -131,6 +139,7 @@ impl BrokerService {
                         metadata: params.metadata,
                         require_ack,
                         ack_timeout_seconds,
+                        unread_alert_at,
                         wait_reply_duration,
                         now,
                     },
@@ -155,6 +164,7 @@ impl BrokerService {
                     metadata: params.metadata,
                     require_ack,
                     ack_timeout_seconds,
+                    unread_alert_at,
                     now,
                 })
                 .await
@@ -176,6 +186,7 @@ impl BrokerService {
             metadata,
             require_ack,
             ack_timeout_seconds,
+            unread_alert_at,
             wait_reply_duration,
             now,
         } = request;
@@ -200,6 +211,7 @@ impl BrokerService {
                 metadata,
                 require_ack,
                 ack_timeout_seconds,
+                unread_alert_at,
                 now,
             }) {
                 Ok(stored) => stored,
@@ -440,6 +452,7 @@ impl BrokerService {
             metadata,
             require_ack,
             ack_timeout_seconds,
+            unread_alert_at,
             now,
         } = request;
         let validated_body = MessageBody::parse(&body)?;
@@ -522,6 +535,7 @@ impl BrokerService {
                         metadata: metadata.clone(),
                         require_ack,
                         ack_timeout_seconds,
+                        unread_alert_at,
                         now,
                     })?;
                     enqueued.push((stored.message, last_seen_at, initial_status));

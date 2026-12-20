@@ -22,9 +22,10 @@ pub use activity::{
 };
 pub use delivery::{
     AckState, AckStatus, DeliveryState, DeliveryStatus, MAX_ACK_NOTE_BYTES,
-    MAX_ACK_TIMEOUT_SECONDS, RedeliveryPolicy, compute_ack_deadline, is_ack_lease_expired,
-    resolve_ack_lease, validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds,
-    validate_ack_transition, validate_send_ack_lease,
+    MAX_ACK_TIMEOUT_SECONDS, RedeliveryPolicy, compute_ack_deadline,
+    compute_unread_alert_in_seconds, is_ack_lease_expired, resolve_ack_lease,
+    resolve_unread_alert_deadline, validate_ack_note, validate_ack_parts,
+    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 pub use ids::{
     IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,

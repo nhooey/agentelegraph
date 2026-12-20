@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use crate::core::{
     CallerAwareness, CommandEnvelope, PendingOutboundSummary, Query, QueryResponse,
     RecipientStatus, SessionId, TimestampMs, append_awareness_footer,
+    compute_unread_alert_in_seconds,
 };
 use crate::storage::{
     BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, StorageError,
@@ -17,6 +18,7 @@ use super::service::{BrokerError, BrokerService};
 /// with live in-process listener upgrades and configured channel filtering.
 fn project_caller_awareness(
     raw: RawCallerAwareness,
+    now: TimestampMs,
     active_listeners: &BTreeSet<SessionId>,
     include_outbound: bool,
     include_inbound: bool,
@@ -37,7 +39,11 @@ fn project_caller_awareness(
                     thread_id: item.thread_id,
                     age_seconds: item.age_seconds,
                     recipient_status,
-                    unread_alert_in_seconds: None,
+                    unread_alert_in_seconds: compute_unread_alert_in_seconds(
+                        item.unread_alert_at,
+                        item.unread_alert_sent_at,
+                        now,
+                    ),
                 }
             })
             .collect();
@@ -96,6 +102,7 @@ impl BrokerService {
         };
         Ok(project_caller_awareness(
             raw,
+            now,
             active_listeners,
             self.display.outbound_unread_footer,
             self.display.inbound_unread_footer,

@@ -385,6 +385,8 @@ mod tests {
                 ack_deadline_at_ms: Some(TimestampMs::new(1_700_000_009_000).unwrap()),
                 delivery_attempts: 1,
                 ack_expired: true,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
             },
             MessageQueryRow {
                 id: MessageId::new(2).unwrap(),
@@ -409,6 +411,8 @@ mod tests {
                 ack_deadline_at_ms: None,
                 delivery_attempts: 1,
                 ack_expired: false,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
             },
         ];
         let rendered = format_message_rows(

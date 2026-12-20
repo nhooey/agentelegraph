@@ -1091,6 +1091,8 @@ mod tests {
             ack_deadline_at_ms: Some(ts(61_000)),
             delivery_attempts: 1,
             ack_expired: true,
+            unread_alert_at: None,
+            unread_alert_sent_at: None,
         };
         let meta_ir = build_query_table(&QueryResponse::Messages(vec![meta_row.clone()]));
         assert_eq!(

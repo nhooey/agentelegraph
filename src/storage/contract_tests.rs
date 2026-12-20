@@ -70,6 +70,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_activity_snapshot_parity(make_store);
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
+    contract_claim_due_unread_alerts_parity(make_store);
     contract_prune_expired(make_store);
     contract_mcp_sessions_round_trip(make_store);
 }
@@ -175,6 +176,7 @@ fn contract_register_refresh_and_expiry_reclaim<S: BrokerStore>(make_store: fn()
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -340,6 +342,7 @@ fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_s
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -444,6 +447,7 @@ fn contract_mark_session_exited_and_reclaim<S: BrokerStore>(make_store: fn() -> 
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_100),
         })
         .unwrap();
@@ -553,6 +557,7 @@ fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_st
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(10_100),
         })
         .unwrap()
@@ -567,6 +572,7 @@ fn contract_list_sessions_ordering_ttl_and_unread_counts<S: BrokerStore>(make_st
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(10_200),
         })
         .unwrap();
@@ -632,6 +638,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         metadata: BTreeMap::new(),
         require_ack: false,
         ack_timeout_seconds: None,
+        unread_alert_at: None,
         now: ts(1_100),
     });
     assert!(matches!(
@@ -648,6 +655,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
         metadata: BTreeMap::new(),
         require_ack: false,
         ack_timeout_seconds: None,
+        unread_alert_at: None,
         now: ts(1_100),
     });
     assert!(matches!(
@@ -667,6 +675,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -682,6 +691,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_300),
         })
         .unwrap();
@@ -697,6 +707,7 @@ fn contract_send_and_drain_unread_fifo<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_350),
         })
         .unwrap()
@@ -790,6 +801,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::from([("attempt".to_owned(), "1".to_owned())]),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_100),
         })
         .unwrap();
@@ -808,6 +820,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::from([("attempt".to_owned(), "2".to_owned())]),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -831,6 +844,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
                 metadata: BTreeMap::new(),
                 require_ack: false,
                 ack_timeout_seconds: None,
+                unread_alert_at: None,
                 now: ts(1_300),
             })
             .unwrap_err();
@@ -854,6 +868,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_400),
         })
         .unwrap();
@@ -872,6 +887,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_500),
         })
         .unwrap();
@@ -885,6 +901,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_501),
         })
         .unwrap();
@@ -911,6 +928,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_700),
         })
         .unwrap();
@@ -939,6 +957,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_900),
         })
         .unwrap();
@@ -957,6 +976,7 @@ fn contract_send_message_idempotency_keys<S: BrokerStore>(make_store: fn() -> S)
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(2_000),
         })
         .unwrap();
@@ -994,6 +1014,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_200),
         })
         .unwrap();
@@ -1008,6 +1029,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_600),
         })
         .unwrap();
@@ -1022,6 +1044,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_700),
         })
         .unwrap();
@@ -1036,6 +1059,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_800),
         })
         .unwrap()
@@ -1050,6 +1074,7 @@ fn contract_drain_matching_reply<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_900),
         })
         .unwrap()
@@ -1172,6 +1197,7 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -1186,6 +1212,7 @@ fn contract_revoke_message<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_200),
         })
         .unwrap()
@@ -1294,6 +1321,7 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(50_100),
         })
         .unwrap();
@@ -1307,6 +1335,7 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(50_200),
         })
         .unwrap();
@@ -1415,6 +1444,7 @@ fn contract_list_messages_history_scoping_filters_and_non_destructive<S: BrokerS
                 metadata: BTreeMap::from([("tag".to_owned(), body.to_owned())]),
                 require_ack: false,
                 ack_timeout_seconds: None,
+                unread_alert_at: None,
                 now: ts(at),
             })
             .unwrap()
@@ -1635,6 +1665,7 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -1649,6 +1680,7 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_110),
         })
         .unwrap()
@@ -1663,6 +1695,7 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_120),
         })
         .unwrap()
@@ -1677,6 +1710,7 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_130),
         })
         .unwrap()
@@ -1890,6 +1924,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(0),
+            unread_alert_at: None,
             now: ts(1_050),
         }),
         Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
@@ -1904,6 +1939,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_050),
         }),
         Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
@@ -1918,6 +1954,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: Some(30),
+            unread_alert_at: None,
             now: ts(1_050),
         }),
         Err(StorageError::Domain(DomainError::InvalidAckTimeout { .. }))
@@ -1935,6 +1972,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
             now: ts(2_000),
         })
         .unwrap();
@@ -1954,6 +1992,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
             now: ts(2_100),
         })
         .unwrap();
@@ -1970,6 +2009,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(20),
+            unread_alert_at: None,
             now: ts(2_200),
         }),
         Err(StorageError::Domain(
@@ -2041,6 +2081,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(5),
+            unread_alert_at: None,
             now: ts(50_000),
         })
         .unwrap()
@@ -2087,6 +2128,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(5),
+            unread_alert_at: None,
             now: ts(70_000),
         })
         .unwrap()
@@ -2101,6 +2143,7 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(5),
+            unread_alert_at: None,
             now: ts(70_100),
         })
         .unwrap()
@@ -2156,6 +2199,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(2_000),
         })
         .unwrap()
@@ -2173,6 +2217,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(3_000),
         })
         .unwrap()
@@ -2201,6 +2246,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(10_000),
         })
         .unwrap()
@@ -2218,6 +2264,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(12_000),
         })
         .unwrap()
@@ -2237,6 +2284,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(30),
+            unread_alert_at: None,
             now: ts(20_000),
         })
         .unwrap()
@@ -2251,6 +2299,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(20),
+            unread_alert_at: None,
             now: ts(21_000),
         })
         .unwrap()
@@ -2265,6 +2314,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(20),
+            unread_alert_at: None,
             now: ts(22_000),
         })
         .unwrap()
@@ -2302,6 +2352,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(50_000),
         })
         .unwrap()
@@ -2612,6 +2663,149 @@ fn contract_session_conversation_id_and_metadata_parity<S: BrokerStore>(make_sto
         after_exit_reclaim.session.metadata,
         BTreeMap::from([("new_key".to_owned(), "new_val".to_owned())])
     );
+}
+
+fn contract_claim_due_unread_alerts_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    for (name, secret) in [
+        ("sender", "sec-sender"),
+        ("receiver", "sec-receiver"),
+        ("other", "sec-other"),
+    ] {
+        store
+            .register(register_input(name, Harness::Codex, secret, 1_000, 3_600))
+            .unwrap();
+    }
+
+    let send_with_alert =
+        |store: &mut S, to: &str, body: &str, now_ms: i64, alert_ms: Option<i64>| {
+            store
+                .send_message(SendMessageInput {
+                    from_session: sid("sender"),
+                    to_session: sid(to),
+                    thread_id: Some("alerts".to_owned()),
+                    idempotency_key: None,
+                    body: body.to_owned(),
+                    metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
+                    unread_alert_at: alert_ms.map(ts),
+                    now: ts(now_ms),
+                })
+                .unwrap()
+                .message
+        };
+
+    // 1. No alert deadline -> never claimed.
+    let no_alert = send_with_alert(&mut store, "receiver", "no alert", 1_100, None);
+    assert_eq!(no_alert.unread_alert_at, None);
+    assert_eq!(no_alert.unread_alert_sent_at, None);
+
+    // 2. Delivered before due -> never claimed.
+    let delivered_early =
+        send_with_alert(&mut store, "other", "delivered early", 1_200, Some(5_000));
+    let drained_other = store
+        .drain_unread(&sid("other"), ts(2_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(drained_other.len(), 1);
+    assert_eq!(drained_other[0].id, delivered_early.id);
+    assert_eq!(drained_other[0].unread_alert_at, Some(ts(5_000)));
+    assert_eq!(drained_other[0].unread_alert_sent_at, None);
+
+    // 3. Revoked before due -> never claimed.
+    let revoked_early =
+        send_with_alert(&mut store, "receiver", "revoked early", 1_300, Some(5_000));
+    let revoked_rec = store
+        .revoke_message(&sid("sender"), revoked_early.id, ts(2_100))
+        .unwrap();
+    assert_eq!(revoked_rec.unread_alert_at, Some(ts(5_000)));
+    assert_eq!(revoked_rec.unread_alert_sent_at, None);
+
+    // 4. Four pending messages with out-of-order deadlines and tie-breaking by id ASC:
+    //    - m_later_id_earlier_due: alert_at = 6_000 (later id than m_tie_1? Let's insert later!)
+    let m_tie_1 = send_with_alert(&mut store, "receiver", "tie-1", 1_400, Some(10_000));
+    let m_tie_2 = send_with_alert(&mut store, "receiver", "tie-2", 1_500, Some(10_000));
+    let m_earliest = send_with_alert(&mut store, "receiver", "earliest", 1_600, Some(6_000));
+    let m_future = send_with_alert(&mut store, "receiver", "future", 1_700, Some(20_000));
+
+    // Before earliest deadline: nothing claimed.
+    assert!(
+        store
+            .claim_due_unread_alerts(ts(5_999), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Limit 0 claims nothing even when rows are due.
+    assert!(
+        store
+            .claim_due_unread_alerts(ts(10_000), 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // At now = 10_000 with limit = 2: claims m_earliest (6_000), then m_tie_1 (10_000, lower id).
+    let batch1 = store.claim_due_unread_alerts(ts(10_000), 2).unwrap();
+    let batch1_ids: Vec<MessageId> = batch1.iter().map(|m| m.id).collect();
+    assert_eq!(batch1_ids, vec![m_earliest.id, m_tie_1.id]);
+    for msg in &batch1 {
+        assert_eq!(msg.status, DeliveryStatus::Pending);
+        assert_eq!(msg.unread_alert_sent_at, Some(ts(10_000)));
+    }
+
+    // Subsequent claim at now = 10_500 claims only the remaining due row (m_tie_2) and never repeats batch1.
+    let batch2 = store.claim_due_unread_alerts(ts(10_500), 10).unwrap();
+    assert_eq!(batch2.len(), 1);
+    assert_eq!(batch2[0].id, m_tie_2.id);
+    assert_eq!(batch2[0].unread_alert_at, Some(ts(10_000)));
+    assert_eq!(batch2[0].unread_alert_sent_at, Some(ts(10_500)));
+
+    // Immediate re-claim is strictly idempotent (empty).
+    assert!(
+        store
+            .claim_due_unread_alerts(ts(10_500), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Claimed messages remain readable via get_message/list_messages with unread_alert_sent_at intact,
+    // and remain pending for drain_unread.
+    let fetched = store.get_message(&sid("sender"), m_earliest.id).unwrap();
+    assert_eq!(fetched.status, DeliveryStatus::Pending);
+    assert_eq!(fetched.unread_alert_at, Some(ts(6_000)));
+    assert_eq!(fetched.unread_alert_sent_at, Some(ts(10_000)));
+
+    let history = store
+        .list_messages(&MessageHistoryQuery::new(sid("sender")))
+        .unwrap();
+    let hist_tie_2 = history.iter().find(|m| m.id == m_tie_2.id).unwrap();
+    assert_eq!(hist_tie_2.unread_alert_sent_at, Some(ts(10_500)));
+
+    // Advance to exact boundary of m_future (20_000) -> claims m_future and preserves earlier sent_at.
+    let batch3 = store.claim_due_unread_alerts(ts(20_000), 10).unwrap();
+    assert_eq!(batch3.len(), 1);
+    assert_eq!(batch3[0].id, m_future.id);
+    assert_eq!(batch3[0].unread_alert_sent_at, Some(ts(20_000)));
+
+    // Receiver drains all pending messages and sees persisted alert timestamps on delivered records.
+    let drained = store
+        .drain_unread(&sid("receiver"), ts(25_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    let drained_ids: Vec<MessageId> = drained.iter().map(|m| m.id).collect();
+    assert_eq!(
+        drained_ids,
+        vec![
+            no_alert.id,
+            m_tie_1.id,
+            m_tie_2.id,
+            m_earliest.id,
+            m_future.id
+        ]
+    );
+    let drained_earliest = drained.iter().find(|m| m.id == m_earliest.id).unwrap();
+    assert_eq!(drained_earliest.unread_alert_at, Some(ts(6_000)));
+    assert_eq!(drained_earliest.unread_alert_sent_at, Some(ts(10_000)));
 }
 
 fn make_in_memory_store() -> InMemoryStore {

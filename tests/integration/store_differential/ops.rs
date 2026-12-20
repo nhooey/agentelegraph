@@ -150,6 +150,7 @@ pub enum StoreOp {
         metadata: BTreeMap<String, String>,
         require_ack: bool,
         ack_timeout_seconds: Option<u64>,
+        unread_alert_after_seconds: Option<u64>,
     },
     DrainUnread {
         session_idx: usize,
@@ -194,6 +195,9 @@ pub enum StoreOp {
     RevokeMessage {
         caller_idx: usize,
         target: MessageTarget,
+    },
+    ClaimDueUnreadAlerts {
+        limit: usize,
     },
     PruneExpired {
         ttl_seconds: u64,
@@ -467,6 +471,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_body(),
         arb_metadata(),
         arb_ack_lease_choice(),
+        arb_unread_alert_after_seconds(),
     )
         .prop_map(
             |(
@@ -477,6 +482,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
                 body,
                 metadata,
                 (require_ack, ack_timeout_seconds),
+                unread_alert_after_seconds,
             )| StoreOp::SendMessage {
                 from_idx,
                 to,
@@ -486,6 +492,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
                 metadata,
                 require_ack,
                 ack_timeout_seconds,
+                unread_alert_after_seconds,
             },
         );
 
@@ -546,6 +553,9 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
 
     let revoke = (arb_session_idx(), arb_message_target())
         .prop_map(|(caller_idx, target)| StoreOp::RevokeMessage { caller_idx, target });
+
+    let claim_due_alerts = prop::sample::select(&[0_usize, 1, 2, 5, 50][..])
+        .prop_map(|limit| StoreOp::ClaimDueUnreadAlerts { limit });
 
     let get_message = (arb_session_idx(), arb_message_target())
         .prop_map(|(caller_idx, target)| StoreOp::GetMessage { caller_idx, target });
@@ -621,6 +631,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (6, get_message.boxed()),
         (8, ack_message.boxed()),
         (6, revoke.boxed()),
+        (8, claim_due_alerts.boxed()),
         (6, advance.boxed()),
         (4, exit.boxed()),
         (4, list_sessions.boxed()),
@@ -652,6 +663,16 @@ fn arb_ack_lease_choice() -> impl Strategy<Value = (bool, Option<u64>)> {
         1 => Just((true, Some(0))),
         1 => Just((true, None)),
         1 => Just((false, Some(5))),
+    ]
+}
+
+fn arb_unread_alert_after_seconds() -> impl Strategy<Value = Option<u64>> {
+    prop_oneof![
+        4 => Just(None),
+        2 => Just(Some(0)),
+        4 => Just(Some(5)),
+        3 => Just(Some(10)),
+        2 => Just(Some(30)),
     ]
 }
 

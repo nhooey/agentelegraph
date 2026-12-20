@@ -5,7 +5,7 @@ expression: tools
 [
   {
     "name": "register",
-    "description": "Register session. toolSummary: `📡 ❯ agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
+    "description": "Register. toolSummary: `📡 ❯ agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -140,7 +140,7 @@ expression: tools
   },
   {
     "name": "send",
-    "description": "Send message (to_session or to_filter+max_recipients). toolSummary: `📤 ❯❯❯ agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
+    "description": "Send (to_session|to_filter+max_recipients). toolSummary: `📤 ❯❯❯ agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -171,6 +171,10 @@ expression: tools
         "min_recipients": {
           "type": "integer"
         },
+        "notify_if_unread_after_seconds": {
+          "description": "Unread alert secs (0=off)",
+          "type": "integer"
+        },
         "require_ack": {
           "type": "boolean"
         },
@@ -192,7 +196,6 @@ expression: tools
               "type": "array"
             },
             "mode": {
-              "description": "listen|on-demand|send-only",
               "items": {
                 "type": "string"
               },
@@ -202,7 +205,6 @@ expression: tools
               "type": "string"
             },
             "status": {
-              "description": "listening|idle|stale",
               "items": {
                 "type": "string"
               },
@@ -238,7 +240,7 @@ expression: tools
   },
   {
     "name": "revoke",
-    "description": "Revoke unread message. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`",
+    "description": "Revoke unread. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -260,7 +262,7 @@ expression: tools
   },
   {
     "name": "wait",
-    "description": "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: `📡 ❯ agentelegraph: Listening as \"<session_id>\"` / `📩 ❮❮❮ agentelegraph: Checking inbox for \"<session_id>\"`",
+    "description": "Wait/drain (0=drain,>0=wait,-1=block). toolSummary: `📡 ❯ agentelegraph: Listening as \"<session_id>\"` / `📩 ❮❮❮ agentelegraph: Checking inbox for \"<session_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -292,7 +294,7 @@ expression: tools
   },
   {
     "name": "ack",
-    "description": "Ack message status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`",
+    "description": "Ack status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

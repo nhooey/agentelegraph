@@ -432,6 +432,9 @@ pub struct SendCommandArgs {
         requires = "require_ack"
     )]
     ack_timeout_seconds: Option<u64>,
+    /// Alert sender if message stays unread after `<SECONDS>` (`0` disables alerts; defaults to broker config).
+    #[arg(long = "notify-if-unread-after-seconds", value_name = "SECONDS")]
+    notify_if_unread_after_seconds: Option<u64>,
     /// Wait up to `<SECONDS>` for a correlated reply on a single-recipient send.
     #[arg(long = "wait-reply", value_name = "SECONDS")]
     wait_reply: Option<u64>,
@@ -1175,6 +1178,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 idempotency_key,
                 require_ack,
                 ack_timeout_seconds,
+                notify_if_unread_after_seconds,
                 wait_reply,
                 from,
                 secret,
@@ -1201,6 +1205,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 idempotency_key,
                 require_ack,
                 ack_timeout_seconds,
+                notify_if_unread_after_seconds,
                 wait_reply,
                 from,
                 secret,
@@ -1483,7 +1488,20 @@ mod tests {
                 "hello",
                 "--idempotency-key",
                 "req-42",
+                "--notify-if-unread-after-seconds",
+                "60",
                 "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "peer-1",
+                "fire-and-forget",
+                "--notify-if-unread-after-seconds",
+                "0"
             ])
             .is_ok()
         );
@@ -1629,7 +1647,20 @@ mod tests {
                 "hello",
                 "--idempotency-key",
                 "req-42",
+                "--notify-if-unread-after-seconds",
+                "60",
                 "--json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "peer-1",
+                "fire-and-forget",
+                "--notify-if-unread-after-seconds",
+                "0"
             ])
             .is_ok()
         );

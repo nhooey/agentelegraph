@@ -79,6 +79,7 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
                 require_ack: false,
                 ack_timeout_seconds: None,
+                unread_alert_at: None,
                 now: ts(1_500),
             })
             .unwrap();
@@ -167,6 +168,7 @@ fn sqlite_revoke_message_persists_revoked_audit_row_columns() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_100),
         })
         .unwrap()
@@ -679,6 +681,7 @@ fn sqlite_migration_v9_to_v10_backfills_lease_defaults_enforces_checks_and_persi
                 metadata: BTreeMap::new(),
                 require_ack: true,
                 ack_timeout_seconds: Some(30),
+                unread_alert_at: None,
                 now: ts(2_000),
             })
             .unwrap()
@@ -839,4 +842,226 @@ fn sqlite_migration_v11_to_v13_backfills_session_metadata_creates_index_and_pers
         Some("conv-v13-uuid")
     );
     assert_eq!(listed_modern.metadata, modern.metadata);
+}
+
+#[test]
+fn sqlite_migration_v13_before_v12_applies_0012_backfills_and_persists_alerts_across_reopen() {
+    use crate::core::MessageId;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v13_without_v12.sqlite3");
+
+    // 1. Seed a database that already applied migrations 1..=11 and 13 (missing 12).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v != 12) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, 1_000_i64],
+            )
+            .unwrap();
+        }
+        for (id, sec) in [("sender", "sec-s"), ("receiver", "sec-r")] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, supports_claude_channel,
+                    registered_at_ms, last_seen_at_ms, session_secret, mode, exited_at_ms,
+                    conversation_id, metadata_json
+                 ) VALUES (?1, 'codex', '/repo', NULL, 0, 1000, 1000, ?2, 'listen', NULL, NULL, '{}')",
+                params![id, sec],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO messages (
+                id, from_session, to_session, thread_id, body, metadata_json,
+                delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, idempotency_key,
+                ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds,
+                ack_deadline_at_ms, delivery_attempts
+             ) VALUES (
+                1, 'sender', 'receiver', 'legacy', 'pre-0012 pending', '{}',
+                'pending', 1100, NULL, NULL, NULL,
+                'unacked', NULL, NULL, 0, NULL, NULL, 0
+             )",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Reopen via SqliteStore::open -> detects missing version 12 via BTreeSet and applies 0012 cleanly.
+    let (claimed_id, pending_due_id) = {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+        let versions: Vec<i64> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let expected_versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(versions, expected_versions);
+
+        let index_exists: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' AND name = 'idx_messages_due_unread_alerts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            index_exists, 1,
+            "migration 0012 must create idx_messages_due_unread_alerts"
+        );
+
+        // Pre-0012 message backfills to None alert timestamps and is never spuriously claimed.
+        let legacy = store
+            .get_message(&sid("sender"), MessageId::new(1).unwrap())
+            .unwrap();
+        assert_eq!(legacy.unread_alert_at, None);
+        assert_eq!(legacy.unread_alert_sent_at, None);
+
+        let m_claimed = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: Some("t-alert".to_owned()),
+                idempotency_key: None,
+                body: "claim before restart".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: Some(ts(5_000)),
+                now: ts(2_000),
+            })
+            .unwrap()
+            .message;
+        let m_pending = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: Some("t-alert".to_owned()),
+                idempotency_key: None,
+                body: "claim after restart".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: Some(ts(8_000)),
+                now: ts(2_100),
+            })
+            .unwrap()
+            .message;
+
+        let claimed = store.claim_due_unread_alerts(ts(6_000), 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, m_claimed.id);
+        assert_eq!(claimed[0].unread_alert_sent_at, Some(ts(6_000)));
+
+        (m_claimed.id, m_pending.id)
+    };
+
+    // 3. Reopen database: migration is idempotent, claimed row stays sent (never double-claimed),
+    //    and pending due row claims cleanly after restart.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    reopened.migrate().unwrap();
+
+    let reloaded_claimed = reopened.get_message(&sid("sender"), claimed_id).unwrap();
+    assert_eq!(reloaded_claimed.unread_alert_at, Some(ts(5_000)));
+    assert_eq!(reloaded_claimed.unread_alert_sent_at, Some(ts(6_000)));
+
+    let claimed_after_restart = reopened.claim_due_unread_alerts(ts(10_000), 10).unwrap();
+    assert_eq!(claimed_after_restart.len(), 1);
+    assert_eq!(claimed_after_restart[0].id, pending_due_id);
+    assert_eq!(claimed_after_restart[0].unread_alert_at, Some(ts(8_000)));
+    assert_eq!(
+        claimed_after_restart[0].unread_alert_sent_at,
+        Some(ts(10_000))
+    );
+    assert!(
+        reopened
+            .claim_due_unread_alerts(ts(10_000), 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sqlite_explain_claim_due_unread_alerts_uses_partial_index_without_table_scan_or_temp_sort() {
+    use super::messages::SQL_SELECT_DUE_UNREAD_ALERTS;
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    for (name, secret) in [("sender", "sec-s"), ("receiver", "sec-r")] {
+        store
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse(secret).unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+    }
+    for i in 0..50_i64 {
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                idempotency_key: None,
+                body: format!("msg-{i}"),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: (i % 5 == 0).then(|| ts(10_000 + i * 1_000)),
+                now: ts(1_000 + i * 100),
+            })
+            .unwrap();
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let explain_sql = format!("EXPLAIN QUERY PLAN {SQL_SELECT_DUE_UNREAD_ALERTS}");
+    let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params![25_000_i64, 10_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let joined = plan.join("\n");
+    assert!(
+        joined.contains("idx_messages_due_unread_alerts"),
+        "claim_due_unread_alerts must use partial index idx_messages_due_unread_alerts; plan:\n{joined}"
+    );
+    assert!(
+        !joined.to_ascii_uppercase().contains("SCAN MESSAGES"),
+        "claim_due_unread_alerts must not full-table SCAN messages; plan:\n{joined}"
+    );
+    assert!(
+        !joined
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY"),
+        "claim_due_unread_alerts must not use a temp B-tree sort; plan:\n{joined}"
+    );
 }

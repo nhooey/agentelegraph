@@ -41,6 +41,8 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         ack_deadline_at_ms: None,
         delivery_attempts: 0,
         ack_expired: false,
+        unread_alert_at: None,
+        unread_alert_sent_at: None,
     }
 }
 

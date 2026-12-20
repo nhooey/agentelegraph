@@ -462,6 +462,8 @@ mod tests {
                 ack_deadline_at_ms: None,
                 delivery_attempts: 1,
                 ack_expired: false,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
             }],
         };
         let resp_json = serde_json::to_value(&response).unwrap();

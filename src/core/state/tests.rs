@@ -282,6 +282,7 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(200),
         })
         .unwrap()
@@ -295,6 +296,7 @@ fn send_and_drain_preserve_fifo_and_mark_delivered() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(201),
         })
         .unwrap()
@@ -374,6 +376,7 @@ fn prune_expired_keeps_active_sessions_and_their_unread_messages() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(50_100),
         })
         .unwrap()
@@ -452,6 +455,7 @@ fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(200),
         })
         .unwrap();
@@ -466,6 +470,7 @@ fn revoke_message_enforces_sender_auth_state_and_preserves_audit_row() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(201),
         })
         .unwrap();
@@ -598,6 +603,7 @@ proptest! {
                     metadata: BTreeMap::new(),
                     require_ack: false,
                     ack_timeout_seconds: None,
+                    unread_alert_at: None,
                     now: ts(10 + i64::try_from(idx).unwrap()),
                 })
                 .unwrap()
@@ -717,6 +723,7 @@ fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_mess
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_200),
         })
         .unwrap()
@@ -749,6 +756,7 @@ fn cleanly_exited_session_is_hidden_and_reclaimable_while_preserving_unread_mess
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(1_700),
         })
         .unwrap()
@@ -925,6 +933,7 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             metadata: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(200),
         })
         .unwrap();
@@ -945,6 +954,7 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(300),
         })
         .unwrap();
@@ -971,6 +981,7 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
                 metadata: BTreeMap::new(),
                 require_ack: false,
                 ack_timeout_seconds: None,
+                unread_alert_at: None,
                 now: ts(400),
             })
             .unwrap_err();
@@ -995,6 +1006,7 @@ fn send_message_deduplicates_matching_idempotency_key_and_rejects_conflicts() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(500),
         })
         .unwrap();
@@ -1041,6 +1053,7 @@ fn list_messages_enforces_caller_scope_filters_pagination_and_non_destructive_re
                     metadata: BTreeMap::new(),
                     require_ack: false,
                     ack_timeout_seconds: None,
+                    unread_alert_at: None,
                     now: ts(at),
                 })
                 .unwrap()
@@ -1229,6 +1242,7 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(200),
         })
         .unwrap();
@@ -1243,6 +1257,7 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(201),
         })
         .unwrap();
@@ -1257,6 +1272,7 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(202),
         })
         .unwrap();
@@ -1535,6 +1551,7 @@ fn state_ack_lease_expiry_and_bounded_redelivery_lifecycle() {
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
             now: ts(2_000),
         })
         .unwrap();
@@ -1615,6 +1632,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(2_000),
         })
         .unwrap();
@@ -1632,6 +1650,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(3_000),
         })
         .unwrap();
@@ -1661,6 +1680,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(10_000),
         })
         .unwrap();
@@ -1678,6 +1698,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(12_000),
         })
         .unwrap();
@@ -1698,6 +1719,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: true,
             ack_timeout_seconds: Some(30),
+            unread_alert_at: None,
             now: ts(19_000),
         })
         .unwrap();
@@ -1717,6 +1739,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(30_000),
         })
         .unwrap();
@@ -1736,6 +1759,7 @@ fn state_activity_snapshot_projects_conversations_and_waiting_requests() {
             metadata: BTreeMap::new(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
             now: ts(45_000),
         })
         .unwrap();
