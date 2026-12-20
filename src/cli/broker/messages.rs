@@ -1,4 +1,9 @@
-//! Zero-LLM `agentelegraph messages` CLI fast-path over `GET /messages`.
+//! Zero-LLM `agentelegraph messages` CLI subcommand.
+//!
+//! Preserves backwards-compatible session history retrieval (`--peer`, `--since-id`, `--from`,
+//! `--secret`, `GET /messages`) while routing uniform query filter flags (`--to`, `--state`,
+//! `--status`, `--min-age`, `--max-age`, `--created-after`, `--created-before`, `--sort`,
+//! `--no-body`) directly through `POST /query`.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -6,13 +11,14 @@ use std::process::ExitCode;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    CardRenderContext, DisplayFormat, MessageCard, RenderTarget, TimestampMs, format_message_card,
-    format_relative_age,
+    AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, QuerySort, QueryView,
+    RecipientStatus, RenderTarget, TimestampMs, format_message_card, format_relative_age,
 };
 use agentelegraph::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
+use super::query::{self, QueryCliArgs};
 
 /// Parsed arguments for `agentelegraph messages`.
 #[derive(Debug, Clone, Default)]
@@ -22,8 +28,86 @@ pub struct MessagesCliArgs {
     pub since_id: Option<i64>,
     pub limit: Option<usize>,
     pub from: Option<String>,
+    pub session_id: Option<String>,
     pub secret: Option<String>,
+    pub to: Option<String>,
+    pub state: Vec<DeliveryState>,
+    pub status: Vec<RecipientStatus>,
+    pub sender_status: Vec<RecipientStatus>,
+    pub ack_state: Vec<AckState>,
+    pub ack_expired: Option<bool>,
+    pub min_age: Option<String>,
+    pub max_age: Option<String>,
+    pub created_after: Option<String>,
+    pub created_before: Option<String>,
+    pub sort: Option<QuerySort>,
+    pub no_body: bool,
     pub json: bool,
+}
+
+impl MessagesCliArgs {
+    /// Returns `true` when any uniform-query-only message filter flag was provided.
+    #[must_use]
+    pub fn uses_uniform_query(&self) -> bool {
+        self.to.is_some()
+            || !self.state.is_empty()
+            || !self.status.is_empty()
+            || !self.sender_status.is_empty()
+            || !self.ack_state.is_empty()
+            || self.ack_expired.is_some()
+            || self.min_age.is_some()
+            || self.max_age.is_some()
+            || self.created_after.is_some()
+            || self.created_before.is_some()
+            || self.sort.is_some()
+            || self.no_body
+    }
+
+    /// Converts uniform-query flags on `agentelegraph messages` into [`QueryCliArgs`].
+    ///
+    /// Maps `--from` to the sender filter by default so metadata-only queries like
+    /// `agentelegraph messages --from hank --to agnes --no-body` filter by sender without
+    /// sending a secretless auth header. Only falls back to legacy caller-auth pairing
+    /// (`session_id = --from`, `session_secret = --secret`) when `--session-id` is omitted,
+    /// `--secret` is provided, `--no-body` is false, and `--from` contains no glob wildcards.
+    #[must_use]
+    pub fn to_query_args(&self) -> QueryCliArgs {
+        let is_legacy_caller_from = self.session_id.is_none()
+            && self.secret.is_some()
+            && !self.no_body
+            && self
+                .from
+                .as_deref()
+                .is_some_and(|f| !f.contains('*') && !f.contains('?'));
+        let (from_filter, session_id) = if is_legacy_caller_from {
+            (None, self.from.clone())
+        } else {
+            (self.from.clone(), self.session_id.clone())
+        };
+
+        QueryCliArgs {
+            view: QueryView::Messages,
+            from: from_filter,
+            to: self.to.clone(),
+            thread: self.thread.clone(),
+            state: self.state.clone(),
+            status: self.status.clone(),
+            sender_status: self.sender_status.clone(),
+            ack_state: self.ack_state.clone(),
+            ack_expired: self.ack_expired,
+            min_age: self.min_age.clone(),
+            max_age: self.max_age.clone(),
+            created_after: self.created_after.clone(),
+            created_before: self.created_before.clone(),
+            sort: self.sort,
+            limit: self.limit,
+            no_body: self.no_body,
+            session_id,
+            session_secret: self.secret.clone(),
+            json: self.json,
+            ..QueryCliArgs::default()
+        }
+    }
 }
 
 /// Renders a [`MessageHistoryResponse`] for human terminal output using `display` and `target`.
@@ -95,6 +179,17 @@ pub async fn run(
     flags: &FlagOverrides,
     args: &MessagesCliArgs,
 ) -> ExitCode {
+    if args.uses_uniform_query() {
+        if args.peer.is_some() || args.since_id.is_some() {
+            eprintln!(
+                "messages error: --peer and --since-id cannot be combined with uniform query filters (--state, --status, --min-age, --max-age, --created-after, --created-before, --sort, --no-body, --to)"
+            );
+            return ExitCode::FAILURE;
+        }
+        let query_args = args.to_query_args();
+        return query::run(config_path, flags, &query_args).await;
+    }
+
     let effective = match load_from_environment(config_path, flags) {
         Ok(effective) => effective,
         Err(err) => {
@@ -110,7 +205,8 @@ pub async fn run(
         }
     };
 
-    let creds = resolve_credentials_from_env(args.from.as_deref(), args.secret.as_deref());
+    let caller_id = args.session_id.as_deref().or(args.from.as_deref());
+    let creds = resolve_credentials_from_env(caller_id, args.secret.as_deref());
     let query = ListMessagesQueryParams {
         peer: args.peer.clone(),
         thread_id: args.thread.clone(),
@@ -279,5 +375,61 @@ mod tests {
         assert!(rendered.contains("ack_expired: true"));
         assert!(rendered.contains("delivery_attempts: 1"));
         assert!(rendered.contains("ack_deadline_at_ms: 1700000009000"));
+    }
+
+    #[test]
+    fn to_query_args_distinguishes_sender_filter_from_legacy_caller_auth() {
+        // Metadata-only sender filter: `--from` maps to sender filter, never partial auth.
+        let metadata_filter = MessagesCliArgs {
+            from: Some("hank".to_owned()),
+            to: Some("agnes".to_owned()),
+            no_body: true,
+            ..MessagesCliArgs::default()
+        }
+        .to_query_args();
+        assert_eq!(metadata_filter.view, QueryView::Messages);
+        assert_eq!(metadata_filter.from.as_deref(), Some("hank"));
+        assert_eq!(metadata_filter.to.as_deref(), Some("agnes"));
+        assert!(metadata_filter.no_body);
+        assert_eq!(metadata_filter.session_id, None);
+        assert_eq!(metadata_filter.session_secret, None);
+
+        // Legacy caller auth pairing: `--from hank --secret sec --state pending`.
+        let legacy_auth = MessagesCliArgs {
+            from: Some("hank".to_owned()),
+            secret: Some("sec".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ..MessagesCliArgs::default()
+        }
+        .to_query_args();
+        assert_eq!(legacy_auth.from, None);
+        assert_eq!(legacy_auth.session_id.as_deref(), Some("hank"));
+        assert_eq!(legacy_auth.session_secret.as_deref(), Some("sec"));
+        assert_eq!(legacy_auth.state, vec![DeliveryState::Pending]);
+
+        // Explicit `--session-id` keeps `--from` as sender filter even with `--secret`.
+        let explicit_auth = MessagesCliArgs {
+            from: Some("hank".to_owned()),
+            session_id: Some("agnes".to_owned()),
+            secret: Some("sec".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ..MessagesCliArgs::default()
+        }
+        .to_query_args();
+        assert_eq!(explicit_auth.from.as_deref(), Some("hank"));
+        assert_eq!(explicit_auth.session_id.as_deref(), Some("agnes"));
+        assert_eq!(explicit_auth.session_secret.as_deref(), Some("sec"));
+
+        // Glob `--from` with `--secret` stays a sender filter rather than caller session ID.
+        let glob_from = MessagesCliArgs {
+            from: Some("hank-*".to_owned()),
+            secret: Some("sec".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ..MessagesCliArgs::default()
+        }
+        .to_query_args();
+        assert_eq!(glob_from.from.as_deref(), Some("hank-*"));
+        assert_eq!(glob_from.session_id, None);
+        assert_eq!(glob_from.session_secret.as_deref(), Some("sec"));
     }
 }
