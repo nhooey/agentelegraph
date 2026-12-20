@@ -1,0 +1,1459 @@
+//! Deterministic tests for unread-timeout alert sweeping, anti-loop invariants, and sweeper lifecycle.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::broker::{BrokerOptions, BrokerService, ManualClock};
+use crate::channels::PushDriver;
+use crate::config::{MessagesConfig, PolicyConfig, PolicyGrant, SessionsConfig, SqliteSynchronous};
+use crate::core::{
+    ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+    ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
+    ALERT_META_WAITED_SECONDS_KEY, AckMessageInput, ActivityQuery, ActivitySnapshot,
+    BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
+    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta, is_unread_timeout_alert,
+};
+use crate::protocol::mcp::{
+    RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
+};
+use crate::storage::sqlite::SqliteStore;
+use crate::storage::{
+    BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+};
+
+use super::shipped_display_format;
+
+fn ts(ms: i64) -> TimestampMs {
+    TimestampMs::new(ms).unwrap()
+}
+
+fn sid(raw: &str) -> SessionId {
+    SessionId::parse(raw).unwrap()
+}
+
+fn build_broker(
+    store: Box<dyn BrokerStore>,
+    clock: ManualClock,
+    ttl_seconds: u64,
+    messages_config: MessagesConfig,
+    policy: PolicyConfig,
+) -> BrokerService {
+    let options = BrokerOptions::new(
+        SessionsConfig {
+            ttl_seconds,
+            max_wait_seconds: 0,
+            identities: BTreeMap::new(),
+        },
+        shipped_display_format(),
+    )
+    .with_messages_config(messages_config)
+    .with_clock(Arc::new(clock))
+    .with_timing_dir(None)
+    .with_policy(policy);
+    BrokerService::with_options(store, options)
+}
+
+async fn register_session(broker: &BrokerService, id: &str, mode: Option<RegisterMode>) -> String {
+    broker
+        .register(
+            RegisterParams {
+                session_id: Some(id.to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/app".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: None,
+                mode,
+                include_recent_messages: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .session_secret
+}
+
+struct DirectSend<'a> {
+    from: &'a str,
+    from_secret: &'a str,
+    to: &'a str,
+    thread_id: Option<&'a str>,
+    body: &'a str,
+    notify_after: Option<u64>,
+    idempotency_key: Option<&'a str>,
+}
+
+async fn send_direct(broker: &BrokerService, req: DirectSend<'_>) -> MessageId {
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some(req.from.to_owned()),
+                session_secret: Some(req.from_secret.to_owned()),
+                to_session: Some(req.to.to_owned()),
+                to_filter: None,
+                min_recipients: None,
+                max_recipients: None,
+                dry_run: false,
+                thread_id: req.thread_id.map(str::to_owned),
+                idempotency_key: req.idempotency_key.map(str::to_owned),
+                body: req.body.to_owned(),
+                metadata: BTreeMap::new(),
+                wait_reply_seconds: None,
+                require_ack: None,
+                ack_timeout_seconds: None,
+                notify_if_unread_after_seconds: req.notify_after,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id
+}
+
+async fn drain_inbox(broker: &BrokerService, session: &str, secret: &str) -> Vec<MessageRecord> {
+    let (_sid, envelope) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some(session.to_owned()),
+                session_secret: Some(secret.to_owned()),
+                timeout_seconds: Some(0),
+                vendor: None,
+                workspace: None,
+                description: None,
+                mode: None,
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Fetch full records via list_messages for complete field assertions.
+    let ids: Vec<MessageId> = envelope.data.messages.iter().map(|m| m.id).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let history = broker
+        .list_messages(
+            Some(session),
+            Some(secret),
+            &crate::protocol::http::ListMessagesQueryParams::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    history
+        .messages
+        .into_iter()
+        .filter(|m| ids.contains(&m.id))
+        .collect()
+}
+
+#[test]
+fn unread_timeout_alert_meta_round_trips_and_rejects_malformed_entries() {
+    for status in [
+        RecipientStatus::Listening,
+        RecipientStatus::Idle,
+        RecipientStatus::Stale,
+    ] {
+        let meta = UnreadTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: sid("claude-1"),
+            recipient_status: status,
+            waited_seconds: 300,
+        };
+        let encoded = meta.to_metadata();
+        assert_eq!(
+            encoded.get(ALERT_META_KIND_KEY).map(String::as_str),
+            Some(ALERT_KIND_UNREAD_TIMEOUT)
+        );
+        assert_eq!(
+            encoded
+                .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)
+                .map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            encoded
+                .get(ALERT_META_ORIGINAL_TO_SESSION_KEY)
+                .map(String::as_str),
+            Some("claude-1")
+        );
+        assert_eq!(
+            encoded
+                .get(ALERT_META_RECIPIENT_STATUS_KEY)
+                .map(String::as_str),
+            Some(status.as_str())
+        );
+        assert_eq!(
+            encoded
+                .get(ALERT_META_WAITED_SECONDS_KEY)
+                .map(String::as_str),
+            Some("300")
+        );
+        assert_eq!(UnreadTimeoutAlertMeta::from_metadata(&encoded), Some(meta));
+    }
+
+    let mut wrong_kind = BTreeMap::new();
+    wrong_kind.insert(ALERT_META_KIND_KEY.to_owned(), "other".to_owned());
+    assert_eq!(UnreadTimeoutAlertMeta::from_metadata(&wrong_kind), None);
+
+    let mut bad_status = UnreadTimeoutAlertMeta {
+        original_message_id: MessageId::new(1).unwrap(),
+        original_to_session: sid("bob"),
+        recipient_status: RecipientStatus::Idle,
+        waited_seconds: 10,
+    }
+    .to_metadata();
+    bad_status.insert(
+        ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
+        "unknown".to_owned(),
+    );
+    assert_eq!(UnreadTimeoutAlertMeta::from_metadata(&bad_status), None);
+}
+
+async fn run_at_most_once_and_anti_loop_suite(store_factory: impl Fn() -> Box<dyn BrokerStore>) {
+    let clock = ManualClock::from_millis(100_000).unwrap();
+    let messages_config = MessagesConfig {
+        default_unread_alert_after_seconds: 30,
+        unread_alert_poll_interval_ms: 100,
+        ..MessagesConfig::default()
+    };
+    let broker = build_broker(
+        store_factory(),
+        clock.clone(),
+        3600,
+        messages_config,
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let original_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("deploy-check"),
+            body: "Please review PR #42",
+            notify_after: None, // uses default 30s -> deadline 130_000
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Before deadline: zero alerts fired.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(129_999)).await.unwrap(),
+        0
+    );
+
+    // At deadline: exactly one synthetic alert enqueued to alice.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(130_000)).await.unwrap(),
+        1
+    );
+
+    // Repeated ticks at the same or later timestamps fire zero additional alerts (at-most-once).
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(130_000)).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(160_000)).await.unwrap(),
+        0
+    );
+
+    // Anti-loop: even when the synthetic alert sits unread past `default_unread_alert_after_seconds`
+    // (30s -> 160_000, and far beyond -> 1_000_000), it NEVER schedules or triggers a follow-up alert.
+    assert_eq!(
+        broker
+            .process_due_unread_alerts(ts(1_000_000))
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Inspect original record's persisted unread_alert_sent_at.
+    let original_record = broker
+        .get_message(
+            Some("alice"),
+            Some(&alice_secret),
+            original_id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(original_record.unread_alert_at, Some(ts(130_000)));
+    assert_eq!(original_record.unread_alert_sent_at, Some(ts(130_000)));
+
+    // Drain alice's inbox and verify every field of the synthetic alert.
+    let alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(alerts.len(), 1);
+    let alert = &alerts[0];
+    assert_eq!(alert.from_session, sid(BROKER_SYSTEM_SESSION_ID));
+    assert_eq!(alert.to_session, sid("alice"));
+    assert_eq!(alert.thread_id.as_deref(), Some("deploy-check"));
+    assert_eq!(alert.unread_alert_at, None);
+    assert_eq!(alert.unread_alert_sent_at, None);
+    assert_eq!(alert.idempotency_key, None);
+    assert!(!alert.require_ack);
+    assert!(is_unread_timeout_alert(alert));
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&alert.metadata),
+        Some(UnreadTimeoutAlertMeta {
+            original_message_id: original_id,
+            original_to_session: sid("bob"),
+            recipient_status: RecipientStatus::Idle,
+            waited_seconds: 30,
+        })
+    );
+    assert!(alert.body.contains("30s"));
+    assert!(alert.body.contains(&format!("#{original_id}")));
+    assert!(alert.body.contains("\"bob\""));
+    assert!(alert.body.contains("idle"));
+}
+
+#[tokio::test]
+async fn at_most_once_and_anti_loop_work_in_memory() {
+    run_at_most_once_and_anti_loop_suite(|| Box::new(InMemoryStore::new())).await;
+}
+
+#[tokio::test]
+async fn at_most_once_and_anti_loop_work_in_sqlite() {
+    run_at_most_once_and_anti_loop_suite(|| Box::new(SqliteStore::open_in_memory().unwrap())).await;
+}
+
+#[tokio::test]
+async fn sqlite_restart_preserves_at_most_once_alert_claims() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("alerts-restart.sqlite3");
+
+    let clock1 = ManualClock::from_millis(50_000).unwrap();
+    let (alice_secret, m1, m2) = {
+        let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        let broker = build_broker(
+            Box::new(store),
+            clock1.clone(),
+            3600,
+            MessagesConfig::default(),
+            PolicyConfig::default(),
+        );
+        let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+        let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+        let m1 = send_direct(
+            &broker,
+            DirectSend {
+                from: "alice",
+                from_secret: &alice_secret,
+                to: "bob",
+                thread_id: Some("t1"),
+                body: "first",
+                notify_after: Some(30), // due at 80_000
+                idempotency_key: None,
+            },
+        )
+        .await;
+        let m2 = send_direct(
+            &broker,
+            DirectSend {
+                from: "alice",
+                from_secret: &alice_secret,
+                to: "bob",
+                thread_id: Some("t2"),
+                body: "second",
+                notify_after: Some(60), // due at 110_000
+                idempotency_key: None,
+            },
+        )
+        .await;
+
+        // Fire m1 before restart.
+        assert_eq!(
+            broker.process_due_unread_alerts(ts(85_000)).await.unwrap(),
+            1
+        );
+        (alice_secret, m1, m2)
+    };
+
+    // Simulate broker restart by reopening the same SQLite file.
+    let clock2 = ManualClock::from_millis(85_000).unwrap();
+    let reopened_store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let broker2 = build_broker(
+        Box::new(reopened_store),
+        clock2,
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    // m1 must NOT fire again after restart.
+    assert_eq!(
+        broker2.process_due_unread_alerts(ts(85_000)).await.unwrap(),
+        0
+    );
+
+    // m2 fires exactly once once its deadline arrives.
+    assert_eq!(
+        broker2
+            .process_due_unread_alerts(ts(115_000))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        broker2
+            .process_due_unread_alerts(ts(115_000))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let alerts = drain_inbox(&broker2, "alice", &alice_secret).await;
+    assert_eq!(alerts.len(), 2);
+    let alerted_ids: Vec<MessageId> = alerts
+        .iter()
+        .map(|a| {
+            UnreadTimeoutAlertMeta::from_metadata(&a.metadata)
+                .unwrap()
+                .original_message_id
+        })
+        .collect();
+    assert_eq!(alerted_ids, vec![m1, m2]);
+}
+
+async fn run_delivery_and_revoke_suppression_suite(
+    store_factory: impl Fn() -> Box<dyn BrokerStore>,
+) {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        store_factory(),
+        clock.clone(),
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let delivered_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: None,
+            body: "will be delivered",
+            notify_after: Some(20),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    // Bob drains `delivered_id` before deadline.
+    let drained = drain_inbox(&broker, "bob", &bob_secret).await;
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, delivered_id);
+
+    let revoked_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: None,
+            body: "will be revoked",
+            notify_after: Some(20),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    broker
+        .revoke_message(
+            RevokeMessageParams {
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                message_id: revoked_id.as_i64(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let pending_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: None,
+            body: "stays pending",
+            notify_after: Some(20),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Advance past deadline: only `pending_id` triggers an alert.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(35_000)).await.unwrap(),
+        1
+    );
+
+    let alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&alerts[0].metadata)
+            .unwrap()
+            .original_message_id,
+        pending_id
+    );
+
+    // Delivered and revoked messages keep `unread_alert_sent_at == None`.
+    let delivered_rec = broker
+        .get_message(
+            Some("alice"),
+            Some(&alice_secret),
+            delivered_id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(delivered_rec.unread_alert_sent_at, None);
+
+    let revoked_rec = broker
+        .get_message(
+            Some("alice"),
+            Some(&alice_secret),
+            revoked_id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(revoked_rec.unread_alert_sent_at, None);
+}
+
+#[tokio::test]
+async fn delivery_and_revoke_cancel_pending_alerts_in_memory() {
+    run_delivery_and_revoke_suppression_suite(|| Box::new(InMemoryStore::new())).await;
+}
+
+#[tokio::test]
+async fn delivery_and_revoke_cancel_pending_alerts_in_sqlite() {
+    run_delivery_and_revoke_suppression_suite(|| Box::new(SqliteStore::open_in_memory().unwrap()))
+        .await;
+}
+
+async fn run_send_only_suppression_suite(store_factory: impl Fn() -> Box<dyn BrokerStore>) {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        store_factory(),
+        clock.clone(),
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let sender_secret = register_session(&broker, "sender", Some(RegisterMode::SendOnly)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "sender",
+            from_secret: &sender_secret,
+            to: "bob",
+            thread_id: None,
+            body: "one-way update",
+            notify_after: Some(15),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Alert is claimed (`unread_alert_sent_at = Some(now)`) and suppressed without enqueuing.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(30_000)).await.unwrap(),
+        0
+    );
+
+    let record = broker
+        .get_message(Some("sender"), Some(&sender_secret), msg_id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(record.unread_alert_sent_at, Some(ts(30_000)));
+    assert!(
+        drain_inbox(&broker, "sender", &sender_secret)
+            .await
+            .is_empty()
+    );
+
+    // Even if the sender later re-registers in Listen mode, the claimed message is never retried.
+    let _ = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/app".to_owned(),
+                description: None,
+                supports_claude_channel: Some(false),
+                session_secret: Some(sender_secret.clone()),
+                mode: Some(RegisterMode::Listen),
+                include_recent_messages: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(40_000)).await.unwrap(),
+        0
+    );
+    assert!(
+        drain_inbox(&broker, "sender", &sender_secret)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn send_only_sender_is_suppressed_and_marked_claimed_in_memory() {
+    run_send_only_suppression_suite(|| Box::new(InMemoryStore::new())).await;
+}
+
+#[tokio::test]
+async fn send_only_sender_is_suppressed_and_marked_claimed_in_sqlite() {
+    run_send_only_suppression_suite(|| Box::new(SqliteStore::open_in_memory().unwrap())).await;
+}
+
+async fn run_inactive_and_unregistered_sender_suppression_suite(
+    store_factory: impl Fn() -> Box<dyn BrokerStore>,
+) {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    // 60s TTL
+    let broker = build_broker(
+        store_factory(),
+        clock.clone(),
+        60,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let expired_secret = register_session(&broker, "expired", Some(RegisterMode::Listen)).await;
+    let exited_secret = register_session(&broker, "exited", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // 1. Expired sender: sends at t=10_000 with deadline t=90_000 (> 60s TTL past last_seen_at=10_000).
+    let expired_msg = send_direct(
+        &broker,
+        DirectSend {
+            from: "expired",
+            from_secret: &expired_secret,
+            to: "bob",
+            thread_id: None,
+            body: "from expired sender",
+            notify_after: Some(80),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // 2. Cleanly exited sender: sends at t=10_000 with deadline t=25_000 (within TTL), then exits cleanly.
+    let exited_msg = send_direct(
+        &broker,
+        DirectSend {
+            from: "exited",
+            from_secret: &exited_secret,
+            to: "bob",
+            thread_id: None,
+            body: "from exited sender",
+            notify_after: Some(15),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    clock.set(ts(15_000));
+    broker
+        .cancel_waiter_and_mark_exited(&sid("exited"))
+        .await
+        .unwrap();
+
+    // 3. Unregistered sender: insert directly into store with `from_session = "ghost"`.
+    let ghost_msg = {
+        let mut store = broker.store.lock().await;
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("ghost"),
+                to_session: sid("bob"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "from unregistered sender".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: Some(ts(25_000)),
+                now: ts(10_000),
+            })
+            .unwrap()
+            .message
+            .id
+    };
+
+    // At t=25_000: exited and ghost are both due and suppressed; expired is not due yet.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(25_000)).await.unwrap(),
+        0
+    );
+    // At t=90_000: expired is now due and past 60s TTL with no listener -> suppressed.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(90_000)).await.unwrap(),
+        0
+    );
+
+    // All three messages were claimed (`unread_alert_sent_at` set) and zero alerts were enqueued.
+    let expired_rec = broker
+        .get_message(
+            Some("expired"),
+            Some(&expired_secret),
+            expired_msg.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(expired_rec.unread_alert_sent_at, Some(ts(90_000)));
+    assert!(
+        drain_inbox(&broker, "expired", &expired_secret)
+            .await
+            .is_empty()
+    );
+
+    let exited_rec = broker
+        .get_message(
+            Some("exited"),
+            Some(&exited_secret),
+            exited_msg.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(exited_rec.unread_alert_sent_at, Some(ts(25_000)));
+    assert!(
+        drain_inbox(&broker, "exited", &exited_secret)
+            .await
+            .is_empty()
+    );
+
+    let ghost_rec = {
+        let store = broker.store.lock().await;
+        store.get_message(&sid("bob"), ghost_msg).unwrap()
+    };
+    assert_eq!(ghost_rec.unread_alert_sent_at, Some(ts(25_000)));
+}
+
+#[tokio::test]
+async fn inactive_exited_and_unregistered_senders_are_suppressed_in_memory() {
+    run_inactive_and_unregistered_sender_suppression_suite(|| Box::new(InMemoryStore::new())).await;
+}
+
+#[tokio::test]
+async fn inactive_exited_and_unregistered_senders_are_suppressed_in_sqlite() {
+    run_inactive_and_unregistered_sender_suppression_suite(|| {
+        Box::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_wakeup_waiter_keeps_sender_eligible_past_ttl_and_receives_wakeup() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    // Short 60s TTL; alert fires at +120s while sender has a parked wait listener.
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock.clone(),
+        60,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("urgent"),
+            body: "ping",
+            notify_after: Some(120), // due at 130_000 (> 60s TTL past last_seen_at=10_000)
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Park a blocking `wait_for_message` listener for alice.
+    let waiter_broker = broker.clone();
+    let waiter_secret = alice_secret.clone();
+    let waiter_cancel = CancellationToken::new();
+    let waiter_handle = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    session_id: Some("alice".to_owned()),
+                    session_secret: Some(waiter_secret),
+                    timeout_seconds: Some(-1),
+                    vendor: None,
+                    workspace: None,
+                    description: None,
+                    mode: None,
+                },
+                None,
+                None,
+                waiter_cancel,
+            )
+            .await
+            .unwrap()
+    });
+
+    // Yield until alice's waiter is registered in WakeupHub.
+    while !broker.has_active_listener(&sid("alice")) {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance clock past both TTL (60s) and alert deadline (120s); bob is now Stale too.
+    clock.set(ts(130_000));
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(130_000)).await.unwrap(),
+        1
+    );
+
+    let (_sid, envelope) = tokio::time::timeout(Duration::from_secs(2), waiter_handle)
+        .await
+        .expect("parked waiter must wake immediately on unread alert")
+        .unwrap();
+
+    assert!(!envelope.data.timed_out);
+    assert!(!envelope.data.cancelled);
+    assert_eq!(envelope.data.messages.len(), 1);
+    let item = &envelope.data.messages[0];
+    assert_eq!(item.from_session, sid(BROKER_SYSTEM_SESSION_ID));
+    assert_eq!(item.thread_id.as_deref(), Some("urgent"));
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&item.metadata),
+        Some(UnreadTimeoutAlertMeta {
+            original_message_id: msg_id,
+            original_to_session: sid("bob"),
+            recipient_status: RecipientStatus::Stale,
+            waited_seconds: 120,
+        })
+    );
+}
+
+#[tokio::test]
+async fn active_push_channel_subscriber_keeps_sender_eligible_past_ttl_and_receives_push() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock.clone(),
+        60,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // Register a LocalEventBridge push subscriber for alice, and another for bob so bob reports Listening.
+    let (alice_tx, mut alice_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(sid("alice"), PushDriver::LocalEventBridge(alice_tx));
+    let (bob_tx, _bob_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(sid("bob"), PushDriver::LocalEventBridge(bob_tx));
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("channel-test"),
+            body: "hello via push",
+            notify_after: Some(120), // due at 130_000 (> 60s TTL)
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    clock.set(ts(130_000));
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(130_000)).await.unwrap(),
+        1
+    );
+
+    let event = tokio::time::timeout(Duration::from_secs(2), alice_rx.recv())
+        .await
+        .expect("push channel must receive unread alert immediately")
+        .expect("push channel must stay open");
+
+    assert_eq!(event.message.from_session, sid(BROKER_SYSTEM_SESSION_ID));
+    assert_eq!(event.message.to_session, sid("alice"));
+    assert_eq!(event.message.unread_alert_at, None);
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&event.message.metadata),
+        Some(UnreadTimeoutAlertMeta {
+            original_message_id: msg_id,
+            original_to_session: sid("bob"),
+            recipient_status: RecipientStatus::Listening,
+            waited_seconds: 120,
+        })
+    );
+}
+
+#[tokio::test]
+async fn defense_in_depth_suppresses_manually_tagged_alert_message() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock,
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // Manually insert a pending row carrying `agentelegraph.kind = "unread_timeout_alert"` AND a due deadline.
+    let tagged_id = {
+        let mut store = broker.store.lock().await;
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("alice"),
+                to_session: sid("bob"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "manually tagged alert".to_owned(),
+                metadata: BTreeMap::from([(
+                    ALERT_META_KIND_KEY.to_owned(),
+                    ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+                )]),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: Some(ts(20_000)),
+                now: ts(10_000),
+            })
+            .unwrap()
+            .message
+            .id
+    };
+
+    // Sweeper claims it (prevents retry) and suppresses without enqueuing a synthetic alert.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(25_000)).await.unwrap(),
+        0
+    );
+    let rec = broker
+        .get_message(Some("alice"), Some(&alice_secret), tagged_id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(rec.unread_alert_sent_at, Some(ts(25_000)));
+    assert!(
+        drain_inbox(&broker, "alice", &alice_secret)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn synthetic_alerts_bypass_strict_acl_policy_and_avoid_idempotency_collision() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    // Strict policy allowing ONLY alice -> bob (denies bob -> alice and has no grant for "agentelegraph").
+    let policy = PolicyConfig {
+        enforce: true,
+        grants: vec![PolicyGrant {
+            from: vec!["alice".to_owned()],
+            to: vec!["bob".to_owned()],
+            broadcast: false,
+        }],
+    };
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock,
+        3600,
+        MessagesConfig::default(),
+        policy,
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("restricted"),
+            body: "policy-gated message",
+            notify_after: Some(10),
+            idempotency_key: Some("req-1"),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(25_000)).await.unwrap(),
+        1
+    );
+    let alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&alerts[0].metadata)
+            .unwrap()
+            .original_message_id,
+        msg_id
+    );
+}
+
+#[tokio::test]
+async fn multi_batch_claiming_drains_all_due_alerts_without_starvation() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock,
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let mut sent_ids = Vec::new();
+    for idx in 0..5 {
+        let body = format!("msg-{idx}");
+        let id = send_direct(
+            &broker,
+            DirectSend {
+                from: "alice",
+                from_secret: &alice_secret,
+                to: "bob",
+                thread_id: None,
+                body: &body,
+                notify_after: Some(10),
+                idempotency_key: None,
+            },
+        )
+        .await;
+        sent_ids.push(id);
+    }
+
+    // Batch limit 2 across 5 due messages executes 3 batches (2 + 2 + 1) and delivers all 5.
+    assert_eq!(
+        broker
+            .process_due_unread_alerts_with_batch_limit(ts(20_000), 2)
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        broker
+            .process_due_unread_alerts_with_batch_limit(ts(20_000), 2)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    let alerted_ids: Vec<MessageId> = alerts
+        .iter()
+        .map(|a| {
+            UnreadTimeoutAlertMeta::from_metadata(&a.metadata)
+                .unwrap()
+                .original_message_id
+        })
+        .collect();
+    assert_eq!(alerted_ids, sent_ids);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_sweeper_ticks_delivers_alert_and_stops_cleanly_on_cancel() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let messages_config = MessagesConfig {
+        default_unread_alert_after_seconds: 30,
+        unread_alert_poll_interval_ms: 500,
+        ..MessagesConfig::default()
+    };
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock.clone(),
+        3600,
+        messages_config,
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let (alice_tx, mut alice_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(sid("alice"), PushDriver::LocalEventBridge(alice_tx));
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("bg-sweep"),
+            body: "please check",
+            notify_after: Some(30), // due at 40_000
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    let cancel = CancellationToken::new();
+    let sweeper = broker.spawn_unread_alert_sweeper(cancel.clone());
+
+    // Initial tick runs at t=10_000 (not due yet) -> no push event.
+    tokio::task::yield_now().await;
+    assert!(alice_rx.try_recv().is_err());
+
+    // Advance ManualClock past deadline, then advance paused Tokio time by one poll interval.
+    clock.set(ts(40_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+
+    let event = alice_rx
+        .recv()
+        .await
+        .expect("background sweeper must push due alert on next poll tick");
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&event.message.metadata)
+            .unwrap()
+            .original_message_id,
+        msg_id
+    );
+
+    // Advance another poll interval: no duplicate push.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    assert!(alice_rx.try_recv().is_err());
+
+    // Cancelling the token terminates the sweeper task cleanly.
+    cancel.cancel();
+    sweeper.await.unwrap();
+}
+
+/// Test double injecting one transient storage failure on `claim_due_unread_alerts` before
+/// delegating to `InMemoryStore`.
+struct FailOnceClaimStore {
+    inner: InMemoryStore,
+    fail_next_claim: Arc<AtomicBool>,
+}
+
+impl BrokerStore for FailOnceClaimStore {
+    fn health_check(&self) -> Result<(), StorageError> {
+        self.inner.health_check()
+    }
+
+    fn list_sessions(
+        &self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+    ) -> Result<Vec<PeerSummary>, StorageError> {
+        self.inner.list_sessions(now, ttl_seconds)
+    }
+
+    fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, StorageError> {
+        self.inner.get_session(session_id)
+    }
+
+    fn verify_session_secret(
+        &self,
+        session_id: &SessionId,
+        secret: &SessionSecret,
+    ) -> Result<bool, StorageError> {
+        self.inner.verify_session_secret(session_id, secret)
+    }
+
+    fn list_messages(
+        &self,
+        query: &MessageHistoryQuery,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner.list_messages(query)
+    }
+
+    fn get_message(
+        &self,
+        caller_session: &SessionId,
+        message_id: MessageId,
+    ) -> Result<MessageRecord, StorageError> {
+        self.inner.get_message(caller_session, message_id)
+    }
+
+    fn activity_snapshot(
+        &self,
+        query: &ActivityQuery,
+        now: TimestampMs,
+        session_ttl_seconds: u64,
+    ) -> Result<ActivitySnapshot, StorageError> {
+        self.inner
+            .activity_snapshot(query, now, session_ttl_seconds)
+    }
+
+    fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
+        self.inner.ack_message(input)
+    }
+
+    fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
+        self.inner.register(input)
+    }
+
+    fn mark_session_exited(
+        &mut self,
+        session_id: &SessionId,
+        exited_at: TimestampMs,
+    ) -> Result<bool, StorageError> {
+        self.inner.mark_session_exited(session_id, exited_at)
+    }
+
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
+        self.inner.send_message(input)
+    }
+
+    fn drain_unread(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner.drain_unread(session_id, now, redelivery)
+    }
+
+    fn drain_matching_reply(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.inner
+            .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
+    }
+
+    fn revoke_message(
+        &mut self,
+        from_session: &SessionId,
+        message_id: MessageId,
+        now: TimestampMs,
+    ) -> Result<MessageRecord, StorageError> {
+        self.inner.revoke_message(from_session, message_id, now)
+    }
+
+    fn claim_due_unread_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        if self.fail_next_claim.swap(false, Ordering::AcqRel) {
+            return Err(StorageError::Io {
+                path: "simulated.db".to_owned(),
+                message: "transient busy failure".to_owned(),
+            });
+        }
+        self.inner.claim_due_unread_alerts(now, limit)
+    }
+
+    fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
+        self.inner.prune_expired(now, ttl_seconds)
+    }
+
+    fn load_mcp_session(
+        &self,
+        mcp_session_id: &str,
+    ) -> Result<Option<StoredMcpSession>, StorageError> {
+        self.inner.load_mcp_session(mcp_session_id)
+    }
+
+    fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
+        self.inner.save_mcp_session(session)
+    }
+
+    fn bind_mcp_session(
+        &mut self,
+        mcp_session_id: &str,
+        bound_session_id: &SessionId,
+        updated_at_ms: TimestampMs,
+    ) -> Result<(), StorageError> {
+        self.inner
+            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+    }
+
+    fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
+        self.inner.delete_mcp_session(mcp_session_id)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_sweeper_survives_transient_storage_errors() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let fail_flag = Arc::new(AtomicBool::new(true));
+    let store = FailOnceClaimStore {
+        inner: InMemoryStore::new(),
+        fail_next_claim: fail_flag.clone(),
+    };
+    let messages_config = MessagesConfig {
+        default_unread_alert_after_seconds: 10,
+        unread_alert_poll_interval_ms: 250,
+        ..MessagesConfig::default()
+    };
+    let broker = build_broker(
+        Box::new(store),
+        clock.clone(),
+        3600,
+        messages_config,
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+    let (alice_tx, mut alice_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(sid("alice"), PushDriver::LocalEventBridge(alice_tx));
+
+    let msg_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: None,
+            body: "recover after transient error",
+            notify_after: Some(10),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Make the message immediately due before the first (failing) tick.
+    clock.set(ts(25_000));
+    let cancel = CancellationToken::new();
+    let sweeper = broker.spawn_unread_alert_sweeper(cancel.clone());
+
+    // First tick fails transiently; sweeper must stay alive.
+    tokio::task::yield_now().await;
+    assert!(!fail_flag.load(Ordering::Acquire));
+    assert!(alice_rx.try_recv().is_err());
+
+    // Second tick succeeds and pushes the due alert.
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let event = alice_rx
+        .recv()
+        .await
+        .expect("sweeper must recover on next tick after transient storage error");
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&event.message.metadata)
+            .unwrap()
+            .original_message_id,
+        msg_id
+    );
+
+    cancel.cancel();
+    sweeper.await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_sweeper_ticks_fire_each_due_message_at_most_once() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock,
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    for idx in 0..4 {
+        let body = format!("concurrent-{idx}");
+        let _ = send_direct(
+            &broker,
+            DirectSend {
+                from: "alice",
+                from_secret: &alice_secret,
+                to: "bob",
+                thread_id: None,
+                body: &body,
+                notify_after: Some(10),
+                idempotency_key: None,
+            },
+        )
+        .await;
+    }
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        broker.process_due_unread_alerts(ts(25_000)),
+        broker.process_due_unread_alerts(ts(25_000)),
+        broker.process_due_unread_alerts(ts(25_000)),
+        broker.process_due_unread_alerts(ts(25_000)),
+    );
+    let total = r1.unwrap() + r2.unwrap() + r3.unwrap() + r4.unwrap();
+    assert_eq!(total, 4);
+
+    let alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(alerts.len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_sweeper_stops_cleanly_on_broker_begin_shutdown() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(InMemoryStore::new()),
+        clock,
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let cancel = CancellationToken::new();
+    let sweeper = broker.spawn_unread_alert_sweeper(cancel);
+    tokio::task::yield_now().await;
+
+    let _ = broker.begin_shutdown();
+    sweeper.await.unwrap();
+}

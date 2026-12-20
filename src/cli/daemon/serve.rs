@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 use agentelegraph::broker::{BrokerOptions, BrokerService, resolve_static_identities};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
-use agentelegraph::server::serve;
+use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_unread_alert_sweeper};
 use agentelegraph::storage::sqlite::SqliteStore;
 
 use crate::cli::ServeOverrides;
@@ -79,12 +79,21 @@ async fn run_server(
         static_identities = static_identity_count,
         policy_enforce = config.policy.enforce,
         policy_grants = config.policy.grants.len(),
+        default_unread_alert_after_seconds = config.messages.default_unread_alert_after_seconds,
+        unread_alert_poll_interval_ms = config.messages.unread_alert_poll_interval_ms,
         agy_version = agy_version.as_deref().unwrap_or("unknown"),
         antigravity_user_markdown_safe,
         "agentelegraph broker listening"
     );
 
-    serve(listener, broker, &config, shutdown_signal()).await?;
+    serve_with_unread_alert_sweeper(
+        listener,
+        broker,
+        &config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        shutdown_signal(),
+    )
+    .await?;
     tracing::info!("agentelegraph broker stopped");
     Ok(())
 }

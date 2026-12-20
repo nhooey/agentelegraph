@@ -1,6 +1,7 @@
 //! Broker service coordinating durable storage, in-process waiter wakeups, and Claude channel push.
 
 mod ack;
+mod alerts;
 mod auth;
 mod cancel;
 mod clock;
@@ -16,6 +17,7 @@ mod wait;
 #[cfg(test)]
 mod tests;
 
+pub use alerts::{AlertSuppressionReason, DEFAULT_UNREAD_ALERT_BATCH_LIMIT};
 pub use auth::WaitAuthPlan;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use hub::{WaiterGuard, WakeupHub};

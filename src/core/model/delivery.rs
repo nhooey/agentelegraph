@@ -1,5 +1,6 @@
 //! Delivery and explicit recipient acknowledgment lifecycle state machines and projection helpers.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -7,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::DomainError;
 use super::activity::elapsed_ms_since;
-use super::ids::{MessageId, TimestampMs};
+use super::ids::{MessageId, SessionId, TimestampMs};
 use super::message::MessageRecord;
+use super::session::RecipientStatus;
 
 /// Hard upper bound on optional recipient acknowledgment notes (in UTF-8 bytes).
 pub const MAX_ACK_NOTE_BYTES: usize = 500;
@@ -520,4 +522,107 @@ pub fn compute_unread_alert_in_seconds(
     let deadline = unread_alert_at?;
     let remaining_ms = elapsed_ms_since(deadline, now);
     Some(remaining_ms.div_ceil(1_000))
+}
+
+/// System sender session identifier used on broker-originated synthetic notifications.
+pub const BROKER_SYSTEM_SESSION_ID: &str = "agentelegraph";
+
+/// Metadata key tagging broker-originated synthetic notification records.
+pub const ALERT_META_KIND_KEY: &str = "agentelegraph.kind";
+
+/// Metadata value for [`ALERT_META_KIND_KEY`] identifying a synthetic unread-timeout alert.
+pub const ALERT_KIND_UNREAD_TIMEOUT: &str = "unread_timeout_alert";
+
+/// Metadata key recording the original pending message ID that triggered an unread-timeout alert.
+pub const ALERT_META_ORIGINAL_MESSAGE_ID_KEY: &str = "agentelegraph.original_message_id";
+
+/// Metadata key recording the original recipient session ID whose message remained unread.
+pub const ALERT_META_ORIGINAL_TO_SESSION_KEY: &str = "agentelegraph.original_to_session";
+
+/// Metadata key recording the original recipient's live [`RecipientStatus`] when the alert fired.
+pub const ALERT_META_RECIPIENT_STATUS_KEY: &str = "agentelegraph.recipient_status";
+
+/// Metadata key recording whole elapsed seconds between original `created_at` and alert firing.
+pub const ALERT_META_WAITED_SECONDS_KEY: &str = "agentelegraph.waited_seconds";
+
+/// Structured metadata carried by broker-originated synthetic unread-timeout alert records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadTimeoutAlertMeta {
+    pub original_message_id: MessageId,
+    pub original_to_session: SessionId,
+    pub recipient_status: RecipientStatus,
+    pub waited_seconds: u64,
+}
+
+impl UnreadTimeoutAlertMeta {
+    /// Serializes this alert payload into canonical `BTreeMap<String, String>` message metadata.
+    #[must_use]
+    pub fn to_metadata(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                ALERT_META_KIND_KEY.to_owned(),
+                ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+            ),
+            (
+                ALERT_META_ORIGINAL_MESSAGE_ID_KEY.to_owned(),
+                self.original_message_id.to_string(),
+            ),
+            (
+                ALERT_META_ORIGINAL_TO_SESSION_KEY.to_owned(),
+                self.original_to_session.as_str().to_owned(),
+            ),
+            (
+                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
+                self.recipient_status.as_str().to_owned(),
+            ),
+            (
+                ALERT_META_WAITED_SECONDS_KEY.to_owned(),
+                self.waited_seconds.to_string(),
+            ),
+        ])
+    }
+
+    /// Parses structured unread-timeout alert metadata from a message's metadata map,
+    /// returning `None` when the record is not a valid unread-timeout alert.
+    #[must_use]
+    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Option<Self> {
+        if !is_unread_timeout_alert_metadata(metadata) {
+            return None;
+        }
+        let original_message_id = metadata
+            .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)?
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| MessageId::new(id).ok())?;
+        let original_to_session =
+            SessionId::parse(metadata.get(ALERT_META_ORIGINAL_TO_SESSION_KEY)?.as_str()).ok()?;
+        let recipient_status = match metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str() {
+            "listening" => RecipientStatus::Listening,
+            "idle" => RecipientStatus::Idle,
+            "stale" => RecipientStatus::Stale,
+            _ => return None,
+        };
+        let waited_seconds = metadata
+            .get(ALERT_META_WAITED_SECONDS_KEY)?
+            .parse::<u64>()
+            .ok()?;
+        Some(Self {
+            original_message_id,
+            original_to_session,
+            recipient_status,
+            waited_seconds,
+        })
+    }
+}
+
+/// Returns `true` when `metadata` is tagged as a synthetic unread-timeout alert.
+#[must_use]
+pub fn is_unread_timeout_alert_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    metadata.get(ALERT_META_KIND_KEY).map(String::as_str) == Some(ALERT_KIND_UNREAD_TIMEOUT)
+}
+
+/// Returns `true` when `msg` is tagged as a synthetic unread-timeout alert.
+#[must_use]
+pub fn is_unread_timeout_alert(msg: &MessageRecord) -> bool {
+    is_unread_timeout_alert_metadata(&msg.metadata)
 }
