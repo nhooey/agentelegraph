@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 05 Unread timeout alerts/goal
 touches:
   - Cargo.toml
   - Cargo.lock

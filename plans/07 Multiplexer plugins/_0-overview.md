@@ -33,7 +33,7 @@ Neither path can query live multiplexer coordinates (`workspace`, `group`, `surf
 
 ## Architecture and domain split
 
-This plan depends solely on [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) and runs completely in parallel with [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md):
+This plan depends solely on [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md):
 
 - **Protocol:** bidirectional `multiplexer/*` capability contract (`detect`, `set_title`, optional `notify` and `status_badge`) and `MultiplexerDispatcher` with built-in OSC 2 `/dev/tty` fallback in `src/plugins/multiplexer.rs`.
 - **Bundled plugins:** `plugins/multiplexers/cmux/` and `plugins/multiplexers/tmux/` packaged in `flake.nix`, removing hardcoded `cmux`/`tmux` invocations from `src/launch/mux_title.rs` and `plugins/opencode/agentelegraph.ts` and attaching detected coordinates to session metadata.

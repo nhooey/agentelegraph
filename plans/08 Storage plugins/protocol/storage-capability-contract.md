@@ -2,7 +2,6 @@
 state: proposed
 needs:
   - 06 Plugin runtime and config/goal
-  - 05 Unread timeout alerts/goal
 touches:
   - docs/plugin-protocol.md
   - src/storage/protocol.rs
@@ -18,7 +17,7 @@ observed-commit: 9c9f6b6
 
 ## Desired state
 
-- A plugin advertising `capabilities.storage` in its `initialize` response implements the v1 `storage/*` operations mirroring the final `BrokerStore` surface (incorporating the landed `query` and `caller_awareness` operations in `src/storage/mod.rs`, [Unread timeout alerts](../../05%20Unread%20timeout%20alerts/_0-overview.md), existing multi-bot reliability and observability operations in `src/storage/mod.rs`, and any landed operations from [Peer conversation ID and transcript metadata](../../10%20Peer%20conversation%20ID%20and%20transcript%20metadata/_0-overview.md)) and `/healthz` directly:
+- A plugin advertising `capabilities.storage` in its `initialize` response implements the v1 `storage/*` operations mirroring the final `BrokerStore` surface (incorporating the landed `query`, `caller_awareness`, `claim_due_unread_alerts`, session `conversation_id`/`metadata`, and multi-bot reliability/observability operations in `src/storage/mod.rs`) and `/healthz` directly:
   - `storage/health_metrics`: takes `now_ms` and `ttl_seconds` and returns `{ active_sessions, pending_messages }`.
   - `storage/register`: takes `RegisterInput` fields (`session_id`, `vendor`, `workspace`, `description`, `mode`, `supports_claude_channel`, `caller_already_bound`, `provided_secret`, `generated_secret`, `now_ms`, plus any optional `conversation_id` / `metadata` / permanent-identity flags) and returns `{ session, session_secret, created }`.
   - `storage/mark_session_exited`: takes `session_id` and `exited_at_ms` and returns `{ updated }`.

@@ -12,7 +12,7 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-With deterministic guardrails (`clippy.toml`, `deny.toml`, `tests/integration/store_differential/`, `insta` snapshots), uniform query and outbound status (`docs/cli-and-mcp.md`, `src/core/query/`), and multi-bot reliability (`docs/multi-bot-workflows.md`) already landed alongside open feature plans ([05 Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md) through [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md)), several deeper verification and structural isolation techniques remain unimplemented:
+With deterministic guardrails (`clippy.toml`, `deny.toml`, `tests/integration/store_differential/`, `insta` snapshots), uniform query and outbound status (`docs/cli-and-mcp.md`, `src/core/query/`), unread timeout alerts (`docs/development.md`, `src/broker/alerts.rs`), and multi-bot reliability (`docs/multi-bot-workflows.md`) already landed alongside open feature plans ([06 Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) through [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md)), several deeper verification and structural isolation techniques remain unimplemented:
 
 - `Cargo.toml` is already a Cargo workspace (`members = [".", "workarounds/harness/antigravity"]`, `resolver = "3"`, `[workspace.lints]`), yet pure domain logic (`src/core/`) still lives inside the root `agentelegraph` crate alongside `tokio`, `axum`, `rusqlite`, and `reqwest`, so only code review prevents accidental I/O imports inside core state machines and query ADTs.
 - Concurrency protocols (`WakeupHub` + `wait`/`send` + `broker_restarting` + `DELETE /mcp`, at-most-once unread alert sweeps, `Mcp-Session-Id` restart recovery, and ack-lease expiry) are verified by example and property tests rather than exhaustive state-space model checking.
@@ -22,7 +22,7 @@ With deterministic guardrails (`clippy.toml`, `deny.toml`, `tests/integration/st
 ## Non-goals
 
 - Fast, high-ROI static bans (`clippy.toml`), dependency hygiene (`cargo-machete`, `cargo-deny`), `proptest` store differential tests, chunk-boundary fuzzing, `insta` golden snapshots, and consolidated fast test targets are already landed (`docs/development.md`, `nix/crane.nix`, `dev/checks/rust.nix`).
-- Core user-facing features (unread timeout alerts, plugin runtime, multiplexer plugins, and storage plugins) belong to plans [05](../05%20Unread%20timeout%20alerts/_0-overview.md) through [08](../08%20Storage%20plugins/_0-overview.md); this plan is placed intentionally last so none of its leaves block product delivery.
+- Core user-facing features (plugin runtime, multiplexer plugins, and storage plugins) belong to plans [06](../06%20Plugin%20runtime%20and%20config/_0-overview.md) through [08](../08%20Storage%20plugins/_0-overview.md); this plan is placed intentionally last so none of its leaves block product delivery.
 - External model-checking toolchains requiring JVM or Python runtimes (such as TLA+ / TLC or Alloy) are excluded in favor of pure-Rust `stateright` models that execute directly via `cargo test`.
 - Heavyweight mutation runs or LLM-backed evals must never slow down or introduce flakiness into `nix flake check`; they run as opt-in checks or dedicated local/CI apps.
 
@@ -37,7 +37,7 @@ With deterministic guardrails (`clippy.toml`, `deny.toml`, `tests/integration/st
 
 ## Architecture and domain split
 
-Each leaf in this plan is independent and can be adopted on its own once its specific upstream prerequisite lands:
+Each leaf in this plan is independent and can be adopted on its own:
 
 - **Architecture:** extract pure-`std` domain types, `Query` ADTs, and state machines into `crates/agentelegraph-core` so I/O crates (`tokio`, `rusqlite`, `reqwest`) are unimportable from core logic at compile time.
 - **Formal:** embedded pure-Rust `stateright` model checks in `cargo test` proving wakeup/deadlock freedom, unread-alert at-most-once and anti-loop invariants, and `Mcp-Session-Id` restart/delete safety.
@@ -46,14 +46,10 @@ Each leaf in this plan is independent and can be adopted on its own once its spe
 
 ```mermaid
 flowchart LR
-  alerts["05 Unread timeout alerts"]
   core["Architecture (crates/agentelegraph-core)"]
   stateright["Formal (stateright protocol models)"]
   dst["Runtime (virtual-clock DST)"]
   mutants["Testing (cargo-mutants and skill evals)"]
-
-  alerts --> stateright
-  alerts --> dst
 ```
 
 ## Desired state

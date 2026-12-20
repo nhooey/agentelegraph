@@ -29,15 +29,15 @@ Twelve of the thirteen workstreams in this plan are already implemented on `mast
 ## Non-goals
 
 - The unified `query` tool, `POST /query`, `agentelegraph query` / `messages` / `unread`, `CommandEnvelope<T>`, and quoted-metadata `toolSummary` templates are already landed (`docs/cli-and-mcp.md`); this plan never duplicates `POST /query`, `agentelegraph query`, or `toolSummary` templates, and adds only complementary write/wait endpoints, `wait_reply_seconds`, reconnect proxying, and zero-echo rendering.
-- Delayed unread timeout alerts and background alert sweepers belong to [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md).
-- Persisting `conversation_id` and extensible session `metadata` in SQLite, `RegisterParams`, and discovery responses belongs to [Peer conversation ID and transcript metadata](../10%20Peer%20conversation%20ID%20and%20transcript%20metadata/_0-overview.md); this plan forwards `conversation_id` when that schema is present and degrades cleanly without it.
+- Delayed unread timeout alerts and background alert sweepers are already landed (`docs/development.md`, `src/broker/alerts.rs`).
+- Persisting `conversation_id` and extensible session `metadata` in SQLite (`migrations/0013_session_metadata.sql`), `RegisterParams`, and discovery responses is already landed (`docs/development.md`, `docs/cli-and-mcp.md`); this plan forwards `conversation_id` when present and degrades cleanly without it.
 - Extracting external multiplexer or storage plugin processes belongs to [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [Storage plugins](../08%20Storage%20plugins/_0-overview.md); this plan requires zero SQLite schema migrations.
 - Probing or calling undocumented Antigravity language-server RPCs, bypassing terminal sandboxes, or spoofing harness internals is strictly out of scope.
 
 ## Rabbit holes
 
 > [!WARNING]
-> Do not exceed the flat Draft 2020-12 serialized catalog byte budget (`<= 4,500 B` across Plans `04`, `10`, and `12`, zero `$defs`, `$ref`, `oneOf`, or `anyOf`), or Antigravity CLI's 20k-token customization budget will silently evict `agentelegraph` tools.
+> Do not exceed the flat Draft 2020-12 serialized catalog byte budget (`<= 4,500 B`, zero `$defs`, `$ref`, `oneOf`, or `anyOf`), or Antigravity CLI's 20k-token customization budget will silently evict `agentelegraph` tools.
 
 - Do not blindly auto-retry non-idempotent `send_message` calls inside `agentelegraph mcp-proxy` after a mid-flight disconnect, or messages already committed to SQLite will be delivered twice; restrict transparent retry to pre-connect failures, idempotent `register` with `session_secret`, read-only queries, and atomic `wait_for_message` drains.
 - Do not let a synchronous `send_message(..., wait_reply_seconds: N)` call register a normal waiter in `WakeupHub::register_waiter`, because `WakeupHub` supersedes and cancels any already-parked background `wait_for_message` listener for the same session.
@@ -97,7 +97,7 @@ flowchart LR
 - **One-call peer queries and CLI fast paths:** single-recipient `send_message` / `send` supports bounded `wait_reply_seconds` without superseding parked `listen` waiters, and `agentelegraph send`, `agentelegraph wait`, and `agentelegraph revoke` execute human- or script-initiated messaging over loopback HTTP with zero LLM turns while keeping Plan `04`'s `query` surface distinct.
 - **Zero-echo programmatic rendering:** Antigravity hooks (`metadata.user_markdown`), Claude Code `PostToolUse` `systemMessage`, and OpenCode TUI toasts display broker cards programmatically with `echo_rendered: false` and omitted `rendered` Markdown strings, reserving verbatim skill echo for Codex and hookless fallbacks.
 - **Honest, canary-tracked Antigravity push path:** `PushChannelRegistry` supports MCP push channels and an opt-in Antigravity App `agentapi` sidecar bridge, while `check-agy-workarounds` tracks upstream `agy` CLI capabilities so native push delivery can replace parked `wait_for_message` and `ExitBannerWatcher` as soon as upstream ships it.
-- **Compact MCP catalog:** the MCP tool catalog remains flat Draft 2020-12 with zero `$defs`, `$ref`, `oneOf`, or `anyOf` and stays within `<= 4,500 B` across Plans `04`, `10`, and `12`.
+- **Compact MCP catalog:** the MCP tool catalog remains flat Draft 2020-12 with zero `$defs`, `$ref`, `oneOf`, or `anyOf` and stays within `<= 4,500 B`.
 
 ### Check
 
