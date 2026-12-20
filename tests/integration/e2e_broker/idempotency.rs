@@ -106,7 +106,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
 
     // Drain receiver-1 once, then park a short bounded waiter to prove matching retry does NOT wake it.
     let initial_drain = recv1
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(initial_drain["messages"].as_array().unwrap().len(), 1);
     assert_eq!(initial_drain["messages"][0]["id"], original_id.as_i64());
@@ -116,7 +116,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
     let waiter_task = tokio::spawn(async move {
         recv1_waiter
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "receiver-1",
                     "session_secret": recv1_secret_clone,
@@ -230,7 +230,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
     let mut mcp_sender = McpHttpClient::connect(&server.base_url, "mcp-sender").await;
     let mcp_retry = mcp_sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "from_session": "sender-a",
                 "session_secret": sender_a.session_secret,
@@ -246,7 +246,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
 
     let mcp_conflict = mcp_sender
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_session": "receiver-1",
                 "thread_id": "Deploy",
@@ -259,7 +259,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
 
     let mcp_filter_err = mcp_sender
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_filter": {},
                 "max_recipients": 2,

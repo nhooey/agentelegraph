@@ -202,7 +202,7 @@ pub(crate) async fn verify_checkpoint_pass(
         {
             dump_failure_diagnostics(cfg, desired).await;
             return Err(DriverError::Runtime(format!(
-                "session {} missing from GET /sessions at checkpoint t+{checkpoint_label}",
+                "session {} missing from POST /query (sessions) at checkpoint t+{checkpoint_label}",
                 peer.session_id
             )));
         }

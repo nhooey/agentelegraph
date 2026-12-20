@@ -1,7 +1,6 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/query`, `/activity`, `/sessions`, `/sessions/register`, `/messages`,
-//! `/messages/{id}`, `/messages/{id}/status`, `/messages/send`, `/messages/wait`,
-//! `/messages/revoke`, `/waiters/cancel`)
+//! (`/healthz`, `/query`, `/sessions/register`, `/messages/{id}`, `/messages/{id}/status`,
+//! `/messages/send`, `/messages/wait`, `/messages/revoke`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
 pub mod mcp;
@@ -14,15 +13,14 @@ use tokio::time::Instant;
 
 use crate::core::SessionId;
 use crate::protocol::http::{
-    AckMessageParams, AckMessageResponse, ActivityQueryParams, ActivityResponse, ApiErrorResponse,
-    CancelTarget, CancelWaitersRequest, CancelWaitersResponse, CommandEnvelope, HEADER_SESSION_ID,
-    HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, MessageHistoryResponse,
-    MessageStatusResponse, Query, QueryResponse, RegisterParams, RegisterResponse,
+    AckMessageParams, AckMessageResponse, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
+    CancelWaitersResponse, CommandEnvelope, HEADER_SESSION_ID, HEADER_SESSION_SECRET,
+    HealthResponse, MessageStatusResponse, Query, QueryResponse, RegisterParams, RegisterResponse,
     RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
-    SessionsResponse, UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
+    UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
 };
 
-/// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
+/// Default request timeout for interactive broker management commands (`status`, `query`, `cancel-waiter`).
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum TCP connect timeout for loopback HTTP requests so hooks degrade cleanly when the broker is down.
@@ -233,46 +231,6 @@ impl BrokerClient {
         decode_broker_response(url, self.timeout, resp).await
     }
 
-    /// Fetches `GET /activity` with optional `window_seconds`, `waiting_only`, and `limit` filters.
-    pub async fn activity(
-        &self,
-        params: &ActivityQueryParams,
-    ) -> Result<BrokerResponse<ActivityResponse>, BrokerClientError> {
-        let url = format!("{}/activity", self.base_url);
-        let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(window_seconds) = params.window_seconds {
-            query_pairs.push(("window_seconds", window_seconds.to_string()));
-        }
-        if let Some(waiting_only) = params.waiting_only {
-            query_pairs.push(("waiting_only", waiting_only.to_string()));
-        }
-        if let Some(limit) = params.limit {
-            query_pairs.push(("limit", limit.to_string()));
-        }
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(self.timeout)
-            .query(&query_pairs)
-            .send()
-            .await
-            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
-        decode_broker_response(url, self.timeout, resp).await
-    }
-
-    /// Fetches `GET /sessions`.
-    pub async fn sessions(&self) -> Result<BrokerResponse<SessionsResponse>, BrokerClientError> {
-        let url = format!("{}/sessions", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(self.timeout)
-            .send()
-            .await
-            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
-        decode_broker_response(url, self.timeout, resp).await
-    }
-
     /// Sends `POST /sessions/register` with bounded loopback connect (`<= 500 ms`) and total
     /// (`<= 2 s`) timeouts so hook callers degrade cleanly when the broker is down or stalled.
     pub async fn register_session(
@@ -290,43 +248,6 @@ impl BrokerClient {
             .await
             .map_err(|err| map_send_error(&url, request_timeout, &err))?;
         decode_broker_response(url, request_timeout, resp).await
-    }
-
-    /// Fetches `GET /messages` authenticated via `X-Agentelegraph-Session-Id` and
-    /// `X-Agentelegraph-Session-Secret` HTTP headers.
-    pub async fn list_messages(
-        &self,
-        session_id: Option<&str>,
-        session_secret: Option<&str>,
-        params: &ListMessagesQueryParams,
-    ) -> Result<BrokerResponse<MessageHistoryResponse>, BrokerClientError> {
-        let url = format!("{}/messages", self.base_url);
-        let mut query_pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(ref peer) = params.peer {
-            query_pairs.push(("peer", peer.clone()));
-        }
-        if let Some(ref thread_id) = params.thread_id {
-            query_pairs.push(("thread_id", thread_id.clone()));
-        }
-        if let Some(since_id) = params.since_id {
-            query_pairs.push(("since_id", since_id.to_string()));
-        }
-        if let Some(limit) = params.limit {
-            query_pairs.push(("limit", limit.to_string()));
-        }
-        let req = apply_session_auth_headers(
-            self.client
-                .get(&url)
-                .timeout(self.timeout)
-                .query(&query_pairs),
-            session_id,
-            session_secret,
-        );
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
-        decode_broker_response(url, self.timeout, resp).await
     }
 
     /// Fetches `GET /messages/{id}` authenticated via `X-Agentelegraph-Session-Id` and
@@ -595,16 +516,17 @@ mod tests {
     use crate::protocol::mcp::RegisterParams;
     use crate::server::build_router;
     use crate::storage::InMemoryStore;
+    use crate::storage::sqlite::SqliteStore;
 
     use super::*;
 
     #[tokio::test]
-    async fn broker_client_round_trips_healthz_sessions_and_cancel_waiters() {
+    async fn broker_client_round_trips_healthz_query_and_cancel_waiters() {
         let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
             .unwrap()
             .config;
         let broker = BrokerService::new(
-            Box::new(InMemoryStore::new()),
+            Box::new(SqliteStore::open_in_memory().unwrap()),
             config.sessions.clone(),
             config.display.clone(),
         );
@@ -642,12 +564,30 @@ mod tests {
         assert!(health.is_ok());
         assert_eq!(health.active_sessions, Some(1));
 
-        let sessions_resp = client.sessions().await.unwrap();
-        assert!(sessions_resp.is_success());
-        let sessions = sessions_resp.body.unwrap().sessions;
+        let query_resp = client.query(&Query::default()).await.unwrap();
+        assert!(query_resp.is_success());
+        let QueryResponse::Sessions(sessions) = query_resp.body.unwrap().data else {
+            panic!("expected sessions query view");
+        };
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id.as_str(), "agy-client");
-        assert_eq!(sessions[0].vendor, "antigravity");
+        assert_eq!(sessions[0].vendor.as_label(), "antigravity");
+
+        // Superseded legacy read routes return 404 Not Found.
+        let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for retired_path in ["/sessions", "/messages", "/activity"] {
+            let status = raw_http
+                .get(format!("http://{addr}{retired_path}"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::NOT_FOUND,
+                "expected 404 for retired GET {retired_path}"
+            );
+        }
 
         let cancel_one = client
             .cancel_waiters(&CancelTarget::Session(
@@ -1293,14 +1233,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_messages_http_enforces_header_auth_scoping_and_filters() {
-        use crate::core::RegisterMode;
+    async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
+        use crate::core::{MessageFilter, QuerySort, RegisterMode};
 
         let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
             .unwrap()
             .config;
         let broker = BrokerService::new(
-            Box::new(InMemoryStore::new()),
+            Box::new(SqliteStore::open_in_memory().unwrap()),
             config.sessions.clone(),
             config.display.clone(),
         );
@@ -1370,106 +1310,106 @@ mod tests {
             .message
             .unwrap();
 
+        let all_messages_query = Query::messages(MessageFilter::default());
+
         // 1. Missing headers -> 401 Unauthorized.
         let no_headers = client
-            .list_messages(None, None, &ListMessagesQueryParams::default())
+            .query_with_auth(&all_messages_query, None, None)
             .await
             .unwrap();
         assert_eq!(no_headers.status_code, 401);
 
         let missing_secret = client
-            .list_messages(Some("hank"), None, &ListMessagesQueryParams::default())
+            .query_with_auth(&all_messages_query, Some("hank"), None)
             .await
             .unwrap();
         assert_eq!(missing_secret.status_code, 401);
 
-        // 2. Wrong secret -> 403 Forbidden.
+        // 2. Wrong secret -> 401 Unauthorized.
         let wrong_secret = client
-            .list_messages(
-                Some("hank"),
-                Some("wrong-secret"),
-                &ListMessagesQueryParams::default(),
-            )
+            .query_with_auth(&all_messages_query, Some("hank"), Some("wrong-secret"))
             .await
             .unwrap();
-        assert_eq!(wrong_secret.status_code, 403);
+        assert_eq!(wrong_secret.status_code, 401);
 
-        // 3. Query-string secret without headers -> 401; with headers -> 400.
+        // 3. Query-string secret rejected (401 without headers, 400 with headers).
         let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
         let qs_no_hdr = raw_http
-            .get(format!(
-                "http://{addr}/messages?session_id=hank&session_secret={}",
+            .post(format!(
+                "http://{addr}/query?session_id=hank&session_secret={}",
                 hank.session_secret
             ))
+            .json(&all_messages_query)
             .send()
             .await
             .unwrap();
         assert_eq!(qs_no_hdr.status(), reqwest::StatusCode::UNAUTHORIZED);
 
         let qs_with_hdr = raw_http
-            .get(format!(
-                "http://{addr}/messages?session_secret={}",
+            .post(format!(
+                "http://{addr}/query?session_secret={}",
                 hank.session_secret
             ))
             .header(HEADER_SESSION_ID, "hank")
             .header(HEADER_SESSION_SECRET, &hank.session_secret)
+            .json(&all_messages_query)
             .send()
             .await
             .unwrap();
         assert_eq!(qs_with_hdr.status(), reqwest::StatusCode::BAD_REQUEST);
 
-        // 4. Authorized hank query returns both messages ordered id ASC.
+        // 4. Authorized hank query with peer + thread_id returns both messages ordered id ASC.
+        let mut peer_query = Query::messages(MessageFilter {
+            peer: Some("agnes".to_owned()),
+            thread_id: Some("Deploy".to_owned()),
+            ..MessageFilter::default()
+        });
+        peer_query.sort = Some(QuerySort::CreatedAsc);
+        peer_query.limit = Some(10);
         let hank_hist = client
-            .list_messages(
-                Some("hank"),
-                Some(&hank.session_secret),
-                &ListMessagesQueryParams {
-                    peer: Some("agnes".to_owned()),
-                    thread_id: Some("Deploy".to_owned()),
-                    since_id: None,
-                    limit: Some(10),
-                },
-            )
+            .query_with_auth(&peer_query, Some("hank"), Some(&hank.session_secret))
             .await
             .unwrap();
         assert_eq!(hank_hist.status_code, 200);
-        let msgs = hank_hist.body.unwrap().messages;
+        let QueryResponse::Messages(msgs) = hank_hist.body.unwrap().data else {
+            panic!("expected messages view");
+        };
         assert_eq!(
             msgs.iter().map(|m| m.id).collect::<Vec<_>>(),
             vec![m1.id, m2.id]
         );
 
         // 5. since_id pagination returns only m2.
+        let mut since_query = Query::messages(MessageFilter {
+            since_id: Some(m1.id),
+            ..MessageFilter::default()
+        });
+        since_query.sort = Some(QuerySort::CreatedAsc);
         let since_resp = client
-            .list_messages(
-                Some("hank"),
-                Some(&hank.session_secret),
-                &ListMessagesQueryParams {
-                    since_id: Some(m1.id.as_i64()),
-                    ..ListMessagesQueryParams::default()
-                },
-            )
+            .query_with_auth(&since_query, Some("hank"), Some(&hank.session_secret))
             .await
             .unwrap();
         assert_eq!(since_resp.status_code, 200);
-        let since_msgs = since_resp.body.unwrap().messages;
+        let QueryResponse::Messages(since_msgs) = since_resp.body.unwrap().data else {
+            panic!("expected messages view");
+        };
         assert_eq!(since_msgs.len(), 1);
         assert_eq!(since_msgs[0].id, m2.id);
 
         // 6. Third-party eve cannot see hank <-> agnes messages.
+        let eve_query = Query::messages(MessageFilter {
+            peer: Some("agnes".to_owned()),
+            ..MessageFilter::default()
+        });
         let eve_resp = client
-            .list_messages(
-                Some("eve"),
-                Some(&eve.session_secret),
-                &ListMessagesQueryParams {
-                    peer: Some("agnes".to_owned()),
-                    ..ListMessagesQueryParams::default()
-                },
-            )
+            .query_with_auth(&eve_query, Some("eve"), Some(&eve.session_secret))
             .await
             .unwrap();
         assert_eq!(eve_resp.status_code, 200);
-        assert!(eve_resp.body.unwrap().messages.is_empty());
+        let QueryResponse::Messages(eve_msgs) = eve_resp.body.unwrap().data else {
+            panic!("expected messages view");
+        };
+        assert!(eve_msgs.is_empty());
 
         server.abort();
     }

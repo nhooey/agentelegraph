@@ -113,7 +113,7 @@ async fn run_test_in_dir(
     let initiator = agents[0];
     let wait_secs = cli.timeout_seconds.saturating_sub(15).max(30);
 
-    // 1. Spawn all relay listeners in parallel so they register and block on wait_for_message.
+    // 1. Spawn all relay listeners in parallel so they register and block on wait.
     let peer_reg_start = Instant::now();
     let mut tasks = Vec::new();
     for (idx, &agent) in relay_peers.iter().enumerate() {
@@ -164,7 +164,7 @@ async fn run_test_in_dir(
     }
     let peer_registration_phase_ms = elapsed_ms(peer_reg_start);
 
-    // 3. Spawn the initiator to list_sessions, send the nonce into the ring, and await its return.
+    // 3. Spawn the initiator to query sessions, send the nonce into the ring, and await its return.
     let first_target = relay_peers[0];
     let initiator_prompt =
         build_initiator_prompt(initiator, first_target, &agents, &nonce, root, wait_secs);

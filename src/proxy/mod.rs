@@ -422,7 +422,7 @@ impl ProxyRuntime {
                         .identity
                         .rewrite_wait_arguments(&original_tool_args, started.elapsed());
                     Some(json!({
-                        "name": tool_name.as_deref().unwrap_or("wait_for_message"),
+                        "name": tool_name.as_deref().unwrap_or("wait"),
                         "arguments": rewritten,
                     }))
                 } else {

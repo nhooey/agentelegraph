@@ -296,7 +296,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
 
     // -------------------------------------------------------------------------
-    // 3. `/exit` hang with real parked `wait_for_message(timeout_seconds: -1)` (PR #49).
+    // 3. `/exit` hang with real parked `wait(timeout_seconds: -1)` (PR #49).
     // -------------------------------------------------------------------------
     let exit_wait_out = temp.path().join("exit_wait.out");
     let exit_code_file = temp.path().join("exit_hang.exit");
@@ -325,7 +325,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     let wait_out_raw = std::fs::read_to_string(&exit_wait_out).unwrap();
     assert!(
         wait_out_raw.contains("cancelled") && wait_out_raw.contains("true"),
-        "expected parked wait_for_message to return cancelled: true; got {wait_out_raw:?}"
+        "expected parked wait to return cancelled: true; got {wait_out_raw:?}"
     );
 
     // -------------------------------------------------------------------------
@@ -354,7 +354,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
         del_wait_client
             .post_tool_call_stream(
                 del_wait_id,
-                "wait_for_message",
+                "wait",
                 serde_json::json!({ "timeout_seconds": -1 }),
             )
             .await
@@ -364,17 +364,16 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     loop {
         let list_payload = schema_client
             .call_tool(
-                "list_sessions",
+                "query",
                 serde_json::json!({
-                    "filter": {
-                        "session_id": "delete-mcp-peer",
-                        "status": ["listening"]
-                    }
+                    "view": "sessions",
+                    "session_id": "delete-mcp-peer",
+                    "status": ["listening"]
                 }),
             )
             .await
             .unwrap();
-        if !list_payload["sessions"].as_array().unwrap().is_empty() {
+        if !list_payload["items"].as_array().unwrap().is_empty() {
             break;
         }
         assert!(
@@ -387,11 +386,11 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     assert!(del_status.is_success(), "DELETE /mcp failed: {del_status}");
     let parked_outcome = tokio::time::timeout(Duration::from_secs(2), parked_wait)
         .await
-        .expect("DELETE /mcp must unblock parked wait_for_message within 2s")
+        .expect("DELETE /mcp must unblock parked wait within 2s")
         .unwrap();
     assert!(
         parked_outcome.is_ok(),
-        "parked wait_for_message request error: {:?}",
+        "parked wait request error: {:?}",
         parked_outcome.err()
     );
 

@@ -7,10 +7,10 @@ use tokio::process::Command as TokioCommand;
 
 use agentelegraph::broker::ResolvedStaticIdentity;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::core::{DeliveryState, SessionId, SessionSecret};
-use agentelegraph::protocol::http::{
-    HEADER_SESSION_ID, HEADER_SESSION_SECRET, ListMessagesQueryParams, SendMessageParams,
+use agentelegraph::core::{
+    DeliveryState, MessageFilter, Query, QueryResponse, QuerySort, SessionId, SessionSecret,
 };
+use agentelegraph::protocol::http::{HEADER_SESSION_ID, HEADER_SESSION_SECRET, SendMessageParams};
 
 use super::support::{McpHttpClient, TestServer};
 
@@ -147,7 +147,7 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
 
     // Hank drains inbound messages on Claude Code so m2 and m5 are now `delivered`.
     let claude_drain = hank_claude
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(claude_drain["messages"].as_array().unwrap().len(), 2);
 
@@ -203,42 +203,41 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
         "third-party agnes->eve message must never appear in hank history"
     );
 
-    // 4. GET /messages enforces strict header auth (401 missing, 403 invalid, no query-string secrets).
+    // 4. POST /query enforces strict header auth for message bodies (401 missing/invalid, 403 foreign scope, no query-string secrets).
+    let all_msgs_query = Query::messages(MessageFilter::default());
     let unauth = http
-        .list_messages(None, None, &ListMessagesQueryParams::default())
+        .query_with_auth(&all_msgs_query, None, None)
         .await
         .unwrap();
     assert_eq!(unauth.status_code, 401);
 
-    let forbidden = http
-        .list_messages(
-            Some("hank"),
-            Some("bad-secret"),
-            &ListMessagesQueryParams::default(),
-        )
+    let invalid_secret = http
+        .query_with_auth(&all_msgs_query, Some("hank"), Some("bad-secret"))
         .await
         .unwrap();
-    assert_eq!(forbidden.status_code, 403);
+    assert_eq!(invalid_secret.status_code, 401);
 
     let qs_secret_no_hdr = raw_http
-        .get(format!(
-            "{}/messages?session_id=hank&session_secret={}",
+        .post(format!(
+            "{}/query?session_id=hank&session_secret={}",
             server.base_url,
             hank_secret.as_str()
         ))
+        .json(&all_msgs_query)
         .send()
         .await
         .unwrap();
     assert_eq!(qs_secret_no_hdr.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let qs_secret_with_hdr = raw_http
-        .get(format!(
-            "{}/messages?session_secret={}",
+        .post(format!(
+            "{}/query?session_secret={}",
             server.base_url,
             hank_secret.as_str()
         ))
         .header(HEADER_SESSION_ID, "hank")
         .header(HEADER_SESSION_SECRET, hank_secret.as_str())
+        .json(&all_msgs_query)
         .send()
         .await
         .unwrap();
@@ -247,106 +246,110 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
         reqwest::StatusCode::BAD_REQUEST
     );
 
-    // 5. GET /messages filtering by peer, thread_id, since_id, and limit.
+    // 5. POST /query filtering by peer, thread_id, since_id, and limit.
+    let mut deploy_query = Query::messages(MessageFilter {
+        peer: Some("agnes".to_owned()),
+        thread_id: Some("Deploy".to_owned()),
+        ..MessageFilter::default()
+    });
+    deploy_query.sort = Some(QuerySort::CreatedAsc);
+    deploy_query.limit = Some(10);
     let deploy_hist = http
-        .list_messages(
-            Some("hank"),
-            Some(hank_secret.as_str()),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                thread_id: Some("Deploy".to_owned()),
-                since_id: None,
-                limit: Some(10),
-            },
-        )
+        .query_with_auth(&deploy_query, Some("hank"), Some(hank_secret.as_str()))
         .await
         .unwrap();
     assert_eq!(deploy_hist.status_code, 200);
-    let deploy_msgs = deploy_hist.body.unwrap().messages;
+    let QueryResponse::Messages(deploy_msgs) = deploy_hist.body.unwrap().data else {
+        panic!("expected messages view");
+    };
     assert_eq!(
         deploy_msgs.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m1.id, m2.id, m5.id, m6.id]
     );
-    assert_eq!(deploy_msgs[1].status.state(), DeliveryState::Delivered);
-    assert_eq!(deploy_msgs[3].status.state(), DeliveryState::Pending);
+    assert_eq!(deploy_msgs[1].state, DeliveryState::Delivered);
+    assert_eq!(deploy_msgs[3].state, DeliveryState::Pending);
 
-    // Tail limit (since_id: None, limit: 2) returns latest 2 ordered id ASC.
-    let tail_two = http
-        .list_messages(
-            Some("hank"),
-            Some(hank_secret.as_str()),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                thread_id: Some("Deploy".to_owned()),
-                since_id: None,
-                limit: Some(2),
-            },
-        )
+    // Tail limit (sort: CreatedDesc, limit: 2) returns latest 2 (m6, m5).
+    let mut tail_query = Query::messages(MessageFilter {
+        peer: Some("agnes".to_owned()),
+        thread_id: Some("Deploy".to_owned()),
+        ..MessageFilter::default()
+    });
+    tail_query.sort = Some(QuerySort::CreatedDesc);
+    tail_query.limit = Some(2);
+    let QueryResponse::Messages(mut tail_two) = http
+        .query_with_auth(&tail_query, Some("hank"), Some(hank_secret.as_str()))
         .await
         .unwrap()
         .body
         .unwrap()
-        .messages;
+        .data
+    else {
+        panic!("expected messages view");
+    };
+    tail_two.reverse();
     assert_eq!(
         tail_two.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m5.id, m6.id]
     );
 
-    // Cursor pagination (since_id: Some(m1), limit: 2) returns earliest 2 after m1 ordered id ASC.
-    let paged = http
-        .list_messages(
-            Some("hank"),
-            Some(hank_secret.as_str()),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                thread_id: Some("Deploy".to_owned()),
-                since_id: Some(m1.id.as_i64()),
-                limit: Some(2),
-            },
-        )
+    // Cursor pagination (since_id: Some(m1), limit: 2, sort: CreatedAsc) returns earliest 2 after m1.
+    let mut paged_query = Query::messages(MessageFilter {
+        peer: Some("agnes".to_owned()),
+        thread_id: Some("Deploy".to_owned()),
+        since_id: Some(m1.id),
+        ..MessageFilter::default()
+    });
+    paged_query.sort = Some(QuerySort::CreatedAsc);
+    paged_query.limit = Some(2);
+    let QueryResponse::Messages(paged) = http
+        .query_with_auth(&paged_query, Some("hank"), Some(hank_secret.as_str()))
         .await
         .unwrap()
         .body
         .unwrap()
-        .messages;
+        .data
+    else {
+        panic!("expected messages view");
+    };
     assert_eq!(
         paged.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m2.id, m5.id]
     );
 
     // Third-party eve cannot read hank <-> agnes history.
-    let eve_probe = http
-        .list_messages(
-            Some("eve"),
-            Some(&eve_secret),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                ..ListMessagesQueryParams::default()
-            },
-        )
+    let eve_agnes_query = Query::messages(MessageFilter {
+        peer: Some("agnes".to_owned()),
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(eve_probe) = http
+        .query_with_auth(&eve_agnes_query, Some("eve"), Some(&eve_secret))
         .await
         .unwrap()
         .body
         .unwrap()
-        .messages;
+        .data
+    else {
+        panic!("expected messages view");
+    };
     assert_eq!(
         eve_probe.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![m3.id]
     );
-    let eve_hank = http
-        .list_messages(
-            Some("eve"),
-            Some(&eve_secret),
-            &ListMessagesQueryParams {
-                peer: Some("hank".to_owned()),
-                ..ListMessagesQueryParams::default()
-            },
-        )
+    let eve_hank_query = Query::messages(MessageFilter {
+        peer: Some("hank".to_owned()),
+        ..MessageFilter::default()
+    });
+    let QueryResponse::Messages(eve_hank) = http
+        .query_with_auth(&eve_hank_query, Some("eve"), Some(&eve_secret))
         .await
         .unwrap()
         .body
         .unwrap()
-        .messages;
+        .data
+    else {
+        panic!("expected messages view");
+    };
     assert!(eve_hank.is_empty());
 
     // 6. CLI `agentelegraph messages` E2E against live broker (JSON, human, filters, and auth error).
@@ -385,7 +388,7 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
         String::from_utf8_lossy(&cli_json_out.stderr)
     );
     let cli_parsed: serde_json::Value = serde_json::from_slice(&cli_json_out.stdout).unwrap();
-    let cli_ids: Vec<i64> = cli_parsed["messages"]
+    let cli_ids: Vec<i64> = cli_parsed["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -439,7 +442,7 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
 
     // 7. Non-destructive guarantee: m6 is still pending and drainable by hank_codex after all reads!
     let codex_drain = hank_codex
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     let drained_msgs = codex_drain["messages"].as_array().unwrap();
     assert_eq!(drained_msgs.len(), 1);
@@ -454,25 +457,20 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
     )
     .await;
     let http2 = BrokerClient::from_base_url(&server2.base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
+    let mut restart_query = Query::messages(MessageFilter {
+        peer: Some("agnes".to_owned()),
+        ..MessageFilter::default()
+    });
+    restart_query.sort = Some(QuerySort::CreatedAsc);
     let after_restart = http2
-        .list_messages(
-            Some("hank"),
-            Some(hank_secret.as_str()),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                ..ListMessagesQueryParams::default()
-            },
-        )
+        .query_with_auth(&restart_query, Some("hank"), Some(hank_secret.as_str()))
         .await
         .unwrap();
     assert_eq!(after_restart.status_code, 200);
-    let after_ids: Vec<i64> = after_restart
-        .body
-        .unwrap()
-        .messages
-        .iter()
-        .map(|m| m.id.as_i64())
-        .collect();
+    let QueryResponse::Messages(after_msgs) = after_restart.body.unwrap().data else {
+        panic!("expected messages view");
+    };
+    let after_ids: Vec<i64> = after_msgs.iter().map(|m| m.id.as_i64()).collect();
     assert_eq!(
         after_ids,
         vec![

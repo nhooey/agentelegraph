@@ -259,7 +259,7 @@ async fn canary_rmcp_local_session_idle_timeout_kills_active_get_sse_stream() {
 /// Canary for `rmcp` 2.1.0 (`modelcontextprotocol/rust-sdk#1535` / `#1584`):
 /// `LocalSessionWorker` fires `WorkerQuitReason::IdleTimeout` after
 /// `SessionConfig::keep_alive` even while a long-running `POST /mcp`
-/// `tools/call` handler (like `wait_for_message(timeout_seconds: -1)`) is
+/// `tools/call` handler (like `wait(timeout_seconds: -1)`) is
 /// parked in flight and emitting `sse_keep_alive` comment frames, dropping the
 /// stream without a JSON-RPC response and evicting the session (`404 Not Found`).
 ///
@@ -372,7 +372,7 @@ async fn canary_rmcp_local_session_idle_timeout_kills_inflight_post_call_tool() 
 /// Canary for `rmcp` 2.1.0:
 /// Sending `DELETE /mcp` closes the `LocalSessionWorker` but does **not**
 /// cancel `RequestContext::ct` on in-flight `ServerHandler::call_tool` futures,
-/// leaving parked `wait_for_message` handlers orphaned in `WakeupHub`.
+/// leaving parked `wait` handlers orphaned in `WakeupHub`.
 ///
 /// When this canary fails (`context.ct` IS cancelled on `DELETE /mcp`), retire
 /// `McpSessionCancellations` and `McpSessionCancelGuard` in `src/server/mcp.rs`

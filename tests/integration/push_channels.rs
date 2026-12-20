@@ -17,7 +17,7 @@ use agentelegraph::core::{RecipientStatus, SessionFilter, SessionId};
 use agentelegraph::hooks::antigravity::record_registration_credentials;
 use agentelegraph::protocol::mcp::{RegisterParams, SendMessageParams, WaitForMessageParams};
 use agentelegraph::server::build_router;
-use agentelegraph::storage::InMemoryStore;
+use agentelegraph::storage::sqlite::SqliteStore;
 
 fn agentelegraph_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agentelegraph"))
@@ -33,7 +33,7 @@ async fn broker_dispatches_single_and_filtered_sends_to_local_event_bridge_and_k
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -179,7 +179,7 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );

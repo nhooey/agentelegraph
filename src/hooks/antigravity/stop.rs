@@ -1,5 +1,5 @@
 //! Opt-in, strictly guarded Antigravity `Stop` hook handler that reminds `listen`-mode
-//! sessions to re-park `wait_for_message(timeout_seconds: -1)` if they finish a turn
+//! sessions to re-park `wait(timeout_seconds: -1)` if they finish a turn
 //! without an active listener on the broker.
 
 use std::path::Path;
@@ -9,17 +9,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client::BrokerClient;
-use crate::core::{RecipientStatus, RegisterMode, SessionId};
-use crate::protocol::http::SessionSummaryDto;
+use crate::core::{
+    Query, QueryResponse, RecipientStatus, RegisterMode, SessionId, SessionQueryRow,
+    SessionSelector,
+};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::state_cache::{SurfaceKey, load_conversation_state, load_surface_conversation_state};
 
 /// Continuation reason emitted when a `listen`-mode session stops without an active listener.
 pub const REPARK_CONTINUE_REASON: &str =
-    "Re-park wait_for_message(timeout_seconds: -1) to remain in listen mode.";
+    "Re-park wait(timeout_seconds: -1) to remain in listen mode.";
 
-/// Tight loopback timeout for the `Stop` hook's `GET /sessions` check so hook teardown never stalls.
+/// Tight loopback timeout for the `Stop` hook's `POST /query` check so hook teardown never stalls.
 pub const STOP_HOOK_BROKER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Subset of Antigravity `Stop` hook stdin JSON evaluated by the listener-park guardrail.
@@ -69,12 +71,12 @@ pub fn payload_eligible_for_repark(payload: &AntigravityStopPayload) -> bool {
 }
 
 /// Pure guardrail deciding whether to allow the turn to stop or emit a single continuation
-/// to re-park `wait_for_message(timeout_seconds: -1)`.
+/// to re-park `wait(timeout_seconds: -1)`.
 #[must_use]
 pub fn decide_stop_action(
     enabled: bool,
     payload: &AntigravityStopPayload,
-    session: Option<&SessionSummaryDto>,
+    session: Option<&SessionQueryRow>,
 ) -> StopHookDecision {
     if !enabled || !payload_eligible_for_repark(payload) {
         return StopHookDecision::Allow;
@@ -82,10 +84,10 @@ pub fn decide_stop_action(
     let Some(session) = session else {
         return StopHookDecision::Allow;
     };
-    if session.mode != Some(RegisterMode::Listen) {
+    if session.mode != RegisterMode::Listen {
         return StopHookDecision::Allow;
     }
-    if session.status == Some(RecipientStatus::Listening) {
+    if session.status == RecipientStatus::Listening {
         return StopHookDecision::Allow;
     }
     StopHookDecision::Continue {
@@ -105,7 +107,7 @@ pub struct AntigravityStopContext<'a> {
 }
 
 /// Evaluates an Antigravity `Stop` hook stdin payload against local session caches and
-/// the broker's `GET /sessions` endpoint, failing open (`{}`) on any disabled flag,
+/// the broker's `POST /query` endpoint, failing open (`{}`) on any disabled flag,
 /// guard mismatch, or broker connectivity error.
 pub async fn handle_stop(raw_json: &str, ctx: &AntigravityStopContext<'_>) -> Value {
     if !ctx.enabled {
@@ -124,14 +126,20 @@ pub async fn handle_stop(raw_json: &str, ctx: &AntigravityStopContext<'_>) -> Va
     let Some(client) = ctx.broker_client else {
         return StopHookDecision::Allow.to_json();
     };
-    let Ok(resp) = client.sessions().await else {
+    let query = Query::sessions(SessionSelector {
+        session_id: Some(session_id.clone()),
+        ..SessionSelector::default()
+    });
+    let Ok(resp) = client.query(&query).await else {
         return StopHookDecision::Allow.to_json();
     };
-    let Ok(sessions_payload) = resp.body else {
+    let Ok(envelope) = resp.body else {
         return StopHookDecision::Allow.to_json();
     };
-    let matched = sessions_payload
-        .sessions
+    let QueryResponse::Sessions(sessions) = envelope.data else {
+        return StopHookDecision::Allow.to_json();
+    };
+    let matched = sessions
         .iter()
         .find(|s| s.session_id.as_str() == session_id);
     decide_stop_action(ctx.enabled, &payload, matched).to_json()
@@ -185,25 +193,26 @@ mod tests {
 
     use crate::broker::BrokerService;
     use crate::config::{FlagOverrides, load_config};
-    use crate::core::{SessionId, TimestampMs};
+    use crate::core::{ClientVendor, SessionId, TimestampMs};
     use crate::hooks::antigravity::record_registration_credentials;
     use crate::protocol::mcp::{RegisterParams, WaitForMessageParams};
     use crate::server::build_router;
-    use crate::storage::InMemoryStore;
+    use crate::storage::sqlite::SqliteStore;
 
     use super::*;
 
-    fn sample_session(mode: RegisterMode, status: RecipientStatus) -> SessionSummaryDto {
-        SessionSummaryDto {
+    fn sample_session(mode: RegisterMode, status: RecipientStatus) -> SessionQueryRow {
+        SessionQueryRow {
             session_id: SessionId::parse("agy-main").unwrap(),
-            vendor: "antigravity".to_owned(),
+            vendor: ClientVendor::parse("antigravity").unwrap(),
             workspace: "/repo".to_owned(),
             description: None,
-            mode: Some(mode),
-            status: Some(status),
-            unread_count: 0,
+            supports_claude_channel: false,
+            mode,
+            status,
+            registered_at: TimestampMs::new(900).unwrap(),
             last_seen_at: TimestampMs::new(1_000).unwrap(),
-            expires_at: TimestampMs::new(2_000).unwrap(),
+            unread_count: 0,
         }
     }
 
@@ -288,7 +297,7 @@ mod tests {
             .unwrap()
             .config;
         let broker = BrokerService::new(
-            Box::new(InMemoryStore::new()),
+            Box::new(SqliteStore::open_in_memory().unwrap()),
             config.sessions.clone(),
             config.display.clone(),
         );
@@ -351,7 +360,7 @@ mod tests {
         assert_eq!(decision["decision"], "continue");
         assert_eq!(decision["reason"], REPARK_CONTINUE_REASON);
 
-        // 2. Park a wait_for_message listener -> emits empty allow object.
+        // 2. Park a wait listener -> emits empty allow object.
         let cancel = tokio_util::sync::CancellationToken::new();
         let wait_cancel = cancel.clone();
         let wait_broker = broker.clone();

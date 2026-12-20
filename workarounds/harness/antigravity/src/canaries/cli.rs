@@ -157,12 +157,8 @@ impl ProbeKind {
                     "src/server/mcp.rs",
                     "plugins/antigravity/mcp_config.json",
                 ],
-                workaround_symbols: &[
-                    "ChannelRegistry",
-                    "BrokerMcpHandler::get_info",
-                    "wait_for_message",
-                ],
-                retirement_guidance: "Implement an Antigravity MCP push driver in src/channels/mod.rs and src/server/mcp.rs and retire background='always' parked wait_for_message in plugins/antigravity/mcp_config.json.",
+                workaround_symbols: &["ChannelRegistry", "BrokerMcpHandler::get_info", "wait"],
+                retirement_guidance: "Implement an Antigravity MCP push driver in src/channels/mod.rs and src/server/mcp.rs and retire background='always' parked wait in plugins/antigravity/mcp_config.json.",
             },
             Self::SidecarAgentapiAvailability => ProbeSpec {
                 name: "sidecar-agentapi-availability",

@@ -116,7 +116,7 @@ display:
 
     let sent = sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-yaml",
                 "body": "yaml display override"
@@ -135,7 +135,7 @@ display:
     );
 
     let received = receiver
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     let recv_rendered = received["rendered"].as_str().unwrap();
     let recv_lines: Vec<&str> = recv_rendered.lines().collect();
@@ -237,7 +237,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
     ));
     let auto_wait = auto_client
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "claude-auto",
                 "vendor": "claude-code",
@@ -295,11 +295,14 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
             "vendor={vendor} reg={reg}"
         );
 
-        let listed = client.call_tool("list_sessions", json!({})).await;
-        assert_eq!(listed["echo_rendered"], expected_echo, "vendor={vendor}");
-        assert_eq!(
-            listed.get("rendered").is_some(),
-            expected_echo,
+        let listed = client.call_tool("query", json!({})).await;
+        assert_eq!(listed["view"], "sessions", "vendor={vendor}");
+        assert!(
+            listed["items"].as_array().is_some(),
+            "vendor={vendor} listed={listed}"
+        );
+        assert!(
+            listed.get("rendered").is_none(),
             "vendor={vendor} listed={listed}"
         );
     }
@@ -307,7 +310,7 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     // Antigravity send + revoke omit `rendered`.
     let agy_send = agy
         .call_tool(
-            "send_message",
+            "send",
             json!({ "to_session": "codex-ze", "body": "from agy" }),
         )
         .await;
@@ -315,7 +318,7 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     assert!(agy_send.get("rendered").is_none());
     let agy_msg_id = agy_send["message"]["id"].as_i64().unwrap();
     let agy_revoke = agy
-        .call_tool("revoke_message", json!({ "message_id": agy_msg_id }))
+        .call_tool("revoke", json!({ "message_id": agy_msg_id }))
         .await;
     assert_eq!(agy_revoke["echo_rendered"], false);
     assert!(agy_revoke.get("rendered").is_none());
@@ -323,7 +326,7 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     // Codex send + revoke include `rendered` (`SkillEcho` fallback).
     let codex_send = codex
         .call_tool(
-            "send_message",
+            "send",
             json!({ "to_session": "agy-ze", "body": "from codex" }),
         )
         .await;
@@ -331,7 +334,7 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     assert!(codex_send["rendered"].as_str().is_some());
     let codex_msg_id = codex_send["message"]["id"].as_i64().unwrap();
     let codex_revoke = codex
-        .call_tool("revoke_message", json!({ "message_id": codex_msg_id }))
+        .call_tool("revoke", json!({ "message_id": codex_msg_id }))
         .await;
     assert_eq!(codex_revoke["echo_rendered"], true);
     assert!(codex_revoke["rendered"].as_str().is_some());

@@ -14,7 +14,7 @@ use crate::reconcile::{
     mux_ensure_pane, mux_send_key, mux_send_line, op_ensure_broker_ready, op_ensure_pane_broker,
 };
 use crate::state::{
-    DesiredPeerSpec, DesiredSpec, elapsed_ms, mux_observe_for, pid_is_alive,
+    DesiredPeerSpec, DesiredSpec, elapsed_ms, mux_observe_for, pid_is_alive, query_active_sessions,
     query_sqlite_session_liveness, read_broker_port, read_pid_file, read_pid_state,
     send_signal_to_pid, session_is_listening,
 };
@@ -298,7 +298,7 @@ pub(super) async fn run_core_workflow(
                 round_trips.push(rt);
             }
 
-            // Verify revoke_message and its SQLite row.
+            // Verify revoke and its SQLite row.
             let revoke_started = Instant::now();
             let alpha = &desired.peers[0];
             let beta = &desired.peers[1];
@@ -413,7 +413,7 @@ pub(super) async fn run_sync_reply_workflow(
             )
             .await?;
 
-            // 3. Issue single-call send_message(..., wait_reply_seconds) from alpha.
+            // 3. Issue single-call send(..., wait_reply_seconds) from alpha.
             let sync_started = Instant::now();
             mux_send_line(
                 cfg,
@@ -451,16 +451,9 @@ pub(super) async fn run_sync_reply_workflow(
             let total_ms = elapsed_ms(sync_started);
 
             // 6. Verify alpha's parked background listener was NOT superseded or cancelled.
-            let sessions_resp = client
-                .sessions()
+            let sessions = query_active_sessions(client)
                 .await
-                .map_err(|err| DriverError::Runtime(format!("GET /sessions failed: {err}")))?;
-            let sessions = sessions_resp
-                .body
-                .map_err(|err| {
-                    DriverError::Runtime(format!("parse /sessions failed: {}", err.error))
-                })?
-                .sessions;
+                .map_err(DriverError::Runtime)?;
             let still_listening = session_is_listening(&sessions, &alpha.session_id);
             let alpha_screen = mux_capture_screen(cfg, &alpha.role).unwrap_or_default();
             if !still_listening || alpha_screen.contains("[BG_WAIT_CANCELLED]") {
@@ -512,12 +505,10 @@ pub(super) async fn run_sync_reply_workflow(
             })
         }
         Scenario::Live => {
-            let was_listening = client
-                .sessions()
+            let was_listening = query_active_sessions(client)
                 .await
                 .ok()
-                .and_then(|r| r.body.ok())
-                .is_some_and(|b| session_is_listening(&b.sessions, &alpha.session_id));
+                .is_some_and(|sessions| session_is_listening(&sessions, &alpha.session_id));
 
             let responder_prompt = live_sync_responder_prompt(&alpha.session_id, &sync_nonce);
             let requester_prompt =
@@ -562,12 +553,10 @@ pub(super) async fn run_sync_reply_workflow(
             }
             let total_ms = elapsed_ms(sync_started);
 
-            let still_listening = client
-                .sessions()
+            let still_listening = query_active_sessions(client)
                 .await
                 .ok()
-                .and_then(|r| r.body.ok())
-                .is_some_and(|b| session_is_listening(&b.sessions, &alpha.session_id));
+                .is_some_and(|sessions| session_is_listening(&sessions, &alpha.session_id));
             if was_listening && !still_listening {
                 dump_failure_diagnostics(cfg, desired).await;
                 return Err(DriverError::Runtime(format!(
@@ -682,17 +671,10 @@ pub(super) async fn run_broker_restart_workflow(
         )));
     }
 
-    // Confirm persisted sessions survived broker restart in GET /sessions.
-    let sessions_resp = client
-        .sessions()
+    // Confirm persisted sessions survived broker restart in POST /query.
+    let sessions = query_active_sessions(client)
         .await
-        .map_err(|err| DriverError::Runtime(format!("GET /sessions after restart: {err}")))?;
-    let sessions = sessions_resp
-        .body
-        .map_err(|err| {
-            DriverError::Runtime(format!("parse /sessions after restart: {}", err.error))
-        })?
-        .sessions;
+        .map_err(|err| DriverError::Runtime(format!("POST /query after restart: {err}")))?;
     let sessions_preserved = desired
         .peers
         .iter()
@@ -904,15 +886,13 @@ pub(super) async fn run_continue_resume_workflow(
                     };
 
                     if registered_fresh
-                        && let Ok(resp) = client.sessions().await
-                        && let Ok(body) = resp.body
-                        && body
-                            .sessions
+                        && let Ok(sessions) = query_active_sessions(client).await
+                        && sessions
                             .iter()
                             .any(|s| s.session_id.as_str() == peer.session_id)
                     {
                         relaunch_registered_ms = Some(elapsed_ms(relaunch_started));
-                        if session_is_listening(&body.sessions, &peer.session_id) {
+                        if session_is_listening(&sessions, &peer.session_id) {
                             relaunch_listener_ms = Some(elapsed_ms(relaunch_started));
                             break;
                         }
@@ -934,18 +914,16 @@ pub(super) async fn run_continue_resume_workflow(
                                 .await?;
                                 mock_bg_wait_sent = true;
                             }
-                            if let Ok(resp) = client.sessions().await
-                                && let Ok(body) = resp.body
-                                && session_is_listening(&body.sessions, &peer.session_id)
+                            if let Ok(sessions) = query_active_sessions(client).await
+                                && session_is_listening(&sessions, &peer.session_id)
                             {
                                 relaunch_listener_ms = Some(elapsed_ms(relaunch_started));
                                 break;
                             }
                         }
                         Scenario::Live => {
-                            if let Ok(resp) = client.sessions().await
-                                && let Ok(body) = resp.body
-                                && session_is_listening(&body.sessions, &peer.session_id)
+                            if let Ok(sessions) = query_active_sessions(client).await
+                                && session_is_listening(&sessions, &peer.session_id)
                             {
                                 relaunch_listener_ms = Some(elapsed_ms(relaunch_started));
                                 break;

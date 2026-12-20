@@ -43,7 +43,7 @@ pub(super) fn resolve_cancel_session_id(
         .and_then(|raw_name| SessionId::parse(raw_name).ok())
 }
 
-/// Cancels the parked `wait_for_message` listener belonging to the launched `agy` session
+/// Cancels the parked `wait` listener belonging to the launched `agy` session
 /// without ever performing a workspace-wide cancellation sweep.
 ///
 /// Resolution order:

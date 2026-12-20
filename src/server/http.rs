@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, RawQuery, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -24,27 +23,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
-use crate::core::{DomainError, RecipientStatus, SessionId, TimestampMs, glob_match};
+use crate::core::{DomainError, SessionId, TimestampMs, glob_match};
 use crate::protocol::http::{
-    AckMessageParams, ActivityQueryParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
-    CancelWaitersResponse, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
-    ListMessagesQueryParams, Query as BrokerQuery, RegisterSessionRequest, RevokeMessageRequest,
-    SendMessageRequest, SessionSummaryDto, SessionsResponse, UpdateMessageStatusRequest,
+    AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
+    HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse, Query as BrokerQuery,
+    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, UpdateMessageStatusRequest,
     WaitForMessageRequest,
 };
-use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
 use crate::storage::{StorageError, StoredMcpSession};
 use crate::util::now_unix_ms;
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
-/// and long-running `POST /mcp` (`wait_for_message`) streams.
+/// and long-running `POST /mcp` (`wait`) streams.
 pub const DEFAULT_SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Builds the `rmcp` local session manager configured for long-lived parked listeners.
 ///
 /// `rmcp`'s `SessionConfig::default()` sets `keep_alive` to 300 seconds, which terminates
-/// the session worker (and any parked `wait_for_message` or standalone `GET /mcp` stream)
+/// the session worker (and any parked `wait` or standalone `GET /mcp` stream)
 /// whenever no JSON-RPC traffic crosses the worker loop for 5 minutes — even while SSE
 /// keep-alive comment frames are flushed on the HTTP response stream.
 pub fn build_session_manager() -> LocalSessionManager {
@@ -55,7 +52,7 @@ pub fn build_session_manager() -> LocalSessionManager {
     manager
 }
 
-/// Maximum time graceful shutdown waits for drained `wait_for_message` responses to flush
+/// Maximum time graceful shutdown waits for drained `wait` responses to flush
 /// before cancelling remaining MCP SSE streams.
 const SHUTDOWN_WAITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -157,8 +154,9 @@ pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHt
 
 /// Builds the Axum router mounting Streamable HTTP MCP at `config.server.mcp_path`,
 /// `/healthz` for liveness and SQLite readiness checks, `POST /query` for uniform read queries,
-/// `/sessions` for active peer inspection, `POST /sessions/register` for loopback hook/wrapper
-/// pre-registration, and `POST /waiters/cancel` for unblocking parked `wait_for_message` listeners.
+/// `POST /sessions/register` for loopback hook/wrapper pre-registration, `GET /messages/{id}` and
+/// `POST /messages/{id}/status` for message inspection/acks, `POST /messages/{send,wait,revoke}`,
+/// and `POST /waiters/cancel` for unblocking parked `wait` listeners.
 pub fn build_router(broker: BrokerService, config: &AppConfig) -> Router {
     build_router_with_sse_keep_alive(broker, config, Some(DEFAULT_SSE_KEEP_ALIVE))
 }
@@ -211,10 +209,7 @@ fn build_router_with_shutdown(
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/query", post(query_handler))
-        .route("/activity", get(activity_handler))
-        .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
-        .route("/messages", get(list_messages_handler))
         .route("/messages/{id}", get(get_message_handler))
         .route("/messages/{id}/status", post(update_message_status_handler))
         .route("/messages/send", post(send_message_handler))
@@ -283,7 +278,7 @@ where
 
 /// Runs the HTTP server on `listener` with a custom SSE keep-alive interval until `shutdown` completes.
 ///
-/// When `shutdown` fires, parked `wait_for_message` listeners are immediately drained with
+/// When `shutdown` fires, parked `wait` listeners are immediately drained with
 /// `broker_restarting: true` and given a short grace window to flush their JSON-RPC responses
 /// before lingering MCP SSE streams are closed.
 pub async fn serve_with_sse_keep_alive<F>(
@@ -343,66 +338,6 @@ async fn healthz_handler(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(HealthResponse::degraded(err.to_string())),
         ),
-    }
-}
-
-async fn activity_handler(
-    State(broker): State<BrokerService>,
-    query: Result<Query<ActivityQueryParams>, QueryRejection>,
-) -> Response {
-    let Query(params) = match query {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid query parameters: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
-    let activity_query = params.into_query();
-    match broker.activity(&activity_query).await {
-        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
-        Err(err) => {
-            let status = message_error_status(&err, false);
-            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
-        }
-    }
-}
-
-async fn sessions_handler(State(broker): State<BrokerService>) -> Response {
-    let ttl_seconds = broker.session_ttl_seconds();
-    let now = TimestampMs::new(now_unix_ms()).ok();
-    match broker
-        .list_sessions(ListSessionsParams::default(), None)
-        .await
-    {
-        Ok(resp) => {
-            let sessions = resp
-                .sessions
-                .into_iter()
-                .map(|peer| {
-                    let status = now.map(|ts| {
-                        RecipientStatus::classify(
-                            broker.has_active_listener(&peer.session_id),
-                            peer.last_seen_at,
-                            ts,
-                            ttl_seconds,
-                        )
-                    });
-                    SessionSummaryDto::from_peer_with_status(peer, ttl_seconds, status)
-                })
-                .collect();
-            (StatusCode::OK, Json(SessionsResponse { sessions })).into_response()
-        }
-        Err(err) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiErrorResponse::new(err.to_string())),
-        )
-            .into_response(),
     }
 }
 
@@ -741,43 +676,6 @@ fn parse_message_id_path(raw_id: &str) -> Result<i64, Response> {
         )
             .into_response()
     })
-}
-
-async fn list_messages_handler(
-    State(broker): State<BrokerService>,
-    headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
-    query: Result<Query<ListMessagesQueryParams>, QueryRejection>,
-) -> Response {
-    let (session_id, session_secret) =
-        match extract_required_header_auth(&headers, raw_query.as_deref()) {
-            Ok(auth) => auth,
-            Err(resp) => return resp,
-        };
-
-    let Query(params) = match query {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid query parameters: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
-    match broker
-        .list_messages(Some(session_id), Some(session_secret), &params, None)
-        .await
-    {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => {
-            let status = message_error_status(&err, true);
-            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
-        }
-    }
 }
 
 async fn get_message_handler(

@@ -130,14 +130,14 @@ pub struct StaticIdentityConfig {
     pub roles: Vec<String>,
 }
 
-/// Session liveness, `wait_for_message`, and permanent bot identity configuration.
+/// Session liveness, `wait`, and permanent bot identity configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionsConfig {
     /// Duration in seconds after a session's last heartbeat before it is considered stale and pruned from active listings (>= 1).
     #[schemars(range(min = 1))]
     pub ttl_seconds: u64,
-    /// Upper bound in seconds on `wait_for_message` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
+    /// Upper bound in seconds on `wait` blocking duration; 0 disables the cap so background listeners can wait indefinitely.
     pub max_wait_seconds: u64,
     /// Permanent named bot identities keyed by `session_id` with pre-provisioned secret sources.
     #[serde(default)]
@@ -154,7 +154,7 @@ pub struct MessagesConfig {
     /// Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).
     #[schemars(range(min = 1))]
     pub default_ack_timeout_seconds: u64,
-    /// Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait_for_message` (capped by `max_delivery_attempts`).
+    /// Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
     pub redeliver_on_ack_timeout: bool,
     /// Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).
     #[schemars(range(min = 1))]

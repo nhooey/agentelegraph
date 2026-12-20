@@ -9,12 +9,11 @@ use std::process::ExitCode;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    ActivityQuery, ActivitySnapshot, ConversationActivityRow, DeliveryState, MAX_QUERY_LIMIT,
-    MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
-    RenderTarget, SessionId, TimestampMs, WaitingRequestRow, elapsed_ms_since,
-    format_activity_snapshot,
+    ActivityQuery, ActivitySnapshot, ConversationActivityRow, DEFAULT_ACTIVITY_LIMIT,
+    DEFAULT_ACTIVITY_WINDOW_SECONDS, DeliveryState, MAX_ACTIVITY_LIMIT, MAX_QUERY_LIMIT, MessageId,
+    MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RenderTarget,
+    SessionId, TimestampMs, WaitingRequestRow, elapsed_ms_since, format_activity_snapshot,
 };
-use agentelegraph::protocol::http::ActivityQueryParams;
 use agentelegraph::util::now_unix_ms;
 
 /// Parsed arguments for `agentelegraph activity`.
@@ -266,12 +265,16 @@ pub async fn run(
         }
     };
 
-    let activity_query = ActivityQueryParams {
-        window_seconds: args.window_seconds,
-        waiting_only: args.waiting_only.then_some(true),
-        limit: args.limit,
-    }
-    .into_query();
+    let activity_query = ActivityQuery {
+        window_seconds: args
+            .window_seconds
+            .unwrap_or(DEFAULT_ACTIVITY_WINDOW_SECONDS),
+        waiting_only: args.waiting_only,
+        limit: args
+            .limit
+            .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
+            .min(MAX_ACTIVITY_LIMIT),
+    };
     let broker_query = build_activity_broker_query();
 
     let resp = match client.query(&broker_query).await {

@@ -224,7 +224,7 @@ async fn proxy_absorbs_broker_restart_and_delivers_message_with_zero_restart_env
             "id": 10,
             "method": "tools/call",
             "params": {
-                "name": "wait_for_message",
+                "name": "wait",
                 "arguments": {
                     "timeout_seconds": -1
                 }
@@ -288,7 +288,7 @@ async fn proxy_absorbs_broker_restart_and_delivers_message_with_zero_restart_env
     .await
     .unwrap();
     peer.call_tool(
-        "send_message",
+        "send",
         json!({
             "to_session": "agy-proxy-wait",
             "body": "survived restart!"
@@ -449,7 +449,7 @@ async fn proxy_relays_claude_channel_sse_notifications_across_broker_restart() {
     .unwrap();
     let send_res = peer
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "claude-proxy-sse",
                 "body": "pushed after restart"
@@ -549,7 +549,7 @@ async fn proxy_subprocess_cancels_waiters_and_marks_clean_exit_on_stdin_eof() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "wait_for_message",
+                "name": "wait",
                 "arguments": { "timeout_seconds": -1 }
             }
         }),
@@ -675,7 +675,7 @@ async fn proxy_returns_error_when_broker_stays_unreachable_past_reconnect_timeou
             "id": 99,
             "method": "tools/call",
             "params": {
-                "name": "wait_for_message",
+                "name": "wait",
                 "arguments": { "timeout_seconds": -1 }
             }
         }),
@@ -749,9 +749,7 @@ async fn proxy_never_retries_send_message_after_mid_flight_disconnect() {
                             .insert("mcp-session-id", HeaderValue::from_static("mock-sid-1"));
                         return resp;
                     }
-                    if method == "tools/call"
-                        && parsed["params"]["name"].as_str() == Some("send_message")
-                    {
+                    if method == "tools/call" && parsed["params"]["name"].as_str() == Some("send") {
                         send_calls.fetch_add(1, Ordering::SeqCst);
                         // Simulate mid-flight SSE disconnect (EOF before JSON-RPC response).
                         return (
@@ -807,7 +805,7 @@ async fn proxy_never_retries_send_message_after_mid_flight_disconnect() {
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "send_message",
+                "name": "send",
                 "arguments": {
                     "to_session": "peer",
                     "body": "do not duplicate"
@@ -900,7 +898,7 @@ async fn proxy_forwards_downstream_cancellation_to_upstream_wait_for_message() {
             "id": 42,
             "method": "tools/call",
             "params": {
-                "name": "wait_for_message",
+                "name": "wait",
                 "arguments": { "timeout_seconds": -1 }
             }
         }),
@@ -1031,7 +1029,7 @@ async fn proxy_retries_keyed_send_message_after_mid_flight_disconnect_to_single_
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let is_send = parsed.get("method").and_then(Value::as_str)
                         == Some("tools/call")
-                        && parsed["params"]["name"].as_str() == Some("send_message");
+                        && parsed["params"]["name"].as_str() == Some("send");
 
                     let mut req = client
                         .post(format!("{base}/mcp"))
@@ -1152,7 +1150,7 @@ async fn proxy_retries_keyed_send_message_after_mid_flight_disconnect_to_single_
             "id": 11,
             "method": "tools/call",
             "params": {
-                "name": "send_message",
+                "name": "send",
                 "arguments": {
                     "to_session": "peer-receiver",
                     "thread_id": "Retry check",
@@ -1190,7 +1188,7 @@ async fn proxy_retries_keyed_send_message_after_mid_flight_disconnect_to_single_
     assert_eq!(row_count, 1, "SQLite must contain exactly one message row");
 
     let drained = receiver
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await
         .unwrap();
     assert_eq!(drained["messages"].as_array().unwrap().len(), 1);

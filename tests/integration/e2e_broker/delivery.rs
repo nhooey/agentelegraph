@@ -93,7 +93,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     // 2b. Verify anti-spoofing and unbound-session rejection.
     let spoof_send = claude
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "from_session": "agy-main",
                 "to_session": "agy-main",
@@ -111,7 +111,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
 
     let spoof_wait = agy
         .call_tool_raw(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "claude-reviewer",
                 "timeout_seconds": 0
@@ -123,7 +123,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let mut unbound = McpHttpClient::connect(&server.base_url, "unbound-client").await;
     let unbound_send = unbound
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-main",
                 "body": "without register"
@@ -132,10 +132,10 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await;
     assert_eq!(unbound_send["isError"], true);
 
-    // 3. Discover peers via list_sessions (bound Antigravity session uses programmatic display).
-    let listed = agy.call_tool("list_sessions", json!({})).await;
-    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
-    assert_eq!(listed["echo_rendered"], false);
+    // 3. Discover peers via uniform `query` (returns structured `{ view, items }` without echo bloat).
+    let listed = agy.call_tool("query", json!({})).await;
+    assert_eq!(listed["view"], "sessions");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
     assert!(listed.get("rendered").is_none());
 
     // 4. Park Antigravity on indefinite wait_for_message (-1) from a secondary connection using session_secret.
@@ -144,7 +144,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let wait_task = tokio::spawn(async move {
         agy_waiter
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-main",
                     "session_secret": agy_secret_for_wait,
@@ -159,7 +159,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         .await;
     let send_to_agy = claude
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-main",
                 "thread_id": "pr-1",
@@ -216,7 +216,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
 
     let send_to_claude = agy
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "from_session": "agy-main",
                 "to_session": "claude-reviewer",
@@ -242,7 +242,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
 
     // 6. Queue one more message, verify /healthz metrics, restart the broker on the same SQLite DB, and verify durability.
     agy.call_tool(
-        "send_message",
+        "send",
         json!({
             "from_session": "agy-main",
             "to_session": "claude-reviewer",
@@ -265,14 +265,15 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     assert_eq!(health_loaded["channel_subscribers"], 1);
 
     let sessions_resp: Value = localhost_http_client()
-        .get(format!("{}/sessions", server.base_url))
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({ "view": "sessions" }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let sessions_arr = sessions_resp["sessions"].as_array().unwrap();
+    let sessions_arr = sessions_resp["items"].as_array().unwrap();
     assert_eq!(sessions_arr.len(), 2);
     for entry in sessions_arr {
         assert!(entry.get("session_id").and_then(Value::as_str).is_some());
@@ -280,10 +281,10 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
         assert!(entry.get("workspace").and_then(Value::as_str).is_some());
         assert!(entry.get("unread_count").and_then(Value::as_u64).is_some());
         assert!(entry.get("last_seen_at").and_then(Value::as_i64).is_some());
-        assert!(entry.get("expires_at").and_then(Value::as_i64).is_some());
+        assert!(entry.get("registered_at").and_then(Value::as_i64).is_some());
         assert!(
             entry.get("session_secret").is_none(),
-            "/sessions must never expose session_secret"
+            "POST /query must never expose session_secret"
         );
     }
 
@@ -293,7 +294,7 @@ async fn e2e_antigravity_wait_claude_channel_push_and_restart_durability() {
     let mut codex_after_restart = McpHttpClient::connect(&restarted.base_url, "codex").await;
     let drained = codex_after_restart
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "claude-reviewer",
                 "session_secret": claude_secret,
@@ -352,7 +353,7 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
     // 2. Unbound agy client auto-registers + drains in a single wait_for_message call.
     let auto_wait = agy
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "agy-single-call",
                 "vendor": "antigravity",
@@ -368,7 +369,7 @@ async fn single_call_wait_auto_registers_and_enriched_responses_work_over_mcp() 
     // 3. Connection is now bound: agy can send directly without calling register.
     let unknown_err = agy
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_session": "missing-peer",
                 "body": "ping"
@@ -472,7 +473,7 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
 
     let stale_sent = sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "codex-receiver",
                 "thread_id": "Stale check",
@@ -487,7 +488,7 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
         .expect("stale send must include recipient_warning");
     assert!(
         warning.contains("⚠️ 🤖·codex-receiver is not active (last seen ")
-            && warning.contains("UTC) — message queued; call revoke_message to cancel."),
+            && warning.contains("UTC) — message queued; call revoke to cancel."),
         "unexpected stale warning: {warning}"
     );
     let sent_rendered = stale_sent["rendered"].as_str().unwrap();
@@ -503,13 +504,13 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
 
     // 3. Receiver cannot revoke sender's message.
     let unauth_revoke = receiver
-        .call_tool_raw("revoke_message", json!({ "message_id": stale_msg_id }))
+        .call_tool_raw("revoke", json!({ "message_id": stale_msg_id }))
         .await;
     assert_eq!(unauth_revoke["isError"], true);
 
     // 4. Sender revokes the pending message.
     let revoked = sender
-        .call_tool("revoke_message", json!({ "message_id": stale_msg_id }))
+        .call_tool("revoke", json!({ "message_id": stale_msg_id }))
         .await;
     assert_eq!(revoked["message"]["state"], "revoked");
     assert!(revoked["message"]["revoked_at"].as_i64().is_some());
@@ -520,7 +521,7 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
 
     // 5. Receiver drains unread: revoked message is never delivered.
     let empty_drain = receiver
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(empty_drain["timed_out"], true);
     assert!(empty_drain["messages"].as_array().unwrap().is_empty());
@@ -529,7 +530,7 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     //    and verify revoking an already-delivered message fails with a clear error.
     let idle_sent = sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "codex-receiver",
                 "body": "Delivered message"
@@ -547,13 +548,13 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     let delivered_msg_id = idle_sent["message"]["id"].as_i64().unwrap();
 
     let delivered = receiver
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(delivered["messages"].as_array().unwrap().len(), 1);
     assert_eq!(delivered["messages"][0]["id"], delivered_msg_id);
 
     let revoke_delivered = sender
-        .call_tool_raw("revoke_message", json!({ "message_id": delivered_msg_id }))
+        .call_tool_raw("revoke", json!({ "message_id": delivered_msg_id }))
         .await;
     assert_eq!(revoke_delivered["isError"], true);
     let err_text = revoke_delivered["content"][0]["text"].as_str().unwrap();
@@ -634,21 +635,20 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
         )
         .await;
 
-    // 1. Faceted list_sessions query: workspace glob + mode list + exclude_self.
+    // 1. Faceted query: workspace glob + mode list + exclude_self.
     let listed = coord
         .call_tool(
-            "list_sessions",
+            "query",
             json!({
-                "filter": {
-                    "session_id": "worker-*",
-                    "workspace": "*/agentelegraph",
-                    "mode": ["listen", "on-demand"],
-                    "exclude_self": true
-                }
+                "view": "sessions",
+                "session_id": "worker-*",
+                "workspace": "*/agentelegraph",
+                "mode": ["listen", "on-demand"],
+                "exclude_self": true
             }),
         )
         .await;
-    let listed_ids: Vec<&str> = listed["sessions"]
+    let listed_ids: Vec<&str> = listed["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -659,7 +659,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     // 2. Mutual exclusion and missing max_recipients return structured tool errors.
     let both_err = coord
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_session": "worker-codex",
                 "to_filter": { "session_id": "worker-*" },
@@ -678,7 +678,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
 
     let no_max_err = coord
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_filter": { "workspace": "*/agentelegraph" },
                 "body": "unbounded"
@@ -696,7 +696,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     // 3. Exceeding max_recipients fails atomically with ZERO rows inserted in SQLite.
     let guard_err = coord
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_filter": { "workspace": "*/agentelegraph" },
                 "max_recipients": 1,
@@ -713,7 +713,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     // 4. dry_run returns matched sessions without inserting any messages.
     let dry = coord
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_filter": {
                     "workspace": "*/agentelegraph",
@@ -746,7 +746,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     // 5. Real multi-recipient send delivers to both workers and preserves newlines.
     let sent = coord
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_filter": {
                     "workspace": "*/agentelegraph",
@@ -781,7 +781,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     );
 
     let claude_inbox = claude
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(claude_inbox["echo_rendered"], false);
     assert!(claude_inbox.get("rendered").is_none());
@@ -792,7 +792,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     );
 
     let codex_inbox = codex
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(codex_inbox["echo_rendered"], true);
     assert_eq!(codex_inbox["messages"].as_array().unwrap().len(), 1);
@@ -805,7 +805,7 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     );
 
     let other_inbox = other
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert!(other_inbox["messages"].as_array().unwrap().is_empty());
 
@@ -862,11 +862,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
 
     let bare_wait_task = tokio::spawn(async move {
         let resp = agy_bare_wait
-            .post_tool_call_stream(
-                bare_wait_req_id,
-                "wait_for_message",
-                json!({ "timeout_seconds": -1 }),
-            )
+            .post_tool_call_stream(bare_wait_req_id, "wait", json!({ "timeout_seconds": -1 }))
             .await;
         let body = resp.text().await.unwrap();
         parse_mcp_envelope(&body).unwrap()
@@ -908,7 +904,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
 
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-bare-parallel",
                 "body": "waking bare parallel waiter"
@@ -964,7 +960,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         let resp = agy_dup_wait
             .post_tool_call_stream(
                 dup_wait_req_id,
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-dup-parallel",
                     "vendor": "antigravity",
@@ -999,7 +995,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
     // Conflicting session_id on the bound connection must still fail with unauthorized error.
     let conflict_raw = agy_dup
         .call_tool_raw(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "conflicting-session",
                 "vendor": "antigravity",
@@ -1017,7 +1013,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
 
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-dup-parallel",
                 "body": "waking duplicate-metadata waiter"
@@ -1056,7 +1052,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
     let send_msg_task = tokio::spawn(async move {
         agy_send
             .call_tool(
-                "send_message",
+                "send",
                 json!({
                     "to_session": "peer-sender",
                     "body": "parallel send after register barrier"
@@ -1092,7 +1088,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         let resp = agy_auto_wait
             .post_tool_call_stream(
                 auto_wait_req_id,
-                "wait_for_message",
+                "wait",
                 json!({
                     "session_id": "agy-auto-durable",
                     "vendor": "antigravity",
@@ -1127,7 +1123,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
 
     sender
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "agy-auto-durable",
                 "body": "waking durable auto waiter"

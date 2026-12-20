@@ -24,7 +24,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp__.*agentelegraph.*(register|wait_for_message)",
+        "matcher": "^mcp__.*agentelegraph.*__(register|wait)$",
         "hooks": [
           {
             "type": "command",
@@ -36,7 +36,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__.*agentelegraph.*(register|wait_for_message)",
+        "matcher": "^mcp__.*agentelegraph.*__(register|wait)$",
         "hooks": [
           {
             "type": "command",
@@ -46,7 +46,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*agentelegraph.*(wait_for_message|send_message|revoke_message|list_sessions)",
+        "matcher": "^mcp__.*agentelegraph.*__(wait|send|revoke|query|ack)$",
         "hooks": [
           {
             "type": "command",

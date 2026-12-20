@@ -41,7 +41,7 @@ When `hank` switches from `claude-code` to `codex`, call `register` with the sam
 }
 ```
 
-With `allow_takeover: true`, the broker immediately updates `vendor` in place, cancels the superseded harness's parked `wait_for_message` listener or Claude channel subscriber, keeps pending and delivered messages intact, and returns `recent_messages` scoped to `hank`.
+With `allow_takeover: true`, the broker immediately updates `vendor` in place, cancels the superseded harness's parked `wait` listener or Claude channel subscriber, keeps pending and delivered messages intact, and returns `recent_messages` scoped to `hank`.
 
 ### Fetching conversation history
 
@@ -54,18 +54,20 @@ agentelegraph messages --peer agnes --limit 20 --json
 
 When `--from` and `--secret` are omitted, the CLI resolves credentials from `AGENTELEGRAPH_SESSION_ID` / `AGENTELEGRAPH_SESSION_SECRET` or local harness state caches.
 
-Over HTTP, authenticate `GET /messages` exclusively via headers (passing secrets in URL query parameters is rejected with `400 Bad Request`):
+Over HTTP, authenticate `POST /query` message-body reads exclusively via headers (passing secrets in URL query parameters is rejected with `400 Bad Request`):
 
 ```bash
-curl -sS \
+curl -sS -X POST \
+  -H "Content-Type: application/json" \
   -H "X-Agentelegraph-Session-Id: hank" \
   -H "X-Agentelegraph-Session-Secret: $HANK_SESSION_SECRET" \
-  "http://127.0.0.1:7337/messages?peer=agnes&thread_id=Deploy&since_id=40&limit=25"
+  -d '{"view":"messages","messages":{"peer":"agnes","thread_id":"Deploy","since_id":40},"sort":"created_asc","limit":25,"include_body":true}' \
+  "http://127.0.0.1:7337/query"
 ```
 
 ## Idempotent sends and safe retries
 
-Attach a sender-scoped `idempotency_key` (`<= 128` UTF-8 bytes) to single-recipient sends via MCP `send_message`, `POST /messages/send`, or CLI `agentelegraph send`:
+Attach a sender-scoped `idempotency_key` (`<= 128` UTF-8 bytes) to single-recipient sends via MCP `send`, `POST /messages/send`, or CLI `agentelegraph send`:
 
 ```bash
 agentelegraph send agnes "Run release checks" --thread "Release" --idempotency-key release-check-42
@@ -74,14 +76,14 @@ agentelegraph send agnes "Run release checks" --thread "Release" --idempotency-k
 - **Matching retry:** Retrying with the same sender, `idempotency_key`, and identical `(to_session, body, thread_id, require_ack, ack_timeout_seconds)` returns the original message record with `deduplicated: true`, keeping a single SQLite row and emitting zero duplicate recipient wakeups.
 - **Payload conflict:** Reusing the same `idempotency_key` with a different recipient, body, thread, or ack setting fails with `409 Conflict`.
 - **Single-recipient constraint:** Combining `idempotency_key` with `to_filter` fails with `400 Bad Request`.
-- **Proxy recovery:** `agentelegraph mcp-proxy` automatically upgrades mid-flight `send_message` retries across transient broker disconnects when `idempotency_key` is present.
+- **Proxy recovery:** `agentelegraph mcp-proxy` automatically upgrades mid-flight `send` retries across transient broker disconnects when `idempotency_key` is present.
 
 ## Explicit acknowledgments and progress status
 
 Recipients report task handoff progress through an orthogonal acknowledgment state machine (`unacked` -> `accepted` -> `started` -> `finished` | `failed`) without mutating delivery state or draining queues.
 Valid transitions may skip intermediate states (for example `unacked` -> `finished`), revoked messages reject acknowledgments, and terminal states (`finished` and `failed`) reject further transitions with `409 Conflict`.
 
-Only the message recipient (`to_session`) may call the `ack_message` MCP tool, `POST /messages/{id}/status`, or `agentelegraph ack` (optional `--note` up to `500` UTF-8 bytes):
+Only the message recipient (`to_session`) may call the `ack` MCP tool, `POST /messages/{id}/status`, or `agentelegraph ack` (optional `--note` up to `500` UTF-8 bytes):
 
 ```bash
 agentelegraph ack 42 accepted --note "Picked up release verification"
@@ -106,8 +108,8 @@ curl -sS \
 
 ## Opt-in crash-visible ack leases
 
-By default, `require_ack` is `false` so `wait_for_message` drains messages without lease tracking.
-Opt into a crash-visible lease per message on `send_message` (`require_ack: true`, optional `ack_timeout_seconds`) or on the CLI:
+By default, `require_ack` is `false` so `wait` drains messages without lease tracking.
+Opt into a crash-visible lease per message on `send` (`require_ack: true`, optional `ack_timeout_seconds`) or on the CLI:
 
 ```bash
 agentelegraph send agnes "Apply schema migration" --thread "Deploy" --require-ack --ack-timeout-seconds 120
@@ -115,7 +117,7 @@ agentelegraph send agnes "Apply schema migration" --thread "Deploy" --require-ac
 
 When `require_ack` is `true` and `ack_timeout_seconds` is omitted, the broker applies `messages.default_ack_timeout_seconds` (default `60`).
 Delivering a `require_ack` message increments `delivery_attempts` and stamps `ack_deadline_at_ms = delivered_at + ack_timeout_seconds * 1000`.
-If the recipient crashes before acknowledging, once the deadline passes while `ack_state` stays `unacked`, `GET /messages/{id}`, `agentelegraph status --message`, `GET /messages`, and `agentelegraph activity` surface `ack_expired: true`.
+If the recipient crashes before acknowledging, once the deadline passes while `ack_state` stays `unacked`, `GET /messages/{id}`, `agentelegraph status --message`, `POST /query`, `agentelegraph query messages`, and `agentelegraph activity` surface `ack_expired: true`.
 
 Enable opt-in bounded automatic redelivery under `messages` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`:
 
@@ -126,7 +128,7 @@ messages:
   max_delivery_attempts: 3
 ```
 
-When `messages.redeliver_on_ack_timeout` is `true`, `wait_for_message` atomically re-queues expired unacknowledged messages ahead of draining until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
+When `messages.redeliver_on_ack_timeout` is `true`, `wait` atomically re-queues expired unacknowledged messages ahead of draining until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
 
 ## Additive-only messaging grants and identity roles
 
@@ -187,18 +189,22 @@ Validate policy and identity syntax before reloading with `agentelegraph config 
 
 ## Live activity and wait-time monitoring
 
-Inspect active peer conversations, waiting or `ack_expired` requests, recipient liveness (`listening`, `idle`, `stale`), and elapsed wait durations with `agentelegraph activity` or `GET /activity`.
-Both surfaces are strictly metadata-only and never expose message bodies, metadata maps, or acknowledgment notes.
+Inspect active peer conversations, waiting or `ack_expired` requests, recipient liveness (`listening`, `idle`, `stale`), and elapsed wait durations with `agentelegraph activity`, `agentelegraph unread`, or metadata-only `POST /query` (`include_body: false`).
+Both surfaces are strictly metadata-only and never expose message bodies.
 
 ```bash
 agentelegraph activity
 agentelegraph activity --window-seconds 900 --limit 25
 agentelegraph activity --waiting-only
 agentelegraph activity --waiting-only --json
+agentelegraph unread
 ```
 
 ```bash
-curl -sS "http://127.0.0.1:7337/activity?window_seconds=900&waiting_only=true&limit=25"
+curl -sS -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"view":"messages","messages":{"state":["pending"]},"include_body":false,"limit":25}' \
+  "http://127.0.0.1:7337/query"
 ```
 
-Defaults: `--window-seconds` (`window_seconds`) defaults to `3600`, `--waiting-only` (`waiting_only`) defaults to `false`, and `--limit` (`limit`) defaults to `50` (capped at `200`).
+Defaults: `--window-seconds` defaults to `3600`, `--waiting-only` defaults to `false`, and `--limit` defaults to `50` (capped at `200`).

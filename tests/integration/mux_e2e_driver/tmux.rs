@@ -142,7 +142,7 @@ fn tmux_mock_apply_idempotency_verify_and_teardown_succeed_offline() {
         assert_eq!(peer["registered_in_sqlite"], true);
     }
 
-    // 5. Verify exercises MCP endpoint, PTY round-trip, revoke_message, and SQLite rows.
+    // 5. Verify exercises MCP endpoint, PTY round-trip, revoke, and SQLite rows.
     let verify = parse_json_stdout(
         &run_driver(&[
             "verify",

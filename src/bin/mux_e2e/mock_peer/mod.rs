@@ -232,12 +232,12 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
         PeerCommand::List => {
             let res: Result<ListSessionsToolResultDto, String> = state
                 .transport
-                .call_tool_typed("list_sessions", &json!({}), Some(Duration::from_secs(15)))
+                .call_tool_typed("query", &json!({}), Some(Duration::from_secs(15)))
                 .await;
             match res {
                 Ok(payload) => {
                     let mut ids: Vec<String> = payload
-                        .sessions
+                        .items
                         .into_iter()
                         .filter_map(|item| item.session_id)
                         .collect();
@@ -248,7 +248,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
                         ids.join(",")
                     ));
                 }
-                Err(err) => emit_line(&format!("[ERR] list_sessions failed: {err}")),
+                Err(err) => emit_line(&format!("[ERR] query failed: {err}")),
             }
             (state, LoopControl::Continue)
         }
@@ -262,7 +262,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
             };
             let res: Result<SendMessageToolResultDto, String> = state
                 .transport
-                .call_tool_typed("send_message", &args, Some(Duration::from_secs(15)))
+                .call_tool_typed("send", &args, Some(Duration::from_secs(15)))
                 .await;
             match res {
                 Ok(payload) => {
@@ -279,7 +279,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
                     ));
                     state.last_sent_id = msg_id.or(state.last_sent_id);
                 }
-                Err(err) => emit_line(&format!("[ERR] send_message failed: {err}")),
+                Err(err) => emit_line(&format!("[ERR] send failed: {err}")),
             }
             (state, LoopControl::Continue)
         }
@@ -298,7 +298,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
             };
             let res: Result<SendMessageToolResultDto, String> = state
                 .transport
-                .call_tool_typed("send_message", &args, Some(http_timeout))
+                .call_tool_typed("send", &args, Some(http_timeout))
                 .await;
             match res {
                 Ok(payload) => {
@@ -345,7 +345,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
             };
             let res: Result<RevokeMessageToolResultDto, String> = state
                 .transport
-                .call_tool_typed("revoke_message", &args, Some(Duration::from_secs(15)))
+                .call_tool_typed("revoke", &args, Some(Duration::from_secs(15)))
                 .await;
             match res {
                 Ok(payload) => {
@@ -356,7 +356,7 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
                         .unwrap_or("unknown");
                     emit_line(&format!("[REVOKED] id={resolved_id} state={msg_state}"));
                 }
-                Err(err) => emit_line(&format!("[ERR] revoke_message failed: {err}")),
+                Err(err) => emit_line(&format!("[ERR] revoke failed: {err}")),
             }
             (state, LoopControl::Continue)
         }
@@ -386,11 +386,11 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
             };
             let res: Result<WaitResult, String> = state
                 .transport
-                .call_tool_typed("wait_for_message", &args, Some(http_timeout))
+                .call_tool_typed("wait", &args, Some(http_timeout))
                 .await;
             match res {
                 Ok(payload) => emit_wait_payload("WAIT", &state.session_id, &payload),
-                Err(err) => emit_line(&format!("[ERR] wait_for_message failed: {err}")),
+                Err(err) => emit_line(&format!("[ERR] wait failed: {err}")),
             }
             (state, LoopControl::Continue)
         }
@@ -423,11 +423,11 @@ async fn handle_command(mut state: PeerState, cmd: PeerCommand) -> (PeerState, L
                     timeout_seconds: wait_seconds,
                 };
                 let res: Result<WaitResult, String> = transport
-                    .call_tool_typed("wait_for_message", &args, Some(http_timeout))
+                    .call_tool_typed("wait", &args, Some(http_timeout))
                     .await;
                 match res {
                     Ok(payload) => emit_wait_payload("BG_WAIT", &session_id, &payload),
-                    Err(err) => emit_line(&format!("[BG_ERR] wait_for_message failed: {err}")),
+                    Err(err) => emit_line(&format!("[BG_ERR] wait failed: {err}")),
                 }
             });
             state.bg_tasks.push(handle);

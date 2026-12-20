@@ -2,11 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{
-    AckStatus, ActivityQuery, ActivitySnapshot, DEFAULT_ACTIVITY_LIMIT,
-    DEFAULT_ACTIVITY_WINDOW_SECONDS, DomainError, MAX_ACTIVITY_LIMIT, MessageRecord, PeerSummary,
-    RecipientStatus, RegisterMode, SessionId, TimestampMs,
-};
+use crate::core::{AckStatus, DomainError, MessageRecord, SessionId};
 pub use crate::core::{CallerAwareness, CommandEnvelope, Query, QueryResponse};
 pub use crate::protocol::mcp::{
     AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
@@ -30,14 +26,14 @@ pub type WaitForMessageRequest = WaitForMessageParams;
 pub type RevokeMessageRequest = RevokeMessageParams;
 
 /// HTTP header carrying the calling session ID for authenticated read endpoints
-/// (`GET /messages`, `GET /messages/{id}`, and `POST /query`).
+/// (`GET /messages/{id}` and `POST /query`).
 pub const HEADER_SESSION_ID: &str = "x-agentelegraph-session-id";
 
 /// HTTP header carrying the calling session secret for authenticated read endpoints
-/// (`GET /messages`, `GET /messages/{id}`, and `POST /query`).
+/// (`GET /messages/{id}` and `POST /query`).
 pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
 
-/// Query parameters accepted by `GET /messages`.
+/// Internal filter payload for `BrokerService::list_messages`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListMessagesQueryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,37 +69,6 @@ pub struct UpdateMessageStatusRequest {
 pub struct MessageStatusResponse {
     pub message: MessageRecord,
 }
-
-/// Query parameters accepted by `GET /activity`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityQueryParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-}
-
-impl ActivityQueryParams {
-    /// Resolves optional HTTP query parameters into a bounded domain [`ActivityQuery`].
-    #[must_use]
-    pub fn into_query(&self) -> ActivityQuery {
-        ActivityQuery {
-            window_seconds: self
-                .window_seconds
-                .unwrap_or(DEFAULT_ACTIVITY_WINDOW_SECONDS),
-            waiting_only: self.waiting_only.unwrap_or(false),
-            limit: self
-                .limit
-                .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
-                .min(MAX_ACTIVITY_LIMIT),
-        }
-    }
-}
-
-/// Response payload for `GET /activity` (strictly metadata-only, zero message bodies).
-pub type ActivityResponse = ActivitySnapshot;
 
 /// Response payload for `GET /healthz` (both healthy `200 OK` and degraded `503 Service Unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,55 +125,6 @@ impl HealthResponse {
     pub fn is_ok(&self) -> bool {
         self.status == "ok"
     }
-}
-
-/// Wire representation of a single active session returned by `GET /sessions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSummaryDto {
-    pub session_id: SessionId,
-    pub vendor: String,
-    pub workspace: String,
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<RegisterMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<RecipientStatus>,
-    pub unread_count: usize,
-    pub last_seen_at: TimestampMs,
-    pub expires_at: TimestampMs,
-}
-
-impl SessionSummaryDto {
-    /// Converts a domain [`PeerSummary`] into its HTTP wire DTO using `ttl_seconds`.
-    pub fn from_peer(peer: PeerSummary, ttl_seconds: u64) -> Self {
-        Self::from_peer_with_status(peer, ttl_seconds, None)
-    }
-
-    /// Converts a domain [`PeerSummary`] into its HTTP wire DTO with an explicit live [`RecipientStatus`].
-    pub fn from_peer_with_status(
-        peer: PeerSummary,
-        ttl_seconds: u64,
-        status: Option<RecipientStatus>,
-    ) -> Self {
-        let expires_at = peer.last_seen_at.saturating_add_secs(ttl_seconds);
-        Self {
-            session_id: peer.session_id,
-            vendor: peer.vendor.as_label().to_owned(),
-            workspace: peer.workspace,
-            description: peer.description,
-            mode: Some(peer.mode),
-            status,
-            unread_count: peer.unread_count,
-            last_seen_at: peer.last_seen_at,
-            expires_at,
-        }
-    }
-}
-
-/// Response payload for `GET /sessions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionsResponse {
-    pub sessions: Vec<SessionSummaryDto>,
 }
 
 /// Validated target for `POST /waiters/cancel`.
@@ -433,7 +349,7 @@ mod tests {
 
     #[test]
     fn register_session_dtos_round_trip_json() {
-        use crate::core::{ClientVendor, RegisterMode, SessionRecord};
+        use crate::core::{ClientVendor, PeerSummary, RegisterMode, SessionRecord, TimestampMs};
 
         let request = RegisterSessionRequest {
             session_id: Some("agy-http".to_owned()),
@@ -508,7 +424,7 @@ mod tests {
     fn message_history_dtos_round_trip_json() {
         use std::collections::BTreeMap;
 
-        use crate::core::{AckState, DeliveryStatus, MessageId};
+        use crate::core::{AckState, DeliveryStatus, MessageId, TimestampMs};
 
         let query = ListMessagesQueryParams {
             peer: Some("agnes".to_owned()),
@@ -576,62 +492,10 @@ mod tests {
     }
 
     #[test]
-    fn activity_dtos_round_trip_json_without_message_bodies() {
-        use crate::core::{
-            AckState, ConversationActivityRow, DeliveryState, MessageId, WaitingRequestRow,
-        };
-
-        let params = ActivityQueryParams {
-            window_seconds: Some(300),
-            waiting_only: Some(true),
-            limit: Some(500),
-        };
-        let query = params.into_query();
-        assert_eq!(query.window_seconds, 300);
-        assert!(query.waiting_only);
-        assert_eq!(query.limit, MAX_ACTIVITY_LIMIT);
-
-        let now = TimestampMs::new(1_700_000_012_000).unwrap();
-        let snapshot = ActivityResponse {
-            generated_at: now,
-            window_seconds: 300,
-            waiting_only: false,
-            conversations: vec![ConversationActivityRow {
-                from_session: SessionId::parse("hank").unwrap(),
-                to_session: SessionId::parse("agnes").unwrap(),
-                thread_id: Some("Deploy".to_owned()),
-                message_count: 2,
-                latest_status: DeliveryState::Delivered,
-                last_activity_at: TimestampMs::new(1_700_000_000_000).unwrap(),
-                idle_ms: 12_000,
-            }],
-            waiting_requests: vec![WaitingRequestRow {
-                message_id: MessageId::new(7).unwrap(),
-                from_session: SessionId::parse("hank").unwrap(),
-                to_session: SessionId::parse("agnes").unwrap(),
-                thread_id: Some("Deploy".to_owned()),
-                delivery_state: DeliveryState::Delivered,
-                ack_state: AckState::Unacked,
-                ack_expired: true,
-                delivery_attempts: 1,
-                waiting_ms: 12_000,
-                recipient_status: RecipientStatus::Stale,
-            }],
-        };
-        let json = serde_json::to_value(&snapshot).unwrap();
-        assert!(json["conversations"][0].get("body").is_none());
-        assert!(json["waiting_requests"][0].get("body").is_none());
-        assert_eq!(
-            serde_json::from_value::<ActivityResponse>(json).unwrap(),
-            snapshot
-        );
-    }
-
-    #[test]
     fn query_and_command_envelope_dtos_round_trip_json() {
         use crate::core::{
-            MessageFilter, MessageId, PendingOutboundSummary, QueryView, SummaryBucket,
-            SummaryGroupBy,
+            MessageFilter, MessageId, PendingOutboundSummary, QueryView, RecipientStatus,
+            SummaryBucket, SummaryGroupBy,
         };
 
         let request = Query {

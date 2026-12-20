@@ -289,11 +289,12 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
                 && card.suffix.as_deref() == Some("registered, check inbox on demand")
     ));
 
-    // List sessions -> Table view.
+    // Query sessions -> Table view.
     let list_view = build_tool_result_view(
-        "list_sessions",
+        "query",
         &json!({
-            "sessions": [
+            "view": "sessions",
+            "items": [
                 { "session_id": "peer-日本語", "vendor": "antigravity", "unread_count": 3, "workspace": "🚀/repo" }
             ]
         }),
@@ -312,7 +313,7 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
     // Send message with stale recipient warning and synchronous reply -> CardBatch.
     let warning = "⚠️ 🤖·peer-a is not active — message queued.";
     let send_view = build_tool_result_view(
-        "send_message",
+        "send",
         &json!({
             "message": { "id": 43, "to_session": "peer-a", "thread_id": "Deploy check" },
             "recipient_warning": warning,
@@ -347,7 +348,7 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
 
     // Revoke envelope.
     let revoke_view = build_tool_result_view(
-        "mcp__agentelegraph__revoke_message",
+        "mcp__agentelegraph__revoke",
         &json!({ "message": { "id": 42, "to_session": "peer-a" } }),
         &fmt,
         Some(now_ms),
@@ -359,16 +360,28 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
             if card.prefix == "↩️ ❯" && card.suffix.as_deref() == Some("revoked")
     ));
 
+    // Ack envelope.
+    let ack_view = build_tool_result_view(
+        "mcp__agentelegraph__ack",
+        &json!({ "message": { "id": 42, "ack_state": "started", "ack_note": "running tests" } }),
+        &fmt,
+        Some(now_ms),
+    )
+    .unwrap();
+    assert!(matches!(
+        ack_view,
+        DisplayView::Card(ref card)
+            if card.prefix == "✅ ❯" && card.suffix.as_deref() == Some("started (running tests)")
+    ));
+
     // Wait batch uses compact plain joining and respects fallback_now_ms.
     let wait_envelope = json!({
         "messages": [
             { "id": 1, "from_session": "ops", "body": "Pending", "created_at": now_ms - 12_000 }
         ]
     });
-    let with_fallback =
-        build_tool_result_view("wait_for_message", &wait_envelope, &fmt, Some(now_ms)).unwrap();
-    let without_fallback =
-        build_tool_result_view("wait_for_message", &wait_envelope, &fmt, None).unwrap();
+    let with_fallback = build_tool_result_view("wait", &wait_envelope, &fmt, Some(now_ms)).unwrap();
+    let without_fallback = build_tool_result_view("wait", &wait_envelope, &fmt, None).unwrap();
     assert!(matches!(
         with_fallback,
         DisplayView::CardBatch { ref cards, plain_compact: true }
@@ -383,15 +396,9 @@ fn build_tool_result_view_handles_envelopes_warnings_replies_and_errors() {
     // Unknown tool, malformed/error envelopes, and empty wait timeouts suppress rendering.
     for (tool, env) in [
         ("unknown_tool", json!({ "error": "unknown tool" })),
-        (
-            "revoke_message",
-            json!({ "error": "message already delivered" }),
-        ),
-        (
-            "wait_for_message",
-            json!({ "messages": [], "timed_out": true }),
-        ),
-        ("send_message", json!({ "deliveries": [] })),
+        ("revoke", json!({ "error": "message already delivered" })),
+        ("wait", json!({ "messages": [], "timed_out": true })),
+        ("send", json!({ "deliveries": [] })),
     ] {
         assert_eq!(
             build_tool_result_view(tool, &env, &fmt, Some(now_ms)),
@@ -606,7 +613,7 @@ fn renderer_wrappers_preserve_plain_unframed_warning_and_example_exchange_contra
     assert_eq!(
         format_recipient_warning("peer-a", RecipientStatus::Stale, last_seen, now, &fmt),
         Some(
-            "⚠️ 🤖·peer-a is not active (last seen 2h 14m ago · 2026-12-06 16:20:00 UTC) — message queued; call revoke_message to cancel."
+            "⚠️ 🤖·peer-a is not active (last seen 2h 14m ago · 2026-12-06 16:20:00 UTC) — message queued; call revoke to cancel."
                 .to_owned()
         )
     );
@@ -656,7 +663,7 @@ fn renderer_wrappers_preserve_plain_unframed_warning_and_example_exchange_contra
     // Thin tool-card wrapper composes IR builder and renderer cleanly.
     assert_eq!(
         format_tool_result_card(
-            "revoke_message",
+            "revoke",
             &json!({ "message": { "id": 42, "to_session": "peer-a" } }),
             &fmt,
             RenderTarget::Markdown,
@@ -665,10 +672,18 @@ fn renderer_wrappers_preserve_plain_unframed_warning_and_example_exchange_contra
         Some("↩️ ❯ 🤖·`peer-a`  🔖·`42` revoked".to_owned())
     );
 
-    // Example exchange smoke parity between Markdown, plain terminal, and colored terminal.
+    // Example exchange smoke parity between Markdown, plain terminal, and colored terminal,
+    // including quoted-metadata toolSummary templates.
     let md_preview = render_example_exchange(&fmt, RenderTarget::Markdown);
     assert!(!md_preview.contains('\x1b'));
     assert!(!md_preview.contains('╭') && !md_preview.contains('├') && !md_preview.contains('╰'));
+    assert!(
+        md_preview
+            .contains("Registering \"agentelegraph\" (mode=\"listen\", vendor=\"antigravity\")")
+    );
+    assert!(md_preview.contains("Listening as \"agentelegraph\""));
+    assert!(md_preview.contains("Sending to \"reviewer-agy\" (thread=\"Round-trip check\")"));
+    assert!(md_preview.contains("Querying \"sessions\""));
 
     let term_plain = render_example_exchange(&fmt, RenderTarget::Terminal { color: false });
     let term_color = render_example_exchange(&fmt, RenderTarget::Terminal { color: true });

@@ -1,4 +1,4 @@
-//! Claude Code `PostToolUse` register and `wait_for_message` hook handler.
+//! Claude Code `PostToolUse` register and `wait` hook handler.
 
 use std::path::Path;
 
@@ -6,23 +6,21 @@ use serde_json::{Value, json};
 
 use crate::config::load_shipped_defaults;
 use crate::core::{DisplayFormat, RegisterMode, RenderTarget, format_tool_result_card};
-use crate::hooks::{
-    is_register_tool_name, is_wait_for_message_tool_name, unwrap_tool_response_json_matching,
-};
+use crate::hooks::{is_register_tool_name, is_wait_tool_name, unwrap_tool_response_json_matching};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::pre_register::read_transcript_title;
 use super::secrets::{CachedSessionState, load_cached_secret, save_cached_secret};
 use super::{ClaudeHookEnv, ClaudePostToolUsePayload};
 
-/// Outcome of evaluating a Claude Code `PostToolUse` payload for `register` or `wait_for_message`.
+/// Outcome of evaluating a Claude Code `PostToolUse` payload for `register` or `wait`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostRegisterOutcome {
     pub registered_session_id: String,
     pub hook_output: Option<Value>,
 }
 
-/// Evaluates a Claude Code `PostToolUse` JSON payload for `register` or `wait_for_message`.
+/// Evaluates a Claude Code `PostToolUse` JSON payload for `register` or `wait`.
 ///
 /// Caches any returned `session_secret` keyed by Claude's internal `session_id` (when available),
 /// returns the resolved `registered_session_id` so the CLI shell can synchronize multiplexer
@@ -45,7 +43,7 @@ pub fn evaluate_post_register_outcome_with_style(
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
     if !payload.tool_name.is_empty()
         && !is_register_tool_name(&payload.tool_name)
-        && !is_wait_for_message_tool_name(&payload.tool_name)
+        && !is_wait_tool_name(&payload.tool_name)
     {
         return None;
     }
@@ -125,7 +123,7 @@ pub fn evaluate_post_register_outcome_with_style(
             "messages"
         };
         parts.push(format!(
-            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait_for_message(timeout_seconds: 0)` to drain."
+            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait(timeout_seconds: 0)` to drain."
         ));
     }
 
@@ -234,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn post_register_caches_secret_from_wait_for_message_and_ignores_secretless_wait() {
+    fn post_register_caches_secret_from_wait_and_ignores_secretless_wait() {
         let state_dir = tempfile::tempdir().unwrap();
         let env = ClaudeHookEnv {
             launch_mode: Some("listen".to_owned()),
@@ -243,10 +241,10 @@ mod tests {
             broker_base_url: None,
         };
 
-        // 1. Auto-registering wait_for_message with tool_input.session_id caches secret.
+        // 1. Auto-registering wait with tool_input.session_id caches secret.
         let wait_payload = serde_json::json!({
             "session_id": "claude-uuid-789",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_input": {
                 "session_id": "claude-auto",
                 "vendor": "claude-code",
@@ -276,10 +274,10 @@ mod tests {
         assert_eq!(cached.session_secret, "sec-c1");
         assert_eq!(cached.mode.as_deref(), Some("listen"));
 
-        // 2. wait_for_message omitting tool_input resolves session_id from messages[0].to_session.
+        // 2. wait omitting tool_input resolves session_id from messages[0].to_session.
         let wait_msg_payload = serde_json::json!({
             "session_id": "claude-uuid-790",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "messages": [{
                     "id": 9,
@@ -298,10 +296,10 @@ mod tests {
         let cached_msg = load_cached_secret(state_dir.path(), "claude-uuid-790").unwrap();
         assert_eq!(cached_msg.session_secret, "sec-c2");
 
-        // 3. Normal wait_for_message response without session_secret is ignored.
+        // 3. Normal wait response without session_secret is ignored.
         let no_secret_payload = serde_json::json!({
             "session_id": "claude-uuid-789",
-            "tool_name": "mcp__agentelegraph__wait_for_message",
+            "tool_name": "mcp__agentelegraph__wait",
             "tool_response": {
                 "messages": [],
                 "timed_out": true,

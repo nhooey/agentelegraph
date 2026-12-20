@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use agentelegraph::protocol::http::{HealthResponse, SessionSummaryDto};
+use agentelegraph::core::SessionQueryRow;
+use agentelegraph::protocol::http::HealthResponse;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{Backend, CheckpointSpec, PeerHarness, Scenario, TransportArg, WorkflowKind};
@@ -269,7 +270,7 @@ pub(crate) struct BrokerObserved {
     pub(crate) process: ProcessStatus,
     pub(crate) healthz_ok: bool,
     pub(crate) healthz: Option<HealthResponse>,
-    pub(crate) sessions: Vec<SessionSummaryDto>,
+    pub(crate) sessions: Vec<SessionQueryRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

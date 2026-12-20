@@ -731,7 +731,7 @@ fn launch_prompt_options_control_codex_and_fallback_prompt_injection() {
     );
     assert_eq!(listen_spec.args.len(), 1);
     assert!(listen_spec.args[0].contains("codex-peer"));
-    assert!(listen_spec.args[0].contains("wait_for_message"));
+    assert!(listen_spec.args[0].contains("call `wait`"));
     assert!(!listen_spec.args[0].contains("/agentelegraph register"));
 
     // With pre_registration_enabled = false, OpenCode and Claude on-demand still inject prompts.

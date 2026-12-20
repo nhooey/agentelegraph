@@ -224,7 +224,7 @@ pub(super) fn resolve_registration_markdown(resp: &RegisterResponse) -> Option<S
 ///   registration status line in the model-facing `systemMessage` (unless
 ///   `display.programmatic_render` is `always`).
 /// - When `title_synced` is `false`, directs the model to run `agentelegraph session-title --set`
-///   and `wait_for_message(timeout_seconds: -1)` in parallel in one turn so startup stays single-turn.
+///   and `wait(timeout_seconds: -1)` in parallel in one turn so startup stays single-turn.
 #[must_use]
 pub fn format_pre_registered_inject_steps_with_options(
     resp: &RegisterResponse,
@@ -237,13 +237,13 @@ pub fn format_pre_registered_inject_steps_with_options(
     let peers_summary = format_active_peers_summary(resp);
     let action_guidance = match (title_synced, resp.mode) {
         (true, RegisterMode::Listen) => {
-            "Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`. Skip calling `register` and proceed directly to a single `wait_for_message(timeout_seconds: -1)` call.".to_owned()
+            "Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`. Skip calling `register` and proceed directly to a single `wait(timeout_seconds: -1)` call.".to_owned()
         }
         (true, RegisterMode::OnDemand | RegisterMode::SendOnly) => {
             "Antigravity conversation title is already synchronized; skip running `agentelegraph session-title`. Skip calling `register` completely; this session is already registered.".to_owned()
         }
         (false, RegisterMode::Listen) => format!(
-            "Skip calling `register` completely; run `agentelegraph session-title --set {sid:?}` (with `BypassSandbox: true`) and `wait_for_message(timeout_seconds: -1)` in parallel in this single turn (hooks inject `session_id`, `vendor`, `workspace`, `mode`, and `session_secret` automatically)."
+            "Skip calling `register` completely; run `agentelegraph session-title --set {sid:?}` (with `BypassSandbox: true`) and `wait(timeout_seconds: -1)` in parallel in this single turn (hooks inject `session_id`, `vendor`, `workspace`, `mode`, and `session_secret` automatically)."
         ),
         (false, RegisterMode::OnDemand | RegisterMode::SendOnly) => format!(
             "Skip calling `register` completely; this session is already registered. Run `agentelegraph session-title --set {sid:?}` (with `BypassSandbox: true`) to synchronize the Antigravity conversation title."

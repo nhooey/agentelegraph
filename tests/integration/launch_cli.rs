@@ -285,7 +285,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     use agentelegraph::hooks::antigravity::{ConversationStateUpdate, update_conversation_state};
     use agentelegraph::protocol::mcp::{ListSessionsParams, RegisterParams, WaitForMessageParams};
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_exit_hang.sh");
@@ -323,7 +323,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -624,7 +624,7 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
@@ -642,7 +642,7 @@ async fn launch_agy_pty_injects_prompt_only_after_mcp_tools_list() {
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -779,7 +779,7 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::launch::ENV_MCP_READY_FALLBACK_MS;
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
@@ -793,7 +793,7 @@ async fn launch_agy_pty_falls_back_to_inject_prompt_when_tools_list_never_fires(
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -901,7 +901,7 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::launch::ENV_MCP_READY_FALLBACK_MS;
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_mcp_ready.sh");
@@ -911,7 +911,7 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -1355,7 +1355,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::protocol::mcp::{RegisterParams, WaitForMessageParams};
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/mock_agy_exit_hang.sh");
@@ -1369,7 +1369,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -1525,7 +1525,7 @@ async fn launch_agy_pty_strips_non_trailing_interactive_prompt_and_injects_once(
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
     use tokio::net::TcpListener;
 
     let ws = tempfile::tempdir().unwrap();
@@ -1538,7 +1538,7 @@ async fn launch_agy_pty_strips_non_trailing_interactive_prompt_and_injects_once(
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -1770,7 +1770,7 @@ async fn launch_agy_collision_prompt_dash_skips_registration_and_execs_directly(
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::protocol::mcp::RegisterParams;
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().join("demo-collision");
@@ -1781,7 +1781,7 @@ async fn launch_agy_collision_prompt_dash_skips_registration_and_execs_directly(
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -1905,7 +1905,7 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::protocol::mcp::ListSessionsParams;
     use agentelegraph::server::build_router;
-    use agentelegraph::storage::InMemoryStore;
+    use agentelegraph::storage::sqlite::SqliteStore;
 
     let temp = tempfile::tempdir().unwrap();
     let target_bin =
@@ -1916,7 +1916,7 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
         .unwrap()
         .config;
     let broker = BrokerService::new(
-        Box::new(InMemoryStore::new()),
+        Box::new(SqliteStore::open_in_memory().unwrap()),
         config.sessions.clone(),
         config.display.clone(),
     );
@@ -2009,7 +2009,7 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
     );
     let listen_stdout = String::from_utf8_lossy(&listen_out.stdout);
     assert!(
-        listen_stdout.contains("codex-listen") && listen_stdout.contains("wait_for_message"),
+        listen_stdout.contains("codex-listen") && listen_stdout.contains("call `wait`"),
         "expected minimal listen hint, got: {listen_stdout:?}"
     );
     assert!(

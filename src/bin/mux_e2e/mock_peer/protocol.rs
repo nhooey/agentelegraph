@@ -88,7 +88,7 @@ pub(crate) struct RegisterToolResultDto {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct ListSessionsToolResultDto {
     #[serde(default)]
-    pub(super) sessions: Vec<PeerSessionIdDto>,
+    pub(super) items: Vec<PeerSessionIdDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

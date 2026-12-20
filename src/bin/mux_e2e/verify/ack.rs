@@ -9,7 +9,8 @@ use crate::cli::{DriverError, RunConfig};
 use crate::live_verify::{AckToolsCheck, check_ack_tools_screen};
 use crate::reconcile::mux_capture_screen;
 use crate::state::{
-    DesiredSpec, query_sqlite_delivered_message_timing, read_broker_port, session_is_listening,
+    DesiredSpec, query_active_sessions, query_sqlite_delivered_message_timing, read_broker_port,
+    session_is_listening,
 };
 
 /// Classification of a live peer's captured PTY screen while awaiting `ACK_TOOLS=`.
@@ -95,11 +96,10 @@ pub(super) async fn dump_failure_diagnostics(cfg: &RunConfig, desired: &DesiredS
     if let Some(port) = read_broker_port(&cfg.run_dir)
         && let Ok(client) =
             BrokerClient::from_base_url(format!("http://127.0.0.1:{port}"), Duration::from_secs(2))
-        && let Ok(resp) = client.sessions().await
-        && let Ok(body) = resp.body
-        && let Ok(raw) = serde_json::to_string_pretty(&body)
+        && let Ok(sessions) = query_active_sessions(&client).await
+        && let Ok(raw) = serde_json::to_string_pretty(&sessions)
     {
-        eprintln!("=== diagnostic GET /sessions ===\n{raw}");
+        eprintln!("=== diagnostic POST /query (sessions) ===\n{raw}");
     }
 
     if let Ok(screen) = mux_capture_screen(cfg, "broker")
@@ -174,9 +174,8 @@ pub(super) async fn wait_session_listening(
 ) -> Result<(), DriverError> {
     let mut poll_delay = Duration::from_millis(15);
     loop {
-        if let Ok(resp) = client.sessions().await
-            && let Ok(body) = resp.body
-            && session_is_listening(&body.sessions, session_id)
+        if let Ok(sessions) = query_active_sessions(client).await
+            && session_is_listening(&sessions, session_id)
         {
             return Ok(());
         }

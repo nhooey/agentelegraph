@@ -655,7 +655,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
         .unwrap();
 
     // 2. Resumed listen launch reuses cached session_secret, refreshes without 409, and
-    // reports unread_count: 1 plus wait_for_message(timeout_seconds: -1) guidance.
+    // reports unread_count: 1 plus wait(timeout_seconds: -1) guidance.
     let resumed_env = AntigravitySessionStartEnv {
         launch_name: None,
         launch_mode: Some(RegisterMode::Listen),
@@ -674,7 +674,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
         "got: {resumed_msg}"
     );
     assert!(
-        resumed_msg.contains("wait_for_message(timeout_seconds: -1)"),
+        resumed_msg.contains("wait(timeout_seconds: -1)"),
         "got: {resumed_msg}"
     );
     assert!(
@@ -683,7 +683,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
     );
 
     // 2b. Pre-1.5.29 fresh listen launch omits metadata.user_markdown (preventing protobuf
-    // panics), directs parallel session-title + wait_for_message, and deduplicates Turn 1.
+    // panics), directs parallel session-title + wait, and deduplicates Turn 1.
     let legacy_stdin = json!({
         "conversationId": "conv-legacy-1",
         "cwd": ws.path().to_string_lossy(),
@@ -712,7 +712,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
         "got: {legacy_msg}"
     );
     assert!(
-        legacy_msg.contains("wait_for_message(timeout_seconds: -1)"),
+        legacy_msg.contains("wait(timeout_seconds: -1)"),
         "got: {legacy_msg}"
     );
     assert!(

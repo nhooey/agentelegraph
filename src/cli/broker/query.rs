@@ -16,9 +16,9 @@ use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::display::{ColumnAlign, TableColumn};
 use agentelegraph::core::{
     AckState, ClientVendor, CommandEnvelope, DeliveryState, DisplayFormat, MessageFilter,
-    MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RegisterMode,
-    SessionQueryRow, SessionSelector, SummaryBucket, SummaryGroupBy, ThreadSummaryRow, TimestampMs,
-    append_awareness_footer, format_humantime_ms,
+    MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
+    RegisterMode, SessionQueryRow, SessionSelector, SummaryBucket, SummaryGroupBy,
+    ThreadSummaryRow, TimestampMs, append_awareness_footer, format_humantime_ms,
 };
 
 use super::credentials::resolve_credentials_from_env;
@@ -31,7 +31,9 @@ pub struct QueryCliArgs {
     pub view: QueryView,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub peer: Option<String>,
     pub thread: Option<String>,
+    pub since_id: Option<i64>,
     pub session: Option<String>,
     pub vendor: Vec<String>,
     pub workspace: Option<String>,
@@ -214,10 +216,17 @@ pub fn build_query(args: &QueryCliArgs) -> Result<Query, String> {
         .map(|raw| parse_timestamp_ms(raw, "--created-before"))
         .transpose()?;
 
+    let since_id = args
+        .since_id
+        .map(|raw| MessageId::new(raw).map_err(|err| format!("invalid --since-id: {err}")))
+        .transpose()?;
+
     let message_filter = MessageFilter {
         from_session: non_empty_trimmed(args.from.as_deref()),
         to_session: non_empty_trimmed(args.to.as_deref()),
+        peer: non_empty_trimmed(args.peer.as_deref()),
         thread_id: non_empty_trimmed(args.thread.as_deref()),
+        since_id,
         state: args.state.clone(),
         created_after_ms,
         created_before_ms,

@@ -66,7 +66,7 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
     let wait_task = tokio::spawn(async move {
         listener
             .call_tool(
-                "wait_for_message",
+                "wait",
                 json!({
                     "timeout_seconds": -1
                 }),
@@ -101,7 +101,7 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
     let mut sender_reconnected = McpHttpClient::connect(&restarted.base_url, "sender-peer").await;
     sender_reconnected
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "from_session": "sender-peer",
                 "session_secret": sender_secret,
@@ -116,7 +116,7 @@ async fn e2e_broker_graceful_restart_drains_parked_waiter_and_allows_rebind() {
         McpHttpClient::connect(&restarted.base_url, "agy-listener").await;
     let rebind_resp = listener_reconnected
         .call_tool(
-            "wait_for_message",
+            "wait",
             json!({
                 "session_id": "agy-listener",
                 "session_secret": listener_secret,
@@ -188,7 +188,7 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
     // 2. POST /mcp tools/call without explicit `from_session` must restore the bound broker session.
     let send_resp = agy
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "peer-session",
                 "thread_id": "Post-restart session restore",
@@ -201,7 +201,7 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
 
     // 3. Peer also reuses its pre-restart Mcp-Session-Id to receive the message and reply.
     let peer_wait = peer
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .call_tool("wait", json!({ "timeout_seconds": 1 }))
         .await;
     assert_eq!(peer_wait["timed_out"], false);
     assert_eq!(
@@ -210,7 +210,7 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
     );
 
     peer.call_tool(
-        "send_message",
+        "send",
         json!({
             "to_session": "agy-session",
             "thread_id": "Post-restart session restore",
@@ -219,9 +219,7 @@ async fn e2e_broker_restart_restores_persisted_mcp_session_without_reinitialize(
     )
     .await;
 
-    let agy_wait = agy
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 1 }))
-        .await;
+    let agy_wait = agy.call_tool("wait", json!({ "timeout_seconds": 1 })).await;
     assert_eq!(agy_wait["timed_out"], false);
     assert_eq!(agy_wait["echo_rendered"], false);
     assert_eq!(
@@ -304,7 +302,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
 
     coord
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "worker-reclaim",
                 "body": "queued before DELETE /mcp"
@@ -312,19 +310,20 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         )
         .await;
 
-    // 2. Clean exit via DELETE /mcp removes the session from GET /sessions while preserving unread messages.
+    // 2. Clean exit via DELETE /mcp removes the session from POST /query while preserving unread messages.
     let del_status = worker_v1.delete_session().await;
     assert!(del_status.is_success());
 
     let sessions_after_delete: serde_json::Value = http
-        .get(format!("{}/sessions", server.base_url))
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({ "view": "sessions" }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let ids_after_delete: Vec<&str> = sessions_after_delete["sessions"]
+    let ids_after_delete: Vec<&str> = sessions_after_delete["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -332,7 +331,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         .collect();
     assert!(
         !ids_after_delete.contains(&"worker-reclaim"),
-        "exited session must not appear in GET /sessions: {ids_after_delete:?}"
+        "exited session must not appear in POST /query: {ids_after_delete:?}"
     );
 
     // 3. Immediate relaunch under the same session_id without prior secret succeeds with rotated secret.
@@ -353,7 +352,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
     assert_eq!(reg_v2["unread_count"], 1);
 
     let drained_v2 = worker_v2
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained_v2["messages"].as_array().unwrap().len(), 1);
     assert_eq!(drained_v2["echo_rendered"], false);
@@ -373,7 +372,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
 
     coord
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "worker-reclaim",
                 "body": "queued before PTY clean exit"
@@ -406,7 +405,7 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
     assert_eq!(reg_v3["unread_count"], 1);
 
     let drained_v3 = worker_v3
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(drained_v3["messages"].as_array().unwrap().len(), 1);
     assert_eq!(drained_v3["echo_rendered"], false);

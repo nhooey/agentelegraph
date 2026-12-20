@@ -678,19 +678,10 @@ mod tests {
         );
         assert!(stdio_server.get("url").is_none());
         assert_eq!(stdio_server["timeoutSeconds"], -1);
-        for tool in [
-            "register",
-            "list_sessions",
-            "send_message",
-            "revoke_message",
-            "wait_for_message",
-        ] {
+        for tool in ["register", "query", "send", "revoke", "wait", "ack"] {
             assert_eq!(stdio_server["tools"][tool]["eager"], true);
         }
-        assert_eq!(
-            stdio_server["tools"]["wait_for_message"]["background"],
-            "always"
-        );
+        assert_eq!(stdio_server["tools"]["wait"]["background"], "always");
 
         // Explicit --direct-http escape hatch preserves hints and emits Streamable HTTP URL.
         let http_files = plan_setup(
@@ -720,10 +711,7 @@ mod tests {
         assert!(http_server.get("command").is_none());
         assert!(http_server.get("args").is_none());
         assert_eq!(http_server["timeoutSeconds"], -1);
-        assert_eq!(
-            http_server["tools"]["wait_for_message"]["background"],
-            "always"
-        );
+        assert_eq!(http_server["tools"]["wait"]["background"], "always");
 
         for file in http_files.iter().filter(|f| f.path.ends_with(".mcp.json")) {
             let parsed: Value = serde_json::from_str(&file.contents).unwrap();
@@ -795,20 +783,20 @@ mod tests {
                 if file.path.to_string_lossy().contains(".gemini") {
                     assert_eq!(
                         parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)"
+                        "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)"
                     );
                     assert_eq!(
                         parsed["hooks"]["PostToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*(register|wait_for_message)|call_mcp_tool)"
+                        "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)"
                     );
                 } else {
                     assert_eq!(
                         parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "mcp__.*agentelegraph.*(register|wait_for_message)"
+                        "^mcp__.*agentelegraph.*__(register|wait)$"
                     );
                     assert_eq!(
                         parsed["hooks"]["PostToolUse"][0]["matcher"],
-                        "mcp__.*agentelegraph.*(register|wait_for_message)"
+                        "^mcp__.*agentelegraph.*__(register|wait)$"
                     );
                 }
                 if let Some(post_cmd) =

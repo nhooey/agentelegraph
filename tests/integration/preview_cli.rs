@@ -112,4 +112,11 @@ fn preview_cli_respects_columns_and_falls_back_to_80_when_width_unknown() {
         !md.contains("╭─") && !md.contains("├─") && !md.contains("╰─") && !md.contains('▁'),
         "Markdown preview must not draw literal box borders or low-line rules:\n{md}"
     );
+    assert!(
+        md.contains("Registering \"agentelegraph\" (mode=\"listen\", vendor=\"antigravity\")")
+            && md.contains("Listening as \"agentelegraph\"")
+            && md.contains("Sending to \"reviewer-agy\" (thread=\"Round-trip check\")")
+            && md.contains("Querying \"sessions\""),
+        "Markdown preview must render quoted-metadata toolSummary templates:\n{md}"
+    );
 }

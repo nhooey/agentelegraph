@@ -1,24 +1,36 @@
 ---
-state: proposed
+state: implemented
 needs:
   - mcp-catalog-and-envelope
   - uniform-query-cli
 touches:
   - README.md
+  - config/
+  - dev/checks/default.nix
   - docs/
-  - nix/harness-permissions.nix
-  - plugins/antigravity/mcp_config.json
+  - plugins/antigravity/
   - plugins/claude/hooks/hooks.json
-  - plugins/opencode/agentelegraph.ts
+  - plugins/opencode/
   - skills/agentelegraph/SKILL.md
+  - src/bin/live_agents_test/
   - src/bin/mux_e2e/
-  - src/cli/harness/hook/
-  - src/core/display/table.rs
-  - src/hooks/antigravity/
-  - src/hooks/claude/
-  - src/hooks/mod.rs
-  - src/proxy/state.rs
-observed-commit: 9c9f6b6
+  - src/cli/broker/
+  - src/cli/daemon/push_bridge.rs
+  - src/cli/harness/launch/name_prompt.rs
+  - src/client/mod.rs
+  - src/config/model.rs
+  - src/core/display/
+  - src/core/harness/antigravity.rs
+  - src/core/query/mod.rs
+  - src/hooks/
+  - src/launch/
+  - src/protocol/
+  - src/proxy/
+  - src/server/
+  - src/setup/mod.rs
+  - src/storage/sqlite/query/messages.rs
+  - tests/
+  - workarounds/harness/antigravity/src/canaries/cli.rs
 ---
 
 # Breaking refactor migration across plugins, hooks, docs, and E2E tests

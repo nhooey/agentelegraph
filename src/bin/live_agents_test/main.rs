@@ -352,13 +352,7 @@ mod tests {
         let server = &config["mcpServers"]["broker"];
         assert_eq!(server["url"], "http://127.0.0.1:7337/mcp");
         assert_eq!(server["timeoutSeconds"], -1);
-        for tool in [
-            "register",
-            "list_sessions",
-            "send_message",
-            "revoke_message",
-            "wait_for_message",
-        ] {
+        for tool in ["register", "query", "send", "revoke", "wait", "ack"] {
             assert_eq!(server["tools"][tool]["eager"], true);
             assert!(server["tools"][tool].get("background").is_none());
         }

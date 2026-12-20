@@ -71,7 +71,7 @@ async fn zero_config_open_mode_and_explicit_enforce_lockdown_over_http_mcp_and_s
 
     open_a
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "open-bob",
                 "body": "open direct works"
@@ -80,7 +80,7 @@ async fn zero_config_open_mode_and_explicit_enforce_lockdown_over_http_mcp_and_s
         .await;
     open_a
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_filter": { "session_id": "open-*" },
                 "min_recipients": 1,
@@ -154,7 +154,7 @@ async fn zero_config_open_mode_and_explicit_enforce_lockdown_over_http_mcp_and_s
 
     let mcp_denied = locked_a
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_filter": { "session_id": "locked-*" },
                 "min_recipients": 1,
@@ -353,7 +353,7 @@ policy:
 
     let mcp_worker_to_worker = agnes
         .call_tool_raw(
-            "send_message",
+            "send",
             json!({
                 "to_session": "team-codex",
                 "body": "workers cannot message each other directly"
@@ -391,7 +391,7 @@ policy:
 
         let agnes_mcp = agnes
             .call_tool_raw(
-                "send_message",
+                "send",
                 json!({
                     "to_filter": { "session_id": "hank" },
                     "min_recipients": 1,
@@ -438,7 +438,7 @@ policy:
 
         let mixed_mcp = hank
             .call_tool_raw(
-                "send_message",
+                "send",
                 json!({
                     "to_filter": { "session_id": "team-*" },
                     "min_recipients": 1,
@@ -472,7 +472,7 @@ policy:
 
     let role_to_glob_mcp = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "ephemeral-1",
                 "body": "role:coordinator -> ephemeral-?"
@@ -496,7 +496,7 @@ policy:
 
     let worker_reply = agnes
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_session": "hank",
                 "thread_id": "grant-check",
@@ -511,7 +511,7 @@ policy:
     //    succeeds for `dry_run: true` (0 rows added) and `dry_run: false` (2 rows added).
     let dry_ok = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_filter": {
                     "session_id": "team-*",
@@ -530,7 +530,7 @@ policy:
 
     let live_ok = hank
         .call_tool(
-            "send_message",
+            "send",
             json!({
                 "to_filter": {
                     "session_id": "team-*",
@@ -549,22 +549,22 @@ policy:
 
     // Verify vault received 0 messages, while workers & ephemeral received their granted messages.
     let vault_drain = vault
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(vault_drain["messages"].as_array().unwrap().len(), 0);
 
     let agnes_drain = agnes
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(agnes_drain["messages"].as_array().unwrap().len(), 2);
 
     let codex_drain = codex
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(codex_drain["messages"].as_array().unwrap().len(), 2);
 
     let ephemeral_drain = ephemeral
-        .call_tool("wait_for_message", json!({ "timeout_seconds": 0 }))
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
         .await;
     assert_eq!(ephemeral_drain["messages"].as_array().unwrap().len(), 1);
 

@@ -257,16 +257,15 @@ impl McpHttpClient {
         loop {
             let listed = self
                 .call_tool(
-                    "list_sessions",
+                    "query",
                     json!({
-                        "filter": {
-                            "session_id": session_id,
-                            "status": [status]
-                        }
+                        "view": "sessions",
+                        "session_id": session_id,
+                        "status": [status]
                     }),
                 )
                 .await;
-            let present = !listed["sessions"].as_array().unwrap().is_empty();
+            let present = !listed["items"].as_array().unwrap().is_empty();
             if present == expected_present {
                 return;
             }
