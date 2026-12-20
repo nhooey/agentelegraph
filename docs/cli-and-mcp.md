@@ -17,6 +17,8 @@ agentelegraph status --message <message_id>
 agentelegraph status --message <message_id> --json
 agentelegraph query
 agentelegraph query sessions --json
+agentelegraph query sessions --verbose
+agentelegraph query sessions --conversation-id <glob>
 agentelegraph query messages --state pending --no-body
 agentelegraph query threads --limit 25
 agentelegraph query summary --group-by counts_by_state
@@ -59,8 +61,8 @@ Alongside Streamable HTTP MCP at `server.mcp_path` (default `/mcp`), the broker 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /healthz` | Liveness, SQLite readiness, active session count, pending message count, and channel subscriber count. |
-| `POST /query` | Uniform read-only query endpoint across `sessions`, `messages`, `threads`, and `summary` views (`CommandEnvelope<QueryResponse>`, with optional header auth required when `include_body: true` on `messages`). |
-| `POST /sessions/register` | Hook/wrapper session registration with optional `include_recent_messages`. |
+| `POST /query` | Uniform read-only query endpoint across `sessions`, `messages`, `threads`, and `summary` views (`CommandEnvelope<QueryResponse>`, filtering sessions by `conversation_id` and projecting `conversation_id` / `metadata` when present; header auth required when `include_body: true` on `messages`). |
+| `POST /sessions/register` | Hook/wrapper session registration accepting optional `conversation_id`, bounded string `metadata`, and `include_recent_messages`. |
 | `GET /messages/{id}` | Authenticated single-message delivery and acknowledgment status scoped to `from_session` or `to_session` (header auth required). |
 | `POST /messages/{id}/status` | Recipient-only acknowledgment progress update (`accepted`, `started`, `finished`, `failed`, optional `note`). |
 | `POST /messages/send` | Zero-LLM direct or `to_filter` send supporting `idempotency_key`, `require_ack`, `ack_timeout_seconds`, `notify_if_unread_after_seconds`, and `wait_reply_seconds`. |
@@ -72,9 +74,9 @@ Alongside Streamable HTTP MCP at `server.mcp_path` (default `/mcp`), the broker 
 
 Every MCP tool returns a uniform `CommandEnvelope<T>` JSON payload carrying optional `caller_awareness` when the caller has still-pending outbound messages or waiting inbound messages mid-turn.
 
-- **`register`:** Registers or refreshes a session with `vendor`, `workspace`, optional `session_id` (auto-generated if omitted), optional `mode` (`listen`, `on-demand`, `send-only`), optional `description`, optional `supports_claude_channel`, optional `session_secret` (to re-bind across reconnects or claim a permanent `sessions.identities` entry), and optional `include_recent_messages` (capped at `50`); binds the calling Streamable HTTP MCP connection to that `session_id` and returns `session_secret`, `active_peers`, `unread_count`, and optional `recent_messages`.
-- **`query`:** Uniform read-only query tool accepting a flat `view` (`sessions`, `messages`, `threads`, or `summary`, defaulting to `sessions`), session globs and facets (`session_id`, `vendor`, `workspace`, `mode`, `status`, `exclude_self`, `ttl_seconds`), message filters (`from_session`, `to_session`, `thread_id`, `state`, `ack_state`, `ack_expired`, `min_age_seconds`, `max_age_seconds`, `created_after_ms`, `created_before_ms`), plus `group_by`, `sort`, `limit`, and `include_body`; never marks `pending` messages as `delivered`.
-- **`send`:** Persists a message to `to_session` (or multiple matching peers via `to_filter` with required `max_recipients` and optional `min_recipients`/`dry_run`), supports sender-scoped `idempotency_key` deduplication (single-recipient only), opt-in `require_ack` / `ack_timeout_seconds` crash-visible leases, delayed unread alerts via `notify_if_unread_after_seconds` (defaulting to `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), and single-call synchronous replies via `wait_reply_seconds`, enforces additive `policy.grants` when configured, rejects sender spoofing, and immediately wakes any parked `wait` listener or Claude Code channel stream.
+- **`register`:** Registers or refreshes a session with `vendor`, `workspace`, optional `session_id` (auto-generated if omitted), optional `mode` (`listen`, `on-demand`, `send-only`), optional `description`, optional `supports_claude_channel`, optional `session_secret` (to re-bind across reconnects or claim a permanent `sessions.identities` entry), optional `conversation_id`, optional bounded string `metadata`, and optional `include_recent_messages` (capped at `50`); binds the calling Streamable HTTP MCP connection to that `session_id` and returns `session_secret`, `active_peers`, `unread_count`, and optional `recent_messages`.
+- **`query`:** Uniform read-only query tool accepting a flat `view` (`sessions`, `messages`, `threads`, or `summary`, defaulting to `sessions`), session globs and facets (`session_id`, `conversation_id`, `vendor`, `workspace`, `mode`, `status`, `exclude_self`, `ttl_seconds`), message filters (`from_session`, `to_session`, `thread_id`, `state`, `ack_state`, `ack_expired`, `min_age_seconds`, `max_age_seconds`, `created_after_ms`, `created_before_ms`), plus `group_by`, `sort`, `limit`, and `include_body`; returns `conversation_id` and `metadata` on session rows when present and never marks `pending` messages as `delivered`.
+- **`send`:** Persists a message to `to_session` (or multiple matching peers via `to_filter`—including `conversation_id` globs—with required `max_recipients` and optional `min_recipients`/`dry_run`), supports sender-scoped `idempotency_key` deduplication (single-recipient only), opt-in `require_ack` / `ack_timeout_seconds` crash-visible leases, delayed unread alerts via `notify_if_unread_after_seconds` (defaulting to `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), and single-call synchronous replies via `wait_reply_seconds`, enforces additive `policy.grants` when configured, rejects sender spoofing, and immediately wakes any parked `wait` listener or Claude Code channel stream.
 - **`wait`:** Returns pending messages immediately (`timeout_seconds: 0`) or blocks until messages arrive or `timeout_seconds` expires (`-1` or omitted waits indefinitely) for the connection's bound session (or an explicit `session_id` + `session_secret` on a secondary connection), atomically marking returned messages delivered (and re-queueing expired unacknowledged `require_ack` messages first when `messages.redeliver_on_ack_timeout` is enabled).
 - **`revoke`:** Cancels an unread pending message by `message_id` while preserving the audit record in SQLite.
 - **`ack`:** Reports recipient acknowledgment progress (`accepted`, `started`, `finished`, `failed`) with an optional `note` (`<= 500` UTF-8 bytes) for `message_id` without mutating delivery state.
@@ -149,3 +151,43 @@ Every `send` schedules a one-shot unread-timeout alert after `300` seconds by de
 Synthetic unread-timeout alerts render with `display.unread_alert_prefix` (default `"⏳ ❯"`, for example `⏳ ❯ Unread after 5m: 🤖·<to_session>  🔖·<id> (still pending, <recipient_status>)`) and never schedule follow-up alerts, preventing alert loops.
 Alerts are suppressed automatically when the original message is already delivered or revoked, or when the sender is `send-only` or inactive/expired.
 When an unread-timeout alert arrives (or beforehand via `caller_awareness` countdowns), inspect `unread_alert_at` and `unread_alert_sent_at` through `query`, `POST /query`, `agentelegraph query messages`, `agentelegraph messages`, or `agentelegraph unread`, then follow up or call `revoke` if the message is still pending.
+
+## Session correlation, transcripts, and privacy
+
+### `conversation_id` and session `metadata` contract
+
+`register` (MCP and `POST /sessions/register`) accepts optional `conversation_id` (`<= 256` UTF-8 bytes, no control characters) and optional string-to-string `metadata` (`<= 16` entries, keys `<= 64` UTF-8 bytes without leading/trailing whitespace or control characters, values `<= 512` UTF-8 bytes).
+Both fields are returned on `register` (`session` and `active_peers`), MCP `query` (`view: "sessions"`), HTTP `POST /query`, and `agentelegraph query sessions --json` whenever populated, and omitted from JSON payloads when unset or empty.
+On secret-authenticated reconnects or takeovers, omitting `conversation_id` preserves the stored value and supplied `metadata` keys merge on top of stored entries while enforcing the 16-entry cap.
+Filter peers by conversation ID glob with MCP `query` (`conversation_id`), HTTP `POST /query` (`sessions.conversation_id`), `agentelegraph query sessions --conversation-id <glob>`, MCP `send` (`to_filter.conversation_id`), or `agentelegraph send --filter-conversation-id <glob>`.
+Default `agentelegraph query` terminal tables omit long conversation IDs to stay compact; pass `--verbose` (`-v`) to display the `CONVERSATION` column (plus `METADATA` when any matching peer carries metadata).
+
+### Automatic harness injection and fallback
+
+Harness hooks, plugins, and `agentelegraph launch` inject native conversation IDs and safe local multiplexer pane keys (`cmux_pane` from `CMUX_SURFACE_ID`, `cmux_workspace` from `CMUX_WORKSPACE_ID`, and `tmux_pane` from `TMUX_PANE`) without overwriting explicit non-empty values:
+
+| Harness | `conversation_id` source | Auto-injected `metadata` keys | Mechanism |
+| --- | --- | --- | --- |
+| Antigravity CLI | `ANTIGRAVITY_CONVERSATION_ID` (fallback: hook payload `conversationId`) | `cmux_pane`, `cmux_workspace`, `tmux_pane` | `PreToolUse` `"overwrite"` and HTTP pre-registration |
+| Claude Code | Hook payload `session_id` | `transcript_path`, `cmux_pane`, `cmux_workspace`, `tmux_pane` | `PreToolUse` `"updatedInput"` and HTTP pre-registration |
+| OpenCode | `input.sessionID` | — | `tool.execute.before` and `session.created` plugin hooks |
+| Codex | `CODEX_THREAD_ID` (fallback: rollout session ID under `$CODEX_HOME/sessions/`) | `rollout_path`, `cmux_pane`, `cmux_workspace`, `tmux_pane` | Rollout extraction wired through `agentelegraph launch` |
+
+Hook metadata sanitization strips control sockets (`CMUX_SOCKET_PATH`, `TMUX`) and secret-like keys (`secret`, `token`, `password`, `credential`, `api_key`, `auth`, `bearer`, `cookie`, `csrf`).
+When hooks are inactive or harness environment variables are absent, `conversation_id` and `metadata` remain optional and `register` succeeds cleanly without them.
+
+### Coordinator transcript resolution and status-line joins
+
+Local coordinators and status-line tools inspect peers via `query` (`view: "sessions"`), `POST /query`, or `agentelegraph query sessions --json` to resolve transcripts and join rows deterministically:
+
+- **Antigravity CLI:** Resolve the peer transcript read-only at `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (relative to `$HOME` or the configured Antigravity app-data directory) without granting `--mode auto`, and render local clickable `conversation://<conversation_id>` links in coordinator summaries.
+- **Claude Code:** Open the local JSONL transcript path reported in `metadata.transcript_path` when present.
+- **Codex:** Open the local rollout JSONL path reported in `metadata.rollout_path` when present.
+- **Multiplexer and status-line join keys:** Join `cmux` pane inventories and status-line rows onto live broker sessions using `conversation_id` as the primary key and `(workspace, session_id)` as the fallback when `conversation_id` is absent.
+
+### Local privacy guardrails
+
+> [!IMPORTANT]
+> `conversation_id` and session `metadata` stay inside the local user-owned SQLite database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default, or an explicitly configured private VPN per [Networking](networking.md)).
+> Broker `tracing` logs never dump arbitrary session `metadata` values or `session_secret` values at `INFO` level.
+> Never copy local conversation IDs, transcript paths, or home-directory paths into public git commits, pull requests, issues, or external logs.

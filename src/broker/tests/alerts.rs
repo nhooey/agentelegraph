@@ -74,7 +74,6 @@ async fn register_session(broker: &BrokerService, id: &str, mode: Option<Registe
                 session_secret: None,
                 mode,
                 include_recent_messages: None,
-                ..RegisterParams::default()
             },
             None,
             None,
@@ -625,7 +624,6 @@ async fn run_send_only_suppression_suite(store_factory: impl Fn() -> Box<dyn Bro
                 session_secret: Some(sender_secret.clone()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
-                ..RegisterParams::default()
             },
             None,
             None,

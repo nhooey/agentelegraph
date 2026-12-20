@@ -69,6 +69,7 @@ See [Harnesses & launching](docs/harnesses.md) for the full capabilities matrix 
 - **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), Codex, and desktop apps (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`).
 - **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `storage.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
 - **Synchronized session naming:** Keeps broker `session_id`, native conversation title, and terminal/multiplexer tab title (`cmux`, `tmux`, or OSC 2) in sync on launch and after `/rename`, with pre-launch collision prompts and `<repo>: <topic>` shorthand.
+- **Peer correlation and transcript metadata:** Automatically attaches optional `conversation_id` and bounded string `metadata` (including `cmux_pane`, `cmux_workspace`, `tmux_pane`, `transcript_path`, and `rollout_path`) on `register` across Antigravity CLI, Claude Code, OpenCode, and Codex for deterministic coordinator transcript lookup and status-line joins.
 - **Uniform query and piggybacked awareness:** One read-only `query` surface across MCP (`query`), HTTP (`POST /query`), and CLI (`agentelegraph query`, `unread`, `messages`, `activity`) spanning sessions, messages, threads, and summary aggregations, plus synchronous `caller_awareness` footers surfacing pending outbound messages (with unread-alert countdowns) and mid-turn inbound unreads on every command.
 - **Unread timeout alerts:** Delayed one-shot alerts notify the sender when a queued message stays pending past `notify_if_unread_after_seconds` (default `300` seconds via `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), rendering with `display.unread_alert_prefix` and suppressing alert loops as well as delivered, revoked, `send-only`, or inactive sends.
 - **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`query`, `unread`, `messages`, `activity`, `send`, `wait`, `revoke`, `ack`, `status`).
@@ -162,12 +163,19 @@ agentelegraph activity
 agentelegraph preview
 ```
 
+## Session correlation and local privacy
+
+Harnesses automatically inject their native `conversation_id` (Antigravity `ANTIGRAVITY_CONVERSATION_ID` / hook payload `conversationId`, Claude Code `session_id`, OpenCode `input.sessionID`, and Codex `CODEX_THREAD_ID`) plus safe local `metadata` (`cmux_pane`, `cmux_workspace`, `tmux_pane`, Claude `transcript_path`, and Codex `rollout_path`) during `register`, while omitting both cleanly when hooks are inactive.
+Coordinators and status-line tools query peers via MCP `query` (`view: "sessions"`), HTTP `POST /query`, or `agentelegraph query sessions --json` / `--verbose` / `--conversation-id <glob>` to join rows deterministically on `conversation_id` (falling back to `(workspace, session_id)`), open Antigravity transcripts read-only at `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (with local `conversation://<conversation_id>` links and without granting `--mode auto`), or open Claude `metadata.transcript_path` and Codex `metadata.rollout_path`.
+`conversation_id` and session `metadata` remain strictly inside the local user-owned SQLite database (`0o600` file inside a `0o700` XDG data directory) over loopback (`127.0.0.1` by default, or an explicitly configured private VPN per [Networking](docs/networking.md)).
+Never copy local conversation IDs, transcript paths, or home-directory paths into public git commits, pull requests, issues, or external logs.
+
 ## Documentation
 
 | Guide | Covers |
 | --- | --- |
 | [Harnesses & launching](docs/harnesses.md) | CLI coding harnesses vs. desktop apps, full capabilities matrix, `claude-desktop` setup, register modes, pre-launch collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
-| [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, broker/CLI subcommands, breaking-change migration table, configuration layering, and `caller_awareness` display customization. |
+| [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, session `conversation_id` / `metadata` correlation and local privacy guardrails, broker/CLI subcommands, breaking-change migration table, configuration layering, and `caller_awareness` display customization. |
 | [Multi-bot workflows](docs/multi-bot-workflows.md) | Permanent identities and cross-vendor handoffs, conversation history retrieval, idempotent retries, explicit acknowledgments, crash-visible ack leases, additive `policy.grants` + `roles`, and `agentelegraph activity`. |
 | [Networking](docs/networking.md) | Sharing one broker across machines via loopback + `tailscale serve --tcp` (or SSH `-L`) vs. direct Tailscale/WireGuard VPN interface binding, secondary host wiring, and the network-layer security boundary. |
 | [Development & testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |
