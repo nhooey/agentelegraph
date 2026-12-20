@@ -2,7 +2,6 @@
 state: proposed
 needs:
   - 06 Plugin runtime and config/goal
-  - 05 Unread timeout alerts/goal
   - storage-capability-contract
   - broker-store-boundary
   - external-storage-store
@@ -17,7 +16,7 @@ observed-commit: 9c9f6b6
 ## Observed state
 
 Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/storage/sqlite/`) and test-only `InMemoryStore` (`src/storage/mod.rs`), while `StorageError` embeds `rusqlite::Error` directly and `BrokerStore` methods are synchronous under a `tokio::sync::Mutex` in `BrokerService` (`src/broker/`).
-`BrokerStore` already includes `mark_session_exited`, `drain_matching_reply`, `revoke_message`, `mcp_sessions` persistence (`load_mcp_session`, `save_mcp_session`, `bind_mcp_session`, `delete_mcp_session`), and multi-bot reliability/observability operations (idempotent sends, message history, acknowledgments, ack leases, and `activity_snapshot`), while upstream plans add `query`, `caller_awareness`, and `claim_due_unread_alerts`, yet no `storage/*` JSON-RPC wire contract, async `StorageBackend` boundary, supervised `ExternalPluginStore`, or black-box storage conformance suite exists.
+`BrokerStore` already includes `mark_session_exited`, `drain_matching_reply`, `revoke_message`, `query`, `caller_awareness`, `claim_due_unread_alerts`, `mcp_sessions` persistence (`load_mcp_session`, `save_mcp_session`, `bind_mcp_session`, `delete_mcp_session`), and multi-bot reliability/observability operations (idempotent sends, message history, acknowledgments, ack leases, and `activity_snapshot`), yet no `storage/*` JSON-RPC wire contract, async `StorageBackend` boundary, supervised `ExternalPluginStore`, or black-box storage conformance suite exists.
 
 ## Non-goals
 
@@ -37,9 +36,9 @@ Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/
 
 ## Architecture and domain split
 
-This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) and [Unread timeout alerts](../05%20Unread%20timeout%20alerts/_0-overview.md) (on top of the uniform `query` and `caller_awareness` store boundary in `src/storage/mod.rs`) so the external storage RPC wire contract and conformance suite are defined once against the final `BrokerStore` surface:
+This plan builds on [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md) (on top of the landed `query`, `caller_awareness`, and `claim_due_unread_alerts` store boundary in `src/storage/mod.rs`) so the external storage RPC wire contract and conformance suite are defined once against the final `BrokerStore` surface:
 
-- **Protocol:** v1 `storage/*` JSON-RPC 2.0 wire contract covering `health_metrics`, `register` (with `mode` and any optional Plan `10` session metadata), `mark_session_exited`, `verify_session_secret`, `get_session`, `query`, `caller_awareness`, `send_message` (with `unread_alert_at` plus idempotency and ack-lease fields), `drain_unread`, `drain_matching_reply`, `revoke_message`, `claim_due_unread_alerts`, `prune_expired`, `mcp_sessions` persistence, and multi-bot operations (`list_messages`, `ack_message`, `get_message`, ack leases, `activity_snapshot`).
+- **Protocol:** v1 `storage/*` JSON-RPC 2.0 wire contract covering `health_metrics`, `register` (with `mode`, optional `conversation_id`, and `metadata`), `mark_session_exited`, `verify_session_secret`, `get_session`, `query`, `caller_awareness`, `send_message` (with `unread_alert_at` plus idempotency and ack-lease fields), `drain_unread`, `drain_matching_reply`, `revoke_message`, `claim_due_unread_alerts`, `prune_expired`, `mcp_sessions` persistence, and multi-bot operations (`list_messages`, `ack_message`, `get_message`, ack leases, `activity_snapshot`).
 - **Runtime:** backend-agnostic `StorageError` and async `StorageBackend` boundary keeping built-in SQLite at zero IPC via `spawn_blocking`, plus `ExternalPluginStore` adapting `SupervisedPluginClient` to `StorageBackend`.
 - **Broker:** active backend resolution in `run_server` (`plugins.storage.backend`), `/healthz` `503` degraded reporting, `--storage-backend` CLI wiring, graceful child shutdown, and end-to-end Streamable HTTP MCP testing with a subprocess storage plugin.
 - **Conformance:** reusable black-box storage contract, concurrency, restart/SIGKILL durability, and `proptest` differential suite (`src/storage/conformance.rs`, building on `src/storage/contract_tests.rs` and `tests/integration/store_differential/`), plus `--domain storage` and `--persistent-dir` support in `agentelegraph plugin verify`.
@@ -48,7 +47,6 @@ This plan converges on the outputs of [Plugin runtime and config](../06%20Plugin
 ```mermaid
 flowchart LR
   runtime["Plugin runtime and config"]
-  alerts["Unread timeout alerts"]
   contract["Protocol (storage/* contract)"]
   boundary["Runtime (async StorageBackend and SQLite)"]
   external["Runtime (ExternalPluginStore)"]
@@ -57,7 +55,6 @@ flowchart LR
   packaging["Packaging (Nix module and plugin guide)"]
 
   runtime --> contract
-  alerts --> contract
   contract --> boundary
   boundary --> external
   boundary --> broker

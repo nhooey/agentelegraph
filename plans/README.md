@@ -7,12 +7,10 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 
 | Plan | Ownership boundary |
 | --- | --- |
-| [05 Unread timeout alerts](05%20Unread%20timeout%20alerts/_0-overview.md) | Delayed "not-read" notifications for pending peer messages (`migrations/0012_unread_timeout_alerts.sql`) built on the uniform `query` and MCP `send` surface (extending the `messages:` config section), with durable at-most-once alert scheduling, anti-loop safety invariants, and compact alert rendering. |
 | [06 Plugin runtime and config](06%20Plugin%20runtime%20and%20config/_0-overview.md) | General stdio JSON-RPC 2.0 / NDJSON wire contract and supervision (`plugin-wire-runtime`, introduced alongside the first consumer in Plan `07`/`08`), layered `plugins:` YAML validation over `cli-plugin-config`, and base `services.agentelegraph.plugins` Nix module wiring. |
 | [07 Multiplexer plugins](07%20Multiplexer%20plugins/_0-overview.md) | Bidirectional `multiplexer/*` capability contract (`detect`, `set_title`, optional `notify` and `status_badge`), bundled `cmux` and `tmux` plugins replacing hardcoded core/OpenCode invocations, `agentelegraph plugin verify` multiplexer conformance, and Nix module wiring. |
-| [08 Storage plugins](08%20Storage%20plugins/_0-overview.md) | `storage/*` capability contract aligned with the complete `BrokerStore` surface (`mcp_sessions`, uniform `query`/`caller_awareness`, unread alerts, multi-bot reliability/observability, and Plan `10` metadata), async `StorageBackend` boundary with built-in SQLite, supervised `ExternalPluginStore`, storage conformance and differential property suite, Nix module wiring, and external plugin authoring guide. |
+| [08 Storage plugins](08%20Storage%20plugins/_0-overview.md) | `storage/*` capability contract aligned with the complete `BrokerStore` surface (`mcp_sessions`, uniform `query`/`caller_awareness`, unread alerts, session `conversation_id`/`metadata`, and multi-bot reliability/observability), async `StorageBackend` boundary with built-in SQLite, supervised `ExternalPluginStore`, storage conformance and differential property suite, Nix module wiring, and external plugin authoring guide. |
 | [09 Long-tail verification and formal methods](09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md) | Independent pick-and-choose deep verification investments placed intentionally last: adding `crates/agentelegraph-core` to the existing Cargo workspace, embedded `stateright` protocol models, seeded virtual-clock Deterministic Simulation Testing (reusing `src/broker/clock.rs`), and targeted `cargo-mutants` in `devshells.analysis` plus fixture-based skill/hook evals. |
-| [10 Peer conversation ID and transcript metadata](10%20Peer%20conversation%20ID%20and%20transcript%20metadata/_0-overview.md) | Optional `conversation_id` and extensible session `metadata` (`migrations/0013_session_metadata.sql`) persisted on `register` and returned by `list_sessions` / `query`, automatic harness injection (`ANTIGRAVITY_CONVERSATION_ID`, Claude Code, OpenCode, Codex), coordinator transcript and `cmux` / `agentree-statusline` correlation without `--mode auto`, and local privacy guardrails aligned with `docs/networking.md`. |
 | [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Programmatic hook pre-registration, race-free reconnect proxying (`agentelegraph mcp-proxy`), single-call synchronous replies (`wait_reply_seconds`) and CLI fast paths, zero-echo programmatic rendering, multi-driver `PushChannelRegistry` with App sidecar bridge, and upstream-gated `antigravity-native-push-delivery`. |
 
 ## SQLite migration reservations
@@ -21,30 +19,22 @@ Every active plan reserves non-overlapping sequential migration numbers after la
 
 | Migration(s) | Owner | Purpose |
 | --- | --- | --- |
-| `0001`–`0011` | Landed (`master`) | Initial schema, `mode`, `revoked` status, `mcp_sessions`, `exited_at_ms`, idempotency keys (`0007`), message history indexes (`0008`), ack status (`0009`), ack leases (`0010`), and state-prefixed/`created_at` query indexes (`0011`). |
-| `0012` | [05 Unread timeout alerts](05%20Unread%20timeout%20alerts/_0-overview.md) | `unread_alert_at` and `unread_alert_sent_at` columns and partial index (`0012_unread_timeout_alerts.sql`). |
-| `0013` | Landed (`master`; [10 Peer conversation ID and transcript metadata](10%20Peer%20conversation%20ID%20and%20transcript%20metadata/_0-overview.md)) | `conversation_id` and `metadata_json` session columns and index (`0013_session_metadata.sql`). |
+| `0001`–`0013` | Landed (`master`) | Initial schema, `mode`, `revoked` status, `mcp_sessions`, `exited_at_ms`, idempotency keys (`0007`), message history indexes (`0008`), ack status (`0009`), ack leases (`0010`), state-prefixed/`created_at` query indexes (`0011`), unread-timeout alert timestamps and partial index (`0012`), and session `conversation_id`/`metadata_json` columns and index (`0013`). |
 
 ## Portfolio dependency map
 
-Core feature tracks (`05` and `06`–`07` in parallel) converge on `08 Storage plugins`, while `09 Long-tail verification and formal methods` holds independent deeper verification leaves, `10 Peer conversation ID and transcript metadata` adds an independent session-identity metadata track aligned with `08`, and `11 Programmatic and low-turn messaging` tracks low-turn messaging and upstream-gated native push delivery alongside `10`:
+Plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, while `09 Long-tail verification and formal methods` holds independent deeper verification leaves and `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise:
 
 ```mermaid
 flowchart LR
-  p05["05 Unread timeout alerts"]
   p06["06 Plugin runtime and config"]
   p07["07 Multiplexer plugins"]
   p08["08 Storage plugins"]
   p09["09 Long-tail verification and formal methods"]
-  p10["10 Peer conversation ID and transcript metadata"]
   p11["11 Programmatic and low-turn messaging"]
 
-  p05 --> p08
   p06 --> p07
   p06 --> p08
-  p05 --> p09
-  p10 -.->|"carries into"| p08
-  p11 -.->|"uses metadata from"| p10
 ```
 
 ## CLI commands
