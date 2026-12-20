@@ -26,4 +26,4 @@ observed-commit: 9c9f6b6
 
 - Create `src/storage/external.rs` implementing `ExternalPluginStore` on top of `SupervisedPluginClient` and `src/storage/protocol.rs`.
 - Export `pub mod external;` and wire `ExternalPluginStore` into the unified `StorageBackend` boundary in `src/storage/mod.rs`.
-- Add integration tests using a lightweight test plugin executable verifying `initialize` `options` delivery, all `storage/*` operations (including `mark_session_exited`, `drain_matching_reply`, `query`, `caller_awareness`, `claim_due_unread_alerts`, `revoke_message`, `mcp_sessions`, and any landed Plan `12` operations), typed `DomainError` round-tripping, timeout handling, crash restart recovery, and graceful shutdown.
+- Add integration tests using a lightweight test plugin executable verifying `initialize` `options` delivery, all `storage/*` operations (including `mark_session_exited`, `drain_matching_reply`, `query`, `caller_awareness`, `claim_due_unread_alerts`, `revoke_message`, `mcp_sessions`, and multi-bot reliability/observability operations), typed `DomainError` round-tripping, timeout handling, crash restart recovery, and graceful shutdown.

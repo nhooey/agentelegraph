@@ -26,7 +26,7 @@ Because peers do not advertise their local conversation IDs through the broker, 
 ## Rabbit holes
 
 > [!WARNING]
-> Do not allow session `metadata` or `conversation_id` schema additions to push the flat Draft 2020-12 MCP tool catalog past its compact byte budget (`<= 4,500 B` across Plans `04`, `10`, and `12`), or Antigravity CLI's 20k-token customization budget will silently evict `agentelegraph` tools.
+> Do not allow session `metadata` or `conversation_id` schema additions to push the flat Draft 2020-12 MCP tool catalog past its compact byte budget (`<= 4,500 B` across the consolidated six-tool catalog and session metadata additions), or Antigravity CLI's 20k-token customization budget will silently evict `agentelegraph` tools.
 
 - Do not store unbounded blobs, raw transcript text, or secret tokens in session `metadata`; enforce strict key/value count and byte-length caps in `src/core/model/session.rs` so `list_sessions` and `register`'s `active_peers` stay fast and compact.
 - Do not fail `register` when a harness does not expose a conversation ID (for example, standalone CLI calls, custom vendors, or environments where `ANTIGRAVITY_CONVERSATION_ID` is unset); `conversation_id` and `metadata` must always remain optional and preserve existing values on secret-authenticated reconnects when omitted.
@@ -34,7 +34,7 @@ Because peers do not advertise their local conversation IDs through the broker, 
 
 ## Architecture and domain split
 
-- **Storage:** extend `SessionRecord`, `PeerSummary`, `RegisterInput`, and `SessionFilter` with optional `conversation_id` and bounded `metadata: BTreeMap<String, String>`, add SQLite migration `migrations/0013_session_metadata.sql` (strictly after Plan `12`'s `0007`–`0010`, Plan `04`'s `0011`, and Plan `05`'s `0012`) adding `conversation_id` (indexed) and `metadata_json` to `sessions`, and keep `SqliteStore` and `InMemoryStore` in parity.
+- **Storage:** extend `SessionRecord`, `PeerSummary`, `RegisterInput`, and `SessionFilter` with optional `conversation_id` and bounded `metadata: BTreeMap<String, String>`, add SQLite migration `migrations/0013_session_metadata.sql` (strictly after landed `0007`–`0011` and Plan `05`'s `0012`) adding `conversation_id` (indexed) and `metadata_json` to `sessions`, and keep `SqliteStore` and `InMemoryStore` in parity.
 - **Protocol:** expose optional `conversation_id` and `metadata` on MCP `register`, return them on `register` (`session` and `active_peers`) and `list_sessions` (with optional `conversation_id` filter predicate), mirror them across HTTP (`POST /sessions/register`, `GET /sessions`), `BrokerService`, `BrokerClient`, and CLI `agentelegraph sessions` (`--json` and table output).
 - **Harnesses:** automatically inject `ANTIGRAVITY_CONVERSATION_ID` (and peer harness conversation/transcript IDs for Claude Code, OpenCode, and Codex) during `register` via `PreToolUse` hooks, the OpenCode plugin, `agentelegraph launch`, and `skills/agentelegraph/SKILL.md`.
 - **Coordinator:** define the coordinator and status-line consumption contract for resolving Antigravity `transcript.jsonl` paths, rendering clickable `conversation://<id>` links, correlating `cmux` panes and `agentree-statusline` rows without `--mode auto`, and enforcing local loopback-only privacy guardrails.

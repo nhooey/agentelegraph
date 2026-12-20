@@ -25,7 +25,7 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-Harness plugins, Rust hooks, permissions, documentation, and E2E drivers hardcode the legacy MCP tool names (`list_sessions`, `send_message`, `revoke_message`, `wait_for_message`, plus Plan `12`'s `ack_message`), `GET /sessions`, and `agentelegraph sessions`:
+Harness plugins, Rust hooks, permissions, documentation, and E2E drivers hardcode the legacy MCP tool names (`list_sessions`, `send_message`, `revoke_message`, `wait_for_message`, `ack_message`), `GET /sessions`, and `agentelegraph sessions`:
 
 - `plugins/antigravity/mcp_config.json` lists `list_sessions`, `send_message`, `revoke_message`, and `wait_for_message`.
 - `plugins/claude/hooks/hooks.json` matches `mcp__.*agentelegraph.*wait_for_message`.
@@ -35,7 +35,7 @@ Harness plugins, Rust hooks, permissions, documentation, and E2E drivers hardcod
 
 ## Desired state
 
-- Every harness plugin, hook, proxy rule, and permission allow-list targets the consolidated MCP surface (`register`, `query`, `send`, `revoke`, `wait`, plus `ack` when Plan `12` is present) with zero stale legacy tool-name matchers:
+- Every harness plugin, hook, proxy rule, and permission allow-list targets the consolidated MCP surface (`register`, `query`, `send`, `revoke`, `wait`, `ack`) with zero stale legacy tool-name matchers:
   - `plugins/antigravity/mcp_config.json` configures `register`, `query`, `send`, `revoke`, `wait`, and `ack` (preserving `background: always` and `timeoutSeconds: -1` on `wait`).
   - `plugins/claude/hooks/hooks.json`, `src/hooks/` (`mod.rs`, `claude/`, `antigravity/`), `src/cli/harness/hook/`, and `src/proxy/state.rs` match `wait` (and `register` / `query` / `send` / `revoke` / `ack`) and handle `CommandEnvelope` payloads including optional `caller_awareness`.
   - `plugins/opencode/agentelegraph.ts` invokes and intercepts `wait` cleanly.

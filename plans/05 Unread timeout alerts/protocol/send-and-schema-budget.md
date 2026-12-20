@@ -22,7 +22,7 @@ observed-commit: 9c9f6b6
   - `None` (omitted): falls back to `messages.default_unread_alert_after_seconds` (default `300` seconds).
   - `Some(0)`: explicitly disables the unread timeout alert for fire-and-forget messages.
   - `Some(n)` (`n > 0`): schedules a single unread alert at `now.saturating_add_secs(n)`.
-- The `send` schema keeps its field description and flat Draft 2020-12 JSON Schema compact so the full consolidated MCP catalog (including Plan `12`'s `ack` tool) stays at or below `4,500` bytes and Antigravity CLI's 20k-token customization budget never evicts `agentelegraph` tools.
+- The `send` schema keeps its field description and flat Draft 2020-12 JSON Schema compact so the full consolidated six-tool MCP catalog (including `ack`) stays at or below `4,500` bytes and Antigravity CLI's 20k-token customization budget never evicts `agentelegraph` tools.
 - `SendMessageInput` carries `unread_alert_at: Option<TimestampMs>`, and `MessageRecord` and `MessageQueryRow` expose `unread_alert_at: Option<TimestampMs>` and `unread_alert_sent_at: Option<TimestampMs>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`, while `PendingOutboundSummary.unread_alert_in_seconds` computes the remaining countdown when an alert deadline is pending.
 
 ## Transition

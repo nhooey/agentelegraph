@@ -9,6 +9,14 @@ nix flake check
 
 Enter the default development shell with `nix develop` (or `direnv`), or enter the opt-in analysis shell with `nix develop .#analysis` (includes `ast-grep`, `cargo-audit`, `cargo-bloat`, `cargo-deny`, `cargo-llvm-cov`, `cargo-llvm-lines`, `cargo-machete`, and `tokei`).
 
+## Guardrails and architectural boundaries
+
+- **Static lints and offline dependency hygiene:** `Cargo.toml` enforces `#![forbid(unsafe_code)]` alongside `unwrap_used`, `expect_used`, `panic`, and `wildcard_enum_match_arm` Clippy denies, while `clippy.toml` bans raw `reqwest::Client::new` / `reqwest::get` (use `BrokerClient` or `McpHttpClient` with `.no_proxy()`), `std::thread::sleep` in async code, raw `std::fs::write` (use `crate::util::fs`), and direct `std::time::SystemTime::now` (use `crate::util::now_unix_ms` or `BrokerService`'s injectable `Clock`).
+  `nix flake check` runs `cargo-machete` and offline `cargo-deny` (`deny.toml` covering licenses and duplicate crates), intentionally excluding network-dependent `cargo-audit` so sandboxed checks remain deterministic.
+- **Crate-adoption invariants:** Cross-platform XDG paths use `etcetera::base_strategy::Xdg` rather than `dirs` so macOS and Linux share identical `~/.config`, `~/.cache`, and `~/.local/state` locations, glob filtering uses `wildmatch` rather than `globset` to preserve infallible `*`/`?` semantics on workspace paths containing `[` or `{`, and test/mock MCP HTTP calls use the raw `McpHttpClient` rather than `rmcp`'s high-level `client` feature to test low-level JSON-RPC, header, and SSE edge cases directly.
+- **Internal `HarnessAdapter` boundary:** Coding harnesses (`antigravity`, `claude-code`, `codex`, `opencode`) remain an internal Rust `HarnessAdapter` trait (`src/core/harness/`) rather than external stdio JSON-RPC plugins so interactive hooks stay within a `< 50 ms` latency budget and PTY launch orchestration retains direct in-process byte-stream access.
+- **Deterministic test architecture:** Integration tests link as one consolidated `tests/integration.rs` binary, unit tests use `tokio::time::pause()` virtual time and `SqliteStore::open_in_memory()`, `src/storage/contract_tests.rs` and `tests/integration/store_differential/` verify `InMemoryStore`/`SqliteStore` parity alongside chunk-boundary `proptest` suites, and the Display IR (`src/core/display/ir.rs`) pairs typed unit assertions with minimal `insta` golden snapshots (including `mcp_tool_catalog.snap` enforcing the flat Draft 2020-12 `<= 4,500 B` MCP catalog cap).
+
 ## Live four-agent integration test
 
 Run a real end-to-end ring relay across Nix-packaged `claude`, `agy`, `codex`, and `opencode` CLIs against an ephemeral local broker and temporary SQLite database:

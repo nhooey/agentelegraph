@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 03 Deterministic guardrails/goal
 touches:
   - dev/flake-module.nix
   - mutants.toml
