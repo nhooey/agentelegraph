@@ -20,6 +20,7 @@ async fn spoofing_another_session_is_rejected() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -38,6 +39,7 @@ async fn spoofing_another_session_is_rejected() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

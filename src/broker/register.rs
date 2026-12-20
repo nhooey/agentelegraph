@@ -1,7 +1,5 @@
 //! Session registration and reclamation flow.
 
-use std::collections::BTreeMap;
-
 use rmcp::service::{Peer, RoleServer};
 use uuid::Uuid;
 
@@ -9,7 +7,8 @@ use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
     ClientVendor, CommandEnvelope, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
     RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
-    format_registration_with_style, normalize_optional_text,
+    format_registration_with_style, normalize_optional_text, validate_conversation_id,
+    validate_session_metadata,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
@@ -46,6 +45,8 @@ impl BrokerService {
         let static_identity = resolved_identity.map(ResolvedStaticIdentity::policy);
         let description = normalize_optional_text(params.description.as_deref())
             .or_else(|| resolved_identity.and_then(|identity| identity.description.clone()));
+        let conversation_id = validate_conversation_id(params.conversation_id.as_deref())?;
+        let metadata = validate_session_metadata(&params.metadata)?;
 
         let include_recent_limit = params
             .include_recent_messages
@@ -61,8 +62,8 @@ impl BrokerService {
                 vendor,
                 workspace: workspace.into_inner(),
                 description,
-                conversation_id: None,
-                metadata: BTreeMap::new(),
+                conversation_id,
+                metadata,
                 supports_claude_channel,
                 mode,
                 caller_already_bound,

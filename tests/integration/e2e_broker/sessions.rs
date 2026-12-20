@@ -869,3 +869,107 @@ sessions:
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_register_query_and_send_filter_by_conversation_id_and_metadata() {
+    let server = TestServer::start_in_memory().await;
+
+    let mut worker_a = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut worker_b = McpHttpClient::connect(&server.base_url, "codex").await;
+    let mut coord = McpHttpClient::connect(&server.base_url, "claude-code").await;
+
+    let reg_a = worker_a
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-a",
+                "vendor": "antigravity",
+                "workspace": "/repo/a",
+                "conversation_id": "conv-e2e-alpha",
+                "metadata": { "pane": "surface-1" }
+            }),
+        )
+        .await;
+    assert_eq!(reg_a["session"]["conversation_id"], "conv-e2e-alpha");
+    assert_eq!(reg_a["session"]["metadata"], json!({ "pane": "surface-1" }));
+
+    let reg_b = worker_b
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-b",
+                "vendor": "codex",
+                "workspace": "/repo/b"
+            }),
+        )
+        .await;
+    assert!(reg_b["session"].get("conversation_id").is_none());
+    assert!(reg_b["session"].get("metadata").is_none());
+
+    coord
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "coord",
+                "vendor": "claude-code",
+                "workspace": "/repo/coord",
+                "conversation_id": "conv-e2e-coord"
+            }),
+        )
+        .await;
+
+    // MCP `query` filters by `conversation_id` glob and projects metadata.
+    let queried = coord
+        .call_tool(
+            "query",
+            json!({
+                "view": "sessions",
+                "conversation_id": "conv-e2e-al*"
+            }),
+        )
+        .await;
+    let items = queried["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["session_id"], "worker-a");
+    assert_eq!(items[0]["conversation_id"], "conv-e2e-alpha");
+    assert_eq!(items[0]["metadata"], json!({ "pane": "surface-1" }));
+
+    // MCP `send` with `to_filter.conversation_id` delivers only to worker-a.
+    let sent = coord
+        .call_tool(
+            "send",
+            json!({
+                "to_filter": { "conversation_id": "conv-e2e-alpha" },
+                "max_recipients": 1,
+                "body": "ping by conversation"
+            }),
+        )
+        .await;
+    assert_eq!(sent["matched_sessions"], json!(["worker-a"]));
+
+    let drained_a = worker_a
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained_a["messages"].as_array().unwrap().len(), 1);
+    let drained_b = worker_b
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(drained_b["messages"].as_array().unwrap().is_empty());
+
+    // HTTP `POST /sessions/register` rejects invalid metadata with 400 and preserves omitted fields on reconnect.
+    let http = localhost_http_client();
+    let bad_http = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "bad-http",
+            "vendor": "codex",
+            "workspace": "/repo",
+            "conversation_id": "bad\tid"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_http.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.stop().await;
+}

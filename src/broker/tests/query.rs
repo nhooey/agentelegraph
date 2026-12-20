@@ -67,6 +67,7 @@ async fn register_peer(
                 session_secret: secret.map(ToOwned::to_owned),
                 mode: Some(mode),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

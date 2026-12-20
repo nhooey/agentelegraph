@@ -356,6 +356,8 @@ mod tests {
             vendor: "antigravity".to_owned(),
             workspace: "/repo".to_owned(),
             description: Some("hook pre-registration".to_owned()),
+            conversation_id: Some("conv-http-1".to_owned()),
+            metadata: std::collections::BTreeMap::from([("pane".to_owned(), "pane-1".to_owned())]),
             supports_claude_channel: Some(false),
             session_secret: None,
             mode: Some(RegisterMode::OnDemand),
@@ -363,12 +365,30 @@ mod tests {
         };
         let req_json = serde_json::to_value(&request).unwrap();
         assert_eq!(req_json["session_id"], "agy-http");
+        assert_eq!(req_json["conversation_id"], "conv-http-1");
+        assert_eq!(
+            req_json["metadata"],
+            serde_json::json!({ "pane": "pane-1" })
+        );
         assert_eq!(req_json["mode"], "on-demand");
         assert_eq!(req_json["include_recent_messages"], 10);
         assert!(req_json.get("session_secret").is_none());
         assert_eq!(
             serde_json::from_value::<RegisterSessionRequest>(req_json).unwrap(),
             request
+        );
+
+        let minimal_req = RegisterSessionRequest {
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            ..RegisterSessionRequest::default()
+        };
+        let minimal_json = serde_json::to_value(&minimal_req).unwrap();
+        assert!(minimal_json.get("conversation_id").is_none());
+        assert!(minimal_json.get("metadata").is_none());
+        assert_eq!(
+            serde_json::from_value::<RegisterSessionRequest>(minimal_json).unwrap(),
+            minimal_req
         );
 
         let now = TimestampMs::new(1_700_000_000_000).unwrap();

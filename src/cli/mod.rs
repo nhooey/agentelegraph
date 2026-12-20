@@ -262,6 +262,9 @@ pub struct QueryCommandArgs {
     /// Filter sessions by session ID or `*`/`?` glob.
     #[arg(long, value_name = "GLOB")]
     session: Option<String>,
+    /// Filter sessions by harness conversation ID or `*`/`?` glob.
+    #[arg(long = "conversation-id", value_name = "GLOB")]
+    conversation_id: Option<String>,
     /// Filter sessions by vendor (repeatable or comma-delimited).
     #[arg(long, value_delimiter = ',', value_name = "VENDOR")]
     vendor: Vec<String>,
@@ -290,6 +293,9 @@ pub struct QueryCommandArgs {
     /// Summary grouping dimension (valid only for `summary` view).
     #[arg(long = "group-by", value_enum, value_name = "GROUP_BY")]
     group_by: Option<SummaryGroupByArg>,
+    /// Include extended session columns (such as conversation ID and metadata) in table output.
+    #[arg(short = 'v', long)]
+    verbose: bool,
     #[command(flatten)]
     filter: MessageFilterArgs,
     #[command(flatten)]
@@ -392,6 +398,9 @@ pub struct SendCommandArgs {
     /// Session ID glob facet for filtered sends (`*` / `?`).
     #[arg(long = "filter-session-id", value_name = "GLOB")]
     filter_session_id: Option<String>,
+    /// Harness conversation ID glob facet for filtered sends (`*` / `?`).
+    #[arg(long = "filter-conversation-id", value_name = "GLOB")]
+    filter_conversation_id: Option<String>,
     /// Vendor facet for filtered sends (repeatable or comma-delimited).
     #[arg(long = "filter-vendor", value_delimiter = ',', value_name = "VENDOR")]
     filter_vendor: Vec<String>,
@@ -1113,6 +1122,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 view,
                 from,
                 session,
+                conversation_id,
                 vendor,
                 workspace,
                 mode,
@@ -1121,6 +1131,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 exclude_self,
                 exclude_sessions,
                 group_by,
+                verbose,
                 filter,
                 auth,
             } = *query_cmd;
@@ -1132,6 +1143,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 auth,
             );
             args.session = session;
+            args.conversation_id = conversation_id;
             args.vendor = vendor;
             args.workspace = workspace;
             args.mode = mode.into_iter().map(RegisterMode::from).collect();
@@ -1139,6 +1151,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             args.exclude_self = exclude_self;
             args.exclude_sessions = exclude_sessions;
             args.group_by = group_by.map(SummaryGroupBy::from);
+            args.verbose = verbose;
             broker::query::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Unread(unread_cmd)) => {
@@ -1166,6 +1179,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 stdin,
                 to_filter_json,
                 filter_session_id,
+                filter_conversation_id,
                 filter_vendor,
                 filter_workspace,
                 filter_mode,
@@ -1193,6 +1207,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                 stdin,
                 to_filter_json,
                 filter_session_id,
+                filter_conversation_id,
                 filter_vendor,
                 filter_workspace,
                 filter_mode,
@@ -1367,6 +1382,8 @@ mod tests {
                 "sessions",
                 "--session",
                 "agy-*",
+                "--conversation-id",
+                "conv-*",
                 "--vendor",
                 "antigravity,codex",
                 "--workspace",
@@ -1383,10 +1400,12 @@ mod tests {
                 "--sort",
                 "last-seen-desc",
                 "--limit",
-                "25"
+                "25",
+                "--verbose"
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["agentelegraph", "query", "-v"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "agentelegraph",
@@ -1502,6 +1521,18 @@ mod tests {
                 "fire-and-forget",
                 "--notify-if-unread-after-seconds",
                 "0"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "hello",
+                "--filter-conversation-id",
+                "conv-*",
+                "--max-recipients",
+                "2"
             ])
             .is_ok()
         );
@@ -1661,6 +1692,18 @@ mod tests {
                 "fire-and-forget",
                 "--notify-if-unread-after-seconds",
                 "0"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentelegraph",
+                "send",
+                "hello",
+                "--filter-conversation-id",
+                "conv-*",
+                "--max-recipients",
+                "2"
             ])
             .is_ok()
         );

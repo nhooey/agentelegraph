@@ -157,11 +157,13 @@ fn build_query_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView
                     .and_then(|n| usize::try_from(n).ok())
                     .unwrap_or(0);
                 let workspace = non_empty_str(entry.get("workspace")).unwrap_or("");
+                let conversation_id = non_empty_str(entry.get("conversation_id"));
                 Some(SessionRow {
                     session_id,
                     vendor,
                     unread_count,
                     workspace,
+                    conversation_id,
                 })
             })
             .collect();

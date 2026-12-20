@@ -25,6 +25,7 @@ async fn register_reports_pending_unread_count_on_reconnect() {
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -45,6 +46,7 @@ async fn register_reports_pending_unread_count_on_reconnect() {
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -78,6 +80,7 @@ async fn register_reports_pending_unread_count_on_reconnect() {
                 session_secret: Some(receiver.session_secret.clone()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -137,6 +140,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -157,6 +161,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -183,6 +188,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -209,6 +215,7 @@ async fn live_and_active_waiter_sessions_reject_duplicate_registration_while_exp
                 session_secret: None,
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -354,6 +361,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -373,6 +381,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -394,6 +403,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -475,6 +485,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -509,6 +520,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -540,4 +552,125 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
         drained.data.messages[0].body.as_deref(),
         Some("hello after cancel exit")
     );
+}
+
+#[tokio::test]
+async fn register_threads_conversation_id_and_metadata_across_refresh_and_reclaim() {
+    use std::collections::BTreeMap;
+
+    let broker = test_broker();
+
+    let created = broker
+        .register(
+            RegisterParams {
+                session_id: Some("meta-peer".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                conversation_id: Some("  conv-123  ".to_owned()),
+                metadata: BTreeMap::from([("pane".to_owned(), "pane-a".to_owned())]),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(created.session.conversation_id.as_deref(), Some("conv-123"));
+    assert_eq!(
+        created.session.metadata,
+        BTreeMap::from([("pane".to_owned(), "pane-a".to_owned())])
+    );
+
+    // Authorized reconnect preserves omitted conversation_id and merges new metadata keys.
+    let refreshed = broker
+        .register(
+            RegisterParams {
+                session_id: Some("meta-peer".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                session_secret: Some(created.session_secret.clone()),
+                metadata: BTreeMap::from([("role".to_owned(), "worker".to_owned())]),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(!refreshed.created);
+    assert_eq!(
+        refreshed.session.conversation_id.as_deref(),
+        Some("conv-123")
+    );
+    assert_eq!(
+        refreshed.session.metadata,
+        BTreeMap::from([
+            ("pane".to_owned(), "pane-a".to_owned()),
+            ("role".to_owned(), "worker".to_owned()),
+        ])
+    );
+
+    // Invalid conversation_id and invalid metadata fail fast with DomainError.
+    let bad_conv = broker
+        .register(
+            RegisterParams {
+                session_id: Some("bad-conv".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                conversation_id: Some("x".repeat(257)),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_conv,
+        BrokerError::Domain(DomainError::InvalidConversationId { .. })
+    ));
+
+    let bad_meta = broker
+        .register(
+            RegisterParams {
+                session_id: Some("bad-meta".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                metadata: BTreeMap::from([(" padded ".to_owned(), "val".to_owned())]),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_meta,
+        BrokerError::Domain(DomainError::InvalidSessionMetadata { .. })
+    ));
+
+    // Clean exit + reclaim resets both conversation_id and metadata to the new caller's values.
+    broker
+        .cancel_waiter_and_mark_exited(&SessionId::parse("meta-peer").unwrap())
+        .await
+        .unwrap();
+    let reclaimed = broker
+        .register(
+            RegisterParams {
+                session_id: Some("meta-peer".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/new".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session.conversation_id, None);
+    assert!(reclaimed.session.metadata.is_empty());
 }

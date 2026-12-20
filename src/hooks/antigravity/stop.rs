@@ -314,6 +314,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,

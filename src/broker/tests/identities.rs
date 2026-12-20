@@ -288,6 +288,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                     session_secret: secret,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -314,6 +315,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(hank_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -368,6 +370,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some("bad-secret".to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -396,6 +399,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(hank_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -436,6 +440,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(locked_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -457,6 +462,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(locked_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -482,6 +488,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(locked_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::OnDemand),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             Some(&locked_id),
             None,
@@ -524,6 +531,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -548,6 +556,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 session_secret: Some(locked_secret.as_str().to_owned()),
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

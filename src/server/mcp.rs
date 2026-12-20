@@ -1158,4 +1158,167 @@ mod tests {
             .unwrap();
         assert_eq!(tool_error_text(&result), "MCP session closed");
     }
+
+    #[tokio::test]
+    async fn register_query_and_send_filter_support_conversation_id_and_metadata() {
+        let clock = ManualClock::from_millis(4_000_000).unwrap();
+        let broker = test_broker(&clock);
+
+        let alice = BrokerMcpHandler::new(broker.clone());
+        let bob = BrokerMcpHandler::new(broker.clone());
+        let coord = BrokerMcpHandler::new(broker.clone());
+
+        // 1. Register alice with conversation_id + metadata; verify both appear on session and active_peers.
+        let reg_alice = call_ok(
+            &alice,
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "conversation_id": "conv-alpha-01",
+                "metadata": { "pane": "pane-1", "role": "implementer" }
+            }),
+        )
+        .await;
+        let alice_secret = reg_alice["session_secret"].as_str().unwrap().to_owned();
+        assert_eq!(reg_alice["session"]["conversation_id"], "conv-alpha-01");
+        assert_eq!(
+            reg_alice["session"]["metadata"],
+            json!({ "pane": "pane-1", "role": "implementer" })
+        );
+        assert_eq!(
+            reg_alice["active_peers"][0]["conversation_id"],
+            "conv-alpha-01"
+        );
+        assert_eq!(
+            reg_alice["active_peers"][0]["metadata"],
+            json!({ "pane": "pane-1", "role": "implementer" })
+        );
+
+        // 2. Register bob WITHOUT conversation_id/metadata; verify both keys are omitted on wire.
+        let reg_bob = call_ok(
+            &bob,
+            "register",
+            json!({
+                "session_id": "bob",
+                "vendor": "codex",
+                "workspace": "/repo/app"
+            }),
+        )
+        .await;
+        assert!(reg_bob["session"].get("conversation_id").is_none());
+        assert!(reg_bob["session"].get("metadata").is_none());
+        let bob_peer = reg_bob["active_peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["session_id"] == "bob")
+            .unwrap();
+        assert!(bob_peer.get("conversation_id").is_none());
+        assert!(bob_peer.get("metadata").is_none());
+
+        // 3. Invalid conversation_id and invalid metadata return clean MCP tool errors.
+        let bad_conv = call_err(
+            &coord,
+            "register",
+            json!({
+                "session_id": "bad-conv",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "conversation_id": "conv\nnewline"
+            }),
+        )
+        .await;
+        assert!(bad_conv.contains("control characters"), "got: {bad_conv}");
+
+        let bad_meta = call_err(
+            &coord,
+            "register",
+            json!({
+                "session_id": "bad-meta",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "metadata": { " ": "blank-key" }
+            }),
+        )
+        .await;
+        assert!(bad_meta.contains("metadata"), "got: {bad_meta}");
+
+        // 4. Secret-authenticated reconnect preserves omitted conversation_id and merges metadata.
+        let alice_reconnect = BrokerMcpHandler::new(broker.clone());
+        let refreshed = call_ok(
+            &alice_reconnect,
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "session_secret": alice_secret,
+                "metadata": { "transcript": "/logs/conv-alpha-01.jsonl" }
+            }),
+        )
+        .await;
+        assert_eq!(refreshed["created"], false);
+        assert_eq!(refreshed["session"]["conversation_id"], "conv-alpha-01");
+        assert_eq!(
+            refreshed["session"]["metadata"],
+            json!({
+                "pane": "pane-1",
+                "role": "implementer",
+                "transcript": "/logs/conv-alpha-01.jsonl"
+            })
+        );
+
+        // 5. `query` sessions view filters by exact and glob `conversation_id` and omits unset keys.
+        let matched = call_ok(
+            &coord,
+            "query",
+            json!({ "view": "sessions", "conversation_id": "conv-alpha-*" }),
+        )
+        .await;
+        let items = matched["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["session_id"], "alice");
+        assert_eq!(items[0]["conversation_id"], "conv-alpha-01");
+        assert_eq!(
+            items[0]["metadata"]["transcript"],
+            "/logs/conv-alpha-01.jsonl"
+        );
+
+        let all_sessions = call_ok(&coord, "query", json!({ "view": "sessions" })).await;
+        let bob_row = all_sessions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == "bob")
+            .unwrap();
+        assert!(bob_row.get("conversation_id").is_none());
+        assert!(bob_row.get("metadata").is_none());
+
+        // 6. `send` `to_filter.conversation_id` routes exclusively to matching peers.
+        call_ok(
+            &coord,
+            "register",
+            json!({
+                "session_id": "coord",
+                "vendor": "claude-code",
+                "workspace": "/repo/app",
+                "conversation_id": "conv-coord-00"
+            }),
+        )
+        .await;
+        let sent = call_ok(
+            &coord,
+            "send",
+            json!({
+                "to_filter": { "conversation_id": "conv-alpha-*" },
+                "max_recipients": 2,
+                "body": "targeted by conversation_id"
+            }),
+        )
+        .await;
+        assert_eq!(sent["matched_sessions"], json!(["alice"]));
+        assert_eq!(sent["recipients_count"], 1);
+    }
 }

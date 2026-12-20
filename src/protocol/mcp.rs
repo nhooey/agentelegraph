@@ -18,11 +18,18 @@ use crate::core::{
 pub struct RegisterParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// antigravity|claude-code|codex|opencode
     pub vendor: String,
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_claude_channel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +64,7 @@ pub struct RegisterResponse {
 #[allow(dead_code)]
 struct CompactSessionSelectorSchema {
     session_id: Option<String>,
+    conversation_id: Option<String>,
     #[serde(default)]
     vendor: Vec<String>,
     workspace: Option<String>,
@@ -76,6 +84,7 @@ struct CompactSessionSelectorSchema {
 struct CompactQuerySchema {
     view: Option<String>,
     session_id: Option<String>,
+    conversation_id: Option<String>,
     #[serde(default)]
     vendor: Vec<String>,
     workspace: Option<String>,
@@ -200,6 +209,8 @@ pub struct QueryParams {
     pub view: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_null_as_default",
@@ -305,6 +316,7 @@ impl QueryParams {
         let sort = self.sort.as_deref().map(parse_query_sort).transpose()?;
 
         let session_id = normalize_optional_text(self.session_id.as_deref());
+        let conversation_id = normalize_optional_text(self.conversation_id.as_deref());
         let workspace = normalize_optional_text(self.workspace.as_deref());
         let vendor: Vec<ClientVendor> = self
             .vendor
@@ -328,6 +340,7 @@ impl QueryParams {
             .collect();
 
         let has_session_selector = session_id.is_some()
+            || conversation_id.is_some()
             || !vendor.is_empty()
             || workspace.is_some()
             || !mode.is_empty()
@@ -347,7 +360,7 @@ impl QueryParams {
             exclude_sessions,
             ttl_seconds: self.ttl_seconds,
             last_seen_within_seconds: self.last_seen_within_seconds,
-            conversation_id: None,
+            conversation_id,
         });
 
         let from_session = normalize_optional_text(self.from_session.as_deref());
@@ -702,7 +715,6 @@ pub struct WaitForMessageParams {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// listen|on-demand|send-only
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
@@ -879,7 +891,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         (
             "register",
             format!(
-                "Register. toolSummary: `{} agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
+                "toolSummary: `{} agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
                 display.register_prefix
             ),
             schema_object::<RegisterParams>(),
@@ -887,7 +899,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         (
             "query",
             format!(
-                "Query sessions|messages|threads|summary. toolSummary: `{} agentelegraph: Querying \"<view>\"`",
+                "sessions|messages|threads|summary. toolSummary: `{} agentelegraph: Querying \"<view>\"`",
                 display.sessions_prefix
             ),
             schema_object::<CompactQuerySchema>(),
@@ -895,28 +907,28 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         (
             "send",
             format!(
-                "Send (to_session|to_filter+max_recipients). toolSummary: `{} agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
+                "to_session|to_filter. toolSummary: `{} agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),
         ),
         (
             "revoke",
-            "Revoke unread. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`"
+            "toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`"
                 .to_owned(),
             schema_object::<RevokeMessageParams>(),
         ),
         (
             "wait",
             format!(
-                "Wait/drain (0=drain,>0=wait,-1=block). toolSummary: `{} agentelegraph: Listening as \"<session_id>\"` / `{} agentelegraph: Checking inbox for \"<session_id>\"`",
+                "0=drain,>0=wait,-1=block. toolSummary: `{} agentelegraph: Listening as \"<session_id>\"` / `{} agentelegraph: Checking inbox for \"<session_id>\"`",
                 display.register_prefix, display.inbound_prefix
             ),
             schema_object::<WaitForMessageParams>(),
         ),
         (
             "ack",
-            "Ack status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`"
+            "toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`"
                 .to_owned(),
             schema_object::<AckMessageParams>(),
         ),
@@ -1114,6 +1126,17 @@ mod tests {
             Some(&json!(["vendor", "workspace"]))
         );
         assert_eq!(
+            register.input_schema["properties"]["conversation_id"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(
+            register.input_schema["properties"]["metadata"],
+            json!({
+                "additionalProperties": { "type": "string" },
+                "type": "object",
+            })
+        );
+        assert_eq!(
             register.input_schema["properties"]["mode"],
             json!({
                 "description": "listen|on-demand|send-only",
@@ -1130,6 +1153,7 @@ mod tests {
         for field in [
             "view",
             "session_id",
+            "conversation_id",
             "vendor",
             "workspace",
             "mode",
@@ -1206,6 +1230,7 @@ mod tests {
         );
         for field in [
             "session_id",
+            "conversation_id",
             "vendor",
             "workspace",
             "mode",
@@ -1232,10 +1257,7 @@ mod tests {
         assert!(wait.input_schema.get("required").is_none());
         assert_eq!(
             wait.input_schema["properties"]["mode"],
-            json!({
-                "description": "listen|on-demand|send-only",
-                "type": "string",
-            })
+            json!({ "type": "string" })
         );
 
         let ack = tools.iter().find(|t| t.name == "ack").unwrap();
@@ -1265,9 +1287,30 @@ mod tests {
         .unwrap();
         assert_eq!(reg_omitted.mode, None);
         assert_eq!(reg_omitted.session_id, None);
+        assert_eq!(reg_omitted.conversation_id, None);
+        assert!(reg_omitted.metadata.is_empty());
         assert_eq!(reg_omitted.supports_claude_channel, None);
         assert_eq!(reg_omitted.session_secret, None);
         assert_eq!(reg_omitted.include_recent_messages, None);
+
+        let reg_with_meta: RegisterParams = serde_json::from_value(json!({
+            "vendor": "antigravity",
+            "workspace": "agentelegraph",
+            "conversation_id": "conv-abc-123",
+            "metadata": { "pane": "pane-1", "transcript": "/tmp/t.jsonl" },
+        }))
+        .unwrap();
+        assert_eq!(
+            reg_with_meta.conversation_id.as_deref(),
+            Some("conv-abc-123")
+        );
+        assert_eq!(
+            reg_with_meta.metadata,
+            BTreeMap::from([
+                ("pane".to_owned(), "pane-1".to_owned()),
+                ("transcript".to_owned(), "/tmp/t.jsonl".to_owned()),
+            ])
+        );
 
         let reg_recent: RegisterParams = serde_json::from_value(json!({
             "vendor": "codex",
@@ -1280,11 +1323,15 @@ mod tests {
         let reg_null: RegisterParams = serde_json::from_value(json!({
             "vendor": "antigravity",
             "workspace": "agentelegraph",
+            "conversation_id": null,
+            "metadata": null,
             "mode": null,
             "supports_claude_channel": null,
             "session_secret": null,
         }))
         .unwrap();
+        assert_eq!(reg_null.conversation_id, None);
+        assert!(reg_null.metadata.is_empty());
         assert_eq!(reg_null.mode, None);
 
         for (raw, expected) in [
@@ -1448,6 +1495,7 @@ mod tests {
         let sessions_params: QueryParams = serde_json::from_value(json!({
             "view": "sessions",
             "session_id": "worker-*",
+            "conversation_id": "conv-*",
             "vendor": ["codex", "claude-code"],
             "workspace": "*/agentelegraph",
             "mode": ["listen", "on-demand"],
@@ -1467,6 +1515,28 @@ mod tests {
         assert!(sessions_query.messages.is_none());
         let sel = sessions_query.sessions.unwrap();
         assert_eq!(sel.session_id.as_deref(), Some("worker-*"));
+        assert_eq!(sel.conversation_id.as_deref(), Some("conv-*"));
+
+        // Conversation ID alone constructs a SessionSelector; whitespace collapses to None.
+        let conv_only: QueryParams = serde_json::from_value(json!({
+            "conversation_id": "  conv-exact  ",
+        }))
+        .unwrap();
+        assert_eq!(
+            conv_only
+                .try_into_query()
+                .unwrap()
+                .sessions
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("conv-exact")
+        );
+        let conv_blank: QueryParams = serde_json::from_value(json!({
+            "conversation_id": "   ",
+        }))
+        .unwrap();
+        assert_eq!(conv_blank.try_into_query().unwrap().sessions, None);
         assert_eq!(sel.vendor.len(), 2);
         assert_eq!(sel.workspace.as_deref(), Some("*/agentelegraph"));
         assert_eq!(sel.mode, vec![RegisterMode::Listen, RegisterMode::OnDemand]);
@@ -1726,12 +1796,12 @@ mod tests {
         let serialized_catalog = serde_json::to_string(&tools).unwrap().len();
 
         assert!(
-            sizes["register"] <= 690,
+            sizes["register"] <= 715,
             "register={} all={sizes:?} total={total}",
             sizes["register"]
         );
         assert!(
-            sizes["query"] <= 1_150,
+            sizes["query"] <= 1_170,
             "query={} all={sizes:?} total={total}",
             sizes["query"]
         );
@@ -1741,17 +1811,17 @@ mod tests {
             sizes["send"]
         );
         assert!(
-            sizes["revoke"] <= 385,
+            sizes["revoke"] <= 360,
             "revoke={} all={sizes:?} total={total}",
             sizes["revoke"]
         );
         assert!(
-            sizes["wait"] <= 620,
+            sizes["wait"] <= 540,
             "wait={} all={sizes:?} total={total}",
             sizes["wait"]
         );
         assert!(
-            sizes["ack"] <= 500,
+            sizes["ack"] <= 480,
             "ack={} all={sizes:?} total={total}",
             sizes["ack"]
         );

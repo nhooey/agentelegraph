@@ -68,6 +68,7 @@ pub struct SessionsTableRow {
     pub vendor: String,
     pub unread_count: usize,
     pub workspace: String,
+    pub conversation_id: Option<String>,
 }
 
 /// Pure structured representation of an active-sessions table.

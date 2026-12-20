@@ -181,6 +181,7 @@ impl BrokerService {
                                 session_secret: None,
                                 mode: params.mode,
                                 include_recent_messages: None,
+                                ..RegisterParams::default()
                             },
                             None,
                             peer,
@@ -232,6 +233,7 @@ impl BrokerService {
                                     session_secret: None,
                                     mode: params.mode,
                                     include_recent_messages: None,
+                                    ..RegisterParams::default()
                                 },
                                 None,
                                 peer,

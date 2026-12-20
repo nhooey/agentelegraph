@@ -39,6 +39,7 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
                     session_secret: None,
                     mode: None,
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,

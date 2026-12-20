@@ -541,6 +541,7 @@ mod tests {
                     session_secret: None,
                     mode: None,
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -870,6 +871,7 @@ mod tests {
             session_secret: None,
             mode: Some(RegisterMode::OnDemand),
             include_recent_messages: None,
+            ..RegisterParams::default()
         };
         let created_resp = client.register_session(&create_params).await.unwrap();
         assert_eq!(created_resp.status_code, 200);
@@ -926,6 +928,7 @@ mod tests {
             session_secret: None,
             mode: None,
             include_recent_messages: None,
+            ..RegisterParams::default()
         };
         let bad_resp = client.register_session(&invalid_params).await.unwrap();
         assert_eq!(bad_resp.status_code, 400);
@@ -954,6 +957,7 @@ mod tests {
             session_secret: None,
             mode: None,
             include_recent_messages: None,
+            ..RegisterParams::default()
         };
 
         // 1. Closed port returns Unreachable immediately.
@@ -1041,6 +1045,7 @@ mod tests {
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             })
             .await
             .unwrap()
@@ -1056,6 +1061,7 @@ mod tests {
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             })
             .await
             .unwrap()
@@ -1267,6 +1273,7 @@ mod tests {
                         session_secret: None,
                         mode: Some(RegisterMode::Listen),
                         include_recent_messages: None,
+                        ..RegisterParams::default()
                     })
                     .await
                     .unwrap()
@@ -1450,6 +1457,7 @@ mod tests {
                         session_secret: None,
                         mode: None,
                         include_recent_messages: None,
+                        ..RegisterParams::default()
                     })
                     .await
                     .unwrap()
@@ -1608,6 +1616,7 @@ mod tests {
                         session_secret: None,
                         mode: Some(RegisterMode::Listen),
                         include_recent_messages: None,
+                        ..RegisterParams::default()
                     })
                     .await
                     .unwrap()
@@ -1821,6 +1830,7 @@ mod tests {
                         session_secret: None,
                         mode: Some(RegisterMode::Listen),
                         include_recent_messages: None,
+                        ..RegisterParams::default()
                     })
                     .await
                     .unwrap()
@@ -2029,6 +2039,158 @@ mod tests {
         assert_eq!(eve_rows.len(), 1);
         assert_eq!(eve_rows[0].id, eve_msg.id);
         assert_eq!(eve_rows[0].body.as_deref(), Some("EVE_TO_AGNES"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_register_and_query_round_trip_conversation_id_metadata_and_validation() {
+        use crate::core::SessionSelector;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(SqliteStore::open_in_memory().unwrap()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+        let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Register with conversation_id + metadata and without them.
+        let with_meta = client
+            .register_session(&RegisterParams {
+                session_id: Some("peer-meta".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo/a".to_owned(),
+                conversation_id: Some("conv-http-01".to_owned()),
+                metadata: BTreeMap::from([("pane".to_owned(), "p1".to_owned())]),
+                ..RegisterParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(with_meta.status_code, 200);
+        let with_meta_body = with_meta.body.unwrap();
+        assert_eq!(
+            with_meta_body.session.conversation_id.as_deref(),
+            Some("conv-http-01")
+        );
+        assert_eq!(
+            with_meta_body.session.metadata,
+            BTreeMap::from([("pane".to_owned(), "p1".to_owned())])
+        );
+
+        let without_meta = client
+            .register_session(&RegisterParams {
+                session_id: Some("peer-plain".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/b".to_owned(),
+                ..RegisterParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(without_meta.status_code, 200);
+        let without_meta_body = without_meta.body.unwrap();
+        assert_eq!(without_meta_body.session.conversation_id, None);
+        assert!(without_meta_body.session.metadata.is_empty());
+
+        // 2. Reconnect preserves omitted conversation_id and merges metadata.
+        let merged = client
+            .register_session(&RegisterParams {
+                session_id: Some("peer-meta".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo/a".to_owned(),
+                session_secret: Some(with_meta_body.session_secret.clone()),
+                metadata: BTreeMap::from([("role".to_owned(), "worker".to_owned())]),
+                ..RegisterParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(merged.status_code, 200);
+        let merged_body = merged.body.unwrap();
+        assert!(!merged_body.created);
+        assert_eq!(
+            merged_body.session.conversation_id.as_deref(),
+            Some("conv-http-01")
+        );
+        assert_eq!(
+            merged_body.session.metadata,
+            BTreeMap::from([
+                ("pane".to_owned(), "p1".to_owned()),
+                ("role".to_owned(), "worker".to_owned()),
+            ])
+        );
+
+        // 3. Invalid conversation_id and invalid metadata return HTTP 400 Bad Request.
+        let bad_conv = client
+            .register_session(&RegisterParams {
+                session_id: Some("bad-conv".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                conversation_id: Some("bad\0id".to_owned()),
+                ..RegisterParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_conv.status_code, 400);
+
+        let bad_meta = client
+            .register_session(&RegisterParams {
+                session_id: Some("bad-meta".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                metadata: BTreeMap::from([("k".to_owned(), "v".repeat(513))]),
+                ..RegisterParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_meta.status_code, 400);
+
+        // 4. POST /query filters by conversation_id and omits unset/empty keys on raw wire JSON.
+        let filtered = client
+            .query(&Query::sessions(SessionSelector {
+                conversation_id: Some("conv-http-*".to_owned()),
+                ..SessionSelector::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(filtered.status_code, 200);
+        let QueryResponse::Sessions(rows) = filtered.body.unwrap().data else {
+            panic!("expected sessions view");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id.as_str(), "peer-meta");
+        assert_eq!(rows[0].conversation_id.as_deref(), Some("conv-http-01"));
+        assert_eq!(
+            rows[0].metadata.get("role").map(String::as_str),
+            Some("worker")
+        );
+
+        let raw_all: serde_json::Value = raw_http
+            .post(format!("http://{addr}/query"))
+            .json(&Query::default())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let plain_json = raw_all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == "peer-plain")
+            .unwrap();
+        assert!(plain_json.get("conversation_id").is_none());
+        assert!(plain_json.get("metadata").is_none());
 
         server.abort();
     }

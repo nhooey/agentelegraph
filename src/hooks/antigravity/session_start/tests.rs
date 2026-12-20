@@ -571,6 +571,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
                 session_secret: None,
                 mode: Some(RegisterMode::Listen),
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,

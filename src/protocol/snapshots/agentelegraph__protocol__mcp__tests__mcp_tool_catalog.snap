@@ -5,15 +5,24 @@ expression: tools
 [
   {
     "name": "register",
-    "description": "Register. toolSummary: `📡 ❯ agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
+    "description": "toolSummary: `📡 ❯ agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "conversation_id": {
+          "type": "string"
+        },
         "description": {
           "type": "string"
         },
         "include_recent_messages": {
           "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
         },
         "mode": {
           "description": "listen|on-demand|send-only",
@@ -29,7 +38,6 @@ expression: tools
           "type": "boolean"
         },
         "vendor": {
-          "description": "antigravity|claude-code|codex|opencode",
           "type": "string"
         },
         "workspace": {
@@ -45,7 +53,7 @@ expression: tools
   },
   {
     "name": "query",
-    "description": "Query sessions|messages|threads|summary. toolSummary: `📋 ❯ agentelegraph: Querying \"<view>\"`",
+    "description": "sessions|messages|threads|summary. toolSummary: `📋 ❯ agentelegraph: Querying \"<view>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -57,6 +65,9 @@ expression: tools
             "type": "string"
           },
           "type": "array"
+        },
+        "conversation_id": {
+          "type": "string"
         },
         "created_after_ms": {
           "type": "integer"
@@ -140,7 +151,7 @@ expression: tools
   },
   {
     "name": "send",
-    "description": "Send (to_session|to_filter+max_recipients). toolSummary: `📤 ❯❯❯ agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
+    "description": "to_session|to_filter. toolSummary: `📤 ❯❯❯ agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -186,6 +197,9 @@ expression: tools
         },
         "to_filter": {
           "properties": {
+            "conversation_id": {
+              "type": "string"
+            },
             "exclude_self": {
               "type": "boolean"
             },
@@ -240,7 +254,7 @@ expression: tools
   },
   {
     "name": "revoke",
-    "description": "Revoke unread. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`",
+    "description": "toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -262,7 +276,7 @@ expression: tools
   },
   {
     "name": "wait",
-    "description": "Wait/drain (0=drain,>0=wait,-1=block). toolSummary: `📡 ❯ agentelegraph: Listening as \"<session_id>\"` / `📩 ❮❮❮ agentelegraph: Checking inbox for \"<session_id>\"`",
+    "description": "0=drain,>0=wait,-1=block. toolSummary: `📡 ❯ agentelegraph: Listening as \"<session_id>\"` / `📩 ❮❮❮ agentelegraph: Checking inbox for \"<session_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -270,7 +284,6 @@ expression: tools
           "type": "string"
         },
         "mode": {
-          "description": "listen|on-demand|send-only",
           "type": "string"
         },
         "session_id": {
@@ -294,7 +307,7 @@ expression: tools
   },
   {
     "name": "ack",
-    "description": "Ack status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`",
+    "description": "toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

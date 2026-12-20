@@ -152,6 +152,7 @@ pub(super) async fn pre_register_claude_session(
         session_secret: cached_secret,
         mode,
         include_recent_messages: None,
+        ..RegisterParams::default()
     };
 
     let resp = client.register_session(&params).await.ok()?;
@@ -410,6 +411,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,

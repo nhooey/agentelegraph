@@ -27,6 +27,7 @@ pub struct SendCliArgs {
     pub stdin: bool,
     pub to_filter_json: Option<String>,
     pub filter_session_id: Option<String>,
+    pub filter_conversation_id: Option<String>,
     pub filter_vendor: Vec<String>,
     pub filter_workspace: Option<String>,
     pub filter_mode: Vec<String>,
@@ -56,6 +57,7 @@ pub fn build_send_params(
 ) -> Result<SendMessageParams, String> {
     let has_filter_facets = args.to_filter_json.is_some()
         || args.filter_session_id.is_some()
+        || args.filter_conversation_id.is_some()
         || !args.filter_vendor.is_empty()
         || args.filter_workspace.is_some()
         || !args.filter_mode.is_empty()
@@ -129,6 +131,9 @@ fn apply_filter_facet_overrides(
 ) -> Result<(), String> {
     if let Some(ref sid) = args.filter_session_id {
         filter.session_id = Some(sid.clone());
+    }
+    if let Some(ref cid) = args.filter_conversation_id {
+        filter.conversation_id = Some(cid.clone());
     }
     for raw_vendor in &args.filter_vendor {
         let parsed = ClientVendor::parse(raw_vendor)
@@ -430,6 +435,7 @@ mod tests {
         // Filtered send with single positional treated as body
         let filtered = SendCliArgs {
             to_session: Some("broadcast body".to_owned()),
+            filter_conversation_id: Some("conv-*".to_owned()),
             filter_vendor: vec!["codex".to_owned()],
             filter_mode: vec!["listen".to_owned()],
             filter_status: vec!["listening".to_owned()],
@@ -445,6 +451,7 @@ mod tests {
         assert_eq!(params.min_recipients, Some(1));
         assert!(params.dry_run);
         let filter = params.to_filter.unwrap();
+        assert_eq!(filter.conversation_id.as_deref(), Some("conv-*"));
         assert_eq!(filter.vendor.len(), 1);
         assert_eq!(filter.mode, vec![RegisterMode::Listen]);
         assert_eq!(filter.status, vec![RecipientStatus::Listening]);

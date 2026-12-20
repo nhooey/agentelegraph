@@ -35,6 +35,7 @@ pub struct QueryCliArgs {
     pub thread: Option<String>,
     pub since_id: Option<i64>,
     pub session: Option<String>,
+    pub conversation_id: Option<String>,
     pub vendor: Vec<String>,
     pub workspace: Option<String>,
     pub mode: Vec<RegisterMode>,
@@ -56,6 +57,7 @@ pub struct QueryCliArgs {
     pub no_body: bool,
     pub session_id: Option<String>,
     pub session_secret: Option<String>,
+    pub verbose: bool,
     pub json: bool,
 }
 
@@ -181,7 +183,7 @@ pub fn build_query(args: &QueryCliArgs) -> Result<Query, String> {
 
     let session_selector = SessionSelector {
         session_id: non_empty_trimmed(args.session.as_deref()),
-        conversation_id: None,
+        conversation_id: non_empty_trimmed(args.conversation_id.as_deref()),
         vendor: parsed_vendors,
         workspace: non_empty_trimmed(args.workspace.as_deref()),
         mode: args.mode.clone(),
@@ -324,8 +326,20 @@ fn compact_body_preview(body: &str) -> String {
     }
 }
 
-fn build_sessions_table_ir(rows: &[SessionQueryRow]) -> QueryTableIr {
-    let columns = vec![
+fn format_session_metadata_cell(metadata: &std::collections::BTreeMap<String, String>) -> String {
+    if metadata.is_empty() {
+        return "-".to_owned();
+    }
+    metadata
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_sessions_table_ir(rows: &[SessionQueryRow], verbose: bool) -> QueryTableIr {
+    let include_metadata = verbose && rows.iter().any(|row| !row.metadata.is_empty());
+    let mut columns = vec![
         TableColumn {
             label: "SESSION",
             align: ColumnAlign::Left,
@@ -355,6 +369,18 @@ fn build_sessions_table_ir(rows: &[SessionQueryRow]) -> QueryTableIr {
             align: ColumnAlign::Left,
         },
     ];
+    if verbose {
+        columns.push(TableColumn {
+            label: "CONVERSATION",
+            align: ColumnAlign::Left,
+        });
+    }
+    if include_metadata {
+        columns.push(TableColumn {
+            label: "METADATA",
+            align: ColumnAlign::Left,
+        });
+    }
 
     let ir_rows = rows
         .iter()
@@ -370,7 +396,7 @@ fn build_sessions_table_ir(rows: &[SessionQueryRow]) -> QueryTableIr {
             } else {
                 CellTone::Default
             };
-            vec![
+            let mut cells = vec![
                 StyledCell::left(row.session_id.as_str(), CellTone::Session),
                 StyledCell::left(row.status.as_str(), recipient_status_tone(row.status)),
                 StyledCell::left(row.mode.as_str(), CellTone::Default),
@@ -378,7 +404,23 @@ fn build_sessions_table_ir(rows: &[SessionQueryRow]) -> QueryTableIr {
                 StyledCell::right(row.unread_count.to_string(), unread_tone),
                 StyledCell::left(&row.workspace, CellTone::Default),
                 StyledCell::left(description, CellTone::Default),
-            ]
+            ];
+            if verbose {
+                let conversation = row
+                    .conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("-");
+                cells.push(StyledCell::left(conversation, CellTone::Default));
+            }
+            if include_metadata {
+                cells.push(StyledCell::left(
+                    format_session_metadata_cell(&row.metadata),
+                    CellTone::Default,
+                ));
+            }
+            cells
         })
         .collect();
 
@@ -577,11 +619,12 @@ fn build_summary_table_ir(buckets: &[SummaryBucket]) -> QueryTableIr {
     }
 }
 
-/// Projects any [`QueryResponse`] into a pure [`QueryTableIr`].
+/// Projects any [`QueryResponse`] into a pure [`QueryTableIr`], exposing extended session
+/// columns (`CONVERSATION` and optional `METADATA`) when `verbose` is `true`.
 #[must_use]
-pub fn build_query_table(response: &QueryResponse) -> QueryTableIr {
+pub fn build_query_table(response: &QueryResponse, verbose: bool) -> QueryTableIr {
     match response {
-        QueryResponse::Sessions(rows) => build_sessions_table_ir(rows),
+        QueryResponse::Sessions(rows) => build_sessions_table_ir(rows, verbose),
         QueryResponse::Messages(rows) => build_messages_table_ir(rows),
         QueryResponse::Threads(rows) => build_threads_table_ir(rows),
         QueryResponse::Summary(buckets) => build_summary_table_ir(buckets),
@@ -640,14 +683,15 @@ pub fn render_query_table(ir: &QueryTableIr, color: bool) -> String {
 }
 
 /// Formats a [`CommandEnvelope<QueryResponse>`] as an aligned terminal table with optional
-/// piggybacked caller awareness footer.
+/// piggybacked caller awareness footer, exposing extended session columns when `verbose` is `true`.
 #[must_use]
 pub fn format_query_envelope(
     envelope: &CommandEnvelope<QueryResponse>,
     display: &DisplayFormat,
     color: bool,
+    verbose: bool,
 ) -> String {
-    let table = render_query_table(&build_query_table(&envelope.data), color);
+    let table = render_query_table(&build_query_table(&envelope.data, verbose), color);
     append_awareness_footer(&table, envelope.caller_awareness.as_ref(), display)
 }
 
@@ -766,7 +810,7 @@ pub async fn run(
             let color = detect_table_color();
             println!(
                 "{}",
-                format_query_envelope(payload, &effective.config.display, color)
+                format_query_envelope(payload, &effective.config.display, color, args.verbose,)
             );
         }
         (false, Err(api_err)) => {
@@ -857,6 +901,7 @@ mod tests {
         let session_query = build_query(&QueryCliArgs {
             view: QueryView::Sessions,
             session: Some("agy-*".to_owned()),
+            conversation_id: Some("  conv-abc-*  ".to_owned()),
             vendor: vec!["antigravity".to_owned(), "custom-bot".to_owned()],
             workspace: Some("*/agentelegraph".to_owned()),
             mode: vec![RegisterMode::Listen, RegisterMode::OnDemand],
@@ -876,6 +921,7 @@ mod tests {
         assert_eq!(session_query.limit, Some(25));
         let sel = session_query.sessions.unwrap();
         assert_eq!(sel.session_id.as_deref(), Some("agy-*"));
+        assert_eq!(sel.conversation_id.as_deref(), Some("conv-abc-*"));
         assert_eq!(
             sel.vendor,
             vec![
@@ -1001,7 +1047,7 @@ mod tests {
             ),
         ];
         for (response, expected_msg) in cases {
-            let ir = build_query_table(&response);
+            let ir = build_query_table(&response, false);
             assert!(ir.rows.is_empty());
             assert_eq!(ir.empty_message, expected_msg);
             assert_eq!(render_query_table(&ir, false), expected_msg);
@@ -1011,36 +1057,39 @@ mod tests {
     #[test]
     fn build_query_table_projects_sessions_messages_threads_and_summary_ir() {
         // 1. Sessions
-        let sessions_ir = build_query_table(&QueryResponse::Sessions(vec![
-            SessionQueryRow {
-                session_id: sid("agy-main"),
-                vendor: ClientVendor::Known(Harness::Antigravity),
-                workspace: "/repo/agentelegraph".to_owned(),
-                description: Some("broker work".to_owned()),
-                conversation_id: None,
-                metadata: std::collections::BTreeMap::new(),
-                supports_claude_channel: false,
-                mode: RegisterMode::Listen,
-                status: RecipientStatus::Listening,
-                registered_at: ts(1_000),
-                last_seen_at: ts(2_000),
-                unread_count: 2,
-            },
-            SessionQueryRow {
-                session_id: sid("codex-idle"),
-                vendor: ClientVendor::Known(Harness::Codex),
-                workspace: "/repo/api".to_owned(),
-                description: Some("   ".to_owned()),
-                conversation_id: None,
-                metadata: std::collections::BTreeMap::new(),
-                supports_claude_channel: false,
-                mode: RegisterMode::OnDemand,
-                status: RecipientStatus::Idle,
-                registered_at: ts(1_000),
-                last_seen_at: ts(1_500),
-                unread_count: 0,
-            },
-        ]));
+        let sessions_ir = build_query_table(
+            &QueryResponse::Sessions(vec![
+                SessionQueryRow {
+                    session_id: sid("agy-main"),
+                    vendor: ClientVendor::Known(Harness::Antigravity),
+                    workspace: "/repo/agentelegraph".to_owned(),
+                    description: Some("broker work".to_owned()),
+                    conversation_id: None,
+                    metadata: std::collections::BTreeMap::new(),
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    status: RecipientStatus::Listening,
+                    registered_at: ts(1_000),
+                    last_seen_at: ts(2_000),
+                    unread_count: 2,
+                },
+                SessionQueryRow {
+                    session_id: sid("codex-idle"),
+                    vendor: ClientVendor::Known(Harness::Codex),
+                    workspace: "/repo/api".to_owned(),
+                    description: Some("   ".to_owned()),
+                    conversation_id: None,
+                    metadata: std::collections::BTreeMap::new(),
+                    supports_claude_channel: false,
+                    mode: RegisterMode::OnDemand,
+                    status: RecipientStatus::Idle,
+                    registered_at: ts(1_000),
+                    last_seen_at: ts(1_500),
+                    unread_count: 0,
+                },
+            ]),
+            false,
+        );
         assert_eq!(
             sessions_ir
                 .columns
@@ -1094,7 +1143,7 @@ mod tests {
             unread_alert_at: None,
             unread_alert_sent_at: None,
         };
-        let meta_ir = build_query_table(&QueryResponse::Messages(vec![meta_row.clone()]));
+        let meta_ir = build_query_table(&QueryResponse::Messages(vec![meta_row.clone()]), false);
         assert_eq!(
             meta_ir.columns.iter().map(|c| c.label).collect::<Vec<_>>(),
             vec!["ID", "STATE", "FROM", "TO", "THREAD", "AGE", "STATUS"]
@@ -1112,49 +1161,52 @@ mod tests {
             recipient_status: Some(RecipientStatus::Listening),
             ..meta_row
         };
-        let body_ir = build_query_table(&QueryResponse::Messages(vec![body_row]));
+        let body_ir = build_query_table(&QueryResponse::Messages(vec![body_row]), false);
         assert_eq!(body_ir.columns.last().unwrap().label, "BODY");
         assert_eq!(body_ir.rows[0][6].text, "listening / started");
         assert!(body_ir.rows[0][7].text.starts_with("line one line two"));
         assert!(body_ir.rows[0][7].text.ends_with('…'));
 
         // 3. Threads
-        let threads_ir = build_query_table(&QueryResponse::Threads(vec![
-            ThreadSummaryRow {
-                thread_id: Some("Release".to_owned()),
-                participants: vec![sid("agnes"), sid("hank")],
-                message_count: 4,
-                pending_count: 1,
-                delivered_count: 3,
-                revoked_count: 0,
-                ack_expired_count: 1,
-                latest_message_id: mid(9),
-                latest_from_session: sid("hank"),
-                latest_to_session: sid("agnes"),
-                latest_state: DeliveryState::Pending,
-                latest_ack_state: AckState::Unacked,
-                first_activity_at: ts(1_000),
-                last_activity_at: ts(5_000),
-                idle_seconds: 90,
-            },
-            ThreadSummaryRow {
-                thread_id: None,
-                participants: vec![sid("ops"), sid("hank")],
-                message_count: 2,
-                pending_count: 0,
-                delivered_count: 2,
-                revoked_count: 0,
-                ack_expired_count: 0,
-                latest_message_id: mid(10),
-                latest_from_session: sid("ops"),
-                latest_to_session: sid("hank"),
-                latest_state: DeliveryState::Delivered,
-                latest_ack_state: AckState::Finished,
-                first_activity_at: ts(2_000),
-                last_activity_at: ts(6_000),
-                idle_seconds: 0,
-            },
-        ]));
+        let threads_ir = build_query_table(
+            &QueryResponse::Threads(vec![
+                ThreadSummaryRow {
+                    thread_id: Some("Release".to_owned()),
+                    participants: vec![sid("agnes"), sid("hank")],
+                    message_count: 4,
+                    pending_count: 1,
+                    delivered_count: 3,
+                    revoked_count: 0,
+                    ack_expired_count: 1,
+                    latest_message_id: mid(9),
+                    latest_from_session: sid("hank"),
+                    latest_to_session: sid("agnes"),
+                    latest_state: DeliveryState::Pending,
+                    latest_ack_state: AckState::Unacked,
+                    first_activity_at: ts(1_000),
+                    last_activity_at: ts(5_000),
+                    idle_seconds: 90,
+                },
+                ThreadSummaryRow {
+                    thread_id: None,
+                    participants: vec![sid("ops"), sid("hank")],
+                    message_count: 2,
+                    pending_count: 0,
+                    delivered_count: 2,
+                    revoked_count: 0,
+                    ack_expired_count: 0,
+                    latest_message_id: mid(10),
+                    latest_from_session: sid("ops"),
+                    latest_to_session: sid("hank"),
+                    latest_state: DeliveryState::Delivered,
+                    latest_ack_state: AckState::Finished,
+                    first_activity_at: ts(2_000),
+                    last_activity_at: ts(6_000),
+                    idle_seconds: 0,
+                },
+            ]),
+            false,
+        );
         assert_eq!(threads_ir.rows[0][0].text, "Release");
         assert_eq!(threads_ir.rows[0][1].text, "agnes, hank");
         assert_eq!(threads_ir.rows[0][3].text, "1");
@@ -1165,16 +1217,19 @@ mod tests {
         assert_eq!(threads_ir.rows[1][5].text, "0s");
 
         // 4. Summary
-        let summary_ir = build_query_table(&QueryResponse::Summary(vec![
-            SummaryBucket {
-                key: "pending".to_owned(),
-                count: 3,
-            },
-            SummaryBucket {
-                key: "delivered".to_owned(),
-                count: 11,
-            },
-        ]));
+        let summary_ir = build_query_table(
+            &QueryResponse::Summary(vec![
+                SummaryBucket {
+                    key: "pending".to_owned(),
+                    count: 3,
+                },
+                SummaryBucket {
+                    key: "delivered".to_owned(),
+                    count: 11,
+                },
+            ]),
+            false,
+        );
         assert_eq!(summary_ir.columns[0].label, "KEY");
         assert_eq!(summary_ir.columns[1].label, "COUNT");
         assert_eq!(summary_ir.rows[0][0].text, "pending");
@@ -1202,7 +1257,7 @@ mod tests {
         };
         let envelope = CommandEnvelope::with_awareness(response, Some(awareness));
 
-        let plain = format_query_envelope(&envelope, &display, false);
+        let plain = format_query_envelope(&envelope, &display, false, false);
         assert!(!plain.contains('\x1b'));
         assert!(plain.contains('┌'));
         assert!(plain.contains("KEY"));
@@ -1210,7 +1265,7 @@ mod tests {
         assert!(plain.contains("⏳ Unread outbound (1)"));
         assert!(plain.contains("📬 2 unread inbound waiting"));
 
-        let colored = format_query_envelope(&envelope, &display, true);
+        let colored = format_query_envelope(&envelope, &display, true, false);
         assert!(colored.contains('\x1b'));
 
         let json_out = format_query_json(&envelope).unwrap();
@@ -1219,5 +1274,131 @@ mod tests {
         assert_eq!(parsed["items"][0]["key"], "pending");
         assert_eq!(parsed["items"][0]["count"], 2);
         assert_eq!(parsed["caller_awareness"]["pending_inbound_count"], 2);
+    }
+
+    #[test]
+    fn sessions_table_ir_keeps_default_compact_and_surfaces_conversation_and_metadata_when_verbose()
+    {
+        let rows = vec![
+            SessionQueryRow {
+                session_id: sid("agy-main"),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repo/agentelegraph".to_owned(),
+                description: Some("broker work".to_owned()),
+                conversation_id: Some("de56e7bd-6214-466f-809d-acc370b21fc8".to_owned()),
+                metadata: BTreeMap::from([
+                    ("pane".to_owned(), "surface-1".to_owned()),
+                    ("role".to_owned(), "worker".to_owned()),
+                ]),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                status: RecipientStatus::Listening,
+                registered_at: ts(1_000),
+                last_seen_at: ts(2_000),
+                unread_count: 0,
+            },
+            SessionQueryRow {
+                session_id: sid("codex-plain"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo/api".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                status: RecipientStatus::Idle,
+                registered_at: ts(1_000),
+                last_seen_at: ts(1_500),
+                unread_count: 1,
+            },
+        ];
+        let response = QueryResponse::Sessions(rows.clone());
+
+        // Compact mode omits CONVERSATION and METADATA so narrow terminals do not wrap long IDs.
+        let compact_ir = build_query_table(&response, false);
+        assert_eq!(
+            compact_ir
+                .columns
+                .iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>(),
+            vec![
+                "SESSION",
+                "STATUS",
+                "MODE",
+                "VENDOR",
+                "UNREAD",
+                "WORKSPACE",
+                "DESCRIPTION"
+            ]
+        );
+        assert_eq!(compact_ir.rows[0].len(), 7);
+        let compact_rendered = render_query_table(&compact_ir, false);
+        assert!(!compact_rendered.contains("de56e7bd-6214-466f-809d-acc370b21fc8"));
+
+        // Verbose mode exposes CONVERSATION and (when any row carries metadata) METADATA.
+        let verbose_ir = build_query_table(&response, true);
+        assert_eq!(
+            verbose_ir
+                .columns
+                .iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>(),
+            vec![
+                "SESSION",
+                "STATUS",
+                "MODE",
+                "VENDOR",
+                "UNREAD",
+                "WORKSPACE",
+                "DESCRIPTION",
+                "CONVERSATION",
+                "METADATA"
+            ]
+        );
+        assert_eq!(
+            verbose_ir.rows[0][7].text,
+            "de56e7bd-6214-466f-809d-acc370b21fc8"
+        );
+        assert_eq!(verbose_ir.rows[0][8].text, "pane=surface-1, role=worker");
+        assert_eq!(verbose_ir.rows[1][7].text, "-");
+        assert_eq!(verbose_ir.rows[1][8].text, "-");
+
+        // Verbose mode omits METADATA column when no row has metadata.
+        let no_meta_response = QueryResponse::Sessions(vec![rows[1].clone()]);
+        let verbose_no_meta = build_query_table(&no_meta_response, true);
+        assert_eq!(
+            verbose_no_meta
+                .columns
+                .iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>(),
+            vec![
+                "SESSION",
+                "STATUS",
+                "MODE",
+                "VENDOR",
+                "UNREAD",
+                "WORKSPACE",
+                "DESCRIPTION",
+                "CONVERSATION"
+            ]
+        );
+        assert_eq!(verbose_no_meta.rows[0][7].text, "-");
+
+        // JSON mode serializes conversation_id and metadata when present and omits both when unset/empty.
+        let envelope = CommandEnvelope::new(response);
+        let json_out = format_query_json(&envelope).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            parsed["items"][0]["conversation_id"],
+            "de56e7bd-6214-466f-809d-acc370b21fc8"
+        );
+        assert_eq!(
+            parsed["items"][0]["metadata"],
+            serde_json::json!({ "pane": "surface-1", "role": "worker" })
+        );
+        assert!(parsed["items"][1].get("conversation_id").is_none());
+        assert!(parsed["items"][1].get("metadata").is_none());
     }
 }

@@ -1115,6 +1115,7 @@ mod tests {
                     session_secret: None,
                     mode: None,
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1132,6 +1133,7 @@ mod tests {
                     session_secret: None,
                     mode: None,
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1290,6 +1292,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::SendOnly),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1307,6 +1310,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1324,6 +1328,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::Listen),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1341,6 +1346,7 @@ mod tests {
                     session_secret: None,
                     mode: Some(RegisterMode::OnDemand),
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,

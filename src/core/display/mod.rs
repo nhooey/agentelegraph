@@ -52,8 +52,9 @@ pub use self::ir::{
     SessionsTable, SessionsTableRow, TableColumn,
 };
 pub use self::table::{
-    SessionRow, build_sessions_table, format_sessions_with_style, render_example_exchange,
-    render_example_exchange_with_width, render_table,
+    SessionRow, build_sessions_table, build_sessions_table_with_options,
+    format_sessions_with_style, render_example_exchange, render_example_exchange_with_width,
+    render_table,
 };
 pub use self::tool_card::{build_tool_result_view, format_tool_result_card, render_view};
 

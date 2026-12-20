@@ -345,6 +345,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                     session_secret: None,
                     mode: None,
                     include_recent_messages: None,
+                    ..RegisterParams::default()
                 },
                 None,
                 None,
@@ -1385,6 +1386,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
@@ -1796,6 +1798,7 @@ async fn launch_agy_collision_prompt_dash_skips_registration_and_execs_directly(
                 session_secret: None,
                 mode: None,
                 include_recent_messages: None,
+                ..RegisterParams::default()
             },
             None,
             None,
