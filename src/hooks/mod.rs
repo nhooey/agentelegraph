@@ -3,6 +3,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod metadata;
 pub mod timing;
 mod unwrap;
 
@@ -10,6 +11,10 @@ use serde_json::{Value, json};
 
 use crate::core::{Harness, PreToolUseHookSchema};
 
+pub use metadata::{
+    is_safe_metadata_key, merge_missing_metadata, normalize_injectable_conversation_id,
+    sanitize_safe_metadata,
+};
 pub use timing::record_prompt_submit_timing;
 pub use unwrap::{MAX_TOOL_RESPONSE_UNWRAP_DEPTH, unwrap_tool_response_json_matching};
 

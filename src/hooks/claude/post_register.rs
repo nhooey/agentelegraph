@@ -239,6 +239,7 @@ mod tests {
             launch_name: None,
             secrets_dir: Some(state_dir.path().to_path_buf()),
             broker_base_url: None,
+            ..ClaudeHookEnv::default()
         };
 
         // 1. Auto-registering wait with tool_input.session_id caches secret.

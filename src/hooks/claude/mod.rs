@@ -20,6 +20,7 @@ mod pre_register;
 mod prompt_submit;
 mod secrets;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -28,7 +29,8 @@ use serde_json::{Map, Value, json};
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{Harness, RegisterMode};
-use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
+use crate::hooks::{normalize_injectable_conversation_id, sanitize_safe_metadata};
+use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
 
@@ -58,21 +60,24 @@ pub struct ClaudeHookEnv {
     pub launch_name: Option<String>,
     pub secrets_dir: Option<PathBuf>,
     pub broker_base_url: Option<String>,
+    pub mux_metadata: BTreeMap<String, String>,
 }
 
 impl ClaudeHookEnv {
-    /// Reads `AGENTELEGRAPH_LAUNCH_*`, XDG state directory, and resolved broker base URL
-    /// from the process environment and configuration.
+    /// Reads `AGENTELEGRAPH_LAUNCH_*`, safe multiplexer pane metadata, XDG state directory,
+    /// and resolved broker base URL from the process environment and configuration.
     pub fn from_env() -> Self {
         let launch_mode = read_non_empty_env(ENV_LAUNCH_MODE);
         let launch_name = read_non_empty_env(ENV_LAUNCH_NAME);
         let secrets_dir = default_secrets_dir();
         let broker_base_url = resolve_broker_base_url_from_config();
+        let mux_metadata = collect_mux_pane_metadata_from_env();
         Self {
             launch_mode,
             launch_name,
             secrets_dir,
             broker_base_url,
+            mux_metadata,
         }
     }
 
@@ -126,6 +131,7 @@ struct ClaudeSessionStartPayload {
 pub(super) async fn pre_register_claude_session(
     env: &ClaudeHookEnv,
     claude_session_id: Option<&str>,
+    transcript_path: Option<&str>,
     session_id: &str,
     workspace: &str,
     mode: Option<RegisterMode>,
@@ -139,6 +145,12 @@ pub(super) async fn pre_register_claude_session(
         .filter(|cached| cached.session_id == session_id)
         .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)).map(ToOwned::to_owned));
 
+    let mut raw_metadata = env.mux_metadata.clone();
+    if let Some(clean_path) = non_empty_trimmed(transcript_path) {
+        raw_metadata.insert("transcript_path".to_owned(), clean_path.to_owned());
+    }
+    let metadata = sanitize_safe_metadata(&raw_metadata);
+
     let client = BrokerClient::from_base_url(base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let params = RegisterParams {
         session_id: Some(session_id.to_owned()),
@@ -148,11 +160,12 @@ pub(super) async fn pre_register_claude_session(
             .to_owned(),
         workspace: workspace.to_owned(),
         description: None,
+        conversation_id: normalize_injectable_conversation_id(claude_session_id),
+        metadata,
         supports_claude_channel: None,
         session_secret: cached_secret,
         mode,
         include_recent_messages: None,
-        ..RegisterParams::default()
     };
 
     let resp = client.register_session(&params).await.ok()?;
@@ -246,8 +259,15 @@ pub async fn handle_session_start_with_env(
     let workspace = non_empty_trimmed(payload.cwd.as_deref());
 
     if let (Some(sid), Some(ws)) = (session_id.as_deref(), workspace)
-        && let Some(reg) =
-            pre_register_claude_session(env, payload.session_id.as_deref(), sid, ws, mode).await
+        && let Some(reg) = pre_register_claude_session(
+            env,
+            payload.session_id.as_deref(),
+            payload.transcript_path.as_deref(),
+            sid,
+            ws,
+            mode,
+        )
+        .await
     {
         let confirmed_id = reg.session.session_id.as_str().to_owned();
         let hook_output = build_pre_registered_hook_output("SessionStart", &reg, ws);
@@ -354,6 +374,7 @@ mod tests {
             launch_name: Some("fallback-name".to_owned()),
             secrets_dir: None,
             broker_base_url: None,
+            ..ClaudeHookEnv::default()
         };
         let payload = serde_json::json!({
             "transcript_path": transcript.path().display().to_string(),
@@ -438,6 +459,7 @@ mod tests {
             launch_name: Some("fallback-name".to_owned()),
             secrets_dir: Some(secrets_dir.path().to_path_buf()),
             broker_base_url: Some(format!("http://{addr}")),
+            ..ClaudeHookEnv::default()
         };
         let payload = serde_json::json!({
             "session_id": "claude-uuid-async",
@@ -470,6 +492,27 @@ mod tests {
         assert!(
             !ctx.contains(&cached.session_secret),
             "session_secret must never be exposed in additionalContext: {ctx}"
+        );
+
+        let sessions = broker
+            .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+            .await
+            .unwrap()
+            .sessions;
+        let claude_peer = sessions
+            .iter()
+            .find(|s| s.session_id.as_str() == "claude-async")
+            .unwrap();
+        assert_eq!(
+            claude_peer.conversation_id.as_deref(),
+            Some("claude-uuid-async")
+        );
+        assert_eq!(
+            claude_peer
+                .metadata
+                .get("transcript_path")
+                .map(String::as_str),
+            Some(transcript.path().display().to_string().as_str())
         );
 
         #[cfg(unix)]
@@ -505,6 +548,10 @@ mod tests {
                 "workspace": "/work/agentelegraph",
                 "mode": "on-demand",
                 "session_secret": cached.session_secret,
+                "conversation_id": "claude-uuid-async",
+                "metadata": {
+                    "transcript_path": transcript.path().display().to_string(),
+                },
             }))
         );
 
@@ -524,6 +571,7 @@ mod tests {
             launch_name: Some("claude-offline".to_owned()),
             secrets_dir: None,
             broker_base_url: Some(format!("http://{closed_addr}")),
+            ..ClaudeHookEnv::default()
         };
         let payload = serde_json::json!({
             "session_id": "claude-uuid-offline",

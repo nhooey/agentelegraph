@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 use crate::core::{Harness, RegisterMode, SessionId, SessionSecret};
 use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, validate_session_name_parity,
+    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, merge_missing_metadata,
+    normalize_injectable_conversation_id, validate_session_name_parity,
 };
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -69,6 +70,12 @@ struct AntigravityPreToolUsePayload {
 pub struct AntigravityPreRegisterContext<'a> {
     pub workspace: Option<&'a str>,
     pub launch_mode: Option<&'a str>,
+    /// Optional conversation ID resolved from `ANTIGRAVITY_CONVERSATION_ID` /
+    /// `ConversationServiceEnv` (falls back to hook payload `conversationId`).
+    pub conversation_id: Option<&'a str>,
+    /// Optional safe local metadata keys (for example `cmux_pane`, `cmux_workspace`,
+    /// `tmux_pane`) merged into `register` `metadata` without overwriting explicit keys.
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// Pure decision for synchronizing an Antigravity conversation title with a
@@ -235,7 +242,10 @@ fn decide_parsed_pre_register<'a>(
     cached: Option<&'a AntigravityConversationState>,
     resolved_workspace: Option<&'a str>,
     launch_mode: Option<&'a str>,
+    resolved_conversation_id: Option<&'a str>,
+    metadata: &'a BTreeMap<String, String>,
 ) -> PreRegisterDecision {
+    let is_register = matches!(tool, BrokerPreToolInput::Register { .. });
     let (shape, effective_session_id, resolved_title, title_effect) = match tool {
         BrokerPreToolInput::NotBrokerTool => {
             return PreRegisterDecision {
@@ -303,6 +313,8 @@ fn decide_parsed_pre_register<'a>(
         workspace: resolved_workspace,
         mode: launch_mode,
         session_secret: matching_cached_secret(effective_session_id, cached),
+        conversation_id: is_register.then_some(resolved_conversation_id).flatten(),
+        metadata: is_register.then_some(metadata),
     };
     let decision = apply_missing_fields_patch(shape, &fields);
     PreRegisterDecision {
@@ -326,6 +338,8 @@ pub fn decide_pre_register(
 ) -> Result<PreRegisterDecision, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
     let resolved_workspace = resolve_workspace(&payload, context.workspace);
+    let resolved_conversation_id = non_empty_trimmed(context.conversation_id)
+        .or_else(|| non_empty_trimmed(payload.conversation_id.as_deref()));
     let tool = extract_broker_pre_tool_input(&payload);
     Ok(decide_parsed_pre_register(
         tool,
@@ -333,6 +347,8 @@ pub fn decide_pre_register(
         cached,
         resolved_workspace,
         context.launch_mode,
+        resolved_conversation_id,
+        &context.metadata,
     ))
 }
 
@@ -398,7 +414,12 @@ pub async fn evaluate_pre_register_with_context(
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
     let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
         .or_else(|| env.map(|e| e.conversation_id.as_str()))
-        .or_else(|| non_empty_trimmed(fallback_conversation_id));
+        .or_else(|| non_empty_trimmed(fallback_conversation_id))
+        .or_else(|| non_empty_trimmed(context.conversation_id));
+    let injection_conv_id = non_empty_trimmed(context.conversation_id)
+        .or_else(|| env.and_then(|e| non_empty_trimmed(Some(e.conversation_id.as_str()))))
+        .or_else(|| non_empty_trimmed(fallback_conversation_id))
+        .or_else(|| non_empty_trimmed(payload.conversation_id.as_deref()));
     let cached = state_dir
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
@@ -426,6 +447,8 @@ pub async fn evaluate_pre_register_with_context(
         cached.as_ref(),
         resolved_workspace,
         context.launch_mode,
+        injection_conv_id,
+        &context.metadata,
     );
 
     match decided.title_effect {
@@ -477,6 +500,8 @@ struct AntigravityPatchFields<'a> {
     workspace: Option<&'a str>,
     mode: Option<&'a str>,
     session_secret: Option<&'a str>,
+    conversation_id: Option<&'a str>,
+    metadata: Option<&'a BTreeMap<String, String>>,
 }
 
 fn resolve_workspace<'a>(
@@ -509,7 +534,8 @@ fn compute_missing_fields_patch(
     existing_args: &Map<String, Value>,
     fields: &AntigravityPatchFields<'_>,
 ) -> BTreeMap<&'static str, Value> {
-    let candidates: [(&'static str, Option<&str>); 5] = [
+    let conversation_id = normalize_injectable_conversation_id(fields.conversation_id);
+    let candidates: [(&'static str, Option<&str>); 6] = [
         ("session_id", non_empty_trimmed(fields.session_id)),
         ("vendor", non_empty_trimmed(fields.vendor)),
         ("workspace", non_empty_trimmed(fields.workspace)),
@@ -520,13 +546,22 @@ fn compute_missing_fields_patch(
                 .and_then(|raw| RegisterMode::parse(raw).ok().map(RegisterMode::as_str)),
         ),
         ("session_secret", non_empty_trimmed(fields.session_secret)),
+        ("conversation_id", conversation_id.as_deref()),
     ];
 
-    candidates
+    let mut patch: BTreeMap<&'static str, Value> = candidates
         .into_iter()
         .filter(|(key, _)| is_missing_string_field(existing_args, key))
         .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
-        .collect()
+        .collect();
+
+    if let Some(meta_candidates) = fields.metadata
+        && let Some(merged_metadata) = merge_missing_metadata(existing_args, meta_candidates)
+    {
+        patch.insert("metadata", merged_metadata);
+    }
+
+    patch
 }
 
 fn apply_missing_fields_patch(

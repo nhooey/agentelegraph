@@ -58,6 +58,10 @@ pub const ENV_CLAUDE_CODE_SSE_PORT: &str = "CLAUDE_CODE_SSE_PORT";
 pub const ENV_CLAUDE_SESSION_ID: &str = "CLAUDE_SESSION_ID";
 /// Environment variable set inside Codex sessions.
 pub const ENV_CODEX_CI: &str = "CODEX_CI";
+/// Codex active thread/conversation identifier when exposed by the harness.
+pub const ENV_CODEX_THREAD_ID: &str = "CODEX_THREAD_ID";
+/// Codex home directory containing `sessions/` rollout files (defaults to `$HOME/.codex`).
+pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
 /// Environment variable set inside OpenCode sessions.
 pub const ENV_OPENCODE: &str = "OPENCODE";
 
@@ -84,6 +88,7 @@ pub const SCRUBBED_ROLE_ENV_VARS: &[&str] = &[
     ENV_CLAUDE_CODE_ENTRYPOINT,
     ENV_CLAUDE_CODE_SSE_PORT,
     ENV_CODEX_CI,
+    ENV_CODEX_THREAD_ID,
     ENV_OPENCODE,
     ENV_TMUX,
     ENV_TMUX_PANE,

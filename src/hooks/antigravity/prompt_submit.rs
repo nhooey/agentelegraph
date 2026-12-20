@@ -503,8 +503,16 @@ pub async fn handle_prompt_submit_at(
         non_empty_trimmed(env.broker_base_url.as_deref()),
         resolved_name.as_deref(),
         workspace,
-    ) && let Some(mut reg_resp) =
-        attempt_http_pre_register(broker_url, sid, ws, effective_mode, cached_state.as_ref()).await
+    ) && let Some(mut reg_resp) = attempt_http_pre_register(
+        broker_url,
+        sid,
+        ws,
+        effective_mode,
+        cached_state.as_ref(),
+        conv_id,
+        env.surface_key.as_ref(),
+    )
+    .await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str().to_owned();
         if let Some(prev_sid) = cached_state

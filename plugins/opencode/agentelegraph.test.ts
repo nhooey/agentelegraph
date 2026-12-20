@@ -164,6 +164,7 @@ describe("OpenCode agentelegraph plugin pre-registration", () => {
     assert.equal(regCall.body.vendor, "opencode");
     assert.equal(regCall.body.workspace, "/work/agentelegraph");
     assert.equal(regCall.body.mode, "listen");
+    assert.equal(regCall.body.conversation_id, "oc-1");
 
     // 2. OpenCode session title synced and registration toast displayed.
     assert.deepEqual(mock.updatedTitles, ["oc-listen"]);
@@ -290,5 +291,49 @@ describe("OpenCode agentelegraph plugin pre-registration", () => {
         properties: { info: { id: "oc-3", title: "oc-offline" } },
       },
     });
+  });
+
+  it("populates missing conversation_id on register without overwriting explicit values and omits blank sessionIDs", async () => {
+    const mock = makeMockClient("oc-peer");
+    const plugin = await AgentelegraphPlugin({
+      client: mock.client,
+      directory: "/work/agentelegraph",
+    });
+
+    // 1. Missing conversation_id is populated from trimmed input.sessionID.
+    const missingOutput = { args: {} as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "  oc-conv-42  ", callID: "call-reg-1" },
+      missingOutput,
+    );
+    assert.equal(missingOutput.args.conversation_id, "oc-conv-42");
+    assert.equal(missingOutput.args.session_id, "oc-peer");
+    assert.equal(missingOutput.args.vendor, "opencode");
+
+    // 2. Blank conversation_id is filled from input.sessionID.
+    const blankArgOutput = { args: { conversation_id: "   " } as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "oc-conv-42", callID: "call-reg-2" },
+      blankArgOutput,
+    );
+    assert.equal(blankArgOutput.args.conversation_id, "oc-conv-42");
+
+    // 3. Explicit non-empty conversation_id is preserved without overwriting.
+    const explicitOutput = {
+      args: { conversation_id: "explicit-conv-99" } as Record<string, unknown>,
+    };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "oc-conv-42", callID: "call-reg-3" },
+      explicitOutput,
+    );
+    assert.equal(explicitOutput.args.conversation_id, "explicit-conv-99");
+
+    // 4. Blank input.sessionID degrades gracefully without setting conversation_id.
+    const emptySessionOutput = { args: {} as Record<string, unknown> };
+    await plugin["tool.execute.before"](
+      { tool: "agentelegraph_register", sessionID: "   ", callID: "call-reg-4" },
+      emptySessionOutput,
+    );
+    assert.equal(emptySessionOutput.args.conversation_id, undefined);
   });
 });

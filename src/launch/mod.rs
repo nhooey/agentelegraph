@@ -3,6 +3,7 @@
 
 pub mod exit_banner;
 pub mod inputs;
+pub mod mux_metadata;
 pub mod mux_title;
 pub mod prompt;
 #[cfg(unix)]
@@ -24,6 +25,10 @@ pub use inputs::{
     extract_no_agentelegraph_from_extra_args, extract_session_title_from_extra_args,
     has_existing_prompt_arg, is_disable_env_value, is_resuming_session, resolve_launch_inputs,
     rewrite_agy_continue_arg, strip_universal_session_title_from_extra_args,
+};
+pub use mux_metadata::{
+    MUX_PANE_METADATA_ENV_MAP, collect_mux_pane_metadata_from_env, collect_mux_pane_metadata_with,
+    mux_pane_env_overrides_from_env, mux_pane_env_overrides_with,
 };
 pub use mux_title::{
     DEFAULT_MUX_COMMAND_TIMEOUT, ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv,
@@ -110,6 +115,16 @@ impl LaunchSpec {
         let mut stripped = self.clone();
         stripped.args = filtered;
         Some((stripped, prompt))
+    }
+
+    /// Appends safe multiplexer pane environment overrides (`CMUX_SURFACE_ID`,
+    /// `CMUX_WORKSPACE_ID`, `TMUX_PANE`) that are not already present in `self.env`.
+    pub fn propagate_mux_pane_env(&mut self, overrides: &[(String, String)]) {
+        for (key, value) in overrides {
+            if !self.env.iter().any(|(existing, _)| existing == key) {
+                self.env.push((key.clone(), value.clone()));
+            }
+        }
     }
 }
 
