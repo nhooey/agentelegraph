@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 04 Uniform query and outbound status/goal
 touches:
   - Cargo.toml
   - Cargo.lock
