@@ -1,11 +1,11 @@
 ---
-state: proposed
+state: implemented
 needs:
   - session-metadata-schema-and-store
   - register-and-discovery-api
   - auto-inject-conversation-id
   - transcript-and-statusline-correlation
-observed-commit: 9c9f6b6
+observed-commit: c308a2f
 ---
 
 # Peer conversation ID and transcript metadata

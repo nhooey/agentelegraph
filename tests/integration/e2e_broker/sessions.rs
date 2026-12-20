@@ -973,3 +973,305 @@ async fn e2e_register_query_and_send_filter_by_conversation_id_and_metadata() {
 
     server.stop().await;
 }
+
+fn resolve_antigravity_transcript_path(
+    app_data_dir: &Path,
+    conversation_id: &str,
+) -> std::path::PathBuf {
+    app_data_dir
+        .join("brain")
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+fn coordinator_join_key(peer: &Value) -> String {
+    if let Some(conv_id) = peer
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return conv_id.to_owned();
+    }
+    let workspace = peer.get("workspace").and_then(Value::as_str).unwrap_or("");
+    let session_id = peer.get("session_id").and_then(Value::as_str).unwrap_or("");
+    format!("{workspace}:{session_id}")
+}
+
+#[tokio::test]
+async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation() {
+    use agentelegraph::core::env::{ENV_CMUX_SURFACE_ID, ENV_CMUX_WORKSPACE_ID, ENV_TMUX_PANE};
+    use agentelegraph::hooks::HookDecision;
+    use agentelegraph::hooks::antigravity::{
+        AntigravityPreRegisterContext, evaluate_pre_register_with_context,
+    };
+    use agentelegraph::launch::collect_mux_pane_metadata_with;
+    use agentelegraph::util::fs::write_atomic;
+
+    // 1. Prepare a hermetic app-data directory with an Antigravity transcript JSONL file
+    //    and a Claude transcript file (zero hardcoded user home paths).
+    let app_data_root = tempdir().unwrap();
+    let agy_conv_id = "conv-agy-worker-9f31";
+    let expected_agy_transcript =
+        resolve_antigravity_transcript_path(app_data_root.path(), agy_conv_id);
+    std::fs::create_dir_all(expected_agy_transcript.parent().unwrap()).unwrap();
+    write_atomic(
+        &expected_agy_transcript,
+        b"{\"role\":\"assistant\",\"summary\":\"worker completed build\"}\n",
+    )
+    .unwrap();
+
+    let claude_transcript = app_data_root.path().join("claude-worker.jsonl");
+    write_atomic(&claude_transcript, b"{\"type\":\"summary\"}\n").unwrap();
+
+    // 2. Collect safe multiplexer pane metadata while verifying secrets and sockets are excluded.
+    let worker_env = BTreeMap::from([
+        (ENV_CMUX_SURFACE_ID, "surface:42".to_owned()),
+        (ENV_CMUX_WORKSPACE_ID, "ws-coord".to_owned()),
+        (ENV_TMUX_PANE, "%7".to_owned()),
+        ("CMUX_SOCKET_PATH", "/tmp/cmux-private.sock".to_owned()),
+        ("ANTIGRAVITY_CSRF_TOKEN", "csrf-must-not-leak".to_owned()),
+        (
+            "AGENTELEGRAPH_SESSION_SECRET",
+            "sec-must-not-leak".to_owned(),
+        ),
+    ]);
+    let mux_metadata = collect_mux_pane_metadata_with(|key| worker_env.get(key).cloned());
+    assert_eq!(
+        mux_metadata,
+        BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:42".to_owned()),
+            ("cmux_workspace".to_owned(), "ws-coord".to_owned()),
+            ("tmux_pane".to_owned(), "%7".to_owned()),
+        ])
+    );
+
+    // 3. Run the Antigravity PreToolUse hook with injected ANTIGRAVITY_CONVERSATION_ID and mux
+    //    pane metadata on a register tool call that omits conversation_id and metadata.
+    let raw_hook_payload = json!({
+        "toolCall": {
+            "name": "mcp_agentelegraph_broker_register",
+            "args": {
+                "session_id": "worker-agy",
+                "vendor": "antigravity",
+                "workspace": "/repo/worker-agy"
+            }
+        }
+    })
+    .to_string();
+    let hook_ctx = AntigravityPreRegisterContext {
+        workspace: Some("/repo/worker-agy"),
+        launch_mode: Some("listen"),
+        conversation_id: Some(agy_conv_id),
+        metadata: mux_metadata,
+    };
+    let hook_outcome = evaluate_pre_register_with_context(
+        &raw_hook_payload,
+        None,
+        None,
+        None,
+        &hook_ctx,
+        1_700_000_000_000,
+    )
+    .await
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(patched_register_args) = hook_outcome.decision else {
+        panic!(
+            "expected AllowWithUpdatedInput, got {:?}",
+            hook_outcome.decision
+        );
+    };
+    assert_eq!(patched_register_args["conversation_id"], agy_conv_id);
+    assert_eq!(
+        patched_register_args["metadata"],
+        json!({
+            "cmux_pane": "surface:42",
+            "cmux_workspace": "ws-coord",
+            "tmux_pane": "%7"
+        })
+    );
+
+    // 4. Start the live broker, register the hook-patched Antigravity worker via POST /sessions/register,
+    //    plus a Claude peer (with transcript_path) and a hookless Codex peer (without conversation_id).
+    let server = TestServer::start_in_memory().await;
+    let http = localhost_http_client();
+
+    let agy_reg_resp = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&patched_register_args)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agy_reg_resp.status(), reqwest::StatusCode::OK);
+    let agy_reg_body: Value = agy_reg_resp.json().await.unwrap();
+    assert_eq!(agy_reg_body["session"]["session_id"], "worker-agy");
+    assert_eq!(agy_reg_body["session"]["conversation_id"], agy_conv_id);
+    assert_eq!(
+        agy_reg_body["session"]["metadata"]["cmux_pane"],
+        "surface:42"
+    );
+
+    let mut claude_worker = McpHttpClient::connect(&server.base_url, "claude-code").await;
+    claude_worker
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-claude",
+                "vendor": "claude-code",
+                "workspace": "/repo/worker-claude",
+                "conversation_id": "conv-claude-7b12",
+                "metadata": {
+                    "transcript_path": claude_transcript.to_string_lossy().as_ref(),
+                    "cmux_pane": "surface:43"
+                }
+            }),
+        )
+        .await;
+
+    let mut hookless_codex = McpHttpClient::connect(&server.base_url, "codex").await;
+    hookless_codex
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker-codex",
+                "vendor": "codex",
+                "workspace": "/repo/worker-codex"
+            }),
+        )
+        .await;
+
+    let mut coordinator = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    coordinator
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "coordinator",
+                "vendor": "antigravity",
+                "workspace": "/repo/coordinator",
+                "conversation_id": "conv-agy-coord-0001"
+            }),
+        )
+        .await;
+
+    // 5. Coordinator discovers peers via HTTP POST /query (exact and glob conversation_id filters)
+    //    and verifies conversation_id + metadata projection.
+    let http_exact: Value = http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "sessions",
+            "sessions": { "conversation_id": agy_conv_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exact_items = http_exact["items"].as_array().unwrap();
+    assert_eq!(exact_items.len(), 1);
+    assert_eq!(exact_items[0]["session_id"], "worker-agy");
+    assert_eq!(exact_items[0]["conversation_id"], agy_conv_id);
+    assert_eq!(
+        exact_items[0]["metadata"],
+        json!({
+            "cmux_pane": "surface:42",
+            "cmux_workspace": "ws-coord",
+            "tmux_pane": "%7"
+        })
+    );
+
+    let http_glob: Value = http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "sessions",
+            "sessions": { "conversation_id": "conv-agy-worker-*" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let glob_items = http_glob["items"].as_array().unwrap();
+    assert_eq!(glob_items.len(), 1);
+    assert_eq!(glob_items[0]["session_id"], "worker-agy");
+
+    // 6. Coordinator discovers peers via MCP `query` (exact + glob) and resolves transcripts
+    //    and deterministic join keys cleanly without hardcoded user home paths.
+    let mcp_exact = coordinator
+        .call_tool(
+            "query",
+            json!({
+                "view": "sessions",
+                "conversation_id": agy_conv_id
+            }),
+        )
+        .await;
+    let mcp_exact_items = mcp_exact["items"].as_array().unwrap();
+    assert_eq!(mcp_exact_items.len(), 1);
+    let agy_row = &mcp_exact_items[0];
+    assert_eq!(agy_row["session_id"], "worker-agy");
+    assert_eq!(agy_row["metadata"]["cmux_pane"], "surface:42");
+    assert_eq!(coordinator_join_key(agy_row), agy_conv_id);
+
+    let resolved_path = resolve_antigravity_transcript_path(
+        app_data_root.path(),
+        agy_row["conversation_id"].as_str().unwrap(),
+    );
+    assert_eq!(resolved_path, expected_agy_transcript);
+    let transcript_contents = std::fs::read_to_string(&resolved_path).unwrap();
+    assert!(transcript_contents.contains("worker completed build"));
+    assert_eq!(
+        format!(
+            "conversation://{}",
+            agy_row["conversation_id"].as_str().unwrap()
+        ),
+        "conversation://conv-agy-worker-9f31"
+    );
+
+    let mcp_glob = coordinator
+        .call_tool(
+            "query",
+            json!({
+                "view": "sessions",
+                "conversation_id": "conv-agy-*"
+            }),
+        )
+        .await;
+    let mut matched_agy_ids: Vec<&str> = mcp_glob["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap())
+        .collect();
+    matched_agy_ids.sort_unstable();
+    assert_eq!(matched_agy_ids, vec!["coordinator", "worker-agy"]);
+
+    let mcp_all = coordinator
+        .call_tool("query", json!({ "view": "sessions" }))
+        .await;
+    let all_items = mcp_all["items"].as_array().unwrap();
+    let claude_row = all_items
+        .iter()
+        .find(|row| row["session_id"] == "worker-claude")
+        .unwrap();
+    assert_eq!(
+        claude_row["metadata"]["transcript_path"],
+        claude_transcript.to_string_lossy().as_ref()
+    );
+    assert_eq!(coordinator_join_key(claude_row), "conv-claude-7b12");
+
+    let codex_row = all_items
+        .iter()
+        .find(|row| row["session_id"] == "worker-codex")
+        .unwrap();
+    assert!(codex_row.get("conversation_id").is_none());
+    assert!(codex_row.get("metadata").is_none());
+    assert_eq!(
+        coordinator_join_key(codex_row),
+        "/repo/worker-codex:worker-codex"
+    );
+
+    server.stop().await;
+}
