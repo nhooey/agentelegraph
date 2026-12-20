@@ -1,12 +1,17 @@
 ---
-state: proposed
+state: implemented
 needs:
   - alert-defaults
 touches:
-  - src/protocol/mcp.rs
+  - src/broker/query.rs
+  - src/broker/send.rs
+  - src/cli/broker/send.rs
+  - src/cli/mod.rs
   - src/core/model/
-  - src/core/query.rs
-observed-commit: 9c9f6b6
+  - src/core/query/
+  - src/protocol/mcp.rs
+  - src/protocol/snapshots/agentelegraph__protocol__mcp__tests__mcp_tool_catalog.snap
+observed-commit: b03fc57
 ---
 
 # Send parameter, alert fields, and MCP schema budget

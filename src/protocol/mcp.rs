@@ -60,10 +60,8 @@ struct CompactSessionSelectorSchema {
     #[serde(default)]
     vendor: Vec<String>,
     workspace: Option<String>,
-    /// listen|on-demand|send-only
     #[serde(default)]
     mode: Vec<String>,
-    /// listening|idle|stale
     #[serde(default)]
     status: Vec<String>,
     exclude_self: Option<bool>,
@@ -474,6 +472,9 @@ pub struct SendMessageParams {
     pub require_ack: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack_timeout_seconds: Option<u64>,
+    /// Unread alert secs (0=off)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_if_unread_after_seconds: Option<u64>,
 }
 
 const fn is_zero_u32(value: &u32) -> bool {
@@ -495,6 +496,7 @@ pub struct SentMessageSummary {
     pub created_at: TimestampMs,
     pub require_ack: bool,
     pub ack_timeout_seconds: Option<u64>,
+    pub unread_alert_at: Option<TimestampMs>,
 }
 
 impl From<MessageRecord> for SentMessageSummary {
@@ -510,6 +512,7 @@ impl From<MessageRecord> for SentMessageSummary {
             created_at: msg.created_at,
             require_ack: msg.require_ack,
             ack_timeout_seconds: msg.ack_timeout_seconds,
+            unread_alert_at: msg.unread_alert_at,
         }
     }
 }
@@ -535,6 +538,8 @@ struct SentMessageSummaryWireRef<'a> {
     require_ack: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ack_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_alert_at: Option<TimestampMs>,
 }
 
 impl Serialize for SentMessageSummary {
@@ -553,6 +558,7 @@ impl Serialize for SentMessageSummary {
             revoked_at,
             require_ack: self.require_ack,
             ack_timeout_seconds: self.ack_timeout_seconds,
+            unread_alert_at: self.unread_alert_at,
         }
         .serialize(serializer)
     }
@@ -579,6 +585,8 @@ struct SentMessageSummaryWire {
     require_ack: bool,
     #[serde(default)]
     ack_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    unread_alert_at: Option<TimestampMs>,
 }
 
 impl<'de> Deserialize<'de> for SentMessageSummary {
@@ -597,6 +605,7 @@ impl<'de> Deserialize<'de> for SentMessageSummary {
             created_at: wire.created_at,
             require_ack: wire.require_ack,
             ack_timeout_seconds: wire.ack_timeout_seconds,
+            unread_alert_at: wire.unread_alert_at,
         })
     }
 }
@@ -870,7 +879,7 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         (
             "register",
             format!(
-                "Register session. toolSummary: `{} agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
+                "Register. toolSummary: `{} agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
                 display.register_prefix
             ),
             schema_object::<RegisterParams>(),
@@ -886,28 +895,28 @@ pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
         (
             "send",
             format!(
-                "Send message (to_session or to_filter+max_recipients). toolSummary: `{} agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
+                "Send (to_session|to_filter+max_recipients). toolSummary: `{} agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),
         ),
         (
             "revoke",
-            "Revoke unread message. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`"
+            "Revoke unread. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`"
                 .to_owned(),
             schema_object::<RevokeMessageParams>(),
         ),
         (
             "wait",
             format!(
-                "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: `{} agentelegraph: Listening as \"<session_id>\"` / `{} agentelegraph: Checking inbox for \"<session_id>\"`",
+                "Wait/drain (0=drain,>0=wait,-1=block). toolSummary: `{} agentelegraph: Listening as \"<session_id>\"` / `{} agentelegraph: Checking inbox for \"<session_id>\"`",
                 display.register_prefix, display.inbound_prefix
             ),
             schema_object::<WaitForMessageParams>(),
         ),
         (
             "ack",
-            "Ack message status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`"
+            "Ack status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`"
                 .to_owned(),
             schema_object::<AckMessageParams>(),
         ),
@@ -1182,6 +1191,13 @@ mod tests {
             send.input_schema["properties"]["ack_timeout_seconds"],
             json!({ "type": "integer" })
         );
+        assert_eq!(
+            send.input_schema["properties"]["notify_if_unread_after_seconds"],
+            json!({
+                "description": "Unread alert secs (0=off)",
+                "type": "integer",
+            })
+        );
         assert!(
             send.input_schema["properties"]["to_filter"]
                 .get("required")
@@ -1330,6 +1346,7 @@ mod tests {
         assert!(send_min.metadata.is_empty());
         assert_eq!(send_min.from_session, None);
         assert_eq!(send_min.wait_reply_seconds, None);
+        assert_eq!(send_min.notify_if_unread_after_seconds, None);
 
         let send_wait_reply: SendMessageParams = serde_json::from_value(json!({
             "to_session": "peer",
@@ -1338,22 +1355,34 @@ mod tests {
             "idempotency_key": "req-42",
             "require_ack": true,
             "ack_timeout_seconds": 30,
+            "notify_if_unread_after_seconds": 120,
         }))
         .unwrap();
         assert_eq!(send_wait_reply.wait_reply_seconds, Some(15));
         assert_eq!(send_wait_reply.idempotency_key.as_deref(), Some("req-42"));
         assert_eq!(send_wait_reply.require_ack, Some(true));
         assert_eq!(send_wait_reply.ack_timeout_seconds, Some(30));
+        assert_eq!(send_wait_reply.notify_if_unread_after_seconds, Some(120));
+
+        let send_alert_off: SendMessageParams = serde_json::from_value(json!({
+            "to_session": "peer",
+            "body": "fire and forget",
+            "notify_if_unread_after_seconds": 0,
+        }))
+        .unwrap();
+        assert_eq!(send_alert_off.notify_if_unread_after_seconds, Some(0));
 
         let send_null_lease: SendMessageParams = serde_json::from_value(json!({
             "to_session": "peer",
             "body": "hello",
             "require_ack": null,
             "ack_timeout_seconds": null,
+            "notify_if_unread_after_seconds": null,
         }))
         .unwrap();
         assert_eq!(send_null_lease.require_ack, None);
         assert_eq!(send_null_lease.ack_timeout_seconds, None);
+        assert_eq!(send_null_lease.notify_if_unread_after_seconds, None);
 
         let revoke_min: RevokeMessageParams = serde_json::from_value(json!({
             "message_id": 42,

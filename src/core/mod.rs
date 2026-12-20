@@ -51,9 +51,10 @@ pub use model::{
     RedeliveryPolicy, RegisterInput, RegisterMode, RegistrationDecision, RegistrationResolution,
     SendMessageInput, SessionId, SessionRecord, SessionSecret, StaticIdentityPolicy, TimestampMs,
     WaitingRequestRow, Workspace, authorize_registration, classify_stored_recipient_status,
-    compute_ack_deadline, decide_registration, elapsed_ms_since, is_ack_lease_expired,
-    is_session_reclaimable, message_activity_at, normalize_optional_text, resolve_ack_lease,
-    resolve_registration, resolve_session_attributes, validate_ack_note, validate_ack_parts,
+    compute_ack_deadline, compute_unread_alert_in_seconds, decide_registration, elapsed_ms_since,
+    is_ack_lease_expired, is_session_reclaimable, message_activity_at, normalize_optional_text,
+    resolve_ack_lease, resolve_registration, resolve_session_attributes,
+    resolve_unread_alert_deadline, validate_ack_note, validate_ack_parts,
     validate_ack_timeout_seconds, validate_ack_transition, validate_conversation_id,
     validate_send_ack_lease, validate_session_metadata,
 };
@@ -68,6 +69,6 @@ pub use query::{
     is_within_seconds,
 };
 pub use state::{
-    AckOutcome, BrokerState, ClaimReplyOutcome, DeliverOutcome, EnqueueOutcome, RegisterOutcome,
-    RevokeOutcome,
+    AckOutcome, BrokerState, ClaimDueAlertsOutcome, ClaimReplyOutcome, DeliverOutcome,
+    EnqueueOutcome, RegisterOutcome, RevokeOutcome,
 };

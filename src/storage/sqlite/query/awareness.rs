@@ -61,6 +61,8 @@ pub(super) fn build_pending_outbound_rows_select(
         (TableAlias::Messages, Messages::ToSession),
         (TableAlias::Messages, Messages::ThreadId),
         (TableAlias::Messages, Messages::CreatedAtMs),
+        (TableAlias::Messages, Messages::UnreadAlertAtMs),
+        (TableAlias::Messages, Messages::UnreadAlertSentAtMs),
     ])
     .columns([
         (TableAlias::RecipientSessions, Sessions::LastSeenAtMs),
@@ -122,6 +124,8 @@ struct RawAwarenessRow {
     to_session: String,
     thread_id: Option<String>,
     created_at_ms: i64,
+    unread_alert_at_ms: Option<i64>,
+    unread_alert_sent_at_ms: Option<i64>,
     recipient_last_seen_at_ms: Option<i64>,
     recipient_exited_at_ms: Option<i64>,
 }
@@ -133,8 +137,10 @@ impl RawAwarenessRow {
             to_session: row.get(1)?,
             thread_id: row.get(2)?,
             created_at_ms: row.get(3)?,
-            recipient_last_seen_at_ms: row.get(4)?,
-            recipient_exited_at_ms: row.get(5)?,
+            unread_alert_at_ms: row.get(4)?,
+            unread_alert_sent_at_ms: row.get(5)?,
+            recipient_last_seen_at_ms: row.get(6)?,
+            recipient_exited_at_ms: row.get(7)?,
         })
     }
 
@@ -144,6 +150,11 @@ impl RawAwarenessRow {
         session_ttl_seconds: u64,
     ) -> Result<RawPendingOutbound, StorageError> {
         let created_at = TimestampMs::new(self.created_at_ms)?;
+        let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
+        let unread_alert_sent_at = self
+            .unread_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
         let last_seen = self
             .recipient_last_seen_at_ms
             .map(TimestampMs::new)
@@ -162,6 +173,8 @@ impl RawAwarenessRow {
             created_at,
             age_seconds: elapsed_ms_since(now, created_at) / 1_000,
             recipient_status,
+            unread_alert_at,
+            unread_alert_sent_at,
         })
     }
 }

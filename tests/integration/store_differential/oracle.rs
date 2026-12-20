@@ -154,6 +154,14 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.revoke_message(from_session, message_id, now)
     }
 
+    fn claim_due_unread_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.claim_due_unread_alerts(now, limit)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.0.prune_expired(now, ttl_seconds)
     }
@@ -336,6 +344,14 @@ impl BrokerStore for TempSqliteStore {
     ) -> Result<MessageRecord, StorageError> {
         self.inner_mut()
             .revoke_message(from_session, message_id, now)
+    }
+
+    fn claim_due_unread_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner_mut().claim_due_unread_alerts(now, limit)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
@@ -594,12 +610,17 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             metadata,
             require_ack,
             ack_timeout_seconds,
+            unread_alert_after_seconds,
         } => {
             let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
             let to_session = match *to {
                 RecipientChoice::Pool(idx) => parse_session_id(ALL_SESSIONS[idx]),
                 RecipientChoice::UnknownGhost => parse_session_id(UNKNOWN_TARGET_SESSION),
             };
+            let now = tracker.now();
+            let unread_alert_at = unread_alert_after_seconds
+                .filter(|&secs| secs > 0)
+                .map(|secs| now.saturating_add_secs(secs));
             let input = SendMessageInput {
                 from_session,
                 to_session,
@@ -609,7 +630,8 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 metadata: metadata.clone(),
                 require_ack: *require_ack,
                 ack_timeout_seconds: *ack_timeout_seconds,
-                now: tracker.now(),
+                unread_alert_at,
+                now,
             };
             let ref_res = reference.send_message(input.clone());
             let cand_res = candidate.send_message(input);
@@ -789,6 +811,15 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let cand_res = candidate.revoke_message(&caller, message_id, now);
             compare_results("revoke_message", step, &ref_res, &cand_res)?;
         }
+        StoreOp::ClaimDueUnreadAlerts { limit } => {
+            let now = tracker.now();
+            let ref_res = reference.claim_due_unread_alerts(now, *limit);
+            let cand_res = candidate.claim_due_unread_alerts(now, *limit);
+            compare_results("claim_due_unread_alerts", step, &ref_res, &cand_res)?;
+            if let Ok(ref claimed) = ref_res {
+                assert_claimed_alerts_invariants(step, now, *limit, claimed)?;
+            }
+        }
         StoreOp::PruneExpired { ttl_seconds } => {
             let now = tracker.now();
             let ref_res = reference.prune_expired(now, *ttl_seconds);
@@ -831,6 +862,50 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let ref_res = reference.restart();
             let cand_res = candidate.restart();
             compare_results("restart", step, &ref_res, &cand_res)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_claimed_alerts_invariants(
+    step: usize,
+    now: TimestampMs,
+    limit: usize,
+    claimed: &[MessageRecord],
+) -> Result<(), TestCaseError> {
+    if claimed.len() > limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (claim_due_unread_alerts): returned {} rows exceeding limit {limit}",
+            claimed.len()
+        )));
+    }
+    for pair in claimed.windows(2) {
+        let lhs = (pair[0].unread_alert_at, pair[0].id);
+        let rhs = (pair[1].unread_alert_at, pair[1].id);
+        if lhs >= rhs {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_unread_alerts): expected strictly ascending (unread_alert_at, id), saw {lhs:?} then {rhs:?}"
+            )));
+        }
+    }
+    for msg in claimed {
+        if !msg.status.is_pending() {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_unread_alerts): claimed non-pending message {} ({:?})",
+                msg.id, msg.status
+            )));
+        }
+        if msg.unread_alert_at.is_none_or(|at| at > now) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_unread_alerts): claimed message {} with alert_at={:?} > now={now:?}",
+                msg.id, msg.unread_alert_at
+            )));
+        }
+        if msg.unread_alert_sent_at != Some(now) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_unread_alerts): claimed message {} had unread_alert_sent_at={:?}, expected Some({now:?})",
+                msg.id, msg.unread_alert_sent_at
+            )));
         }
     }
     Ok(())

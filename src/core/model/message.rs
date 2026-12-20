@@ -40,6 +40,8 @@ pub struct MessageRecord {
     pub ack_deadline_at_ms: Option<TimestampMs>,
     pub delivery_attempts: u32,
     pub ack_expired: bool,
+    pub unread_alert_at: Option<TimestampMs>,
+    pub unread_alert_sent_at: Option<TimestampMs>,
 }
 
 impl MessageRecord {
@@ -136,6 +138,10 @@ struct MessageRecordWireRef<'a> {
     ack_deadline_at_ms: Option<TimestampMs>,
     delivery_attempts: u32,
     ack_expired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_alert_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_alert_sent_at: Option<TimestampMs>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +175,10 @@ struct MessageRecordWire {
     delivery_attempts: u32,
     #[serde(default)]
     ack_expired: bool,
+    #[serde(default)]
+    unread_alert_at: Option<TimestampMs>,
+    #[serde(default)]
+    unread_alert_sent_at: Option<TimestampMs>,
 }
 
 impl Serialize for MessageRecord {
@@ -194,6 +204,8 @@ impl Serialize for MessageRecord {
             ack_deadline_at_ms: self.ack_deadline_at_ms,
             delivery_attempts: self.delivery_attempts,
             ack_expired: self.ack_expired,
+            unread_alert_at: self.unread_alert_at,
+            unread_alert_sent_at: self.unread_alert_sent_at,
         }
         .serialize(serializer)
     }
@@ -230,6 +242,8 @@ impl<'de> Deserialize<'de> for MessageRecord {
             ack_deadline_at_ms: wire.ack_deadline_at_ms,
             delivery_attempts: wire.delivery_attempts,
             ack_expired: wire.ack_expired,
+            unread_alert_at: wire.unread_alert_at,
+            unread_alert_sent_at: wire.unread_alert_sent_at,
         })
     }
 }
@@ -255,6 +269,7 @@ pub struct SendMessageInput {
     pub metadata: BTreeMap<String, String>,
     pub require_ack: bool,
     pub ack_timeout_seconds: Option<u64>,
+    pub unread_alert_at: Option<TimestampMs>,
     pub now: TimestampMs,
 }
 

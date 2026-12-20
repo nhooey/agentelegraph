@@ -39,6 +39,7 @@ pub struct SendCliArgs {
     pub idempotency_key: Option<String>,
     pub require_ack: bool,
     pub ack_timeout_seconds: Option<u64>,
+    pub notify_if_unread_after_seconds: Option<u64>,
     pub wait_reply: Option<u64>,
     pub from: Option<String>,
     pub secret: Option<String>,
@@ -118,6 +119,7 @@ pub fn build_send_params(
         wait_reply_seconds: args.wait_reply,
         require_ack: args.require_ack.then_some(true),
         ack_timeout_seconds: args.ack_timeout_seconds,
+        notify_if_unread_after_seconds: args.notify_if_unread_after_seconds,
     })
 }
 
@@ -397,6 +399,7 @@ mod tests {
             idempotency_key: Some("req-001".to_owned()),
             require_ack: true,
             ack_timeout_seconds: Some(45),
+            notify_if_unread_after_seconds: Some(120),
             wait_reply: Some(10),
             ..SendCliArgs::default()
         };
@@ -409,6 +412,7 @@ mod tests {
         assert_eq!(params.idempotency_key.as_deref(), Some("req-001"));
         assert_eq!(params.require_ack, Some(true));
         assert_eq!(params.ack_timeout_seconds, Some(45));
+        assert_eq!(params.notify_if_unread_after_seconds, Some(120));
         assert_eq!(params.wait_reply_seconds, Some(10));
         assert_eq!(params.from_session.as_deref(), Some("me"));
         assert_eq!(params.session_secret.as_deref(), Some("sec"));
@@ -464,6 +468,7 @@ mod tests {
             created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
             require_ack: false,
             ack_timeout_seconds: None,
+            unread_alert_at: None,
         };
         let reply = WaitMessageItem {
             id: MessageId::new(11).unwrap(),

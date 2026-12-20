@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::DomainError;
+use super::activity::elapsed_ms_since;
 use super::ids::{MessageId, TimestampMs};
 use super::message::MessageRecord;
 
@@ -482,4 +483,41 @@ pub const fn is_ack_lease_expired(
             Some(deadline) => now.as_i64() >= deadline.as_i64(),
             None => false,
         }
+}
+
+/// Resolves wire `notify_if_unread_after_seconds` against the broker's configured
+/// `default_unread_alert_after_seconds` and `now` into an optional alert deadline.
+///
+/// Three-way semantics:
+/// - `None` (omitted): falls back to `default_unread_alert_after_seconds` (`0` disables alerts).
+/// - `Some(0)`: explicitly disables the unread timeout alert for fire-and-forget messages.
+/// - `Some(n)` (`n > 0`): schedules a single unread alert at `now.saturating_add_secs(n)`.
+#[must_use]
+pub fn resolve_unread_alert_deadline(
+    notify_if_unread_after_seconds: Option<u64>,
+    default_unread_alert_after_seconds: u64,
+    now: TimestampMs,
+) -> Option<TimestampMs> {
+    let effective_seconds =
+        notify_if_unread_after_seconds.unwrap_or(default_unread_alert_after_seconds);
+    (effective_seconds > 0).then(|| now.saturating_add_secs(effective_seconds))
+}
+
+/// Computes remaining whole seconds until an unsent unread-timeout alert deadline at `now`.
+///
+/// Returns `None` when no deadline is set or an alert was already sent (`unread_alert_sent_at`
+/// is `Some`), `Some(0)` once `now >= deadline`, and rounds sub-second remaining intervals up
+/// so `"alert due"` (`0`) only surfaces at or past the deadline.
+#[must_use]
+pub fn compute_unread_alert_in_seconds(
+    unread_alert_at: Option<TimestampMs>,
+    unread_alert_sent_at: Option<TimestampMs>,
+    now: TimestampMs,
+) -> Option<u64> {
+    if unread_alert_sent_at.is_some() {
+        return None;
+    }
+    let deadline = unread_alert_at?;
+    let remaining_ms = elapsed_ms_since(deadline, now);
+    Some(remaining_ms.div_ceil(1_000))
 }

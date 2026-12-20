@@ -243,6 +243,8 @@ mod tests {
                 ack_deadline_at_ms: Some(TimestampMs::new(61_500).unwrap()),
                 delivery_attempts: 2,
                 ack_expired: false,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
             },
         };
         let rendered = format_message_status(&resp);

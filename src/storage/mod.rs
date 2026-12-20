@@ -128,6 +128,8 @@ pub struct RawPendingOutbound {
     /// Storage-level recipient liveness (`Idle` or `Stale`); callers with live in-process
     /// listener state upgrade this to [`RecipientStatus::Listening`] when active.
     pub recipient_status: RecipientStatus,
+    pub unread_alert_at: Option<TimestampMs>,
+    pub unread_alert_sent_at: Option<TimestampMs>,
 }
 
 /// Bounded pending outbound rows and pending counts returned by [`BrokerStore::caller_awareness`].
@@ -256,6 +258,15 @@ pub trait BrokerStore: Send {
         message_id: MessageId,
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError>;
+
+    /// Atomically selects up to `limit` pending messages whose `unread_alert_at <= now` and
+    /// `unread_alert_sent_at` is `None`, ordered by `(unread_alert_at ASC, id ASC)`, records
+    /// `unread_alert_sent_at = Some(now)`, and returns the claimed records.
+    fn claim_due_unread_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError>;
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError>;
 
@@ -439,6 +450,16 @@ impl BrokerStore for InMemoryStore {
         let outcome = self.state.revoke_message(from_session, message_id, now)?;
         self.state = outcome.state;
         Ok(outcome.message)
+    }
+
+    fn claim_due_unread_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let outcome = self.state.claim_due_unread_alerts(now, limit);
+        self.state = outcome.state;
+        Ok(outcome.claimed)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {

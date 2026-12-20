@@ -193,6 +193,8 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
         ack_deadline_at_ms: Some(ts(190_000)),
         delivery_attempts: 2,
         ack_expired: false,
+        unread_alert_at: Some(ts(470_000)),
+        unread_alert_sent_at: None,
     };
     let redacted = MessageQueryRow::from_record(
         &record,
@@ -203,6 +205,11 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
     );
     assert_eq!(redacted.body, None);
     assert_eq!(redacted.age_seconds, 30);
+    assert_eq!(redacted.unread_alert_at, Some(ts(470_000)));
+    assert_eq!(redacted.unread_alert_sent_at, None);
+    let redacted_json = serde_json::to_value(&redacted).unwrap();
+    assert_eq!(redacted_json["unread_alert_at"], 470_000);
+    assert!(redacted_json.get("unread_alert_sent_at").is_none());
     assert!(redacted.ack_expired);
     assert_eq!(redacted.delivery_attempts, 2);
 

@@ -252,6 +252,8 @@ pub(super) fn build_messages_select(
         (TableAlias::Messages, Messages::AckTimeoutSeconds),
         (TableAlias::Messages, Messages::AckDeadlineAtMs),
         (TableAlias::Messages, Messages::DeliveryAttempts),
+        (TableAlias::Messages, Messages::UnreadAlertAtMs),
+        (TableAlias::Messages, Messages::UnreadAlertSentAtMs),
     ])
     .expr_as(sender_status_expr, QueryAlias::SenderStatus)
     .expr_as(recipient_status_expr, QueryAlias::RecipientStatus)
@@ -312,6 +314,8 @@ struct RawMessageQueryRow {
     ack_timeout_seconds: Option<i64>,
     ack_deadline_at_ms: Option<i64>,
     delivery_attempts: i64,
+    unread_alert_at_ms: Option<i64>,
+    unread_alert_sent_at_ms: Option<i64>,
     sender_status: String,
     recipient_status: String,
 }
@@ -337,8 +341,10 @@ impl RawMessageQueryRow {
             ack_timeout_seconds: row.get(15)?,
             ack_deadline_at_ms: row.get(16)?,
             delivery_attempts: row.get(17)?,
-            sender_status: row.get(18)?,
-            recipient_status: row.get(19)?,
+            unread_alert_at_ms: row.get(18)?,
+            unread_alert_sent_at_ms: row.get(19)?,
+            sender_status: row.get(20)?,
+            recipient_status: row.get(21)?,
         })
     }
 
@@ -358,6 +364,11 @@ impl RawMessageQueryRow {
         let ack_timeout_seconds = decode_ack_timeout_seconds(self.ack_timeout_seconds)?;
         let ack_deadline_at_ms = self.ack_deadline_at_ms.map(TimestampMs::new).transpose()?;
         let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?;
+        let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
+        let unread_alert_sent_at = self
+            .unread_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
         let sender_status = Some(parse_recipient_status(&self.sender_status)?);
         let recipient_status = Some(parse_recipient_status(&self.recipient_status)?);
 
@@ -388,6 +399,8 @@ impl RawMessageQueryRow {
             ack_deadline_at_ms,
             delivery_attempts,
             ack_expired: is_ack_lease_expired(require_ack, ack_state, ack_deadline_at_ms, now),
+            unread_alert_at,
+            unread_alert_sent_at,
         })
     }
 }

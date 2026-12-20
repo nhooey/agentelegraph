@@ -77,6 +77,8 @@ pub(super) enum Messages {
     AckTimeoutSeconds,
     AckDeadlineAtMs,
     DeliveryAttempts,
+    UnreadAlertAtMs,
+    UnreadAlertSentAtMs,
 }
 
 impl Messages {
@@ -101,6 +103,8 @@ impl Messages {
             Self::AckTimeoutSeconds => "ack_timeout_seconds",
             Self::AckDeadlineAtMs => "ack_deadline_at_ms",
             Self::DeliveryAttempts => "delivery_attempts",
+            Self::UnreadAlertAtMs => "unread_alert_at_ms",
+            Self::UnreadAlertSentAtMs => "unread_alert_sent_at_ms",
         }
     }
 }

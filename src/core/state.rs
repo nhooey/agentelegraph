@@ -69,6 +69,13 @@ pub struct AckOutcome {
     pub message: MessageRecord,
 }
 
+/// Result of atomically claiming due unread-timeout alert messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimDueAlertsOutcome {
+    pub state: BrokerState,
+    pub claimed: Vec<MessageRecord>,
+}
+
 impl BrokerState {
     pub fn new() -> Self {
         Self {
@@ -281,6 +288,8 @@ impl BrokerState {
             ack_deadline_at_ms: None,
             delivery_attempts: 0,
             ack_expired: false,
+            unread_alert_at: input.unread_alert_at,
+            unread_alert_sent_at: None,
         };
 
         let messages = self
@@ -544,6 +553,72 @@ impl BrokerState {
             },
             message: updated_message,
         })
+    }
+
+    /// Atomically claims up to `limit` pending messages whose `unread_alert_at <= now` and
+    /// `unread_alert_sent_at` is `None`, ordered deterministically by `(unread_alert_at ASC, id ASC)`,
+    /// marking each claimed message with `unread_alert_sent_at = Some(now)` without changing its
+    /// delivery state.
+    #[must_use]
+    pub fn claim_due_unread_alerts(&self, now: TimestampMs, limit: usize) -> ClaimDueAlertsOutcome {
+        if limit == 0 {
+            return ClaimDueAlertsOutcome {
+                state: self.clone(),
+                claimed: Vec::new(),
+            };
+        }
+
+        let mut eligible: Vec<(TimestampMs, MessageId)> = self
+            .messages
+            .values()
+            .filter_map(|msg| {
+                let alert_at = msg.unread_alert_at?;
+                (msg.status.is_pending() && alert_at <= now && msg.unread_alert_sent_at.is_none())
+                    .then_some((alert_at, msg.id))
+            })
+            .collect();
+        eligible.sort_unstable();
+        eligible.truncate(limit);
+
+        if eligible.is_empty() {
+            return ClaimDueAlertsOutcome {
+                state: self.clone(),
+                claimed: Vec::new(),
+            };
+        }
+
+        let claimed_ids: std::collections::BTreeSet<MessageId> =
+            eligible.iter().map(|(_, id)| *id).collect();
+        let messages: BTreeMap<MessageId, MessageRecord> = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if claimed_ids.contains(id) {
+                    MessageRecord {
+                        unread_alert_sent_at: Some(now),
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        let claimed: Vec<MessageRecord> = eligible
+            .into_iter()
+            .filter_map(|(_, id)| messages.get(&id).cloned())
+            .collect();
+
+        ClaimDueAlertsOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                next_message_id: self.next_message_id,
+            },
+            claimed,
+        }
     }
 
     /// Retrieves a single message strictly scoped to `from_session` or `to_session`.

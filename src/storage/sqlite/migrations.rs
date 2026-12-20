@@ -1,5 +1,7 @@
 //! `schema_migrations` tracking and ordered SQLite migration runner.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{TransactionBehavior, params};
 
 use crate::storage::StorageError;
@@ -40,6 +42,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../../migrations/0011_query_indexes.sql"),
     ),
     (
+        12,
+        include_str!("../../../migrations/0012_unread_timeout_alerts.sql"),
+    ),
+    (
         13,
         include_str!("../../../migrations/0013_session_metadata.sql"),
     ),
@@ -57,14 +63,14 @@ impl SqliteStore {
             );",
         )?;
 
-        let current_version: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )?;
+        let applied: BTreeSet<i64> = {
+            let mut stmt = tx.prepare("SELECT version FROM schema_migrations")?;
+            let mapped = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+            mapped.collect::<Result<BTreeSet<_>, _>>()?
+        };
 
         for &(version, sql) in MIGRATIONS {
-            if current_version < version {
+            if !applied.contains(&version) {
                 tx.execute_batch(sql)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",

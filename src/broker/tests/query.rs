@@ -897,7 +897,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 thread_id: Some("alpha".to_owned()),
                 age_seconds: 40,
                 recipient_status: RecipientStatus::Listening,
-                unread_alert_in_seconds: None,
+                unread_alert_in_seconds: Some(260),
             },
             PendingOutboundSummary {
                 message_id: m2,
@@ -905,7 +905,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 thread_id: Some("beta".to_owned()),
                 age_seconds: 30,
                 recipient_status: RecipientStatus::Idle,
-                unread_alert_in_seconds: None,
+                unread_alert_in_seconds: Some(270),
             },
         ],
         pending_outbound_total: 3,
@@ -1014,7 +1014,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 thread_id: Some("beta".to_owned()),
                 recipient_status: RecipientStatus::Idle,
                 age_seconds: 30,
-                unread_alert_in_seconds: None,
+                unread_alert_in_seconds: Some(270),
             },
             OutboundAwarenessItem {
                 message_id: m3,
@@ -1022,7 +1022,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 thread_id: None,
                 recipient_status: RecipientStatus::Stale,
                 age_seconds: 15,
-                unread_alert_in_seconds: None,
+                unread_alert_in_seconds: Some(285),
             },
         ]
     );
@@ -1302,4 +1302,234 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
     assert_eq!(metrics.active_sessions, 3);
     assert_eq!(metrics.pending_messages, 1);
     assert_eq!(metrics.channel_subscribers, 1);
+}
+
+#[tokio::test]
+async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown() {
+    use crate::config::{MessagesConfig, load_shipped_defaults};
+    use crate::core::{MessageId, SessionFilter, TimestampMs};
+
+    let ts = |ms: i64| TimestampMs::new(ms).unwrap();
+    let clock = ManualClock::new(ts(1_000_000));
+    let config = load_shipped_defaults().unwrap().config;
+    let mut display = config.display.clone();
+    display.outbound_unread_min_age_seconds = 0;
+
+    // Broker with configured default_unread_alert_after_seconds = 120.
+    let messages_cfg = MessagesConfig {
+        default_unread_alert_after_seconds: 120,
+        ..MessagesConfig::default()
+    };
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(config.sessions.clone(), display.clone())
+            .with_messages_config(messages_cfg)
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None),
+    );
+
+    for (id, vendor) in [
+        ("sender", "codex"),
+        ("peer-a", "codex"),
+        ("peer-b", "codex"),
+    ] {
+        broker
+            .register(
+                RegisterParams {
+                    session_id: Some(id.to_owned()),
+                    vendor: vendor.to_owned(),
+                    workspace: "/repo".to_owned(),
+                    supports_claude_channel: Some(false),
+                    mode: Some(RegisterMode::OnDemand),
+                    ..RegisterParams::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let sender_id = SessionId::parse("sender").unwrap();
+
+    // 1. Omitted (None) uses broker default (120s -> 1_120_000).
+    let m_default = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-a".to_owned()),
+                body: "uses default".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    assert_eq!(m_default.unread_alert_at, Some(ts(1_120_000)));
+
+    // 2. Explicit 0 disables alert even when broker default is 120s.
+    let m_disabled = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-a".to_owned()),
+                body: "fire and forget".to_owned(),
+                notify_if_unread_after_seconds: Some(0),
+                ..SendMessageParams::default()
+            },
+            Some(&sender_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    assert_eq!(m_disabled.unread_alert_at, None);
+
+    // 3. Explicit positive override (30s) overrides broker default on both single and filtered sends.
+    let m_override = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-a".to_owned()),
+                body: "urgent".to_owned(),
+                notify_if_unread_after_seconds: Some(30),
+                ..SendMessageParams::default()
+            },
+            Some(&sender_id),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    assert_eq!(m_override.unread_alert_at, Some(ts(1_030_000)));
+
+    let filtered_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("peer-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                body: "broadcast urgent".to_owned(),
+                notify_if_unread_after_seconds: Some(45),
+                ..SendMessageParams::default()
+            },
+            Some(&sender_id),
+        )
+        .await
+        .unwrap()
+        .data;
+    let deliveries = filtered_resp.deliveries.unwrap();
+    assert_eq!(deliveries.len(), 2);
+    assert!(
+        deliveries
+            .iter()
+            .all(|d| d.message.unread_alert_at == Some(ts(1_045_000)))
+    );
+
+    // 4. Advance clock 35s (now = 1_035_000):
+    //    - m_default (1_120_000) -> 85s left
+    //    - m_disabled (None)     -> None
+    //    - m_override (1_030_000)-> 0s left (due)
+    //    - filtered (1_045_000)  -> 10s left
+    clock.advance_secs(35);
+    let q_env = broker
+        .query(Query::default(), Some(&sender_id))
+        .await
+        .unwrap();
+    let awareness = q_env.caller_awareness.unwrap();
+    let by_id: BTreeMap<MessageId, Option<u64>> = awareness
+        .pending_outbound
+        .iter()
+        .map(|item| (item.message_id, item.unread_alert_in_seconds))
+        .collect();
+    assert_eq!(by_id[&m_default.id], Some(85));
+    assert_eq!(by_id[&m_disabled.id], None);
+    assert_eq!(by_id[&m_override.id], Some(0));
+
+    // 5. Claim due alert (m_override) directly in store -> its countdown clears to None in awareness.
+    let claimed = {
+        let mut store = broker.store.lock().await;
+        store.claim_due_unread_alerts(ts(1_035_000), 10).unwrap()
+    };
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, m_override.id);
+
+    let after_claim_env = broker
+        .query(Query::default(), Some(&sender_id))
+        .await
+        .unwrap();
+    let after_by_id: BTreeMap<MessageId, Option<u64>> = after_claim_env
+        .caller_awareness
+        .unwrap()
+        .pending_outbound
+        .iter()
+        .map(|item| (item.message_id, item.unread_alert_in_seconds))
+        .collect();
+    assert_eq!(after_by_id[&m_override.id], None);
+    assert_eq!(after_by_id[&m_default.id], Some(85));
+
+    // 6. Broker with default_unread_alert_after_seconds = 0 disables omitted sends while still honoring Some(n).
+    let zero_default_broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(config.sessions, display)
+            .with_messages_config(MessagesConfig {
+                default_unread_alert_after_seconds: 0,
+                ..MessagesConfig::default()
+            })
+            .with_clock(Arc::new(clock))
+            .with_timing_dir(None),
+    );
+    for id in ["s1", "r1"] {
+        zero_default_broker
+            .register(
+                RegisterParams {
+                    session_id: Some(id.to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    supports_claude_channel: Some(false),
+                    mode: Some(RegisterMode::OnDemand),
+                    ..RegisterParams::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let s1 = SessionId::parse("s1").unwrap();
+    let omitted = zero_default_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("r1".to_owned()),
+                body: "no default alert".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&s1),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    assert_eq!(omitted.unread_alert_at, None);
+
+    let explicit = zero_default_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("r1".to_owned()),
+                body: "explicit opt-in".to_owned(),
+                notify_if_unread_after_seconds: Some(60),
+                ..SendMessageParams::default()
+            },
+            Some(&s1),
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+    assert_eq!(explicit.unread_alert_at, Some(ts(1_095_000)));
 }
