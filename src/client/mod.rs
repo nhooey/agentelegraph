@@ -1,7 +1,7 @@
 //! Typed localhost HTTP clients for broker management endpoints
-//! (`/healthz`, `/activity`, `/sessions`, `/sessions/register`, `/messages`, `/messages/{id}`,
-//! `/messages/{id}/status`, `/messages/send`, `/messages/wait`, `/messages/revoke`,
-//! `/waiters/cancel`)
+//! (`/healthz`, `/query`, `/activity`, `/sessions`, `/sessions/register`, `/messages`,
+//! `/messages/{id}`, `/messages/{id}/status`, `/messages/send`, `/messages/wait`,
+//! `/messages/revoke`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
 pub mod mcp;
@@ -15,11 +15,11 @@ use tokio::time::Instant;
 use crate::core::SessionId;
 use crate::protocol::http::{
     AckMessageParams, AckMessageResponse, ActivityQueryParams, ActivityResponse, ApiErrorResponse,
-    CancelTarget, CancelWaitersRequest, CancelWaitersResponse, HEADER_SESSION_ID,
+    CancelTarget, CancelWaitersRequest, CancelWaitersResponse, CommandEnvelope, HEADER_SESSION_ID,
     HEADER_SESSION_SECRET, HealthResponse, ListMessagesQueryParams, MessageHistoryResponse,
-    MessageStatusResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
-    RevokeMessageResponse, SendMessageParams, SendMessageResponse, SessionsResponse,
-    UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
+    MessageStatusResponse, Query, QueryResponse, RegisterParams, RegisterResponse,
+    RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
+    SessionsResponse, UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
 };
 
 /// Default request timeout for interactive broker management commands (`status`, `sessions`, `cancel-waiter`).
@@ -202,6 +202,37 @@ impl BrokerClient {
             .await
     }
 
+    /// Sends an unauthenticated `POST /query` for metadata views (`sessions`, `threads`,
+    /// `summary`, or `messages` with `include_body: false`).
+    pub async fn query(
+        &self,
+        query: &Query,
+    ) -> Result<BrokerResponse<CommandEnvelope<QueryResponse>>, BrokerClientError> {
+        self.query_with_auth(query, None, None).await
+    }
+
+    /// Sends `POST /query` with optional `X-Agentelegraph-Session-Id` and
+    /// `X-Agentelegraph-Session-Secret` headers (required when requesting message bodies,
+    /// and enabling `exclude_self` plus piggybacked `caller_awareness` on any view).
+    pub async fn query_with_auth(
+        &self,
+        query: &Query,
+        session_id: Option<&str>,
+        session_secret: Option<&str>,
+    ) -> Result<BrokerResponse<CommandEnvelope<QueryResponse>>, BrokerClientError> {
+        let url = format!("{}/query", self.base_url);
+        let req = apply_session_auth_headers(
+            self.client.post(&url).timeout(self.timeout).json(query),
+            session_id,
+            session_secret,
+        );
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| map_send_error(&url, self.timeout, &err))?;
+        decode_broker_response(url, self.timeout, resp).await
+    }
+
     /// Fetches `GET /activity` with optional `window_seconds`, `waiting_only`, and `limit` filters.
     pub async fn activity(
         &self,
@@ -283,17 +314,14 @@ impl BrokerClient {
         if let Some(limit) = params.limit {
             query_pairs.push(("limit", limit.to_string()));
         }
-        let mut req = self
-            .client
-            .get(&url)
-            .timeout(self.timeout)
-            .query(&query_pairs);
-        if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(HEADER_SESSION_ID, id);
-        }
-        if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(HEADER_SESSION_SECRET, secret);
-        }
+        let req = apply_session_auth_headers(
+            self.client
+                .get(&url)
+                .timeout(self.timeout)
+                .query(&query_pairs),
+            session_id,
+            session_secret,
+        );
         let resp = req
             .send()
             .await
@@ -310,13 +338,11 @@ impl BrokerClient {
         message_id: i64,
     ) -> Result<BrokerResponse<MessageStatusResponse>, BrokerClientError> {
         let url = format!("{}/messages/{message_id}", self.base_url);
-        let mut req = self.client.get(&url).timeout(self.timeout);
-        if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(HEADER_SESSION_ID, id);
-        }
-        if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(HEADER_SESSION_SECRET, secret);
-        }
+        let req = apply_session_auth_headers(
+            self.client.get(&url).timeout(self.timeout),
+            session_id,
+            session_secret,
+        );
         let resp = req
             .send()
             .await
@@ -475,6 +501,20 @@ impl BrokerClient {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+fn apply_session_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    session_id: Option<&str>,
+    session_secret: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(HEADER_SESSION_ID, id);
+    }
+    if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(HEADER_SESSION_SECRET, secret);
+    }
+    req
 }
 
 async fn decode_broker_response<T: DeserializeOwned>(
@@ -1576,6 +1616,479 @@ mod tests {
         assert_eq!(inspected_msg.ack_state, AckState::Finished);
         assert_eq!(inspected_msg.ack_note.as_deref(), Some("done"));
         assert!(inspected_msg.ack_updated_at_ms.is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_http_round_trips_all_views_awareness_exclude_self_and_non_destructive_peeks() {
+        use std::sync::Arc;
+
+        use crate::broker::{BrokerOptions, ManualClock};
+        use crate::core::{
+            DeliveryState, MessageFilter, QuerySort, QueryView, RecipientStatus, RegisterMode,
+            SessionSelector, SummaryBucket, SummaryGroupBy,
+        };
+        use crate::storage::sqlite::SqliteStore;
+
+        let clock = ManualClock::from_millis(1_000_000).unwrap();
+        let mut config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        config.display.outbound_unread_footer = true;
+        config.display.inbound_unread_footer = true;
+        config.display.outbound_unread_min_age_seconds = 5;
+
+        let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None);
+        let broker =
+            BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+        let register = |id: &str, vendor: &str| {
+            let client = client.clone();
+            let id = id.to_owned();
+            let vendor = vendor.to_owned();
+            async move {
+                client
+                    .register_session(&RegisterParams {
+                        session_id: Some(id),
+                        vendor,
+                        workspace: "/repo".to_owned(),
+                        description: None,
+                        supports_claude_channel: Some(false),
+                        session_secret: None,
+                        mode: Some(RegisterMode::Listen),
+                        include_recent_messages: None,
+                    })
+                    .await
+                    .unwrap()
+                    .body
+                    .unwrap()
+            }
+        };
+
+        let hank = register("hank", "codex").await;
+        let agnes = register("agnes", "claude-code").await;
+
+        let m1 = client
+            .send_message(&SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                thread_id: Some("Deploy".to_owned()),
+                body: "SECRET_BODY_ONE".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+
+        clock.advance_secs(10);
+
+        // 1. Unauthenticated QueryView::Sessions omits caller_awareness and lists both sessions.
+        let sessions_resp = client.query(&Query::default()).await.unwrap();
+        assert_eq!(sessions_resp.status_code, 200);
+        let sessions_env = sessions_resp.body.unwrap();
+        assert_eq!(sessions_env.caller_awareness, None);
+        let QueryResponse::Sessions(session_rows) = sessions_env.data else {
+            panic!("expected Sessions response");
+        };
+        let session_ids: Vec<&str> = session_rows.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(session_ids, vec!["agnes", "hank"]);
+
+        // 2. Authenticated QueryView::Sessions with exclude_self: true excludes hank and attaches caller_awareness.
+        let auth_sessions_resp = client
+            .query_with_auth(
+                &Query::sessions(SessionSelector {
+                    exclude_self: Some(true),
+                    ..SessionSelector::default()
+                }),
+                Some("hank"),
+                Some(&hank.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_sessions_resp.status_code, 200);
+        let auth_sessions_env = auth_sessions_resp.body.unwrap();
+        let awareness = auth_sessions_env
+            .caller_awareness
+            .expect("expected piggybacked caller_awareness for hank");
+        assert_eq!(awareness.pending_outbound_total, 1);
+        assert_eq!(awareness.pending_outbound.len(), 1);
+        assert_eq!(awareness.pending_outbound[0].message_id, m1.id);
+        assert_eq!(awareness.pending_outbound[0].to_session.as_str(), "agnes");
+        assert_eq!(awareness.pending_outbound[0].age_seconds, 10);
+        assert_eq!(awareness.pending_inbound_count, 0);
+        let QueryResponse::Sessions(filtered_rows) = auth_sessions_env.data else {
+            panic!("expected Sessions response");
+        };
+        assert_eq!(filtered_rows.len(), 1);
+        assert_eq!(filtered_rows[0].session_id.as_str(), "agnes");
+        assert_eq!(filtered_rows[0].status, RecipientStatus::Idle);
+
+        // 3. Unauthenticated QueryView::Messages with include_body: false succeeds with body redacted.
+        let meta_msgs_resp = client
+            .query(&Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    state: vec![DeliveryState::Pending],
+                    ..MessageFilter::default()
+                }),
+                sort: Some(QuerySort::CreatedAsc),
+                include_body: false,
+                ..Query::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta_msgs_resp.status_code, 200);
+        let meta_env = meta_msgs_resp.body.unwrap();
+        assert_eq!(meta_env.caller_awareness, None);
+        let QueryResponse::Messages(meta_rows) = meta_env.data else {
+            panic!("expected Messages response");
+        };
+        assert_eq!(meta_rows.len(), 1);
+        assert_eq!(meta_rows[0].id, m1.id);
+        assert_eq!(meta_rows[0].body, None);
+        assert_eq!(meta_rows[0].state, DeliveryState::Pending);
+        assert_eq!(meta_rows[0].delivered_at, None);
+
+        // 4. Authenticated QueryView::Messages with include_body: true returns body and pending_inbound awareness for recipient.
+        let body_msgs_resp = client
+            .query_with_auth(
+                &Query::messages(MessageFilter {
+                    thread_id: Some("Deploy".to_owned()),
+                    ..MessageFilter::default()
+                }),
+                Some("agnes"),
+                Some(&agnes.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_msgs_resp.status_code, 200);
+        let body_env = body_msgs_resp.body.unwrap();
+        let agnes_awareness = body_env
+            .caller_awareness
+            .expect("expected inbound awareness for agnes");
+        assert_eq!(agnes_awareness.pending_inbound_count, 1);
+        assert_eq!(agnes_awareness.pending_outbound_total, 0);
+        let QueryResponse::Messages(body_rows) = body_env.data else {
+            panic!("expected Messages response");
+        };
+        assert_eq!(body_rows.len(), 1);
+        assert_eq!(body_rows[0].id, m1.id);
+        assert_eq!(body_rows[0].body.as_deref(), Some("SECRET_BODY_ONE"));
+        assert_eq!(body_rows[0].state, DeliveryState::Pending);
+        assert_eq!(body_rows[0].delivered_at, None);
+
+        // 5. Unauthenticated QueryView::Threads and QueryView::Summary.
+        let threads_resp = client
+            .query(&Query::threads(MessageFilter::default()))
+            .await
+            .unwrap();
+        assert_eq!(threads_resp.status_code, 200);
+        let QueryResponse::Threads(threads) = threads_resp.body.unwrap().data else {
+            panic!("expected Threads response");
+        };
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id.as_deref(), Some("Deploy"));
+        assert_eq!(threads[0].pending_count, 1);
+
+        let summary_resp = client
+            .query(&Query::summary(SummaryGroupBy::CountsByState))
+            .await
+            .unwrap();
+        assert_eq!(summary_resp.status_code, 200);
+        let QueryResponse::Summary(buckets) = summary_resp.body.unwrap().data else {
+            panic!("expected Summary response");
+        };
+        assert_eq!(
+            buckets,
+            vec![SummaryBucket {
+                key: "pending".to_owned(),
+                count: 1,
+            }]
+        );
+
+        // 6. Non-destructive peek invariant: message stays pending with delivered_at == None
+        //    and is still delivered when agnes drains via wait_for_message.
+        let drained = client
+            .wait_for_message(&WaitForMessageParams {
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(drained.messages.len(), 1);
+        assert_eq!(drained.messages[0].id, m1.id);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_http_enforces_validation_auth_headers_and_body_participant_scoping() {
+        use std::sync::Arc;
+
+        use crate::broker::{BrokerOptions, ManualClock};
+        use crate::core::{MessageFilter, QueryView, RegisterMode, SummaryGroupBy, TimestampMs};
+        use crate::storage::sqlite::SqliteStore;
+
+        let clock = ManualClock::from_millis(2_000_000).unwrap();
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None);
+        let broker =
+            BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+        let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let register = |id: &str| {
+            let client = client.clone();
+            let id = id.to_owned();
+            async move {
+                client
+                    .register_session(&RegisterParams {
+                        session_id: Some(id),
+                        vendor: "codex".to_owned(),
+                        workspace: "/repo".to_owned(),
+                        description: None,
+                        supports_claude_channel: Some(false),
+                        session_secret: None,
+                        mode: Some(RegisterMode::Listen),
+                        include_recent_messages: None,
+                    })
+                    .await
+                    .unwrap()
+                    .body
+                    .unwrap()
+            }
+        };
+
+        let hank = register("hank").await;
+        let agnes = register("agnes").await;
+        let eve = register("eve").await;
+
+        // Eve sends an older message, then hank sends a newer private message to agnes.
+        let eve_msg = client
+            .send_message(&SendMessageParams {
+                from_session: Some("eve".to_owned()),
+                session_secret: Some(eve.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                body: "EVE_TO_AGNES".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+
+        clock.advance_secs(5);
+        let _private_msg = client
+            .send_message(&SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                body: "HANK_AGNES_PRIVATE".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap()
+            .message
+            .unwrap();
+
+        // 1. Malformed JSON -> 400 Bad Request with ApiErrorResponse.
+        let malformed = raw_http
+            .post(format!("http://{addr}/query"))
+            .header("content-type", "application/json")
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+        let malformed_err: ApiErrorResponse = malformed.json().await.unwrap();
+        assert!(malformed_err.error.contains("invalid request body"));
+
+        // 2. Invalid Query bounds -> 400 Bad Request.
+        let zero_limit = client
+            .query(&Query {
+                limit: Some(0),
+                ..Query::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(zero_limit.status_code, 400);
+        assert!(zero_limit.body.is_err());
+
+        let bad_time = client
+            .query(&Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    created_after_ms: Some(TimestampMs::new(20_000).unwrap()),
+                    created_before_ms: Some(TimestampMs::new(10_000).unwrap()),
+                    ..MessageFilter::default()
+                }),
+                include_body: false,
+                ..Query::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_time.status_code, 400);
+        assert!(bad_time.body.is_err());
+
+        let bad_group_by = client
+            .query(&Query {
+                view: QueryView::Sessions,
+                group_by: Some(SummaryGroupBy::CountsByVendor),
+                ..Query::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_group_by.status_code, 400);
+        assert!(bad_group_by.body.is_err());
+
+        // 3. Query-string secret rejected with 400 Bad Request.
+        let qs_secret = raw_http
+            .post(format!(
+                "http://{addr}/query?session_secret={}",
+                hank.session_secret
+            ))
+            .json(&Query::default())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qs_secret.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 4. Auth checks: 401 on missing/incomplete/wrong credentials.
+        let body_query = Query::messages(MessageFilter::default());
+        let no_auth = client.query(&body_query).await.unwrap();
+        assert_eq!(no_auth.status_code, 401);
+
+        let missing_secret = client
+            .query_with_auth(&body_query, Some("hank"), None)
+            .await
+            .unwrap();
+        assert_eq!(missing_secret.status_code, 401);
+
+        let wrong_secret = client
+            .query_with_auth(&body_query, Some("hank"), Some("wrong-secret"))
+            .await
+            .unwrap();
+        assert_eq!(wrong_secret.status_code, 401);
+
+        // Incomplete or bad headers on metadata views are also rejected with 401.
+        let meta_incomplete = client
+            .query_with_auth(&Query::default(), Some("hank"), None)
+            .await
+            .unwrap();
+        assert_eq!(meta_incomplete.status_code, 401);
+
+        let meta_bad_secret = client
+            .query_with_auth(&Query::default(), Some("hank"), Some("wrong-secret"))
+            .await
+            .unwrap();
+        assert_eq!(meta_bad_secret.status_code, 401);
+
+        // 5. Foreign pair body read -> 403 Forbidden (both exact and glob filters).
+        let eve_reads_pair = client
+            .query_with_auth(
+                &Query::messages(MessageFilter {
+                    from_session: Some("hank".to_owned()),
+                    to_session: Some("agnes".to_owned()),
+                    ..MessageFilter::default()
+                }),
+                Some("eve"),
+                Some(&eve.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eve_reads_pair.status_code, 403);
+        assert!(eve_reads_pair.body.is_err());
+
+        let eve_reads_glob = client
+            .query_with_auth(
+                &Query::messages(MessageFilter {
+                    from_session: Some("h*".to_owned()),
+                    to_session: Some("a*".to_owned()),
+                    ..MessageFilter::default()
+                }),
+                Some("eve"),
+                Some(&eve.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eve_reads_glob.status_code, 403);
+
+        // 6. Recipient agnes can read hank -> agnes message body via explicit pair filter.
+        let agnes_reads_pair = client
+            .query_with_auth(
+                &Query::messages(MessageFilter {
+                    from_session: Some("hank".to_owned()),
+                    to_session: Some("agnes".to_owned()),
+                    ..MessageFilter::default()
+                }),
+                Some("agnes"),
+                Some(&agnes.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agnes_reads_pair.status_code, 200);
+        let QueryResponse::Messages(agnes_rows) = agnes_reads_pair.body.unwrap().data else {
+            panic!("expected Messages response");
+        };
+        assert_eq!(agnes_rows.len(), 1);
+        assert_eq!(agnes_rows[0].body.as_deref(), Some("HANK_AGNES_PRIVATE"));
+
+        // 7. Unscoped body query for eve with limit=1 enforces participant scoping in SQL
+        //    before LIMIT: returns eve's older message and never leaks hank -> agnes.
+        let eve_own = client
+            .query_with_auth(
+                &Query {
+                    view: QueryView::Messages,
+                    limit: Some(1),
+                    include_body: true,
+                    ..Query::default()
+                },
+                Some("eve"),
+                Some(&eve.session_secret),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eve_own.status_code, 200);
+        let QueryResponse::Messages(eve_rows) = eve_own.body.unwrap().data else {
+            panic!("expected Messages response");
+        };
+        assert_eq!(eve_rows.len(), 1);
+        assert_eq!(eve_rows[0].id, eve_msg.id);
+        assert_eq!(eve_rows[0].body.as_deref(), Some("EVE_TO_AGNES"));
 
         server.abort();
     }

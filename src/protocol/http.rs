@@ -7,6 +7,7 @@ use crate::core::{
     DEFAULT_ACTIVITY_WINDOW_SECONDS, DomainError, MAX_ACTIVITY_LIMIT, MessageRecord, PeerSummary,
     RecipientStatus, RegisterMode, SessionId, TimestampMs,
 };
+pub use crate::core::{CallerAwareness, CommandEnvelope, Query, QueryResponse};
 pub use crate::protocol::mcp::{
     AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
     RevokeMessageResponse, SendMessageParams, SendMessageResponse, WaitForMessageParams,
@@ -28,10 +29,12 @@ pub type WaitForMessageRequest = WaitForMessageParams;
 /// Request payload for `POST /messages/revoke`.
 pub type RevokeMessageRequest = RevokeMessageParams;
 
-/// HTTP header carrying the calling session ID for authenticated read endpoints (`GET /messages`).
+/// HTTP header carrying the calling session ID for authenticated read endpoints
+/// (`GET /messages`, `GET /messages/{id}`, and `POST /query`).
 pub const HEADER_SESSION_ID: &str = "x-agentelegraph-session-id";
 
-/// HTTP header carrying the calling session secret for authenticated read endpoints (`GET /messages`).
+/// HTTP header carrying the calling session secret for authenticated read endpoints
+/// (`GET /messages`, `GET /messages/{id}`, and `POST /query`).
 pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
 
 /// Query parameters accepted by `GET /messages`.
@@ -621,6 +624,65 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ActivityResponse>(json).unwrap(),
             snapshot
+        );
+    }
+
+    #[test]
+    fn query_and_command_envelope_dtos_round_trip_json() {
+        use crate::core::{
+            MessageFilter, MessageId, PendingOutboundSummary, QueryView, SummaryBucket,
+            SummaryGroupBy,
+        };
+
+        let request = Query {
+            view: QueryView::Summary,
+            messages: Some(MessageFilter {
+                from_session: Some("hank".to_owned()),
+                ..MessageFilter::default()
+            }),
+            group_by: Some(SummaryGroupBy::CountsByState),
+            limit: Some(25),
+            ..Query::default()
+        };
+        let req_json = serde_json::to_value(&request).unwrap();
+        assert_eq!(req_json["view"], "summary");
+        assert_eq!(req_json["group_by"], "counts_by_state");
+        assert_eq!(serde_json::from_value::<Query>(req_json).unwrap(), request);
+
+        let payload = QueryResponse::Summary(vec![SummaryBucket {
+            key: "pending".to_owned(),
+            count: 2,
+        }]);
+        let bare_envelope = CommandEnvelope::new(payload.clone());
+        let bare_json = serde_json::to_value(&bare_envelope).unwrap();
+        assert_eq!(bare_json["view"], "summary");
+        assert_eq!(bare_json["items"][0]["key"], "pending");
+        assert!(bare_json.get("caller_awareness").is_none());
+        assert_eq!(
+            serde_json::from_value::<CommandEnvelope<QueryResponse>>(bare_json).unwrap(),
+            bare_envelope
+        );
+
+        let awareness = CallerAwareness {
+            pending_outbound: vec![PendingOutboundSummary {
+                message_id: MessageId::new(9).unwrap(),
+                to_session: SessionId::parse("agnes").unwrap(),
+                thread_id: Some("Deploy".to_owned()),
+                age_seconds: 12,
+                recipient_status: RecipientStatus::Idle,
+                unread_alert_in_seconds: None,
+            }],
+            pending_outbound_total: 1,
+            pending_inbound_count: 3,
+        };
+        let aware_envelope = CommandEnvelope::with_awareness(payload, Some(awareness));
+        let aware_json = serde_json::to_value(&aware_envelope).unwrap();
+        assert_eq!(aware_json["view"], "summary");
+        assert_eq!(aware_json["caller_awareness"]["pending_outbound_total"], 1);
+        assert_eq!(aware_json["caller_awareness"]["pending_inbound_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<CommandEnvelope<QueryResponse>>(aware_json).unwrap(),
+            aware_envelope
         );
     }
 }

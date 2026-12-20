@@ -24,12 +24,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService};
 use crate::config::AppConfig;
-use crate::core::{DomainError, RecipientStatus, TimestampMs};
+use crate::core::{DomainError, RecipientStatus, SessionId, TimestampMs, glob_match};
 use crate::protocol::http::{
     AckMessageParams, ActivityQueryParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
     CancelWaitersResponse, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
-    ListMessagesQueryParams, RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest,
-    SessionSummaryDto, SessionsResponse, UpdateMessageStatusRequest, WaitForMessageRequest,
+    ListMessagesQueryParams, Query as BrokerQuery, RegisterSessionRequest, RevokeMessageRequest,
+    SendMessageRequest, SessionSummaryDto, SessionsResponse, UpdateMessageStatusRequest,
+    WaitForMessageRequest,
 };
 use crate::protocol::mcp::ListSessionsParams;
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
@@ -155,9 +156,9 @@ pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHt
 }
 
 /// Builds the Axum router mounting Streamable HTTP MCP at `config.server.mcp_path`,
-/// `/healthz` for liveness and SQLite readiness checks, `/sessions` for active peer inspection,
-/// `POST /sessions/register` for loopback hook/wrapper pre-registration,
-/// and `POST /waiters/cancel` for unblocking parked `wait_for_message` listeners.
+/// `/healthz` for liveness and SQLite readiness checks, `POST /query` for uniform read queries,
+/// `/sessions` for active peer inspection, `POST /sessions/register` for loopback hook/wrapper
+/// pre-registration, and `POST /waiters/cancel` for unblocking parked `wait_for_message` listeners.
 pub fn build_router(broker: BrokerService, config: &AppConfig) -> Router {
     build_router_with_sse_keep_alive(broker, config, Some(DEFAULT_SSE_KEEP_ALIVE))
 }
@@ -209,6 +210,7 @@ fn build_router_with_shutdown(
 
     Router::new()
         .route("/healthz", get(healthz_handler))
+        .route("/query", post(query_handler))
         .route("/activity", get(activity_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/register", post(register_session_handler))
@@ -558,29 +560,55 @@ fn extract_auth_header<'a>(
     }
 }
 
+fn query_error_status(err: &BrokerError) -> StatusCode {
+    message_error_status(err, false)
+}
+
+fn validate_message_body_scope(query: &BrokerQuery, caller: &SessionId) -> Result<(), String> {
+    if !query.effective_include_body() {
+        return Ok(());
+    }
+    let Some(filter) = query.messages.as_ref() else {
+        return Ok(());
+    };
+    let from_allows_caller = filter
+        .from_session
+        .as_deref()
+        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
+    let to_allows_caller = filter
+        .to_session
+        .as_deref()
+        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
+    if !from_allows_caller && !to_allows_caller {
+        return Err(format!(
+            "session \"{caller}\" is not a participant in the requested message filter and cannot read its bodies"
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)]
-fn extract_required_header_auth<'a>(
+fn extract_header_auth<'a>(
     headers: &'a HeaderMap,
     raw_query: Option<&str>,
-) -> Result<(&'a str, &'a str), Response> {
+    required: bool,
+) -> Result<Option<(&'a str, &'a str)>, Response> {
     let session_id = match extract_auth_header(headers, HEADER_SESSION_ID) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Id header",
-                )),
-            )
-                .into_response());
-        }
+        Ok(id) => id,
         Err(msg) => {
             return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
         }
     };
     let session_secret = match extract_auth_header(headers, HEADER_SESSION_SECRET) {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
+        Ok(secret) => secret,
+        Err(msg) => {
+            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
+        }
+    };
+
+    let credentials = match (session_id, session_secret) {
+        (Some(id), Some(secret)) => Some((id, secret)),
+        (Some(_), None) => {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ApiErrorResponse::new(
@@ -589,9 +617,25 @@ fn extract_required_header_auth<'a>(
             )
                 .into_response());
         }
-        Err(msg) => {
-            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
+        (None, Some(_)) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Id header",
+                )),
+            )
+                .into_response());
         }
+        (None, None) if required => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ApiErrorResponse::new(
+                    "missing required X-Agentelegraph-Session-Id header",
+                )),
+            )
+                .into_response());
+        }
+        (None, None) => None,
     };
 
     if query_contains_forbidden_secret_param(raw_query) {
@@ -604,7 +648,86 @@ fn extract_required_header_auth<'a>(
             .into_response());
     }
 
-    Ok((session_id, session_secret))
+    Ok(credentials)
+}
+
+#[allow(clippy::result_large_err)]
+fn extract_required_header_auth<'a>(
+    headers: &'a HeaderMap,
+    raw_query: Option<&str>,
+) -> Result<(&'a str, &'a str), Response> {
+    match extract_header_auth(headers, raw_query, true)? {
+        Some(creds) => Ok(creds),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorResponse::new(
+                "missing required X-Agentelegraph-Session-Id header",
+            )),
+        )
+            .into_response()),
+    }
+}
+
+async fn query_handler(
+    State(broker): State<BrokerService>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    body: Bytes,
+) -> Response {
+    let query = match serde_json::from_slice::<BrokerQuery>(&body) {
+        Ok(query) => query,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new(format!(
+                    "invalid request body: {err}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let requires_auth = query.effective_include_body();
+    let header_creds = match extract_header_auth(&headers, raw_query.as_deref(), requires_auth) {
+        Ok(creds) => creds,
+        Err(resp) => return resp,
+    };
+
+    let caller = match header_creds {
+        Some((session_id, session_secret)) => {
+            match broker
+                .resolve_authorized_session(None, Some(session_id), Some(session_secret))
+                .await
+            {
+                Ok(caller) => Some(caller),
+                Err(err) => {
+                    let status = query_error_status(&err);
+                    return (status, Json(ApiErrorResponse::new(err.to_string()))).into_response();
+                }
+            }
+        }
+        None => None,
+    };
+
+    if let Err(err) = query.validate() {
+        let broker_err = BrokerError::Domain(err);
+        let status = query_error_status(&broker_err);
+        return (status, Json(ApiErrorResponse::new(broker_err.to_string()))).into_response();
+    }
+
+    if let Some(ref caller_id) = caller
+        && let Err(msg) = validate_message_body_scope(&query, caller_id)
+    {
+        return (StatusCode::FORBIDDEN, Json(ApiErrorResponse::new(msg))).into_response();
+    }
+
+    match broker.query(query, caller.as_ref()).await {
+        Ok(envelope) => (StatusCode::OK, Json(envelope)).into_response(),
+        Err(err) => {
+            let status = query_error_status(&err);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -1028,5 +1151,92 @@ mod tests {
             message_error_status(&oversized_note, true),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn query_error_status_maps_auth_validation_and_storage_errors() {
+        use crate::storage::StorageError;
+
+        let unauth = BrokerError::Domain(DomainError::UnauthorizedSession {
+            session_id: SessionId::parse("hank").unwrap(),
+        });
+        assert_eq!(query_error_status(&unauth), StatusCode::UNAUTHORIZED);
+
+        let unbound = BrokerError::Domain(DomainError::SessionNotBound);
+        assert_eq!(query_error_status(&unbound), StatusCode::UNAUTHORIZED);
+
+        let bad_limit = BrokerError::Domain(DomainError::InvalidQueryLimit {
+            limit: 0,
+            max_limit: 1_000,
+        });
+        assert_eq!(query_error_status(&bad_limit), StatusCode::BAD_REQUEST);
+
+        let bad_time = BrokerError::Domain(DomainError::InvalidQueryTimeBounds {
+            field: "created",
+            after_ms: TimestampMs::new(200).unwrap(),
+            before_ms: TimestampMs::new(100).unwrap(),
+        });
+        assert_eq!(query_error_status(&bad_time), StatusCode::BAD_REQUEST);
+
+        let bad_group = BrokerError::Domain(DomainError::InvalidQueryGroupBy { view: "sessions" });
+        assert_eq!(query_error_status(&bad_group), StatusCode::BAD_REQUEST);
+
+        let storage_io = BrokerError::Storage(StorageError::Io {
+            path: "broker.db".to_owned(),
+            message: "disk full".to_owned(),
+        });
+        assert_eq!(
+            query_error_status(&storage_io),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let unsupported = BrokerError::Storage(StorageError::Unsupported("not relational"));
+        assert_eq!(
+            query_error_status(&unsupported),
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn validate_message_body_scope_rejects_foreign_pairs_and_allows_participants() {
+        use crate::core::{MessageFilter, QueryView};
+
+        let hank = SessionId::parse("hank").unwrap();
+        let agnes = SessionId::parse("agnes").unwrap();
+        let eve = SessionId::parse("eve").unwrap();
+
+        let hank_to_agnes = BrokerQuery::messages(MessageFilter {
+            from_session: Some("hank".to_owned()),
+            to_session: Some("agnes".to_owned()),
+            ..MessageFilter::default()
+        });
+        assert!(validate_message_body_scope(&hank_to_agnes, &hank).is_ok());
+        assert!(validate_message_body_scope(&hank_to_agnes, &agnes).is_ok());
+        assert!(validate_message_body_scope(&hank_to_agnes, &eve).is_err());
+
+        let foreign_glob = BrokerQuery::messages(MessageFilter {
+            from_session: Some("h*".to_owned()),
+            to_session: Some("a*".to_owned()),
+            ..MessageFilter::default()
+        });
+        assert!(validate_message_body_scope(&foreign_glob, &hank).is_ok());
+        assert!(validate_message_body_scope(&foreign_glob, &eve).is_err());
+
+        let metadata_only = BrokerQuery {
+            view: QueryView::Messages,
+            messages: Some(MessageFilter {
+                from_session: Some("hank".to_owned()),
+                to_session: Some("agnes".to_owned()),
+                ..MessageFilter::default()
+            }),
+            include_body: false,
+            ..BrokerQuery::default()
+        };
+        assert!(validate_message_body_scope(&metadata_only, &eve).is_ok());
+
+        let unscoped = BrokerQuery::messages(MessageFilter::default());
+        assert!(validate_message_body_scope(&unscoped, &eve).is_ok());
     }
 }
