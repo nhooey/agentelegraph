@@ -146,7 +146,7 @@ impl BrokerService {
             } => {
                 self.send_filtered_message(SendFilteredRequest {
                     from_session,
-                    filter,
+                    filter: *filter,
                     min_recipients,
                     max_recipients,
                     dry_run,

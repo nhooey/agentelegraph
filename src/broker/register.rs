@@ -1,5 +1,7 @@
 //! Session registration and reclamation flow.
 
+use std::collections::BTreeMap;
+
 use rmcp::service::{Peer, RoleServer};
 use uuid::Uuid;
 
@@ -59,6 +61,8 @@ impl BrokerService {
                 vendor,
                 workspace: workspace.into_inner(),
                 description,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel,
                 mode,
                 caller_already_bound,

@@ -6,8 +6,9 @@ use crate::core::model::{
     MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput,
     SessionId, SessionRecord, SessionSecret, TimestampMs, WaitingRequestRow, Workspace,
     classify_stored_recipient_status, elapsed_ms_since, message_activity_at,
-    normalize_optional_text, resolve_registration, validate_ack_note, validate_ack_transition,
-    validate_send_ack_lease,
+    normalize_optional_text, resolve_registration, resolve_session_attributes, validate_ack_note,
+    validate_ack_transition, validate_conversation_id, validate_send_ack_lease,
+    validate_session_metadata,
 };
 
 #[cfg(test)]
@@ -89,8 +90,11 @@ impl BrokerState {
     pub fn register(&self, input: RegisterInput) -> Result<RegisterOutcome, DomainError> {
         let workspace = Workspace::parse(&input.workspace)?;
         let description = normalize_optional_text(input.description.as_deref());
+        let incoming_conversation_id = validate_conversation_id(input.conversation_id.as_deref())?;
+        let incoming_metadata = validate_session_metadata(&input.metadata)?;
 
-        let existing = match self.sessions.get(&input.session_id) {
+        let existing_record = self.sessions.get(&input.session_id);
+        let existing = match existing_record {
             Some(record) => ExistingSession::Present {
                 registered_at: record.registered_at,
                 last_seen_at: record.last_seen_at,
@@ -100,12 +104,21 @@ impl BrokerState {
             None => ExistingSession::Absent,
         };
         let resolution = resolve_registration(existing, &input)?;
+        let (conversation_id, metadata) = resolve_session_attributes(
+            resolution.created,
+            existing_record.and_then(|record| record.conversation_id.as_deref()),
+            existing_record.map(|record| &record.metadata),
+            incoming_conversation_id,
+            incoming_metadata,
+        )?;
 
         let record = SessionRecord {
             session_id: input.session_id.clone(),
             vendor: input.vendor,
             workspace: workspace.into_inner(),
             description,
+            conversation_id,
+            metadata,
             supports_claude_channel: input.supports_claude_channel,
             mode: input.mode,
             registered_at: resolution.registered_at,
@@ -198,6 +211,8 @@ impl BrokerState {
                     vendor: session.vendor.clone(),
                     workspace: session.workspace.clone(),
                     description: session.description.clone(),
+                    conversation_id: session.conversation_id.clone(),
+                    metadata: session.metadata.clone(),
                     supports_claude_channel: session.supports_claude_channel,
                     mode: session.mode,
                     registered_at: session.registered_at,

@@ -624,6 +624,8 @@ mod prop_tests {
                     vendor: ClientVendor::Known(Harness::Antigravity),
                     workspace: "/repo/app".to_owned(),
                     description: None,
+                    conversation_id: None,
+                    metadata: BTreeMap::new(),
                     supports_claude_channel: false,
                     mode: RegisterMode::Listen,
                     caller_already_bound: op.caller_already_bound,
@@ -751,6 +753,8 @@ mod prop_tests {
             vendor: ClientVendor::Known(Harness::Codex),
             workspace: "/repo/codex".to_owned(),
             description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
             supports_claude_channel: false,
             mode: RegisterMode::Listen,
             caller_already_bound,
@@ -966,5 +970,241 @@ mod prop_tests {
         let second_delivery = requeued.deliver(t(35_000)).unwrap();
         assert_eq!(second_delivery.delivery_attempts, 2);
         assert_eq!(second_delivery.ack_deadline_at_ms, Some(t(65_000)));
+    }
+
+    #[test]
+    fn conversation_id_validation_normalizes_and_enforces_bounds() {
+        assert_eq!(validate_conversation_id(None), Ok(None));
+        assert_eq!(validate_conversation_id(Some("")), Ok(None));
+        assert_eq!(validate_conversation_id(Some("   \t\n  ")), Ok(None));
+        assert_eq!(
+            validate_conversation_id(Some("  conv-abc-123  ")),
+            Ok(Some("conv-abc-123".to_owned()))
+        );
+
+        // Exact 256 UTF-8 byte boundary succeeds (ASCII and multi-byte UTF-8).
+        let exact_ascii = "c".repeat(MAX_CONVERSATION_ID_BYTES);
+        assert_eq!(
+            validate_conversation_id(Some(&exact_ascii)),
+            Ok(Some(exact_ascii.clone()))
+        );
+        let exact_utf8 = "é".repeat(MAX_CONVERSATION_ID_BYTES / 2);
+        assert_eq!(exact_utf8.len(), MAX_CONVERSATION_ID_BYTES);
+        assert_eq!(
+            validate_conversation_id(Some(&exact_utf8)),
+            Ok(Some(exact_utf8.clone()))
+        );
+
+        // Exceeding 256 UTF-8 bytes or containing control characters fails.
+        for bad in [
+            "c".repeat(MAX_CONVERSATION_ID_BYTES + 1),
+            format!("{exact_utf8}a"),
+            "conv\nid".to_owned(),
+            "conv\rid".to_owned(),
+            "conv\tid".to_owned(),
+            "conv\x00id".to_owned(),
+            "\x1fconv".to_owned(),
+            "conv\x7fid".to_owned(),
+        ] {
+            let err = validate_conversation_id(Some(&bad)).unwrap_err();
+            assert!(
+                matches!(err, DomainError::InvalidConversationId { .. }),
+                "expected InvalidConversationId for {bad:?}, got {err:?}"
+            );
+            assert!(err.to_string().starts_with("invalid conversation_id: "));
+        }
+    }
+
+    #[test]
+    fn session_metadata_validation_enforces_entry_key_and_value_bounds() {
+        assert_eq!(
+            validate_session_metadata(&BTreeMap::new()),
+            Ok(BTreeMap::new())
+        );
+
+        // Exact 16 entries, 64-byte key, 512-byte value, and empty value succeed.
+        let exact_entries: BTreeMap<String, String> = (0..MAX_SESSION_METADATA_ENTRIES)
+            .map(|i| (format!("key-{i:02}"), format!("val-{i}")))
+            .collect();
+        assert_eq!(
+            validate_session_metadata(&exact_entries),
+            Ok(exact_entries.clone())
+        );
+
+        let exact_bounds = BTreeMap::from([
+            (
+                "k".repeat(MAX_SESSION_METADATA_KEY_BYTES),
+                "v".repeat(MAX_SESSION_METADATA_VALUE_BYTES),
+            ),
+            (
+                "é".repeat(MAX_SESSION_METADATA_KEY_BYTES / 2),
+                "é".repeat(MAX_SESSION_METADATA_VALUE_BYTES / 2),
+            ),
+            ("empty_val".to_owned(), String::new()),
+        ]);
+        assert_eq!(validate_session_metadata(&exact_bounds), Ok(exact_bounds));
+
+        // > 16 entries fails.
+        let mut too_many = exact_entries;
+        too_many.insert("key-16".to_owned(), "overflow".to_owned());
+        assert!(matches!(
+            validate_session_metadata(&too_many),
+            Err(DomainError::InvalidSessionMetadata { .. })
+        ));
+
+        // Blank, whitespace-padded, control-char, or oversized keys and oversized values fail.
+        let invalid_cases = [
+            BTreeMap::from([(String::new(), "v".to_owned())]),
+            BTreeMap::from([("   ".to_owned(), "v".to_owned())]),
+            BTreeMap::from([(" leading".to_owned(), "v".to_owned())]),
+            BTreeMap::from([("trailing ".to_owned(), "v".to_owned())]),
+            BTreeMap::from([("bad\nkey".to_owned(), "v".to_owned())]),
+            BTreeMap::from([("bad\tkey".to_owned(), "v".to_owned())]),
+            BTreeMap::from([("bad\x00key".to_owned(), "v".to_owned())]),
+            BTreeMap::from([(
+                "k".repeat(MAX_SESSION_METADATA_KEY_BYTES + 1),
+                "v".to_owned(),
+            )]),
+            BTreeMap::from([(
+                "k".to_owned(),
+                "v".repeat(MAX_SESSION_METADATA_VALUE_BYTES + 1),
+            )]),
+        ];
+        for bad in invalid_cases {
+            let err = validate_session_metadata(&bad).unwrap_err();
+            assert!(
+                matches!(err, DomainError::InvalidSessionMetadata { .. }),
+                "expected InvalidSessionMetadata for {bad:?}, got {err:?}"
+            );
+            assert!(err.to_string().starts_with("invalid session metadata: "));
+        }
+    }
+
+    #[test]
+    fn resolve_session_attributes_handles_create_refresh_merge_and_reclaim_reset() {
+        let existing_meta = BTreeMap::from([
+            ("transcript_path".to_owned(), "/tmp/a.jsonl".to_owned()),
+            ("cmux_pane".to_owned(), "pane-1".to_owned()),
+        ]);
+
+        // Created / reclaimed strictly uses incoming values even when existing state is present.
+        assert_eq!(
+            resolve_session_attributes(
+                true,
+                Some("conv-old"),
+                Some(&existing_meta),
+                None,
+                BTreeMap::new(),
+            ),
+            Ok((None, BTreeMap::new()))
+        );
+        let fresh_meta = BTreeMap::from([("model".to_owned(), "gpt-5".to_owned())]);
+        assert_eq!(
+            resolve_session_attributes(
+                true,
+                Some("conv-old"),
+                Some(&existing_meta),
+                Some("conv-new".to_owned()),
+                fresh_meta.clone(),
+            ),
+            Ok((Some("conv-new".to_owned()), fresh_meta))
+        );
+
+        // Refresh omitting conversation_id and metadata preserves existing values.
+        assert_eq!(
+            resolve_session_attributes(
+                false,
+                Some("conv-old"),
+                Some(&existing_meta),
+                None,
+                BTreeMap::new(),
+            ),
+            Ok((Some("conv-old".to_owned()), existing_meta.clone()))
+        );
+
+        // Refresh supplying conversation_id and partial metadata updates + merges cleanly.
+        let update_meta = BTreeMap::from([
+            ("cmux_pane".to_owned(), "pane-2".to_owned()),
+            ("model".to_owned(), "claude".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_session_attributes(
+                false,
+                Some("conv-old"),
+                Some(&existing_meta),
+                Some("conv-updated".to_owned()),
+                update_meta,
+            ),
+            Ok((
+                Some("conv-updated".to_owned()),
+                BTreeMap::from([
+                    ("cmux_pane".to_owned(), "pane-2".to_owned()),
+                    ("model".to_owned(), "claude".to_owned()),
+                    ("transcript_path".to_owned(), "/tmp/a.jsonl".to_owned()),
+                ]),
+            ))
+        );
+
+        // Refresh merge exceeding MAX_SESSION_METADATA_ENTRIES fails cleanly.
+        let full_existing: BTreeMap<String, String> = (0..MAX_SESSION_METADATA_ENTRIES)
+            .map(|i| (format!("k{i:02}"), "v".to_owned()))
+            .collect();
+        let overflow = resolve_session_attributes(
+            false,
+            Some("conv-old"),
+            Some(&full_existing),
+            None,
+            BTreeMap::from([("extra".to_owned(), "boom".to_owned())]),
+        );
+        assert!(matches!(
+            overflow,
+            Err(DomainError::InvalidSessionMetadata { .. })
+        ));
+    }
+
+    #[test]
+    fn session_record_and_peer_summary_omit_empty_conversation_id_and_metadata_on_wire() {
+        let now = TimestampMs::new(1_000).unwrap();
+        let empty_record = SessionRecord {
+            session_id: SessionId::parse("peer-1").unwrap(),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            registered_at: now,
+            last_seen_at: now,
+            exited_at: None,
+        };
+        let empty_json = serde_json::to_value(&empty_record).unwrap();
+        assert!(empty_json.get("conversation_id").is_none());
+        assert!(empty_json.get("metadata").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionRecord>(empty_json).unwrap(),
+            empty_record
+        );
+
+        let populated_peer = PeerSummary {
+            session_id: SessionId::parse("peer-2").unwrap(),
+            vendor: ClientVendor::Known(Harness::Antigravity),
+            workspace: "/repo".to_owned(),
+            description: Some("worker".to_owned()),
+            conversation_id: Some("conv-42".to_owned()),
+            metadata: BTreeMap::from([("cmux_pane".to_owned(), "surface:9".to_owned())]),
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            registered_at: now,
+            last_seen_at: now,
+            unread_count: 1,
+        };
+        let pop_json = serde_json::to_value(&populated_peer).unwrap();
+        assert_eq!(pop_json["conversation_id"], "conv-42");
+        assert_eq!(pop_json["metadata"]["cmux_pane"], "surface:9");
+        assert_eq!(
+            serde_json::from_value::<PeerSummary>(pop_json).unwrap(),
+            populated_peer
+        );
     }
 }

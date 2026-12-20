@@ -85,6 +85,9 @@ pub struct SessionSelector {
     /// Exact session ID or case-sensitive glob pattern (`*` matches 0+ chars, `?` matches 1 char).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Exact harness conversation ID or case-sensitive glob pattern (`*` / `?`; never matches `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     /// Match sessions whose vendor is in this list (empty matches any vendor).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendor: Vec<ClientVendor>,
@@ -128,6 +131,7 @@ impl SessionSelector {
     fn matches_fields(
         &self,
         session_id: &SessionId,
+        conversation_id: Option<&str>,
         vendor: &ClientVendor,
         workspace: &str,
         mode: RegisterMode,
@@ -153,6 +157,12 @@ impl SessionSelector {
 
         if let Some(pattern) = self.session_id.as_deref()
             && !glob_match(pattern, session_id.as_str())
+        {
+            return false;
+        }
+
+        if let Some(pattern) = self.conversation_id.as_deref()
+            && !conversation_id.is_some_and(|id| glob_match(pattern, id))
         {
             return false;
         }
@@ -202,6 +212,7 @@ impl SessionSelector {
     ) -> bool {
         self.matches_fields(
             &peer.session_id,
+            peer.conversation_id.as_deref(),
             &peer.vendor,
             &peer.workspace,
             peer.mode,
@@ -226,6 +237,7 @@ impl SessionSelector {
     ) -> bool {
         self.matches_fields(
             &peer.session_id,
+            peer.conversation_id.as_deref(),
             &peer.vendor,
             &peer.workspace,
             peer.mode,
@@ -248,6 +260,7 @@ impl SessionSelector {
     ) -> bool {
         self.matches_fields(
             &row.session_id,
+            row.conversation_id.as_deref(),
             &row.vendor,
             &row.workspace,
             row.mode,
@@ -552,6 +565,10 @@ pub struct SessionQueryRow {
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub supports_claude_channel: bool,
     pub mode: RegisterMode,
     pub status: RecipientStatus,
@@ -569,6 +586,8 @@ impl SessionQueryRow {
             vendor: peer.vendor,
             workspace: peer.workspace,
             description: peer.description,
+            conversation_id: peer.conversation_id,
+            metadata: peer.metadata,
             supports_claude_channel: peer.supports_claude_channel,
             mode: peer.mode,
             status,

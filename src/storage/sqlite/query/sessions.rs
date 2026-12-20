@@ -1,5 +1,7 @@
 //! `QueryView::Sessions` SQL builder (`sea-query` + `sea-query-rusqlite`) and row decoder.
 
+use std::collections::BTreeMap;
+
 use sea_query::{
     Asterisk, Condition, Expr, ExprTrait, Func, Order, Query as SeaQuery, SelectStatement,
     SqliteQueryBuilder,
@@ -50,6 +52,14 @@ pub(super) fn apply_session_selector(
             Expr::col((session_alias, Sessions::SessionId)),
             pattern,
         ));
+    }
+
+    if let Some(pattern) = selector.conversation_id.as_deref() {
+        stmt.and_where(Expr::col((session_alias, Sessions::ConversationId)).is_not_null())
+            .and_where(text_match_expr(
+                Expr::col((session_alias, Sessions::ConversationId)),
+                pattern,
+            ));
     }
 
     if !selector.vendor.is_empty() {
@@ -150,6 +160,8 @@ pub(super) fn build_sessions_select(
         (TableAlias::Sessions, Sessions::Mode),
         (TableAlias::Sessions, Sessions::RegisteredAtMs),
         (TableAlias::Sessions, Sessions::LastSeenAtMs),
+        (TableAlias::Sessions, Sessions::ConversationId),
+        (TableAlias::Sessions, Sessions::MetadataJson),
     ])
     .expr_as(status_expr, QueryAlias::Status)
     .expr_as(
@@ -194,6 +206,8 @@ struct RawSessionQueryRow {
     mode: String,
     registered_at_ms: i64,
     last_seen_at_ms: i64,
+    conversation_id: Option<String>,
+    metadata_json: String,
     status: String,
     unread_count: i64,
 }
@@ -209,18 +223,23 @@ impl RawSessionQueryRow {
             mode: row.get(5)?,
             registered_at_ms: row.get(6)?,
             last_seen_at_ms: row.get(7)?,
-            status: row.get(8)?,
-            unread_count: row.get(9)?,
+            conversation_id: row.get(8)?,
+            metadata_json: row.get(9)?,
+            status: row.get(10)?,
+            unread_count: row.get(11)?,
         })
     }
 
     fn into_row(self) -> Result<SessionQueryRow, StorageError> {
         let status: RecipientStatus = parse_recipient_status(&self.status)?;
+        let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
         Ok(SessionQueryRow {
             session_id: SessionId::parse(&self.session_id)?,
             vendor: ClientVendor::parse(&self.vendor)?,
             workspace: self.workspace,
             description: self.description,
+            conversation_id: self.conversation_id,
+            metadata,
             supports_claude_channel: self.supports_claude_channel != 0,
             mode: RegisterMode::parse(&self.mode)?,
             status,

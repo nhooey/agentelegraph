@@ -1,5 +1,7 @@
 //! Session metadata, registration modes, liveness classification, and registration decisions.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -7,6 +9,135 @@ use crate::core::harness::Harness;
 
 use super::DomainError;
 use super::ids::{SessionId, SessionSecret, TimestampMs};
+
+/// Maximum allowed UTF-8 byte length for a normalized `conversation_id`.
+pub const MAX_CONVERSATION_ID_BYTES: usize = 256;
+
+/// Maximum number of key-value entries allowed in session `metadata`.
+pub const MAX_SESSION_METADATA_ENTRIES: usize = 16;
+
+/// Maximum allowed UTF-8 byte length for a session `metadata` key.
+pub const MAX_SESSION_METADATA_KEY_BYTES: usize = 64;
+
+/// Maximum allowed UTF-8 byte length for a session `metadata` value.
+pub const MAX_SESSION_METADATA_VALUE_BYTES: usize = 512;
+
+/// Normalizes and validates an optional harness `conversation_id`.
+///
+/// Leading and trailing whitespace is trimmed and empty/whitespace-only strings collapse to
+/// `Ok(None)`. Rejects values containing control characters or exceeding
+/// [`MAX_CONVERSATION_ID_BYTES`] UTF-8 bytes.
+pub fn validate_conversation_id(raw: Option<&str>) -> Result<Option<String>, DomainError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_CONVERSATION_ID_BYTES {
+        return Err(DomainError::InvalidConversationId {
+            reason: format!("conversation_id exceeds {MAX_CONVERSATION_ID_BYTES} bytes"),
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DomainError::InvalidConversationId {
+            reason: "conversation_id must not contain control characters".to_owned(),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Validates session `metadata` bounds before persistence.
+///
+/// Rejects maps with more than [`MAX_SESSION_METADATA_ENTRIES`] entries, blank keys, keys with
+/// leading or trailing whitespace, keys containing control characters, keys exceeding
+/// [`MAX_SESSION_METADATA_KEY_BYTES`] UTF-8 bytes, or values exceeding
+/// [`MAX_SESSION_METADATA_VALUE_BYTES`] UTF-8 bytes.
+pub fn validate_session_metadata(
+    raw: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, DomainError> {
+    if raw.len() > MAX_SESSION_METADATA_ENTRIES {
+        return Err(DomainError::InvalidSessionMetadata {
+            reason: format!(
+                "session metadata has {} entries, exceeding maximum of {MAX_SESSION_METADATA_ENTRIES}",
+                raw.len()
+            ),
+        });
+    }
+    for (key, value) in raw {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: "session metadata key must not be empty".to_owned(),
+            });
+        }
+        if trimmed_key != key {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: format!(
+                    "session metadata key \"{trimmed_key}\" must not have leading or trailing whitespace"
+                ),
+            });
+        }
+        if key.chars().any(char::is_control) {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: "session metadata key must not contain control characters".to_owned(),
+            });
+        }
+        if key.len() > MAX_SESSION_METADATA_KEY_BYTES {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: format!(
+                    "session metadata key \"{key}\" exceeds {MAX_SESSION_METADATA_KEY_BYTES} bytes"
+                ),
+            });
+        }
+        if value.len() > MAX_SESSION_METADATA_VALUE_BYTES {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: format!(
+                    "session metadata value for key \"{key}\" exceeds {MAX_SESSION_METADATA_VALUE_BYTES} bytes"
+                ),
+            });
+        }
+    }
+    Ok(raw.clone())
+}
+
+/// Resolves persisted `(conversation_id, metadata)` during `register`.
+///
+/// - On new creation or expired/exited reclamation (`created == true`), incoming validated values
+///   strictly replace any prior state.
+/// - On authorized refresh or takeover (`created == false`), a supplied `conversation_id` replaces
+///   the stored value while `None` preserves it, and supplied `metadata` keys merge on top of
+///   stored keys (preserving stored keys when empty) while enforcing [`MAX_SESSION_METADATA_ENTRIES`].
+pub fn resolve_session_attributes(
+    created: bool,
+    existing_conversation_id: Option<&str>,
+    existing_metadata: Option<&BTreeMap<String, String>>,
+    incoming_conversation_id: Option<String>,
+    incoming_metadata: BTreeMap<String, String>,
+) -> Result<(Option<String>, BTreeMap<String, String>), DomainError> {
+    if created {
+        return Ok((incoming_conversation_id, incoming_metadata));
+    }
+    let conversation_id =
+        incoming_conversation_id.or_else(|| existing_conversation_id.map(ToOwned::to_owned));
+    let metadata = match existing_metadata {
+        Some(existing) if !existing.is_empty() => {
+            if incoming_metadata.is_empty() {
+                existing.clone()
+            } else {
+                let merged: BTreeMap<String, String> = existing
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .chain(incoming_metadata)
+                    .collect();
+                validate_session_metadata(&merged)?
+            }
+        }
+        _ => incoming_metadata,
+    };
+    Ok((conversation_id, metadata))
+}
 
 /// Returns `true` when a caller is authorized to refresh or re-bind an existing session
 /// with `stored_secret` (either already bound on this connection or matching `provided_secret`
@@ -407,6 +538,10 @@ pub struct SessionRecord {
     pub vendor: ClientVendor,
     pub workspace: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub supports_claude_channel: bool,
     #[serde(default)]
     pub mode: RegisterMode,
@@ -423,6 +558,10 @@ pub struct PeerSummary {
     pub vendor: ClientVendor,
     pub workspace: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub supports_claude_channel: bool,
     #[serde(default)]
     pub mode: RegisterMode,
@@ -438,6 +577,8 @@ pub struct RegisterInput {
     pub vendor: ClientVendor,
     pub workspace: String,
     pub description: Option<String>,
+    pub conversation_id: Option<String>,
+    pub metadata: BTreeMap<String, String>,
     pub supports_claude_channel: bool,
     pub mode: RegisterMode,
     /// True when the calling MCP connection is already bound to `session_id`.

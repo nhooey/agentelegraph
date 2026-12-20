@@ -9,8 +9,9 @@ use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
     AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_ACTIVITY_LIMIT,
-    MAX_HISTORY_LIMIT, RedeliveryPolicy, RegisterMode, SessionId, SessionSecret,
-    StaticIdentityPolicy,
+    MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_SESSION_METADATA_ENTRIES,
+    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, RedeliveryPolicy,
+    RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
 };
 use proptest::prelude::*;
 
@@ -128,6 +129,8 @@ pub enum StoreOp {
         vendor: ClientVendor,
         workspace: String,
         description: Option<String>,
+        conversation_id: Option<String>,
+        metadata: BTreeMap<String, String>,
         supports_claude_channel: bool,
         mode: RegisterMode,
         caller_already_bound: bool,
@@ -359,6 +362,57 @@ fn arb_ack_note() -> impl Strategy<Value = Option<String>> {
     ]
 }
 
+fn arb_conversation_id() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        4 => Just(None),
+        2 => Just(Some("   ".to_owned())),
+        4 => Just(Some("  conv-alpha-1  ".to_owned())),
+        4 => Just(Some("conv-beta-2".to_owned())),
+        1 => Just(Some("c".repeat(MAX_CONVERSATION_ID_BYTES))),
+        1 => Just(Some("c".repeat(MAX_CONVERSATION_ID_BYTES + 1))),
+        1 => Just(Some("bad\nconv".to_owned())),
+    ]
+}
+
+fn arb_session_metadata() -> impl Strategy<Value = BTreeMap<String, String>> {
+    let valid_key = prop_oneof![
+        Just("transcript_path".to_owned()),
+        Just("cmux_pane".to_owned()),
+        Just("model".to_owned()),
+        Just("k_unicode_日本語".to_owned()),
+    ];
+    let valid_val = prop_oneof![
+        Just("/tmp/transcript.jsonl".to_owned()),
+        Just("pane-1".to_owned()),
+        Just("val\"quote\\slash".to_owned()),
+        Just(String::new()),
+    ];
+    let valid_map = prop::collection::btree_map(valid_key, valid_val, 0..=3);
+    let oversized_map = Just(
+        (0..=MAX_SESSION_METADATA_ENTRIES)
+            .map(|i| (format!("k{i:02}"), "v".to_owned()))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let bad_key_map = prop_oneof![
+        Just(BTreeMap::from([("   ".to_owned(), "v".to_owned())])),
+        Just(BTreeMap::from([(" leading ".to_owned(), "v".to_owned())])),
+        Just(BTreeMap::from([("bad\nkey".to_owned(), "v".to_owned())])),
+        Just(BTreeMap::from([(
+            "k".repeat(MAX_SESSION_METADATA_KEY_BYTES + 1),
+            "v".to_owned(),
+        )])),
+        Just(BTreeMap::from([(
+            "big".to_owned(),
+            "v".repeat(MAX_SESSION_METADATA_VALUE_BYTES + 1),
+        )])),
+    ];
+    prop_oneof![
+        10 => valid_map,
+        1 => oversized_map,
+        1 => bad_key_map,
+    ]
+}
+
 /// Strategy generating a single [`StoreOp`].
 pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let register = (
@@ -366,6 +420,8 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_vendor(),
         arb_workspace(),
         arb_description(),
+        arb_conversation_id(),
+        arb_session_metadata(),
         any::<bool>(),
         arb_mode(),
         any::<bool>(),
@@ -379,6 +435,8 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
                 vendor,
                 workspace,
                 description,
+                conversation_id,
+                metadata,
                 supports_claude_channel,
                 mode,
                 caller_already_bound,
@@ -390,6 +448,8 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
                 vendor,
                 workspace,
                 description,
+                conversation_id,
+                metadata,
                 supports_claude_channel,
                 mode,
                 caller_already_bound,
