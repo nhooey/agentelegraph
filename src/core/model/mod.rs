@@ -34,9 +34,12 @@ pub use message::{
     MessageHistoryQuery, MessageRecord, SendMessageInput,
 };
 pub use session::{
-    ClientVendor, ExistingSession, PeerSummary, RecipientStatus, RegisterInput, RegisterMode,
-    RegistrationDecision, RegistrationResolution, SessionRecord, StaticIdentityPolicy,
-    authorize_registration, decide_registration, is_session_reclaimable, resolve_registration,
+    ClientVendor, ExistingSession, MAX_CONVERSATION_ID_BYTES, MAX_SESSION_METADATA_ENTRIES,
+    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, PeerSummary, RecipientStatus,
+    RegisterInput, RegisterMode, RegistrationDecision, RegistrationResolution, SessionRecord,
+    StaticIdentityPolicy, authorize_registration, decide_registration, is_session_reclaimable,
+    resolve_registration, resolve_session_attributes, validate_conversation_id,
+    validate_session_metadata,
 };
 
 /// Trims an optional text field, collapsing blank strings to `None`.
@@ -72,6 +75,12 @@ pub enum DomainError {
         value: i64,
     },
     InvalidVendor {
+        reason: String,
+    },
+    InvalidConversationId {
+        reason: String,
+    },
+    InvalidSessionMetadata {
         reason: String,
     },
     InvalidDeliveryState {
@@ -178,6 +187,12 @@ impl fmt::Display for DomainError {
             Self::InvalidMessageId { value } => write!(f, "invalid message_id: {value}"),
             Self::InvalidTimestamp { value } => write!(f, "invalid timestamp_ms: {value}"),
             Self::InvalidVendor { reason } => write!(f, "invalid vendor: {reason}"),
+            Self::InvalidConversationId { reason } => {
+                write!(f, "invalid conversation_id: {reason}")
+            }
+            Self::InvalidSessionMetadata { reason } => {
+                write!(f, "invalid session metadata: {reason}")
+            }
             Self::InvalidDeliveryState { value } => {
                 write!(f, "invalid delivery state: \"{value}\"")
             }

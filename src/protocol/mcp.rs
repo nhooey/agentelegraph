@@ -349,6 +349,7 @@ impl QueryParams {
             exclude_sessions,
             ttl_seconds: self.ttl_seconds,
             last_seen_within_seconds: self.last_seen_within_seconds,
+            conversation_id: None,
         });
 
         let from_session = normalize_optional_text(self.from_session.as_deref());

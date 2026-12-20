@@ -1,14 +1,33 @@
 ---
-state: proposed
+state: implemented
 touches:
-  - src/core/model/session.rs
-  - src/core/model/mod.rs
-  - src/core/filter.rs
-  - src/storage/mod.rs
-  - src/storage/sqlite/sessions.rs
-  - src/storage/sqlite/migrations.rs
   - migrations/0013_session_metadata.sql
-observed-commit: 9c9f6b6
+  - src/core/mod.rs
+  - src/core/model/mod.rs
+  - src/core/model/session.rs
+  - src/core/model/tests.rs
+  - src/core/query/mod.rs
+  - src/core/query/tests.rs
+  - src/core/state.rs
+  - src/core/state/tests.rs
+  - src/core/filter.rs
+  - src/core/display/tests.rs
+  - src/storage/contract_tests.rs
+  - src/storage/sqlite/migrations.rs
+  - src/storage/sqlite/sessions.rs
+  - src/storage/sqlite/tests.rs
+  - src/storage/sqlite/query/schema.rs
+  - src/storage/sqlite/query/sessions.rs
+  - src/storage/sqlite/query_tests.rs
+  - src/server/http.rs
+  - src/broker/register.rs
+  - src/broker/send.rs
+  - src/broker/tests/register.rs
+  - src/cli/broker/query.rs
+  - src/protocol/http.rs
+  - src/protocol/mcp.rs
+  - tests/integration/store_differential/ops.rs
+  - tests/integration/store_differential/oracle.rs
 ---
 
 # Session metadata schema and storage parity

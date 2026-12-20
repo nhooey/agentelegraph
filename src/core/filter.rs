@@ -23,7 +23,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 pub enum SendTarget {
     Single(SessionId),
     Filtered {
-        filter: SessionSelector,
+        filter: Box<SessionSelector>,
         min_recipients: usize,
         max_recipients: usize,
         dry_run: bool,
@@ -52,7 +52,7 @@ pub fn resolve_send_target(
                 });
             }
             Ok(SendTarget::Filtered {
-                filter,
+                filter: Box::new(filter),
                 min_recipients: min,
                 max_recipients: max,
                 dry_run,
@@ -139,6 +139,8 @@ mod tests {
             vendor: ClientVendor::Known(vendor),
             workspace: workspace.to_owned(),
             description: None,
+            conversation_id: None,
+            metadata: std::collections::BTreeMap::new(),
             supports_claude_channel: vendor == Harness::ClaudeCode,
             mode,
             registered_at: TimestampMs::new(1_000).unwrap(),
@@ -212,6 +214,7 @@ mod tests {
 
         let filter = SessionFilter {
             session_id: Some("*-worker-?".to_owned()),
+            conversation_id: None,
             vendor: vec![
                 ClientVendor::Known(Harness::ClaudeCode),
                 ClientVendor::Known(Harness::Codex),
@@ -302,7 +305,7 @@ mod tests {
         assert_eq!(
             filtered,
             SendTarget::Filtered {
-                filter: SessionSelector::default(),
+                filter: Box::new(SessionSelector::default()),
                 min_recipients: 1,
                 max_recipients: 5,
                 dry_run: true,
@@ -320,7 +323,7 @@ mod tests {
         assert_eq!(
             zero_min,
             SendTarget::Filtered {
-                filter: SessionSelector::default(),
+                filter: Box::new(SessionSelector::default()),
                 min_recipients: 0,
                 max_recipients: 5,
                 dry_run: false,
@@ -369,7 +372,7 @@ mod tests {
     fn validate_wait_reply_seconds_rejects_filter_and_dry_run_and_allows_zero_or_single() {
         let single = SendTarget::Single(SessionId::parse("peer").unwrap());
         let filtered = SendTarget::Filtered {
-            filter: SessionSelector::default(),
+            filter: Box::new(SessionSelector::default()),
             min_recipients: 1,
             max_recipients: 2,
             dry_run: false,
@@ -402,7 +405,7 @@ mod tests {
     fn validate_idempotency_key_accepts_single_and_rejects_filter_or_invalid_keys() {
         let single = SendTarget::Single(SessionId::parse("peer").unwrap());
         let filtered = SendTarget::Filtered {
-            filter: SessionSelector::default(),
+            filter: Box::new(SessionSelector::default()),
             min_recipients: 1,
             max_recipients: 2,
             dry_run: false,

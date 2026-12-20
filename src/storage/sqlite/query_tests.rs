@@ -47,6 +47,8 @@ fn register_session(
             vendor,
             workspace: workspace.to_owned(),
             description: Some(format!("desc-{id}")),
+            conversation_id: None,
+            metadata: BTreeMap::new(),
             supports_claude_channel,
             mode,
             caller_already_bound: true,
@@ -127,7 +129,10 @@ fn migration_0011_applies_idempotently_and_registers_all_three_query_indexes() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 11);
+    assert!(
+        version >= 11,
+        "expected schema_migrations >= 11, got {version}"
+    );
 
     let mut stmt = store
         .conn
@@ -1427,4 +1432,139 @@ fn seeded_caller_awareness_executes_sub_millisecond_over_2000_messages() {
         median_us < 10_000,
         "expected fast indexed caller_awareness (< 10ms even under load), got median {median_us} µs"
     );
+}
+
+#[test]
+fn sessions_query_filters_conversation_id_exact_glob_and_returns_metadata() {
+    let mut store = open_in_memory_store();
+    let now = ts(1_000_000);
+
+    let register_with_meta = |store: &mut SqliteStore,
+                              id: &str,
+                              conv_id: Option<&str>,
+                              metadata: BTreeMap<String, String>| {
+        store
+            .register(RegisterInput {
+                session_id: sid(id),
+                vendor: ClientVendor::Known(Harness::Antigravity),
+                workspace: "/repos/agentelegraph".to_owned(),
+                description: Some(format!("desc-{id}")),
+                conversation_id: conv_id.map(ToOwned::to_owned),
+                metadata,
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: true,
+                provided_secret: None,
+                generated_secret: secret(&format!("secret-{id}-00000001")),
+                has_active_listener: false,
+                session_ttl_seconds: 300,
+                static_identity: None,
+                now: ts(995_000),
+            })
+            .unwrap();
+    };
+
+    register_with_meta(
+        &mut store,
+        "peer-alpha",
+        Some("conv-alpha-[1]"),
+        BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:1".to_owned()),
+            ("transcript_path".to_owned(), "/tmp/alpha.jsonl".to_owned()),
+        ]),
+    );
+    register_with_meta(
+        &mut store,
+        "peer-beta",
+        Some("conv-beta-2"),
+        BTreeMap::from([("cmux_pane".to_owned(), "surface:2".to_owned())]),
+    );
+    register_with_meta(&mut store, "peer-none", None, BTreeMap::new());
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let ctx = StorageQueryContext::new(now, 300);
+
+    // 1. Unfiltered query returns all 3 sessions with conversation_id + metadata populated.
+    let QueryResponse::Sessions(all_rows) = store.query(&Query::default(), &ctx).unwrap() else {
+        panic!("expected Sessions response");
+    };
+    assert_eq!(all_rows.len(), 3);
+    let alpha_row = all_rows
+        .iter()
+        .find(|row| row.session_id == sid("peer-alpha"))
+        .unwrap();
+    assert_eq!(alpha_row.conversation_id.as_deref(), Some("conv-alpha-[1]"));
+    assert_eq!(
+        alpha_row.metadata,
+        BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:1".to_owned()),
+            ("transcript_path".to_owned(), "/tmp/alpha.jsonl".to_owned()),
+        ])
+    );
+    let none_row = all_rows
+        .iter()
+        .find(|row| row.session_id == sid("peer-none"))
+        .unwrap();
+    assert_eq!(none_row.conversation_id, None);
+    assert!(none_row.metadata.is_empty());
+
+    // 2. Exact conversation_id lookup matches only the exact session and uses idx_sessions_conversation_id.
+    let exact_query = Query::sessions(SessionSelector {
+        conversation_id: Some("conv-alpha-[1]".to_owned()),
+        ..SessionSelector::default()
+    });
+    let QueryResponse::Sessions(exact_rows) = store.query(&exact_query, &ctx).unwrap() else {
+        panic!("expected Sessions response");
+    };
+    assert_eq!(
+        exact_rows
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["peer-alpha"]
+    );
+    let exact_plan = store.explain_query(&exact_query, &ctx).unwrap();
+    assert!(
+        exact_plan
+            .iter()
+            .any(|line| line.contains("idx_sessions_conversation_id")),
+        "expected exact conversation_id filter to use idx_sessions_conversation_id, got: {exact_plan:?}"
+    );
+
+    // 3. Glob matching (`*`, `?`, escaped `[`) matches expected rows and excludes None rows.
+    for (pattern, expected_ids) in [
+        ("conv-alpha-[1]", vec!["peer-alpha"]),
+        ("conv-alpha-*", vec!["peer-alpha"]),
+        ("conv-beta-?", vec!["peer-beta"]),
+        ("conv-*", vec!["peer-alpha", "peer-beta"]),
+        ("*", vec!["peer-alpha", "peer-beta"]),
+        ("CONV-beta-*", vec![]),
+    ] {
+        let selector = SessionSelector {
+            conversation_id: Some(pattern.to_owned()),
+            ..SessionSelector::default()
+        };
+        let QueryResponse::Sessions(rows) = store
+            .query(&Query::sessions(selector.clone()), &ctx)
+            .unwrap()
+        else {
+            panic!("expected Sessions response");
+        };
+        let actual_ids: Vec<&str> = rows.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "SQLite mismatch for conversation_id pattern {pattern:?}"
+        );
+
+        // Parity check against in-memory `SessionSelector::matches_row`.
+        let matched_in_memory: Vec<&str> = all_rows
+            .iter()
+            .filter(|row| selector.matches_row(row, Some(now), None, false))
+            .map(|row| row.session_id.as_str())
+            .collect();
+        assert_eq!(
+            matched_in_memory, expected_ids,
+            "SessionSelector::matches_row mismatch for pattern {pattern:?}"
+        );
+    }
 }

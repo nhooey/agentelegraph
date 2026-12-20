@@ -1,11 +1,14 @@
 //! Session registration, lookup, secret verification, listing, and expiry pruning SQL.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
     ClientVendor, ExistingSession, PeerSummary, RegisterInput, RegisterMode, SessionId,
     SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
-    resolve_registration,
+    resolve_registration, resolve_session_attributes, validate_conversation_id,
+    validate_session_metadata,
 };
 use crate::storage::{StorageError, StoredRegistration};
 
@@ -20,6 +23,8 @@ struct RawSessionRow {
     mode: String,
     registered_at: i64,
     last_seen_at: i64,
+    conversation_id: Option<String>,
+    metadata_json: String,
     exited_at: Option<i64>,
 }
 
@@ -39,17 +44,22 @@ impl RawSessionRow {
             mode: row.get(5)?,
             registered_at: row.get(6)?,
             last_seen_at: row.get(7)?,
+            conversation_id: row.get(8)?,
+            metadata_json: row.get(9)?,
             exited_at,
         })
     }
 }
 
 fn decode_session_record(raw: RawSessionRow) -> Result<SessionRecord, StorageError> {
+    let metadata: BTreeMap<String, String> = serde_json::from_str(&raw.metadata_json)?;
     Ok(SessionRecord {
         session_id: SessionId::parse(&raw.session_id)?,
         vendor: ClientVendor::parse(&raw.vendor)?,
         workspace: raw.workspace,
         description: raw.description,
+        conversation_id: raw.conversation_id,
+        metadata,
         supports_claude_channel: raw.supports_channel != 0,
         mode: RegisterMode::parse(&raw.mode)?,
         registered_at: TimestampMs::new(raw.registered_at)?,
@@ -75,6 +85,8 @@ impl SqliteStore {
                 s.mode,
                 s.registered_at_ms,
                 s.last_seen_at_ms,
+                s.conversation_id,
+                s.metadata_json,
                 (
                     SELECT COUNT(*)
                     FROM messages m
@@ -89,7 +101,7 @@ impl SqliteStore {
 
         let rows = stmt.query_map(params![cutoff], |row| {
             let session = RawSessionRow::from_row(row)?;
-            let unread_count: i64 = row.get(8)?;
+            let unread_count: i64 = row.get(10)?;
             Ok((session, unread_count))
         })?;
 
@@ -101,6 +113,8 @@ impl SqliteStore {
                 vendor: session.vendor,
                 workspace: session.workspace,
                 description: session.description,
+                conversation_id: session.conversation_id,
+                metadata: session.metadata,
                 supports_claude_channel: session.supports_claude_channel,
                 mode: session.mode,
                 registered_at: session.registered_at,
@@ -127,6 +141,8 @@ impl SqliteStore {
                     mode,
                     registered_at_ms,
                     last_seen_at_ms,
+                    conversation_id,
+                    metadata_json,
                     exited_at_ms
                  FROM sessions
                  WHERE session_id = ?1",
@@ -165,47 +181,96 @@ impl SqliteStore {
     ) -> Result<StoredRegistration, StorageError> {
         let workspace = Workspace::parse(&input.workspace)?;
         let description = normalize_optional_text(input.description.as_deref());
+        let incoming_conversation_id = validate_conversation_id(input.conversation_id.as_deref())?;
+        let incoming_metadata = validate_session_metadata(&input.metadata)?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        type ExistingRow = (i64, i64, Option<i64>, Option<String>);
+        type ExistingRow = (
+            i64,
+            i64,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            String,
+        );
         let existing: Option<ExistingRow> = tx
             .query_row(
-                "SELECT registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret FROM sessions WHERE session_id = ?1",
+                "SELECT registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret, conversation_id, metadata_json
+                 FROM sessions
+                 WHERE session_id = ?1",
                 params![input.session_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()?;
 
+        struct ExistingParsed {
+            registered_at: TimestampMs,
+            last_seen_at: TimestampMs,
+            exited_at: Option<TimestampMs>,
+            secret: Option<SessionSecret>,
+            conversation_id: Option<String>,
+            metadata: BTreeMap<String, String>,
+        }
+
         let existing_parsed = match existing {
-            Some((reg_ms, last_seen_ms, exited_ms, raw_secret)) => {
+            Some((
+                reg_ms,
+                last_seen_ms,
+                exited_ms,
+                raw_secret,
+                conversation_id,
+                raw_metadata_json,
+            )) => {
                 let secret = raw_secret
                     .as_deref()
                     .map(SessionSecret::parse)
                     .transpose()?;
                 let exited_at = exited_ms.map(TimestampMs::new).transpose()?;
-                Some((
-                    TimestampMs::new(reg_ms)?,
-                    TimestampMs::new(last_seen_ms)?,
+                let metadata: BTreeMap<String, String> = serde_json::from_str(&raw_metadata_json)?;
+                Some(ExistingParsed {
+                    registered_at: TimestampMs::new(reg_ms)?,
+                    last_seen_at: TimestampMs::new(last_seen_ms)?,
                     exited_at,
                     secret,
-                ))
+                    conversation_id,
+                    metadata,
+                })
             }
             None => None,
         };
 
         let existing = match existing_parsed.as_ref() {
-            Some((registered_at, last_seen_at, exited_at, secret)) => ExistingSession::Present {
-                registered_at: *registered_at,
-                last_seen_at: *last_seen_at,
-                exited_at: *exited_at,
-                secret: secret.as_ref(),
+            Some(parsed) => ExistingSession::Present {
+                registered_at: parsed.registered_at,
+                last_seen_at: parsed.last_seen_at,
+                exited_at: parsed.exited_at,
+                secret: parsed.secret.as_ref(),
             },
             None => ExistingSession::Absent,
         };
         let resolution = resolve_registration(existing, &input)?;
+        let (conversation_id, metadata) = resolve_session_attributes(
+            resolution.created,
+            existing_parsed
+                .as_ref()
+                .and_then(|parsed| parsed.conversation_id.as_deref()),
+            existing_parsed.as_ref().map(|parsed| &parsed.metadata),
+            incoming_conversation_id,
+            incoming_metadata,
+        )?;
+        let metadata_json = serde_json::to_string(&metadata)?;
 
         tx.execute(
             "INSERT INTO sessions (
@@ -213,17 +278,21 @@ impl SqliteStore {
                 vendor,
                 workspace,
                 description,
+                conversation_id,
+                metadata_json,
                 supports_claude_channel,
                 mode,
                 registered_at_ms,
                 last_seen_at_ms,
                 exited_at_ms,
                 session_secret
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)
              ON CONFLICT(session_id) DO UPDATE SET
                 vendor = excluded.vendor,
                 workspace = excluded.workspace,
                 description = excluded.description,
+                conversation_id = excluded.conversation_id,
+                metadata_json = excluded.metadata_json,
                 supports_claude_channel = excluded.supports_claude_channel,
                 mode = excluded.mode,
                 registered_at_ms = excluded.registered_at_ms,
@@ -235,6 +304,8 @@ impl SqliteStore {
                 input.vendor.as_label(),
                 workspace.as_str(),
                 description.as_deref(),
+                conversation_id.as_deref(),
+                metadata_json,
                 i64::from(input.supports_claude_channel),
                 input.mode.as_str(),
                 resolution.registered_at.as_i64(),
@@ -251,6 +322,8 @@ impl SqliteStore {
                 vendor: input.vendor,
                 workspace: workspace.into_inner(),
                 description,
+                conversation_id,
+                metadata,
                 supports_claude_channel: input.supports_claude_channel,
                 mode: input.mode,
                 registered_at: resolution.registered_at,

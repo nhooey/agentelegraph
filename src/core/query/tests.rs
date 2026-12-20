@@ -31,6 +31,8 @@ fn peer(
         vendor,
         workspace: workspace.to_owned(),
         description: None,
+        conversation_id: None,
+        metadata: BTreeMap::new(),
         supports_claude_channel: false,
         mode,
         registered_at: ts(1_000),
@@ -379,4 +381,86 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
 
     let _envelope_schema = schemars::schema_for!(CommandEnvelope<SamplePayload>);
     let _awareness_schema = schemars::schema_for!(CallerAwareness);
+}
+
+#[test]
+fn session_selector_conversation_id_exact_and_glob_matching_excludes_none() {
+    let now = ts(100_000);
+    let mut with_conv = peer(
+        "peer-a",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        95_000,
+    );
+    with_conv.conversation_id = Some("conv-alpha-[1]".to_owned());
+    with_conv.metadata = BTreeMap::from([("cmux_pane".to_owned(), "surface:1".to_owned())]);
+
+    let mut other_conv = peer(
+        "peer-b",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        95_000,
+    );
+    other_conv.conversation_id = Some("conv-beta-2".to_owned());
+
+    let no_conv = peer(
+        "peer-none",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        95_000,
+    );
+
+    // Exact match.
+    let exact = SessionSelector {
+        conversation_id: Some("conv-alpha-[1]".to_owned()),
+        ..SessionSelector::default()
+    };
+    assert!(exact.matches(&with_conv, RecipientStatus::Listening, None, false));
+    assert!(!exact.matches(&other_conv, RecipientStatus::Listening, None, false));
+    assert!(!exact.matches(&no_conv, RecipientStatus::Listening, None, false));
+
+    // Case-sensitive glob match (`*` and `?`) never matches `None`.
+    let wildcard = SessionSelector {
+        conversation_id: Some("conv-beta-?".to_owned()),
+        ..SessionSelector::default()
+    };
+    assert!(!wildcard.matches_at(&with_conv, RecipientStatus::Idle, now, None, false));
+    assert!(wildcard.matches_at(&other_conv, RecipientStatus::Idle, now, None, false));
+    assert!(!wildcard.matches_at(&no_conv, RecipientStatus::Idle, now, None, false));
+
+    let star = SessionSelector {
+        conversation_id: Some("*".to_owned()),
+        ..SessionSelector::default()
+    };
+    assert!(star.matches(&with_conv, RecipientStatus::Idle, None, false));
+    assert!(star.matches(&other_conv, RecipientStatus::Idle, None, false));
+    assert!(!star.matches(&no_conv, RecipientStatus::Idle, None, false));
+
+    let wrong_case = SessionSelector {
+        conversation_id: Some("CONV-beta-*".to_owned()),
+        ..SessionSelector::default()
+    };
+    assert!(!wrong_case.matches(&other_conv, RecipientStatus::Idle, None, false));
+
+    // SessionQueryRow projection preserves conversation_id + metadata and matches_row enforces filter.
+    let row_with = SessionQueryRow::from_peer(with_conv.clone(), RecipientStatus::Listening);
+    let row_none = SessionQueryRow::from_peer(no_conv.clone(), RecipientStatus::Listening);
+    assert_eq!(row_with.conversation_id.as_deref(), Some("conv-alpha-[1]"));
+    assert_eq!(
+        row_with.metadata.get("cmux_pane").map(String::as_str),
+        Some("surface:1")
+    );
+    assert!(exact.matches_row(&row_with, Some(now), None, false));
+    assert!(!star.matches_row(&row_none, Some(now), None, false));
+
+    // Empty conversation_id / metadata are omitted from SessionQueryRow JSON wire payload.
+    let none_json = serde_json::to_value(&row_none).unwrap();
+    assert!(none_json.get("conversation_id").is_none());
+    assert!(none_json.get("metadata").is_none());
+    let with_json = serde_json::to_value(&row_with).unwrap();
+    assert_eq!(with_json["conversation_id"], "conv-alpha-[1]");
+    assert_eq!(with_json["metadata"]["cmux_pane"], "surface:1");
 }

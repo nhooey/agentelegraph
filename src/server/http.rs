@@ -446,6 +446,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidMessageId { .. }
         | DomainError::InvalidTimestamp { .. }
         | DomainError::InvalidVendor { .. }
+        | DomainError::InvalidConversationId { .. }
+        | DomainError::InvalidSessionMetadata { .. }
         | DomainError::InvalidDeliveryState { .. }
         | DomainError::InvalidAckState { .. }
         | DomainError::InvalidAckStatus { .. }
@@ -1181,6 +1183,16 @@ mod tests {
 
         let bad_group = BrokerError::Domain(DomainError::InvalidQueryGroupBy { view: "sessions" });
         assert_eq!(query_error_status(&bad_group), StatusCode::BAD_REQUEST);
+
+        let bad_conv = BrokerError::Domain(DomainError::InvalidConversationId {
+            reason: "exceeds limit".to_owned(),
+        });
+        assert_eq!(query_error_status(&bad_conv), StatusCode::BAD_REQUEST);
+
+        let bad_meta = BrokerError::Domain(DomainError::InvalidSessionMetadata {
+            reason: "too many entries".to_owned(),
+        });
+        assert_eq!(query_error_status(&bad_meta), StatusCode::BAD_REQUEST);
 
         let storage_io = BrokerError::Storage(StorageError::Io {
             path: "broker.db".to_owned(),

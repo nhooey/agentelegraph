@@ -436,6 +436,8 @@ fn build_sessions_table_maps_empty_ascii_and_unicode_rows() {
         vendor: ClientVendor::Known(Harness::ClaudeCode),
         workspace: "agentelegraph".to_owned(),
         description: Some("reviewer".to_owned()),
+        conversation_id: None,
+        metadata: std::collections::BTreeMap::new(),
         supports_claude_channel: true,
         mode: RegisterMode::Listen,
         registered_at: TimestampMs::new(1000).unwrap(),

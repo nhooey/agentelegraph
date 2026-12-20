@@ -39,6 +39,8 @@ fn register_input(
         vendor: ClientVendor::Known(vendor),
         workspace: "/repo/project".to_owned(),
         description: None,
+        conversation_id: None,
+        metadata: BTreeMap::new(),
         supports_claude_channel: false,
         mode: RegisterMode::Listen,
         caller_already_bound: false,
@@ -55,6 +57,7 @@ fn register_input(
 pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_health_check(make_store);
     contract_register_validation_and_secret_verification(make_store);
+    contract_session_conversation_id_and_metadata_parity(make_store);
     contract_register_refresh_and_expiry_reclaim(make_store);
     contract_static_identity_takeover_and_unauth_rejection(make_store);
     contract_mark_session_exited_and_reclaim(make_store);
@@ -2397,6 +2400,218 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
     // Serialized payload must never leak any message body.
     let serialized = serde_json::to_string(&snap).unwrap();
     assert!(!serialized.contains("CONTRACT_SECRET_"));
+}
+
+fn contract_session_conversation_id_and_metadata_parity<S: BrokerStore>(make_store: fn() -> S) {
+    use crate::core::{
+        MAX_CONVERSATION_ID_BYTES, MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES,
+        MAX_SESSION_METADATA_VALUE_BYTES,
+    };
+
+    let mut store = make_store();
+
+    // 1. Reject invalid conversation_id and metadata before persistence.
+    let bad_conv_len = store.register(RegisterInput {
+        conversation_id: Some("c".repeat(MAX_CONVERSATION_ID_BYTES + 1)),
+        ..register_input("bad-conv", Harness::Antigravity, "sec-1", 1_000, 60)
+    });
+    assert!(matches!(
+        bad_conv_len,
+        Err(StorageError::Domain(
+            DomainError::InvalidConversationId { .. }
+        ))
+    ));
+
+    let bad_conv_ctrl = store.register(RegisterInput {
+        conversation_id: Some("conv\nid".to_owned()),
+        ..register_input("bad-conv-ctrl", Harness::Antigravity, "sec-1", 1_000, 60)
+    });
+    assert!(matches!(
+        bad_conv_ctrl,
+        Err(StorageError::Domain(
+            DomainError::InvalidConversationId { .. }
+        ))
+    ));
+
+    let bad_meta_count: BTreeMap<String, String> = (0..=MAX_SESSION_METADATA_ENTRIES)
+        .map(|i| (format!("k{i:02}"), "v".to_owned()))
+        .collect();
+    assert!(matches!(
+        store.register(RegisterInput {
+            metadata: bad_meta_count,
+            ..register_input("bad-meta-count", Harness::Codex, "sec-1", 1_000, 60)
+        }),
+        Err(StorageError::Domain(
+            DomainError::InvalidSessionMetadata { .. }
+        ))
+    ));
+
+    for bad_meta in [
+        BTreeMap::from([("   ".to_owned(), "v".to_owned())]),
+        BTreeMap::from([(" padded".to_owned(), "v".to_owned())]),
+        BTreeMap::from([("bad\x00key".to_owned(), "v".to_owned())]),
+        BTreeMap::from([(
+            "k".repeat(MAX_SESSION_METADATA_KEY_BYTES + 1),
+            "v".to_owned(),
+        )]),
+        BTreeMap::from([(
+            "k".to_owned(),
+            "v".repeat(MAX_SESSION_METADATA_VALUE_BYTES + 1),
+        )]),
+    ] {
+        assert!(matches!(
+            store.register(RegisterInput {
+                metadata: bad_meta,
+                ..register_input("bad-meta", Harness::Codex, "sec-1", 1_000, 60)
+            }),
+            Err(StorageError::Domain(
+                DomainError::InvalidSessionMetadata { .. }
+            ))
+        ));
+    }
+
+    // 2. Fresh registration trims conversation_id, persists metadata, and returns both in get/list.
+    let initial_meta = BTreeMap::from([
+        ("transcript_path".to_owned(), "/tmp/t1.jsonl".to_owned()),
+        ("cmux_pane".to_owned(), "surface:10".to_owned()),
+    ]);
+    let created = store
+        .register(RegisterInput {
+            conversation_id: Some("  conv-initial-1  ".to_owned()),
+            metadata: initial_meta.clone(),
+            ..register_input("meta-peer", Harness::Antigravity, "sec-meta", 1_000, 60)
+        })
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(
+        created.session.conversation_id.as_deref(),
+        Some("conv-initial-1")
+    );
+    assert_eq!(created.session.metadata, initial_meta);
+
+    let fetched = store.get_session(&sid("meta-peer")).unwrap().unwrap();
+    assert_eq!(fetched, created.session);
+
+    let listed = store.list_sessions(ts(1_500), 60).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].conversation_id.as_deref(), Some("conv-initial-1"));
+    assert_eq!(listed[0].metadata, initial_meta);
+
+    // 3. Authorized refresh omitting conversation_id (None / blank) and metadata ({}) preserves both.
+    let preserved = store
+        .register(RegisterInput {
+            conversation_id: Some("   ".to_owned()),
+            metadata: BTreeMap::new(),
+            provided_secret: Some(sec("sec-meta")),
+            ..register_input("meta-peer", Harness::Antigravity, "sec-ignored", 2_000, 60)
+        })
+        .unwrap();
+    assert!(!preserved.created);
+    assert_eq!(
+        preserved.session.conversation_id.as_deref(),
+        Some("conv-initial-1")
+    );
+    assert_eq!(preserved.session.metadata, initial_meta);
+
+    // 4. Authorized refresh supplying conversation_id and partial metadata updates + merges keys.
+    let merged_update = store
+        .register(RegisterInput {
+            conversation_id: Some("conv-updated-2".to_owned()),
+            metadata: BTreeMap::from([
+                ("cmux_pane".to_owned(), "surface:20".to_owned()),
+                ("model".to_owned(), "gemini".to_owned()),
+            ]),
+            provided_secret: Some(sec("sec-meta")),
+            ..register_input("meta-peer", Harness::Antigravity, "sec-ignored", 3_000, 60)
+        })
+        .unwrap();
+    let expected_merged = BTreeMap::from([
+        ("cmux_pane".to_owned(), "surface:20".to_owned()),
+        ("model".to_owned(), "gemini".to_owned()),
+        ("transcript_path".to_owned(), "/tmp/t1.jsonl".to_owned()),
+    ]);
+    assert_eq!(
+        merged_update.session.conversation_id.as_deref(),
+        Some("conv-updated-2")
+    );
+    assert_eq!(merged_update.session.metadata, expected_merged);
+
+    // 5. Refresh merge that would push total metadata entries over 16 fails without mutating state.
+    let overflow_keys: BTreeMap<String, String> = (0..14)
+        .map(|i| (format!("extra-{i:02}"), "x".to_owned()))
+        .collect();
+    assert!(matches!(
+        store.register(RegisterInput {
+            metadata: overflow_keys,
+            provided_secret: Some(sec("sec-meta")),
+            ..register_input("meta-peer", Harness::Antigravity, "sec-ignored", 3_500, 60)
+        }),
+        Err(StorageError::Domain(
+            DomainError::InvalidSessionMetadata { .. }
+        ))
+    ));
+    let after_failed_merge = store.get_session(&sid("meta-peer")).unwrap().unwrap();
+    assert_eq!(after_failed_merge.metadata, expected_merged);
+
+    // 6. Expiry reclaim resets BOTH conversation_id and metadata to the new registration's values.
+    let reclaimed = store
+        .register(RegisterInput {
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            provided_secret: None,
+            ..register_input("meta-peer", Harness::Codex, "sec-reclaimed", 100_000, 60)
+        })
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session.conversation_id, None);
+    assert!(reclaimed.session.metadata.is_empty());
+
+    let listed_reclaimed = store.list_sessions(ts(100_500), 60).unwrap();
+    assert_eq!(listed_reclaimed.len(), 1);
+    assert_eq!(listed_reclaimed[0].conversation_id, None);
+    assert!(listed_reclaimed[0].metadata.is_empty());
+
+    // Wire JSON omits empty conversation_id and metadata cleanly.
+    let wire_json = serde_json::to_value(&listed_reclaimed[0]).unwrap();
+    assert!(wire_json.get("conversation_id").is_none());
+    assert!(wire_json.get("metadata").is_none());
+
+    // 7. Exited-session reclaim also resets conversation_id and metadata cleanly.
+    let repopulated = store
+        .register(RegisterInput {
+            conversation_id: Some("conv-before-exit".to_owned()),
+            metadata: BTreeMap::from([("old_key".to_owned(), "old_val".to_owned())]),
+            provided_secret: Some(sec("sec-reclaimed")),
+            ..register_input("meta-peer", Harness::Codex, "sec-ignored", 101_000, 60)
+        })
+        .unwrap();
+    assert_eq!(
+        repopulated.session.conversation_id.as_deref(),
+        Some("conv-before-exit")
+    );
+    assert!(
+        store
+            .mark_session_exited(&sid("meta-peer"), ts(102_000))
+            .unwrap()
+    );
+
+    let after_exit_reclaim = store
+        .register(RegisterInput {
+            conversation_id: Some("conv-after-exit".to_owned()),
+            metadata: BTreeMap::from([("new_key".to_owned(), "new_val".to_owned())]),
+            provided_secret: None,
+            ..register_input("meta-peer", Harness::Codex, "sec-fresh", 103_000, 60)
+        })
+        .unwrap();
+    assert!(after_exit_reclaim.created);
+    assert_eq!(
+        after_exit_reclaim.session.conversation_id.as_deref(),
+        Some("conv-after-exit")
+    );
+    assert_eq!(
+        after_exit_reclaim.session.metadata,
+        BTreeMap::from([("new_key".to_owned(), "new_val".to_owned())])
+    );
 }
 
 fn make_in_memory_store() -> InMemoryStore {

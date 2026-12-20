@@ -37,6 +37,8 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo/app".to_owned(),
                 description: Some("main session".to_owned()),
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel: false,
                 mode: RegisterMode::OnDemand,
                 caller_already_bound: false,
@@ -54,6 +56,8 @@ fn sqlite_persists_sessions_and_messages_across_reopen() {
                 vendor: ClientVendor::Known(Harness::ClaudeCode),
                 workspace: "/repo/app".to_owned(),
                 description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel: true,
                 mode: RegisterMode::Listen,
                 caller_already_bound: false,
@@ -138,6 +142,8 @@ fn sqlite_revoke_message_persists_revoked_audit_row_columns() {
                 vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo".to_owned(),
                 description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel: false,
                 mode: RegisterMode::Listen,
                 caller_already_bound: false,
@@ -709,4 +715,128 @@ fn sqlite_migration_v9_to_v10_backfills_lease_defaults_enforces_checks_and_persi
     assert_eq!(redelivered[0].id, leased_id);
     assert_eq!(redelivered[0].delivery_attempts, 2);
     assert_eq!(redelivered[0].ack_deadline_at_ms, Some(ts(65_000)));
+}
+
+#[test]
+fn sqlite_migration_v11_to_v13_backfills_session_metadata_creates_index_and_persists_across_reopen()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v11_to_v13.sqlite3");
+
+    // 1. Seed a real pre-0013 SQLite database by running migrations <= 11 and inserting a legacy session.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|&&(v, _)| v <= 11) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, 1_000_i64],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (
+                session_id, vendor, workspace, description, supports_claude_channel,
+                registered_at_ms, last_seen_at_ms, session_secret, mode, exited_at_ms
+             ) VALUES ('legacy-v11', 'antigravity', '/repo/legacy', 'before 0013', 0, 1000, 1000, 'sec-legacy', 'listen', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Open via SqliteStore::open -> runs forward migration 0013 cleanly.
+    {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+        let applied_13: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 13",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied_13, 1);
+
+        let index_exists: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sessions' AND name = 'idx_sessions_conversation_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            index_exists, 1,
+            "migration 0013 must create idx_sessions_conversation_id"
+        );
+
+        // Existing pre-0013 row defaults to conversation_id = None and metadata = {}.
+        let legacy = store
+            .get_session(&sid("legacy-v11"))
+            .unwrap()
+            .expect("legacy v11 session must survive upgrade");
+        assert_eq!(legacy.conversation_id, None);
+        assert!(legacy.metadata.is_empty());
+
+        // Register a new session with conversation_id + metadata and refresh it.
+        store
+            .register(RegisterInput {
+                session_id: sid("modern-v13"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo/modern".to_owned(),
+                description: Some("with metadata".to_owned()),
+                conversation_id: Some("  conv-v13-uuid  ".to_owned()),
+                metadata: BTreeMap::from([
+                    ("transcript_path".to_owned(), "/tmp/v13.jsonl".to_owned()),
+                    ("cmux_pane".to_owned(), "surface:7".to_owned()),
+                ]),
+                supports_claude_channel: true,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-modern").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(2_000),
+            })
+            .unwrap();
+    }
+
+    // 3. Reopen database to verify migration idempotency and durability of conversation_id + metadata.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    reopened.migrate().unwrap();
+
+    let modern = reopened
+        .get_session(&sid("modern-v13"))
+        .unwrap()
+        .expect("modern session must survive reopen");
+    assert_eq!(modern.conversation_id.as_deref(), Some("conv-v13-uuid"));
+    assert_eq!(
+        modern.metadata,
+        BTreeMap::from([
+            ("cmux_pane".to_owned(), "surface:7".to_owned()),
+            ("transcript_path".to_owned(), "/tmp/v13.jsonl".to_owned()),
+        ])
+    );
+
+    let peers = reopened.list_sessions(ts(2_500), 3_600).unwrap();
+    let listed_modern = peers
+        .iter()
+        .find(|p| p.session_id == sid("modern-v13"))
+        .unwrap();
+    assert_eq!(
+        listed_modern.conversation_id.as_deref(),
+        Some("conv-v13-uuid")
+    );
+    assert_eq!(listed_modern.metadata, modern.metadata);
 }

@@ -179,6 +179,7 @@ pub fn build_query(args: &QueryCliArgs) -> Result<Query, String> {
 
     let session_selector = SessionSelector {
         session_id: non_empty_trimmed(args.session.as_deref()),
+        conversation_id: None,
         vendor: parsed_vendors,
         workspace: non_empty_trimmed(args.workspace.as_deref()),
         mode: args.mode.clone(),
@@ -1007,6 +1008,8 @@ mod tests {
                 vendor: ClientVendor::Known(Harness::Antigravity),
                 workspace: "/repo/agentelegraph".to_owned(),
                 description: Some("broker work".to_owned()),
+                conversation_id: None,
+                metadata: std::collections::BTreeMap::new(),
                 supports_claude_channel: false,
                 mode: RegisterMode::Listen,
                 status: RecipientStatus::Listening,
@@ -1019,6 +1022,8 @@ mod tests {
                 vendor: ClientVendor::Known(Harness::Codex),
                 workspace: "/repo/api".to_owned(),
                 description: Some("   ".to_owned()),
+                conversation_id: None,
+                metadata: std::collections::BTreeMap::new(),
                 supports_claude_channel: false,
                 mode: RegisterMode::OnDemand,
                 status: RecipientStatus::Idle,
