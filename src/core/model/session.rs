@@ -48,6 +48,17 @@ pub fn validate_conversation_id(raw: Option<&str>) -> Result<Option<String>, Dom
     Ok(Some(trimmed.to_owned()))
 }
 
+/// Normalizes a candidate session `metadata` value, returning `None` when absent,
+/// blank, containing control characters, or exceeding [`MAX_SESSION_METADATA_VALUE_BYTES`].
+#[must_use]
+pub fn normalize_safe_metadata_value(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|value| !value.is_empty())?;
+    if trimmed.len() > MAX_SESSION_METADATA_VALUE_BYTES || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Validates session `metadata` bounds before persistence.
 ///
 /// Rejects maps with more than [`MAX_SESSION_METADATA_ENTRIES`] entries, blank keys, keys with
@@ -507,6 +518,18 @@ impl RecipientStatus {
             Self::Listening => "listening",
             Self::Idle => "idle",
             Self::Stale => "stale",
+        }
+    }
+
+    /// Parses a canonical recipient status label (`"listening"`, `"idle"`, or `"stale"`).
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim() {
+            "listening" => Ok(Self::Listening),
+            "idle" => Ok(Self::Idle),
+            "stale" => Ok(Self::Stale),
+            other => Err(DomainError::InvalidRecipientStatus {
+                value: other.to_owned(),
+            }),
         }
     }
 

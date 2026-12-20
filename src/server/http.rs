@@ -427,6 +427,7 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidAckNote { .. }
         | DomainError::InvalidAckTimeout { .. }
         | DomainError::InvalidRegisterMode { .. }
+        | DomainError::InvalidRecipientStatus { .. }
         | DomainError::EmptyWorkspace
         | DomainError::NixStoreWorkspace { .. }
         | DomainError::EmptyMessageBody
@@ -562,84 +563,73 @@ fn validate_message_body_scope(query: &BrokerQuery, caller: &SessionId) -> Resul
     Ok(())
 }
 
-#[allow(clippy::result_large_err)]
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self(status, message.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(ApiErrorResponse::new(self.1))).into_response()
+    }
+}
+
 fn extract_header_auth<'a>(
     headers: &'a HeaderMap,
     raw_query: Option<&str>,
     required: bool,
-) -> Result<Option<(&'a str, &'a str)>, Response> {
-    let session_id = match extract_auth_header(headers, HEADER_SESSION_ID) {
-        Ok(id) => id,
-        Err(msg) => {
-            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
-        }
-    };
-    let session_secret = match extract_auth_header(headers, HEADER_SESSION_SECRET) {
-        Ok(secret) => secret,
-        Err(msg) => {
-            return Err((StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response());
-        }
-    };
+) -> Result<Option<(&'a str, &'a str)>, ApiError> {
+    let session_id = extract_auth_header(headers, HEADER_SESSION_ID)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    let session_secret = extract_auth_header(headers, HEADER_SESSION_SECRET)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
     let credentials = match (session_id, session_secret) {
         (Some(id), Some(secret)) => Some((id, secret)),
         (Some(_), None) => {
-            return Err((
+            return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Secret header",
-                )),
-            )
-                .into_response());
+                "missing required X-Agentelegraph-Session-Secret header",
+            ));
         }
         (None, Some(_)) => {
-            return Err((
+            return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Id header",
-                )),
-            )
-                .into_response());
+                "missing required X-Agentelegraph-Session-Id header",
+            ));
         }
         (None, None) if required => {
-            return Err((
+            return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
-                Json(ApiErrorResponse::new(
-                    "missing required X-Agentelegraph-Session-Id header",
-                )),
-            )
-                .into_response());
+                "missing required X-Agentelegraph-Session-Id header",
+            ));
         }
         (None, None) => None,
     };
 
     if query_contains_forbidden_secret_param(raw_query) {
-        return Err((
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::new(
-                "session secrets must be passed via the X-Agentelegraph-Session-Secret header, never in query parameters",
-            )),
-        )
-            .into_response());
+            "session secrets must be passed via the X-Agentelegraph-Session-Secret header, never in query parameters",
+        ));
     }
 
     Ok(credentials)
 }
 
-#[allow(clippy::result_large_err)]
 fn extract_required_header_auth<'a>(
     headers: &'a HeaderMap,
     raw_query: Option<&str>,
-) -> Result<(&'a str, &'a str), Response> {
+) -> Result<(&'a str, &'a str), ApiError> {
     match extract_header_auth(headers, raw_query, true)? {
         Some(creds) => Ok(creds),
-        None => Err((
+        None => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            Json(ApiErrorResponse::new(
-                "missing required X-Agentelegraph-Session-Id header",
-            )),
-        )
-            .into_response()),
+            "missing required X-Agentelegraph-Session-Id header",
+        )),
     }
 }
 
@@ -665,7 +655,7 @@ async fn query_handler(
     let requires_auth = query.effective_include_body();
     let header_creds = match extract_header_auth(&headers, raw_query.as_deref(), requires_auth) {
         Ok(creds) => creds,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     let caller = match header_creds {
@@ -705,16 +695,12 @@ async fn query_handler(
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn parse_message_id_path(raw_id: &str) -> Result<i64, Response> {
+fn parse_message_id_path(raw_id: &str) -> Result<i64, ApiError> {
     raw_id.trim().parse::<i64>().map_err(|_| {
-        (
+        ApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::new(format!(
-                "invalid message_id path segment: \"{raw_id}\""
-            ))),
+            format!("invalid message_id path segment: \"{raw_id}\""),
         )
-            .into_response()
     })
 }
 
@@ -727,11 +713,11 @@ async fn get_message_handler(
     let (session_id, session_secret) =
         match extract_required_header_auth(&headers, raw_query.as_deref()) {
             Ok(auth) => auth,
-            Err(resp) => return resp,
+            Err(err) => return err.into_response(),
         };
     let message_id = match parse_message_id_path(&raw_id) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     match broker
@@ -754,7 +740,7 @@ async fn update_message_status_handler(
 ) -> Response {
     let message_id = match parse_message_id_path(&raw_id) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
     let request = match serde_json::from_slice::<UpdateMessageStatusRequest>(&body) {
         Ok(req) => req,

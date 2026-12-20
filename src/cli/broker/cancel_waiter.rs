@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::SessionId;
 use agentelegraph::protocol::http::CancelTarget;
+
+use super::{BrokerCliContext, open_broker_client, report_client_error};
 
 pub async fn run(
     config_path: Option<&Path>,
@@ -13,19 +14,9 @@ pub async fn run(
     all: bool,
     json_output: bool,
 ) -> ExitCode {
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
+    let BrokerCliContext { client, .. } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     let target = if all {
@@ -43,25 +34,9 @@ pub async fn run(
         return ExitCode::FAILURE;
     };
 
-    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let resp = match client.cancel_waiters(&target).await {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let success = resp.is_success();

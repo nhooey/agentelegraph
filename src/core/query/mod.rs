@@ -67,6 +67,18 @@ impl QueryView {
             Self::Summary => "summary",
         }
     }
+
+    /// Parses a canonical query view label (`"sessions"`, `"messages"`, `"threads"`, or `"summary"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "sessions" => Some(Self::Sessions),
+            "messages" => Some(Self::Messages),
+            "threads" => Some(Self::Threads),
+            "summary" => Some(Self::Summary),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for QueryView {
@@ -388,6 +400,18 @@ impl SummaryGroupBy {
             Self::CountsByVendor => "counts_by_vendor",
         }
     }
+
+    /// Parses a canonical summary grouping label.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "unread_by_sender" => Some(Self::UnreadBySender),
+            "unread_by_recipient" => Some(Self::UnreadByRecipient),
+            "counts_by_state" => Some(Self::CountsByState),
+            "counts_by_vendor" => Some(Self::CountsByVendor),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SummaryGroupBy {
@@ -417,6 +441,19 @@ impl QuerySort {
             Self::AgeDesc => "age_desc",
             Self::SessionIdAsc => "session_id_asc",
             Self::LastSeenDesc => "last_seen_desc",
+        }
+    }
+
+    /// Parses a canonical query sort order label.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "created_asc" => Some(Self::CreatedAsc),
+            "created_desc" => Some(Self::CreatedDesc),
+            "age_desc" => Some(Self::AgeDesc),
+            "session_id_asc" => Some(Self::SessionIdAsc),
+            "last_seen_desc" => Some(Self::LastSeenDesc),
+            _ => None,
         }
     }
 }

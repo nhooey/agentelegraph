@@ -3,12 +3,12 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::AckStatus;
 use agentelegraph::protocol::http::{AckMessageParams, AckMessageResponse};
 
 use super::credentials::resolve_credentials_from_env;
+use super::{BrokerCliContext, open_broker_client, report_client_error};
 
 /// Parsed arguments for `agentelegraph ack`.
 #[derive(Debug, Clone)]
@@ -38,19 +38,9 @@ pub fn format_ack_response(resp: &AckMessageResponse) -> String {
 }
 
 pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, args: &AckCliArgs) -> ExitCode {
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
+    let BrokerCliContext { client, .. } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     let creds = resolve_credentials_from_env(args.from.as_deref(), args.secret.as_deref());
@@ -62,25 +52,9 @@ pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, args: &AckCl
         session_secret: creds.session_secret,
     };
 
-    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let resp = match client.ack_message(&params).await {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let success = resp.is_success();

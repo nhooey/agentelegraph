@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use sea_query::extension::sqlite::SqliteExpr;
 use sea_query::{CaseStatement, Condition, Expr, ExprTrait, Func, Iden};
 
-use crate::core::{AckState, DomainError, RecipientStatus, SessionId, TimestampMs};
+use crate::core::{AckState, RecipientStatus, SessionId, TimestampMs};
 use crate::storage::StorageError;
 
 /// SQLite `sessions` table and columns.
@@ -321,14 +321,7 @@ pub(super) fn message_activity_at_expr(msg_alias: TableAlias) -> Expr {
 
 /// Decodes a SQL-computed `RecipientStatus` label (`"listening"`, `"idle"`, `"stale"`).
 pub(super) fn parse_recipient_status(raw: &str) -> Result<RecipientStatus, StorageError> {
-    match raw {
-        "listening" => Ok(RecipientStatus::Listening),
-        "idle" => Ok(RecipientStatus::Idle),
-        "stale" => Ok(RecipientStatus::Stale),
-        other => Err(StorageError::Domain(DomainError::InvalidDeliveryState {
-            value: format!("invalid recipient status: \"{other}\""),
-        })),
-    }
+    RecipientStatus::parse(raw).map_err(StorageError::Domain)
 }
 
 /// Decodes a SQLite `COUNT(*)` / `SUM(...)` integer into `usize`, clamping negative values to `0`.

@@ -33,6 +33,7 @@ use self::transport::{
 const JSONRPC_SERVER_ERROR: i64 = -32000;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
+const STDOUT_CHANNEL_CAPACITY: usize = 256;
 
 /// Target broker endpoints for [`run_stdio_proxy`] and [`run_proxy_io`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +91,7 @@ where
 {
     let transport = UpstreamTransport::new(endpoint.base_url, endpoint.mcp_url, retry_policy)
         .map_err(ProxyError::TransportInit)?;
-    let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<Value>();
+    let (stdout_tx, mut stdout_rx) = mpsc::channel::<Value>(STDOUT_CHANNEL_CAPACITY);
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = stdout_rx.recv().await {
@@ -139,11 +140,14 @@ where
                 let parsed: Value = match serde_json::from_str(trimmed) {
                     Ok(value) => value,
                     Err(err) => {
-                        let _ = runtime.stdout_tx.send(jsonrpc_error_envelope(
-                            Value::Null,
-                            JSONRPC_PARSE_ERROR,
-                            &format!("invalid JSON-RPC frame: {err}"),
-                        ));
+                        let _ = runtime
+                            .stdout_tx
+                            .send(jsonrpc_error_envelope(
+                                Value::Null,
+                                JSONRPC_PARSE_ERROR,
+                                &format!("invalid JSON-RPC frame: {err}"),
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -176,7 +180,7 @@ struct ProxyRuntime {
     generation: AtomicU64,
     reconnect_lock: Mutex<()>,
     in_flight_cancels: Mutex<BTreeMap<String, CancellationToken>>,
-    stdout_tx: mpsc::UnboundedSender<Value>,
+    stdout_tx: mpsc::Sender<Value>,
     sse_started: AtomicBool,
     sse_wake: Notify,
     shutdown: CancellationToken,
@@ -211,11 +215,14 @@ impl ProxyRuntime {
 
         if method == "server/discover" && self.state.lock().await.upstream_mcp_session_id.is_none()
         {
-            let _ = self.stdout_tx.send(jsonrpc_error_envelope(
-                downstream_id,
-                JSONRPC_METHOD_NOT_FOUND,
-                "method not found: server/discover",
-            ));
+            let _ = self
+                .stdout_tx
+                .send(jsonrpc_error_envelope(
+                    downstream_id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    "method not found: server/discover",
+                ))
+                .await;
             return;
         }
 
@@ -309,13 +316,16 @@ impl ProxyRuntime {
                     }
                     if let Some(mut envelope) = result.envelope {
                         envelope.insert("id".to_owned(), downstream_id);
-                        let _ = self.stdout_tx.send(Value::Object(envelope));
+                        let _ = self.stdout_tx.send(Value::Object(envelope)).await;
                     } else {
-                        let _ = self.stdout_tx.send(jsonrpc_error_envelope(
-                            downstream_id,
-                            JSONRPC_SERVER_ERROR,
-                            "empty initialize response from broker",
-                        ));
+                        let _ = self
+                            .stdout_tx
+                            .send(jsonrpc_error_envelope(
+                                downstream_id,
+                                JSONRPC_SERVER_ERROR,
+                                "empty initialize response from broker",
+                            ))
+                            .await;
                     }
                     return;
                 }
@@ -339,11 +349,14 @@ impl ProxyRuntime {
                             continue;
                         }
                     }
-                    let _ = self.stdout_tx.send(jsonrpc_error_envelope(
-                        downstream_id,
-                        JSONRPC_SERVER_ERROR,
-                        &err.display_message(),
-                    ));
+                    let _ = self
+                        .stdout_tx
+                        .send(jsonrpc_error_envelope(
+                            downstream_id,
+                            JSONRPC_SERVER_ERROR,
+                            &err.display_message(),
+                        ))
+                        .await;
                     return;
                 }
             }
@@ -561,7 +574,7 @@ impl ProxyRuntime {
         self.in_flight_cancels.lock().await.remove(&key);
 
         if let Some(msg) = response {
-            let _ = self.stdout_tx.send(msg);
+            let _ = self.stdout_tx.send(msg).await;
         }
     }
 
@@ -693,7 +706,7 @@ impl ProxyRuntime {
                                 if let Some(event) = decode_sse_json(&sse)
                                     && is_server_notification(&event)
                                 {
-                                    let _ = self.stdout_tx.send(event);
+                                    let _ = self.stdout_tx.send(event).await;
                                 }
                             }
                             Some(Err(_)) | None => break,

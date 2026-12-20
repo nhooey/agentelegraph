@@ -1,12 +1,10 @@
 //! Zero-LLM `agentelegraph send` CLI fast-path over `POST /messages/send`.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
-use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
-use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     CardRenderContext, ClientVendor, DisplayFormat, MessageCard, MultiMessageCard,
     MultiRecipientItem, RecipientStatus, RegisterMode, RenderTarget, SessionFilter, TimestampMs,
@@ -17,6 +15,7 @@ use agentelegraph::protocol::http::{SendMessageParams, SendMessageResponse};
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
+use super::{BrokerCliContext, open_broker_client, report_client_error};
 
 /// Parsed CLI options for `agentelegraph send`.
 #[derive(Debug, Clone, Default)]
@@ -30,8 +29,8 @@ pub struct SendCliArgs {
     pub filter_conversation_id: Option<String>,
     pub filter_vendor: Vec<String>,
     pub filter_workspace: Option<String>,
-    pub filter_mode: Vec<String>,
-    pub filter_status: Vec<String>,
+    pub filter_mode: Vec<RegisterMode>,
+    pub filter_status: Vec<RecipientStatus>,
     pub exclude_sessions: Vec<String>,
     pub include_self: bool,
     pub max_recipients: Option<usize>,
@@ -143,15 +142,8 @@ fn apply_filter_facet_overrides(
     if let Some(ref ws) = args.filter_workspace {
         filter.workspace = Some(ws.clone());
     }
-    for raw_mode in &args.filter_mode {
-        let parsed = RegisterMode::parse(raw_mode)
-            .map_err(|err| format!("invalid --filter-mode \"{raw_mode}\": {err}"))?;
-        filter.mode.push(parsed);
-    }
-    for raw_status in &args.filter_status {
-        let parsed = parse_recipient_status(raw_status)?;
-        filter.status.push(parsed);
-    }
+    filter.mode.extend(args.filter_mode.iter().copied());
+    filter.status.extend(args.filter_status.iter().copied());
     filter
         .exclude_sessions
         .extend(args.exclude_sessions.iter().cloned());
@@ -159,17 +151,6 @@ fn apply_filter_facet_overrides(
         filter.exclude_self = Some(false);
     }
     Ok(())
-}
-
-fn parse_recipient_status(raw: &str) -> Result<RecipientStatus, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "listening" => Ok(RecipientStatus::Listening),
-        "idle" => Ok(RecipientStatus::Idle),
-        "stale" => Ok(RecipientStatus::Stale),
-        other => Err(format!(
-            "invalid --filter-status \"{other}\": expected listening, idle, or stale"
-        )),
-    }
 }
 
 /// Renders a [`SendMessageResponse`] for human terminal output using `display` and `target`.
@@ -288,24 +269,16 @@ pub async fn run(
     flags: &FlagOverrides,
     args: &SendCliArgs,
 ) -> ExitCode {
-    let effective = match load_from_environment(config_path, flags) {
-        Ok(effective) => effective,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bind_addr = match effective.config.bind_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("config error: {err}");
-            return ExitCode::FAILURE;
-        }
+    let BrokerCliContext { effective, client } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
     };
 
     let stdin_body = if args.stdin {
         let mut buf = String::new();
-        if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+        if let Err(err) =
+            tokio::io::AsyncReadExt::read_to_string(&mut tokio::io::stdin(), &mut buf).await
+        {
             eprintln!("send error: failed to read stdin: {err}");
             return ExitCode::FAILURE;
         }
@@ -323,25 +296,9 @@ pub async fn run(
         }
     };
 
-    let client = match BrokerClient::from_socket_addr(bind_addr, DEFAULT_CLIENT_TIMEOUT) {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let resp = match client.send_message(&params).await {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("{err}");
-            if err.is_connectivity_error() {
-                eprintln!(
-                    "hint: start the broker with `agentelegraph serve` (or pass --host/--port)"
-                );
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_client_error(&err),
     };
 
     let success = resp.is_success();
@@ -437,8 +394,8 @@ mod tests {
             to_session: Some("broadcast body".to_owned()),
             filter_conversation_id: Some("conv-*".to_owned()),
             filter_vendor: vec!["codex".to_owned()],
-            filter_mode: vec!["listen".to_owned()],
-            filter_status: vec!["listening".to_owned()],
+            filter_mode: vec![RegisterMode::Listen],
+            filter_status: vec![RecipientStatus::Listening],
             max_recipients: Some(3),
             min_recipients: Some(1),
             dry_run: true,

@@ -596,12 +596,8 @@ impl UnreadTimeoutAlertMeta {
             .and_then(|id| MessageId::new(id).ok())?;
         let original_to_session =
             SessionId::parse(metadata.get(ALERT_META_ORIGINAL_TO_SESSION_KEY)?.as_str()).ok()?;
-        let recipient_status = match metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str() {
-            "listening" => RecipientStatus::Listening,
-            "idle" => RecipientStatus::Idle,
-            "stale" => RecipientStatus::Stale,
-            _ => return None,
-        };
+        let recipient_status =
+            RecipientStatus::parse(metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str()).ok()?;
         let waited_seconds = metadata
             .get(ALERT_META_WAITED_SECONDS_KEY)?
             .parse::<u64>()
