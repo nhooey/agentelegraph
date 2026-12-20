@@ -1,13 +1,14 @@
 ---
-state: proposed
+state: implemented
 needs:
-  - 04 Uniform query and outbound status/goal
+  - 04 Uniform query and outbound status/command-envelope-and-awareness
 touches:
   - config/defaults.yaml
   - config/schema.yaml
   - src/config/
-  - src/cli/daemon/serve.rs
-observed-commit: 9c9f6b6
+  - src/core/display/format.rs
+  - src/broker/tests/ack.rs
+  - tests/integration/e2e_broker/ack_lease.rs
 ---
 
 # Unread alert defaults in YAML config

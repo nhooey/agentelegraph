@@ -691,3 +691,78 @@ policy:
         );
     }
 }
+
+#[test]
+fn rejects_invalid_unread_alert_values_and_unknown_fields() {
+    for bad_poll_ms in [0_u64, 99] {
+        let yaml = format!("messages:\n  unread_alert_poll_interval_ms: {bad_poll_ms}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. }
+                    if key == "messages.unread_alert_poll_interval_ms"
+            ),
+            "expected InvalidValue for unread_alert_poll_interval_ms={bad_poll_ms}, got {err:?}"
+        );
+    }
+
+    // Boundary minimum (100 ms) is accepted.
+    let min_poll = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "messages:\n  unread_alert_poll_interval_ms: 100\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        min_poll.config.messages.unread_alert_poll_interval_ms,
+        MIN_UNREAD_ALERT_POLL_INTERVAL_MS
+    );
+
+    // Blank `display.unread_alert_prefix` is rejected consistently with other display prefixes.
+    for blank in ["", "   "] {
+        let yaml = format!("display:\n  unread_alert_prefix: {blank:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "display.unread_alert_prefix"
+            ),
+            "expected InvalidValue for blank display.unread_alert_prefix {blank:?}, got {err:?}"
+        );
+    }
+
+    // Unknown fields under `messages` and `display` are rejected by `#[serde(deny_unknown_fields)]`.
+    for unknown_yaml in [
+        "messages:\n  unread_alert_timeout_seconds: 300\n",
+        "messages:\n  unread_alert_poll_ms: 1000\n",
+        "display:\n  unread_alert_banner: \"!\"\n",
+    ] {
+        let err = load_config(
+            Some((Path::new("user.yaml"), unknown_yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+            ),
+            "expected unknown-field extract error for {unknown_yaml:?}, got {err:?}"
+        );
+    }
+}

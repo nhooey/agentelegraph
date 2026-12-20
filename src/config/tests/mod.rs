@@ -43,6 +43,16 @@ fn shipped_defaults_parse_cleanly() {
     assert_eq!(effective.config.messages.default_ack_timeout_seconds, 60);
     assert!(!effective.config.messages.redeliver_on_ack_timeout);
     assert_eq!(effective.config.messages.max_delivery_attempts, 3);
+    assert_eq!(
+        effective.config.messages.default_unread_alert_after_seconds,
+        300
+    );
+    assert_eq!(
+        effective.config.messages.unread_alert_poll_interval_ms,
+        1000
+    );
+    assert_eq!(effective.config.messages, MessagesConfig::default());
+    assert_eq!(effective.config.display.unread_alert_prefix, "⏳ ❯");
     assert!(effective.config.display.outbound_unread_footer);
     assert_eq!(effective.config.display.outbound_unread_min_age_seconds, 0);
     assert_eq!(effective.config.display.outbound_unread_max_items, 5);

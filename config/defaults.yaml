@@ -34,6 +34,10 @@ messages:
   redeliver_on_ack_timeout: false
   # Maximum total delivery attempts before opt-in ack-timeout redelivery stops and ack_expired stays surfaced (>= 1).
   max_delivery_attempts: 3
+  # Default unread-timeout alert delay in seconds applied when notify_if_unread_after_seconds is omitted (0 disables default unread timeout alerts broker-wide).
+  default_unread_alert_after_seconds: 300
+  # Upper bound in milliseconds on how often the background unread-alert sweeper polls storage for due deadlines (>= 100).
+  unread_alert_poll_interval_ms: 1000
 
 logging:
   # Tracing filter level for broker logs written to stderr.
@@ -48,6 +52,8 @@ display:
   outbound_prefix: "📤 ❯❯❯"
   # Prefix rendered before active session listings.
   sessions_prefix: "📋 ❯"
+  # Prefix rendered before unread-timeout alert banners.
+  unread_alert_prefix: "⏳ ❯"
   # Emoji denoter placed before session identifiers and session counts.
   session_emoji: "🤖"
   # Emoji denoter placed before thread subjects.

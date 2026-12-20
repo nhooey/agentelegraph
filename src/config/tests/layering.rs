@@ -512,3 +512,92 @@ plugins:
         "env: AGENTELEGRAPH__STORAGE__DB_PATH"
     );
 }
+
+#[test]
+fn unread_alert_config_merges_sparse_yaml_and_env_overrides() {
+    let user_yaml = r#"
+messages:
+  default_unread_alert_after_seconds: 120
+  unread_alert_poll_interval_ms: 250
+display:
+  unread_alert_prefix: "ALERT >"
+"#;
+
+    let yaml_only = load_config(
+        Some((Path::new("/tmp/user.yaml"), user_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert!(yaml_only.warnings.is_empty());
+    assert_eq!(
+        yaml_only.config.messages.default_unread_alert_after_seconds,
+        120
+    );
+    assert_eq!(yaml_only.config.messages.unread_alert_poll_interval_ms, 250);
+    assert_eq!(yaml_only.config.display.unread_alert_prefix, "ALERT >");
+    // Unset sibling ack-lease keys preserve defaults.
+    assert_eq!(yaml_only.config.messages.default_ack_timeout_seconds, 60);
+    assert!(!yaml_only.config.messages.redeliver_on_ack_timeout);
+    assert_eq!(yaml_only.config.messages.max_delivery_attempts, 3);
+
+    // Env overrides beat sparse user YAML, including setting `0` to disable default alerts.
+    let env = BTreeMap::from([
+        (
+            "AGENTELEGRAPH__MESSAGES__DEFAULT_UNREAD_ALERT_AFTER_SECONDS".to_owned(),
+            "0".to_owned(),
+        ),
+        (
+            "AGENTELEGRAPH__MESSAGES__UNREAD_ALERT_POLL_INTERVAL_MS".to_owned(),
+            "100".to_owned(),
+        ),
+        (
+            "AGENTELEGRAPH__DISPLAY__UNREAD_ALERT_PREFIX".to_owned(),
+            "TIMEOUT >".to_owned(),
+        ),
+    ]);
+    let env_over_yaml = load_config(
+        Some((Path::new("/tmp/user.yaml"), user_yaml)),
+        &env,
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert!(env_over_yaml.warnings.is_empty());
+    assert_eq!(
+        env_over_yaml
+            .config
+            .messages
+            .default_unread_alert_after_seconds,
+        0
+    );
+    assert_eq!(
+        env_over_yaml.config.messages.unread_alert_poll_interval_ms,
+        100
+    );
+    assert_eq!(
+        env_over_yaml.config.display.unread_alert_prefix,
+        "TIMEOUT >"
+    );
+
+    // YAML `default_unread_alert_after_seconds: 0` also disables default alerts cleanly.
+    let yaml_disabled = load_config(
+        Some((
+            Path::new("/tmp/user.yaml"),
+            "messages:\n  default_unread_alert_after_seconds: 0\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        yaml_disabled
+            .config
+            .messages
+            .default_unread_alert_after_seconds,
+        0
+    );
+    assert_eq!(
+        yaml_disabled.config.messages.unread_alert_poll_interval_ms,
+        1000
+    );
+}

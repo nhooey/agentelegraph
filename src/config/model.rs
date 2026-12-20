@@ -23,7 +23,7 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     /// Session liveness and long-poll wait settings.
     pub sessions: SessionsConfig,
-    /// Message delivery, acknowledgment lease, and redelivery settings.
+    /// Message delivery, acknowledgment lease, redelivery, and unread-alert settings.
     pub messages: MessagesConfig,
     /// Broker logging settings.
     pub logging: LoggingConfig,
@@ -144,7 +144,10 @@ pub struct SessionsConfig {
     pub identities: BTreeMap<String, StaticIdentityConfig>,
 }
 
-/// Message delivery, acknowledgment lease, and redelivery configuration under `messages`.
+/// Minimum allowed background sweeper poll interval in milliseconds for unread-timeout alerts.
+pub const MIN_UNREAD_ALERT_POLL_INTERVAL_MS: u64 = 100;
+
+/// Message delivery, acknowledgment lease, redelivery, and unread-alert configuration under `messages`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessagesConfig {
@@ -156,6 +159,11 @@ pub struct MessagesConfig {
     /// Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).
     #[schemars(range(min = 1))]
     pub max_delivery_attempts: u32,
+    /// Default unread-timeout alert delay in seconds applied when `notify_if_unread_after_seconds` is omitted (`0` disables default unread timeout alerts broker-wide).
+    pub default_unread_alert_after_seconds: u64,
+    /// Upper bound in milliseconds on how often the background unread-alert sweeper polls storage for due deadlines (>= 100).
+    #[schemars(range(min = 100))]
+    pub unread_alert_poll_interval_ms: u64,
 }
 
 impl Default for MessagesConfig {
@@ -164,6 +172,8 @@ impl Default for MessagesConfig {
             default_ack_timeout_seconds: 60,
             redeliver_on_ack_timeout: false,
             max_delivery_attempts: 3,
+            default_unread_alert_after_seconds: 300,
+            unread_alert_poll_interval_ms: 1000,
         }
     }
 }
