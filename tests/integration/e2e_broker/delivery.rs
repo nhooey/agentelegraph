@@ -1138,3 +1138,145 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn serve_with_unread_alert_sweeper_delivers_due_alert_and_shuts_down_cleanly() {
+    use agentelegraph::broker::{BrokerOptions, ManualClock};
+    use agentelegraph::config::MessagesConfig;
+    use agentelegraph::core::{
+        ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+        ALERT_META_ORIGINAL_TO_SESSION_KEY, BROKER_SYSTEM_SESSION_ID,
+    };
+    use agentelegraph::server::serve_with_unread_alert_sweeper;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("sweeper-e2e.sqlite3");
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+
+    let flags = FlagOverrides {
+        host: Some("127.0.0.1".to_owned()),
+        port: Some(7337),
+        db_path: Some(db_path.display().to_string()),
+        ..FlagOverrides::default()
+    };
+    let effective = load_config(None, &BTreeMap::new(), &flags).unwrap();
+    let config = effective.config;
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )
+    .unwrap();
+    let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+        .with_messages_config(MessagesConfig {
+            default_unread_alert_after_seconds: 300,
+            unread_alert_poll_interval_ms: 25,
+            ..MessagesConfig::default()
+        })
+        .with_clock(Arc::new(clock.clone()));
+    let broker = BrokerService::with_options(Box::new(store), options);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_with_unread_alert_sweeper(
+            listener,
+            broker,
+            &config,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut alice = McpHttpClient::connect(&base_url, "alice").await;
+    let mut bob = McpHttpClient::connect(&base_url, "bob").await;
+
+    alice
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    bob.call_tool(
+        "register",
+        json!({
+            "session_id": "bob",
+            "vendor": "codex",
+            "workspace": "/repo/app",
+            "mode": "listen"
+        }),
+    )
+    .await;
+
+    let sent = alice
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "bob",
+                "thread_id": "e2e-alert",
+                "body": "Waiting on your review",
+                "notify_if_unread_after_seconds": 10
+            }),
+        )
+        .await;
+    let original_id = sent["message"]["id"].as_i64().unwrap();
+
+    // Park alice on a blocking `wait` call, then advance ManualClock past the 10s deadline.
+    let wait_req_id = alice.next_request_id();
+    let alice_wait = alice.clone();
+    let wait_task = tokio::spawn(async move {
+        let resp = alice_wait
+            .post_tool_call_stream(wait_req_id, "wait", json!({ "timeout_seconds": -1 }))
+            .await;
+        let body = resp.text().await.unwrap();
+        let envelope = parse_mcp_envelope(&body).unwrap();
+        let text = envelope["result"]["content"][0]["text"]
+            .as_str()
+            .expect("wait response must include text payload");
+        serde_json::from_str::<serde_json::Value>(text).unwrap()
+    });
+
+    bob.wait_for_session_status("alice", "listening", true)
+        .await;
+
+    clock.advance_secs(10);
+
+    let waited = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("live sweeper must wake parked sender on unread timeout")
+        .unwrap();
+    let msgs = waited["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["from_session"], BROKER_SYSTEM_SESSION_ID);
+    assert_eq!(msgs[0]["thread_id"], "e2e-alert");
+    assert_eq!(
+        msgs[0]["metadata"][ALERT_META_KIND_KEY],
+        ALERT_KIND_UNREAD_TIMEOUT
+    );
+    assert_eq!(
+        msgs[0]["metadata"][ALERT_META_ORIGINAL_MESSAGE_ID_KEY],
+        original_id.to_string()
+    );
+    assert_eq!(
+        msgs[0]["metadata"][ALERT_META_ORIGINAL_TO_SESSION_KEY],
+        "bob"
+    );
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_handle)
+        .await
+        .expect("serve_with_unread_alert_sweeper must stop cleanly on shutdown")
+        .unwrap();
+}

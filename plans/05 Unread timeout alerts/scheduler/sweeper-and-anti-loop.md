@@ -1,14 +1,21 @@
 ---
-state: proposed
+state: implemented
 needs:
   - alert-defaults
   - durable-alert-state
 touches:
-  - src/broker/
-  - src/channels/mod.rs
+  - src/broker/alerts.rs
+  - src/broker/mod.rs
+  - src/broker/tests/alerts.rs
+  - src/broker/tests/mod.rs
   - src/cli/daemon/serve.rs
+  - src/core/mod.rs
+  - src/core/model/delivery.rs
+  - src/core/model/mod.rs
   - src/server/http.rs
-observed-commit: 9c9f6b6
+  - src/server/mod.rs
+  - tests/integration/e2e_broker/delivery.rs
+observed-commit: 4407cd4
 ---
 
 # Background sweeper and anti-loop invariants

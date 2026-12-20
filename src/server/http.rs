@@ -320,6 +320,44 @@ where
         .await
 }
 
+/// Runs the HTTP server on `listener` alongside a supervised background unread-alert sweeper
+/// until `shutdown` completes.
+///
+/// When `shutdown` fires (or if the HTTP server returns early), the sweeper's
+/// [`CancellationToken`] is cancelled immediately and its [`tokio::task::JoinHandle`] is awaited
+/// cleanly before returning.
+pub async fn serve_with_unread_alert_sweeper<F>(
+    listener: TcpListener,
+    broker: BrokerService,
+    config: &AppConfig,
+    sse_keep_alive: Option<Duration>,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let sweeper_cancellation = CancellationToken::new();
+    let sweeper_handle = broker.spawn_unread_alert_sweeper(sweeper_cancellation.clone());
+    let shutdown_sweeper = sweeper_cancellation.clone();
+
+    let serve_result =
+        serve_with_sse_keep_alive(listener, broker, config, sse_keep_alive, async move {
+            shutdown.await;
+            shutdown_sweeper.cancel();
+        })
+        .await;
+
+    sweeper_cancellation.cancel();
+    if let Err(err) = sweeper_handle.await {
+        tracing::warn!(
+            error = %err,
+            "unread alert sweeper task failed during shutdown"
+        );
+    }
+
+    serve_result
+}
+
 async fn healthz_handler(
     State(broker): State<BrokerService>,
 ) -> (StatusCode, Json<HealthResponse>) {

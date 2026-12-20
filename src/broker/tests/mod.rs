@@ -4,6 +4,7 @@
 
 mod ack;
 mod activity;
+mod alerts;
 mod auth;
 mod clock;
 mod history;
