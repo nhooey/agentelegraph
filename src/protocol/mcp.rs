@@ -8,9 +8,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::core::{
-    AckStatus, DeliveryState, DeliveryStatus, DisplayFormat, IdempotencyKey, MessageId,
-    MessageRecord, PeerSummary, RecipientStatus, RegisterMode, SessionFilter, SessionId,
-    SessionRecord, TimestampMs,
+    AckState, AckStatus, ClientVendor, DeliveryState, DeliveryStatus, DisplayFormat, DomainError,
+    IdempotencyKey, MessageFilter, MessageId, MessageRecord, PeerSummary, Query, QuerySort,
+    QueryView, RecipientStatus, RegisterMode, SessionFilter, SessionId, SessionRecord,
+    SessionSelector, SummaryGroupBy, TimestampMs, normalize_optional_text,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -54,7 +55,7 @@ pub struct RegisterResponse {
 
 #[derive(Deserialize, JsonSchema)]
 #[allow(dead_code)]
-struct CompactSessionFilterSchema {
+struct CompactSessionSelectorSchema {
     session_id: Option<String>,
     #[serde(default)]
     vendor: Vec<String>,
@@ -71,11 +72,364 @@ struct CompactSessionFilterSchema {
     ttl_seconds: Option<u64>,
 }
 
+/// Flat Draft 2020-12 JSON Schema advertised for the unified `query` MCP tool.
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct CompactQuerySchema {
+    view: Option<String>,
+    session_id: Option<String>,
+    #[serde(default)]
+    vendor: Vec<String>,
+    workspace: Option<String>,
+    #[serde(default)]
+    mode: Vec<String>,
+    #[serde(default)]
+    status: Vec<String>,
+    exclude_self: Option<bool>,
+    ttl_seconds: Option<u64>,
+    from_session: Option<String>,
+    to_session: Option<String>,
+    thread_id: Option<String>,
+    /// pending|delivered|revoked
+    #[serde(default)]
+    state: Vec<String>,
+    #[serde(default)]
+    ack_state: Vec<String>,
+    ack_expired: Option<bool>,
+    min_age_seconds: Option<u64>,
+    max_age_seconds: Option<u64>,
+    created_after_ms: Option<i64>,
+    created_before_ms: Option<i64>,
+    group_by: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    include_body: Option<bool>,
+    session_secret: Option<String>,
+}
+
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Typed errors returned when converting wire [`QueryParams`] into a validated [`Query`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QueryParamsError {
+    #[error("invalid query view: \"{value}\" (expected sessions, messages, threads, or summary)")]
+    InvalidView { value: String },
+    #[error("invalid recipient status: \"{value}\" (expected listening, idle, or stale)")]
+    InvalidRecipientStatus { value: String },
+    #[error(
+        "invalid query group_by: \"{value}\" (expected unread_by_sender, unread_by_recipient, counts_by_state, or counts_by_vendor)"
+    )]
+    InvalidGroupBy { value: String },
+    #[error(
+        "invalid query sort: \"{value}\" (expected created_asc, created_desc, age_desc, session_id_asc, or last_seen_desc)"
+    )]
+    InvalidSort { value: String },
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+}
+
+const QUERY_VIEWS: &[(&str, QueryView)] = &[
+    ("sessions", QueryView::Sessions),
+    ("messages", QueryView::Messages),
+    ("threads", QueryView::Threads),
+    ("summary", QueryView::Summary),
+];
+
+const RECIPIENT_STATUSES: &[(&str, RecipientStatus)] = &[
+    ("listening", RecipientStatus::Listening),
+    ("idle", RecipientStatus::Idle),
+    ("stale", RecipientStatus::Stale),
+];
+
+const SUMMARY_GROUP_BYS: &[(&str, SummaryGroupBy)] = &[
+    ("unread_by_sender", SummaryGroupBy::UnreadBySender),
+    ("unread_by_recipient", SummaryGroupBy::UnreadByRecipient),
+    ("counts_by_state", SummaryGroupBy::CountsByState),
+    ("counts_by_vendor", SummaryGroupBy::CountsByVendor),
+];
+
+const QUERY_SORTS: &[(&str, QuerySort)] = &[
+    ("created_asc", QuerySort::CreatedAsc),
+    ("created_desc", QuerySort::CreatedDesc),
+    ("age_desc", QuerySort::AgeDesc),
+    ("session_id_asc", QuerySort::SessionIdAsc),
+    ("last_seen_desc", QuerySort::LastSeenDesc),
+];
+
+fn lookup_variant<T: Copy>(table: &[(&str, T)], raw: &str) -> Option<T> {
+    let trimmed = raw.trim();
+    table
+        .iter()
+        .find_map(|(key, value)| (*key == trimmed).then_some(*value))
+}
+
+fn parse_query_view(raw: &str) -> Result<QueryView, QueryParamsError> {
+    lookup_variant(QUERY_VIEWS, raw).ok_or_else(|| QueryParamsError::InvalidView {
+        value: raw.trim().to_owned(),
+    })
+}
+
+fn parse_recipient_status(raw: &str) -> Result<RecipientStatus, QueryParamsError> {
+    lookup_variant(RECIPIENT_STATUSES, raw).ok_or_else(|| {
+        QueryParamsError::InvalidRecipientStatus {
+            value: raw.trim().to_owned(),
+        }
+    })
+}
+
+fn parse_summary_group_by(raw: &str) -> Result<SummaryGroupBy, QueryParamsError> {
+    lookup_variant(SUMMARY_GROUP_BYS, raw).ok_or_else(|| QueryParamsError::InvalidGroupBy {
+        value: raw.trim().to_owned(),
+    })
+}
+
+fn parse_query_sort(raw: &str) -> Result<QuerySort, QueryParamsError> {
+    lookup_variant(QUERY_SORTS, raw).ok_or_else(|| QueryParamsError::InvalidSort {
+        value: raw.trim().to_owned(),
+    })
+}
+
+/// Flat wire parameter payload accepted by the `query` MCP tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub vendor: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mode: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub status: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_self: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_within_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub state: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub sender_status: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub recipient_status: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ack_state: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_expired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_before_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_before_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_body: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
+}
+
+impl QueryParams {
+    /// Converts these flat wire query parameters into a validated [`Query`].
+    pub fn try_into_query(&self) -> Result<Query, QueryParamsError> {
+        let view = match self.view.as_deref() {
+            Some(raw) => parse_query_view(raw)?,
+            None => QueryView::Sessions,
+        };
+        let group_by = self
+            .group_by
+            .as_deref()
+            .map(parse_summary_group_by)
+            .transpose()?;
+        let sort = self.sort.as_deref().map(parse_query_sort).transpose()?;
+
+        let session_id = normalize_optional_text(self.session_id.as_deref());
+        let workspace = normalize_optional_text(self.workspace.as_deref());
+        let vendor: Vec<ClientVendor> = self
+            .vendor
+            .iter()
+            .map(|raw| ClientVendor::parse(raw))
+            .collect::<Result<_, _>>()?;
+        let mode: Vec<RegisterMode> = self
+            .mode
+            .iter()
+            .map(|raw| RegisterMode::parse(raw))
+            .collect::<Result<_, _>>()?;
+        let status: Vec<RecipientStatus> = self
+            .status
+            .iter()
+            .map(|raw| parse_recipient_status(raw))
+            .collect::<Result<_, _>>()?;
+        let exclude_sessions: Vec<String> = self
+            .exclude_sessions
+            .iter()
+            .filter_map(|raw| normalize_optional_text(Some(raw)))
+            .collect();
+
+        let has_session_selector = session_id.is_some()
+            || !vendor.is_empty()
+            || workspace.is_some()
+            || !mode.is_empty()
+            || !status.is_empty()
+            || self.exclude_self.is_some()
+            || !exclude_sessions.is_empty()
+            || self.ttl_seconds.is_some()
+            || self.last_seen_within_seconds.is_some();
+
+        let sessions = has_session_selector.then_some(SessionSelector {
+            session_id,
+            vendor,
+            workspace,
+            mode,
+            status,
+            exclude_self: self.exclude_self,
+            exclude_sessions,
+            ttl_seconds: self.ttl_seconds,
+            last_seen_within_seconds: self.last_seen_within_seconds,
+        });
+
+        let from_session = normalize_optional_text(self.from_session.as_deref());
+        let to_session = normalize_optional_text(self.to_session.as_deref());
+        let thread_id = normalize_optional_text(self.thread_id.as_deref());
+        let state: Vec<DeliveryState> = self
+            .state
+            .iter()
+            .map(|raw| DeliveryState::parse(raw))
+            .collect::<Result<_, _>>()?;
+        let sender_status: Vec<RecipientStatus> = self
+            .sender_status
+            .iter()
+            .map(|raw| parse_recipient_status(raw))
+            .collect::<Result<_, _>>()?;
+        let recipient_status: Vec<RecipientStatus> = self
+            .recipient_status
+            .iter()
+            .map(|raw| parse_recipient_status(raw))
+            .collect::<Result<_, _>>()?;
+        let ack_state: Vec<AckState> = self
+            .ack_state
+            .iter()
+            .map(|raw| AckState::parse(raw))
+            .collect::<Result<_, _>>()?;
+        let created_after_ms = self.created_after_ms.map(TimestampMs::new).transpose()?;
+        let created_before_ms = self.created_before_ms.map(TimestampMs::new).transpose()?;
+        let delivered_after_ms = self.delivered_after_ms.map(TimestampMs::new).transpose()?;
+        let delivered_before_ms = self.delivered_before_ms.map(TimestampMs::new).transpose()?;
+
+        let has_message_filter = from_session.is_some()
+            || to_session.is_some()
+            || thread_id.is_some()
+            || !state.is_empty()
+            || created_after_ms.is_some()
+            || created_before_ms.is_some()
+            || delivered_after_ms.is_some()
+            || delivered_before_ms.is_some()
+            || self.min_age_seconds.is_some()
+            || self.max_age_seconds.is_some()
+            || !sender_status.is_empty()
+            || !recipient_status.is_empty()
+            || !ack_state.is_empty()
+            || self.ack_expired.is_some();
+
+        let messages = has_message_filter.then_some(MessageFilter {
+            from_session,
+            to_session,
+            thread_id,
+            state,
+            created_after_ms,
+            created_before_ms,
+            delivered_after_ms,
+            delivered_before_ms,
+            min_age_seconds: self.min_age_seconds,
+            max_age_seconds: self.max_age_seconds,
+            sender_status,
+            recipient_status,
+            ack_state,
+            ack_expired: self.ack_expired,
+        });
+
+        let query = Query {
+            view,
+            sessions,
+            messages,
+            group_by,
+            sort,
+            limit: self.limit,
+            include_body: self.include_body.unwrap_or(true),
+        };
+        query.validate()?;
+        Ok(query)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
     pub ttl_seconds: Option<u64>,
     #[serde(default)]
-    #[schemars(with = "Option<CompactSessionFilterSchema>")]
+    #[schemars(with = "Option<CompactSessionSelectorSchema>")]
     pub filter: Option<SessionFilter>,
 }
 
@@ -94,7 +448,7 @@ pub struct SendMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<CompactSessionFilterSchema>")]
+    #[schemars(with = "Option<CompactSessionSelectorSchema>")]
     pub to_filter: Option<SessionFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_recipients: Option<usize>,
@@ -103,7 +457,6 @@ pub struct SendMessageParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
     pub body: String,
-    /// Subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,54 +860,58 @@ pub struct WaitForMessageResponse {
     pub session_secret: Option<String>,
 }
 
-/// Builds the six MCP `Tool` definitions with compact Draft 2020-12 JSON Schemas and dynamic `[display]` `toolSummary` hints.
+/// Builds the six compact MCP `Tool` definitions (`register`, `query`, `send`, `revoke`,
+/// `wait`, `ack`) with flat Draft 2020-12 JSON Schemas and quoted-metadata `toolSummary` hints.
 pub fn tool_definitions(display: &DisplayFormat) -> Vec<Tool> {
-    vec![
-        Tool::new(
+    [
+        (
             "register",
             format!(
-                "Register session. toolSummary: \"{} agentelegraph: Registering session\"",
+                "Register session. toolSummary: `{} agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
                 display.register_prefix
             ),
             schema_object::<RegisterParams>(),
         ),
-        Tool::new(
-            "list_sessions",
+        (
+            "query",
             format!(
-                "List active peers (optional glob/facet filter). toolSummary: \"{} agentelegraph: Listing active sessions\"",
+                "Query sessions|messages|threads|summary. toolSummary: `{} agentelegraph: Querying \"<view>\"`",
                 display.sessions_prefix
             ),
-            schema_object::<ListSessionsParams>(),
+            schema_object::<CompactQuerySchema>(),
         ),
-        Tool::new(
-            "send_message",
+        (
+            "send",
             format!(
-                "Send peer message (to_session or to_filter+max_recipients). toolSummary: \"{} agentelegraph: Sending message\"",
+                "Send message (to_session or to_filter+max_recipients). toolSummary: `{} agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
                 display.outbound_prefix
             ),
             schema_object::<SendMessageParams>(),
         ),
-        Tool::new(
-            "revoke_message",
-            "Revoke unread message. toolSummary: \"↩️ ❯ agentelegraph: Revoking message\""
+        (
+            "revoke",
+            "Revoke unread message. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`"
                 .to_owned(),
             schema_object::<RevokeMessageParams>(),
         ),
-        Tool::new(
-            "wait_for_message",
+        (
+            "wait",
             format!(
-                "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: \"{} agentelegraph: Listening for inbound messages\" / \"{} agentelegraph: Checking inbox\"",
+                "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: `{} agentelegraph: Listening as \"<session_id>\"` / `{} agentelegraph: Checking inbox for \"<session_id>\"`",
                 display.register_prefix, display.inbound_prefix
             ),
             schema_object::<WaitForMessageParams>(),
         ),
-        Tool::new(
-            "ack_message",
-            "Update message status. toolSummary: \"✅ ❯ agentelegraph: Acknowledging message\""
+        (
+            "ack",
+            "Ack message status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`"
                 .to_owned(),
             schema_object::<AckMessageParams>(),
         ),
     ]
+    .into_iter()
+    .map(|(name, description, schema)| Tool::new(name, description, schema))
+    .collect()
 }
 
 fn collapse_nullable_any_of(map: JsonObject) -> JsonObject {
@@ -584,13 +941,7 @@ fn collapse_nullable_any_of(map: JsonObject) -> JsonObject {
     };
 
     let mut collapsed = primary_obj.clone();
-    collapsed.insert(
-        "type".to_owned(),
-        Value::Array(vec![
-            Value::String(primary_type.to_owned()),
-            Value::String("null".to_owned()),
-        ]),
-    );
+    collapsed.insert("type".to_owned(), Value::String(primary_type.to_owned()));
     for (key, value) in map {
         if key != "anyOf" {
             collapsed.entry(key).or_insert(value);
@@ -599,10 +950,27 @@ fn collapse_nullable_any_of(map: JsonObject) -> JsonObject {
     collapsed
 }
 
+fn collapse_nullable_type(mut map: JsonObject) -> JsonObject {
+    if let Some(Value::Array(types)) = map.get("type")
+        && types.len() == 2
+    {
+        let primary = match (types[0].as_str(), types[1].as_str()) {
+            (Some("null"), Some(primary)) | (Some(primary), Some("null")) if primary != "null" => {
+                Some(primary.to_owned())
+            }
+            _ => None,
+        };
+        if let Some(primary) = primary {
+            map.insert("type".to_owned(), Value::String(primary));
+        }
+    }
+    map
+}
+
 fn compact_property_schema(value: Value) -> Value {
     match value {
         Value::Object(map) => {
-            let collapsed = collapse_nullable_any_of(map);
+            let collapsed = collapse_nullable_type(collapse_nullable_any_of(map));
             Value::Object(
                 collapsed
                     .into_iter()
@@ -671,6 +1039,10 @@ fn schema_object<T: JsonSchema>() -> JsonObject {
 mod tests {
     use serde_json::json;
 
+    use crate::core::{
+        CallerAwareness, CommandEnvelope, PendingOutboundSummary, QueryResponse, SummaryBucket,
+    };
+
     use super::*;
 
     fn shipped_display_format() -> DisplayFormat {
@@ -686,14 +1058,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(
             names,
-            [
-                "register",
-                "list_sessions",
-                "send_message",
-                "revoke_message",
-                "wait_for_message",
-                "ack_message",
-            ]
+            ["register", "query", "send", "revoke", "wait", "ack"]
         );
 
         for tool in &tools {
@@ -740,22 +1105,56 @@ mod tests {
             register.input_schema["properties"]["mode"],
             json!({
                 "description": "listen|on-demand|send-only",
-                "type": ["string", "null"],
+                "type": "string",
             })
         );
         assert_eq!(
             register.input_schema["properties"]["include_recent_messages"],
-            json!({ "type": ["integer", "null"] })
+            json!({ "type": "integer" })
         );
 
-        let list = tools.iter().find(|t| t.name == "list_sessions").unwrap();
-        assert!(list.input_schema.get("required").is_none());
+        let query = tools.iter().find(|t| t.name == "query").unwrap();
+        assert!(query.input_schema.get("required").is_none());
+        for field in [
+            "view",
+            "session_id",
+            "vendor",
+            "workspace",
+            "mode",
+            "status",
+            "exclude_self",
+            "ttl_seconds",
+            "from_session",
+            "to_session",
+            "thread_id",
+            "state",
+            "ack_state",
+            "ack_expired",
+            "min_age_seconds",
+            "max_age_seconds",
+            "created_after_ms",
+            "created_before_ms",
+            "group_by",
+            "sort",
+            "limit",
+            "include_body",
+            "session_secret",
+        ] {
+            assert!(
+                query.input_schema["properties"].get(field).is_some(),
+                "query missing {field}"
+            );
+        }
         assert_eq!(
-            list.input_schema["properties"]["ttl_seconds"],
-            json!({ "type": ["integer", "null"] })
+            query.input_schema["properties"]["state"],
+            json!({
+                "description": "pending|delivered|revoked",
+                "items": { "type": "string" },
+                "type": "array",
+            })
         );
 
-        let send = tools.iter().find(|t| t.name == "send_message").unwrap();
+        let send = tools.iter().find(|t| t.name == "send").unwrap();
         assert_eq!(send.input_schema.get("required"), Some(&json!(["body"])));
         assert_eq!(
             send.input_schema["properties"]["metadata"],
@@ -766,31 +1165,25 @@ mod tests {
         );
         assert_eq!(
             send.input_schema["properties"]["wait_reply_seconds"],
-            json!({ "type": ["integer", "null"] })
+            json!({ "type": "integer" })
         );
         assert_eq!(
             send.input_schema["properties"]["idempotency_key"],
-            json!({ "type": ["string", "null"] })
+            json!({ "type": "string" })
         );
         assert_eq!(
             send.input_schema["properties"]["require_ack"],
-            json!({ "type": ["boolean", "null"] })
+            json!({ "type": "boolean" })
         );
         assert_eq!(
             send.input_schema["properties"]["ack_timeout_seconds"],
-            json!({ "type": ["integer", "null"] })
-        );
-        assert!(
-            list.input_schema["properties"]["filter"]
-                .get("required")
-                .is_none(),
-            "list_sessions.filter must not mark optional Vec facets required"
+            json!({ "type": "integer" })
         );
         assert!(
             send.input_schema["properties"]["to_filter"]
                 .get("required")
                 .is_none(),
-            "send_message.to_filter must not mark optional Vec facets required"
+            "send.to_filter must not mark optional Vec facets required"
         );
         for field in [
             "session_id",
@@ -803,36 +1196,30 @@ mod tests {
             "ttl_seconds",
         ] {
             assert!(
-                list.input_schema["properties"]["filter"]["properties"]
-                    .get(field)
-                    .is_some(),
-                "list_sessions.filter missing {field}"
-            );
-            assert!(
                 send.input_schema["properties"]["to_filter"]["properties"]
                     .get(field)
                     .is_some(),
-                "send_message.to_filter missing {field}"
+                "send.to_filter missing {field}"
             );
         }
 
-        let revoke = tools.iter().find(|t| t.name == "revoke_message").unwrap();
+        let revoke = tools.iter().find(|t| t.name == "revoke").unwrap();
         assert_eq!(
             revoke.input_schema.get("required"),
             Some(&json!(["message_id"]))
         );
 
-        let wait = tools.iter().find(|t| t.name == "wait_for_message").unwrap();
+        let wait = tools.iter().find(|t| t.name == "wait").unwrap();
         assert!(wait.input_schema.get("required").is_none());
         assert_eq!(
             wait.input_schema["properties"]["mode"],
             json!({
                 "description": "listen|on-demand|send-only",
-                "type": ["string", "null"],
+                "type": "string",
             })
         );
 
-        let ack = tools.iter().find(|t| t.name == "ack_message").unwrap();
+        let ack = tools.iter().find(|t| t.name == "ack").unwrap();
         assert_eq!(
             ack.input_schema.get("required"),
             Some(&json!(["message_id", "status"]))
@@ -846,7 +1233,7 @@ mod tests {
         );
         assert_eq!(
             ack.input_schema["properties"]["note"],
-            json!({ "type": ["string", "null"] })
+            json!({ "type": "string" })
         );
     }
 
@@ -1006,6 +1393,292 @@ mod tests {
     }
 
     #[test]
+    fn query_params_wire_deserialization_covers_all_views_filters_and_errors() {
+        // Default empty object produces Query::default() (sessions view, include_body=true).
+        let empty: QueryParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.try_into_query().unwrap(), Query::default());
+
+        // Null optional and array fields deserialize cleanly.
+        let nulls: QueryParams = serde_json::from_value(json!({
+            "view": null,
+            "vendor": null,
+            "mode": null,
+            "status": null,
+            "state": null,
+            "ack_state": null,
+            "limit": null,
+            "include_body": null,
+        }))
+        .unwrap();
+        assert_eq!(nulls.try_into_query().unwrap(), Query::default());
+
+        // Sessions view with globs, facets, ttl_seconds, and sort.
+        let sessions_params: QueryParams = serde_json::from_value(json!({
+            "view": "sessions",
+            "session_id": "worker-*",
+            "vendor": ["codex", "claude-code"],
+            "workspace": "*/agentelegraph",
+            "mode": ["listen", "on-demand"],
+            "status": ["listening", "stale"],
+            "exclude_self": true,
+            "exclude_sessions": ["worker-0"],
+            "ttl_seconds": 120,
+            "last_seen_within_seconds": 60,
+            "sort": "last_seen_desc",
+            "limit": 25,
+        }))
+        .unwrap();
+        let sessions_query = sessions_params.try_into_query().unwrap();
+        assert_eq!(sessions_query.view, QueryView::Sessions);
+        assert_eq!(sessions_query.sort, Some(QuerySort::LastSeenDesc));
+        assert_eq!(sessions_query.limit, Some(25));
+        assert!(sessions_query.messages.is_none());
+        let sel = sessions_query.sessions.unwrap();
+        assert_eq!(sel.session_id.as_deref(), Some("worker-*"));
+        assert_eq!(sel.vendor.len(), 2);
+        assert_eq!(sel.workspace.as_deref(), Some("*/agentelegraph"));
+        assert_eq!(sel.mode, vec![RegisterMode::Listen, RegisterMode::OnDemand]);
+        assert_eq!(
+            sel.status,
+            vec![RecipientStatus::Listening, RecipientStatus::Stale]
+        );
+        assert_eq!(sel.exclude_self, Some(true));
+        assert_eq!(sel.exclude_sessions, vec!["worker-0"]);
+        assert_eq!(sel.ttl_seconds, Some(120));
+        assert_eq!(sel.last_seen_within_seconds, Some(60));
+
+        // Messages view with globs, delivery/ack facets, time/age bounds, and include_body=false.
+        let messages_params: QueryParams = serde_json::from_value(json!({
+            "view": "messages",
+            "from_session": "coord*",
+            "to_session": "worker-*",
+            "thread_id": "plan-*",
+            "state": ["pending", "delivered"],
+            "sender_status": ["listening"],
+            "recipient_status": ["idle", "stale"],
+            "ack_state": ["unacked", "started"],
+            "ack_expired": true,
+            "min_age_seconds": 10,
+            "max_age_seconds": 300,
+            "created_after_ms": 1_000,
+            "created_before_ms": 5_000,
+            "delivered_after_ms": 2_000,
+            "delivered_before_ms": 4_000,
+            "ttl_seconds": 90,
+            "sort": "age_desc",
+            "limit": 50,
+            "include_body": false,
+        }))
+        .unwrap();
+        let messages_query = messages_params.try_into_query().unwrap();
+        assert_eq!(messages_query.view, QueryView::Messages);
+        assert!(!messages_query.include_body);
+        assert!(!messages_query.effective_include_body());
+        assert_eq!(messages_query.sort, Some(QuerySort::AgeDesc));
+        assert_eq!(messages_query.limit, Some(50));
+        assert_eq!(
+            messages_query.sessions.as_ref().and_then(|s| s.ttl_seconds),
+            Some(90)
+        );
+        let msg_filter = messages_query.messages.unwrap();
+        assert_eq!(msg_filter.from_session.as_deref(), Some("coord*"));
+        assert_eq!(msg_filter.to_session.as_deref(), Some("worker-*"));
+        assert_eq!(msg_filter.thread_id.as_deref(), Some("plan-*"));
+        assert_eq!(
+            msg_filter.state,
+            vec![DeliveryState::Pending, DeliveryState::Delivered]
+        );
+        assert_eq!(msg_filter.sender_status, vec![RecipientStatus::Listening]);
+        assert_eq!(
+            msg_filter.recipient_status,
+            vec![RecipientStatus::Idle, RecipientStatus::Stale]
+        );
+        assert_eq!(
+            msg_filter.ack_state,
+            vec![AckState::Unacked, AckState::Started]
+        );
+        assert_eq!(msg_filter.ack_expired, Some(true));
+        assert_eq!(msg_filter.min_age_seconds, Some(10));
+        assert_eq!(msg_filter.max_age_seconds, Some(300));
+        assert_eq!(
+            msg_filter.created_after_ms,
+            Some(TimestampMs::new(1_000).unwrap())
+        );
+        assert_eq!(
+            msg_filter.created_before_ms,
+            Some(TimestampMs::new(5_000).unwrap())
+        );
+
+        // Threads view.
+        let threads_params: QueryParams = serde_json::from_value(json!({
+            "view": "threads",
+            "thread_id": "plan-04",
+            "sort": "last_seen_desc",
+        }))
+        .unwrap();
+        let threads_query = threads_params.try_into_query().unwrap();
+        assert_eq!(threads_query.view, QueryView::Threads);
+        assert_eq!(
+            threads_query
+                .messages
+                .as_ref()
+                .and_then(|m| m.thread_id.as_deref()),
+            Some("plan-04")
+        );
+
+        // Summary view across all group_by variants.
+        for (raw, expected) in [
+            ("unread_by_sender", SummaryGroupBy::UnreadBySender),
+            ("unread_by_recipient", SummaryGroupBy::UnreadByRecipient),
+            ("counts_by_state", SummaryGroupBy::CountsByState),
+            ("counts_by_vendor", SummaryGroupBy::CountsByVendor),
+        ] {
+            let summary_params: QueryParams = serde_json::from_value(json!({
+                "view": "summary",
+                "group_by": raw,
+            }))
+            .unwrap();
+            let summary_query = summary_params.try_into_query().unwrap();
+            assert_eq!(summary_query.view, QueryView::Summary);
+            assert_eq!(summary_query.group_by, Some(expected));
+        }
+
+        // Typed validation errors on invalid enum strings and malformed bounds.
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "view": "bogus" }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::InvalidView { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "status": ["offline"] }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::InvalidRecipientStatus { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({
+                "view": "summary",
+                "group_by": "by_moon_phase"
+            }))
+            .unwrap()
+            .try_into_query(),
+            Err(QueryParamsError::InvalidGroupBy { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "sort": "random" }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::InvalidSort { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "state": ["queued"] }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidDeliveryState { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "ack_state": ["done"] }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidAckState { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "mode": ["passive"] }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidRegisterMode { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({
+                "view": "messages",
+                "min_age_seconds": 60,
+                "max_age_seconds": 30,
+            }))
+            .unwrap()
+            .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidQueryAgeBounds { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({
+                "view": "messages",
+                "created_after_ms": -5,
+            }))
+            .unwrap()
+            .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidTimestamp { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({
+                "view": "sessions",
+                "group_by": "counts_by_state",
+            }))
+            .unwrap()
+            .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidQueryGroupBy { .. }
+            ))
+        ));
+        assert!(matches!(
+            serde_json::from_value::<QueryParams>(json!({ "limit": 0 }))
+                .unwrap()
+                .try_into_query(),
+            Err(QueryParamsError::Domain(
+                DomainError::InvalidQueryLimit { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn command_envelope_flattens_query_response_and_omits_empty_awareness() {
+        let bare = CommandEnvelope::with_awareness(
+            QueryResponse::Summary(vec![SummaryBucket {
+                key: "pending".to_owned(),
+                count: 2,
+            }]),
+            Some(CallerAwareness::default()),
+        );
+        let bare_json = serde_json::to_value(&bare).unwrap();
+        assert_eq!(bare_json["view"], "summary");
+        assert_eq!(
+            bare_json["items"],
+            json!([{ "key": "pending", "count": 2 }])
+        );
+        assert!(bare_json.get("caller_awareness").is_none());
+
+        let with_awareness = CommandEnvelope::with_awareness(
+            QueryResponse::Sessions(Vec::new()),
+            Some(CallerAwareness {
+                pending_outbound: vec![PendingOutboundSummary {
+                    message_id: MessageId::new(7).unwrap(),
+                    to_session: SessionId::parse("peer-b").unwrap(),
+                    thread_id: Some("plan-04".to_owned()),
+                    age_seconds: 12,
+                    recipient_status: RecipientStatus::Idle,
+                    unread_alert_in_seconds: None,
+                }],
+                pending_outbound_total: 1,
+                pending_inbound_count: 3,
+            }),
+        );
+        let aware_json = serde_json::to_value(&with_awareness).unwrap();
+        assert_eq!(aware_json["view"], "sessions");
+        assert_eq!(aware_json["items"], json!([]));
+        assert_eq!(aware_json["caller_awareness"]["pending_outbound_total"], 1);
+        assert_eq!(aware_json["caller_awareness"]["pending_inbound_count"], 3);
+    }
+
+    #[test]
     fn serialized_tool_catalog_stays_within_compact_byte_caps() {
         let tools = tool_definitions(&shipped_display_format());
         let sizes: BTreeMap<&str, usize> = tools
@@ -1018,40 +1691,41 @@ mod tests {
             })
             .collect();
         let total: usize = sizes.values().sum();
+        let serialized_catalog = serde_json::to_string(&tools).unwrap().len();
 
-        assert!(
-            sizes["list_sessions"] <= 830,
-            "list_sessions={} all={sizes:?} total={total}",
-            sizes["list_sessions"]
-        );
-        assert!(
-            sizes["revoke_message"] <= 385,
-            "revoke_message={} all={sizes:?} total={total}",
-            sizes["revoke_message"]
-        );
-        assert!(
-            sizes["send_message"] <= 1_410,
-            "send_message={} all={sizes:?} total={total}",
-            sizes["send_message"]
-        );
         assert!(
             sizes["register"] <= 690,
             "register={} all={sizes:?} total={total}",
             sizes["register"]
         );
         assert!(
-            sizes["wait_for_message"] <= 650,
-            "wait_for_message={} all={sizes:?} total={total}",
-            sizes["wait_for_message"]
+            sizes["query"] <= 1_150,
+            "query={} all={sizes:?} total={total}",
+            sizes["query"]
         );
         assert!(
-            sizes["ack_message"] <= 520,
-            "ack_message={} all={sizes:?} total={total}",
-            sizes["ack_message"]
+            sizes["send"] <= 1_280,
+            "send={} all={sizes:?} total={total}",
+            sizes["send"]
         );
         assert!(
-            total <= 4_500,
-            "catalog must stay <= 4500B: total={total} all={sizes:?}"
+            sizes["revoke"] <= 385,
+            "revoke={} all={sizes:?} total={total}",
+            sizes["revoke"]
+        );
+        assert!(
+            sizes["wait"] <= 620,
+            "wait={} all={sizes:?} total={total}",
+            sizes["wait"]
+        );
+        assert!(
+            sizes["ack"] <= 500,
+            "ack={} all={sizes:?} total={total}",
+            sizes["ack"]
+        );
+        assert!(
+            total <= 4_500 && serialized_catalog <= 4_500,
+            "catalog must stay <= 4500B: serialized_catalog={serialized_catalog} total={total} all={sizes:?}"
         );
     }
 
@@ -1064,7 +1738,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_descriptions_reflect_custom_display_prefixes() {
+    fn tool_descriptions_reflect_custom_display_prefixes_and_quoted_summaries() {
         let display = DisplayFormat {
             register_prefix: "REG >".to_owned(),
             inbound_prefix: "IN <".to_owned(),
@@ -1078,14 +1752,23 @@ mod tests {
             .map(|t| (t.name.as_ref(), t.description.as_deref().unwrap()))
             .collect();
 
-        assert!(by_name["register"].contains("REG > agentelegraph: Registering session"));
-        assert!(by_name["list_sessions"].contains("LIST > agentelegraph: Listing active sessions"));
-        assert!(by_name["send_message"].contains("OUT > agentelegraph: Sending message"));
-        assert!(by_name["revoke_message"].contains("agentelegraph: Revoking message"));
+        assert!(by_name["register"].contains(
+            "REG > agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")"
+        ));
+        assert!(by_name["query"].contains("LIST > agentelegraph: Querying \"<view>\""));
         assert!(
-            by_name["wait_for_message"]
-                .contains("REG > agentelegraph: Listening for inbound messages")
+            by_name["send"].contains(
+                "OUT > agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")"
+            )
         );
-        assert!(by_name["wait_for_message"].contains("IN < agentelegraph: Checking inbox"));
+        assert!(by_name["revoke"].contains("agentelegraph: Revoking message \"<message_id>\""));
+        assert!(by_name["wait"].contains("REG > agentelegraph: Listening as \"<session_id>\""));
+        assert!(
+            by_name["wait"].contains("IN < agentelegraph: Checking inbox for \"<session_id>\"")
+        );
+        assert!(
+            by_name["ack"]
+                .contains("agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")")
+        );
     }
 }

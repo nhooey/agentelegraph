@@ -75,13 +75,13 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
         .await;
     let eve_secret = eve_reg["session_secret"].as_str().unwrap().to_owned();
 
-    // 2. Verify `ack_message` is exposed in MCP `tools/list` alongside the 5 existing tools.
+    // 2. Verify `ack` is exposed in MCP `tools/list` alongside the 5 core tools.
     let tools_result = agnes.list_tools().await;
     let tools = tools_result["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 6);
     assert!(
-        tools.iter().any(|t| t["name"] == "ack_message"),
-        "ack_message must be exposed in tools/list"
+        tools.iter().any(|t| t["name"] == "ack"),
+        "ack must be exposed in tools/list"
     );
 
     // 3. Hank sends 3 messages to agnes:

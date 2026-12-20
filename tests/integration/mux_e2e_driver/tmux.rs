@@ -163,14 +163,7 @@ fn tmux_mock_apply_idempotency_verify_and_teardown_succeed_offline() {
     assert_eq!(verify["ok"], true);
     assert_eq!(
         verify["mcp_tools"],
-        serde_json::json!([
-            "ack_message",
-            "list_sessions",
-            "register",
-            "revoke_message",
-            "send_message",
-            "wait_for_message"
-        ])
+        serde_json::json!(["ack", "query", "register", "revoke", "send", "wait"])
     );
     assert!(verify["message_counts"]["delivered"].as_u64().unwrap() >= 2);
     assert!(verify["message_counts"]["revoked"].as_u64().unwrap() >= 1);

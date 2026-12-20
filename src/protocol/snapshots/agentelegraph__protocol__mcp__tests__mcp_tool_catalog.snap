@@ -5,46 +5,28 @@ expression: tools
 [
   {
     "name": "register",
-    "description": "Register session. toolSummary: \"📡 ❯ agentelegraph: Registering session\"",
+    "description": "Register session. toolSummary: `📡 ❯ agentelegraph: Registering \"<session_id>\" (mode=\"<mode>\", vendor=\"<vendor>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "include_recent_messages": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "mode": {
           "description": "listen|on-demand|send-only",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_id": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_secret": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "supports_claude_channel": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "vendor": {
           "description": "antigravity|claude-code|codex|opencode",
@@ -62,90 +44,108 @@ expression: tools
     }
   },
   {
-    "name": "list_sessions",
-    "description": "List active peers (optional glob/facet filter). toolSummary: \"📋 ❯ agentelegraph: Listing active sessions\"",
+    "name": "query",
+    "description": "Query sessions|messages|threads|summary. toolSummary: `📋 ❯ agentelegraph: Querying \"<view>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "filter": {
-          "properties": {
-            "exclude_self": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "exclude_sessions": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "mode": {
-              "description": "listen|on-demand|send-only",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "session_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "status": {
-              "description": "listening|idle|stale",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "ttl_seconds": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "vendor": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "workspace": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
+        "ack_expired": {
+          "type": "boolean"
+        },
+        "ack_state": {
+          "items": {
+            "type": "string"
           },
-          "type": [
-            "object",
-            "null"
-          ]
+          "type": "array"
+        },
+        "created_after_ms": {
+          "type": "integer"
+        },
+        "created_before_ms": {
+          "type": "integer"
+        },
+        "exclude_self": {
+          "type": "boolean"
+        },
+        "from_session": {
+          "type": "string"
+        },
+        "group_by": {
+          "type": "string"
+        },
+        "include_body": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "max_age_seconds": {
+          "type": "integer"
+        },
+        "min_age_seconds": {
+          "type": "integer"
+        },
+        "mode": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "session_secret": {
+          "type": "string"
+        },
+        "sort": {
+          "type": "string"
+        },
+        "state": {
+          "description": "pending|delivered|revoked",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "to_session": {
+          "type": "string"
         },
         "ttl_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
+        },
+        "vendor": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "view": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
         }
       },
       "type": "object"
     }
   },
   {
-    "name": "send_message",
-    "description": "Send peer message (to_session or to_filter+max_recipients). toolSummary: \"📤 ❯❯❯ agentelegraph: Sending message\"",
+    "name": "send",
+    "description": "Send message (to_session or to_filter+max_recipients). toolSummary: `📤 ❯❯❯ agentelegraph: Sending to \"<to_session>\" (thread=\"<thread_id>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "ack_timeout_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "body": {
           "type": "string"
@@ -154,22 +154,13 @@ expression: tools
           "type": "boolean"
         },
         "from_session": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "idempotency_key": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "max_recipients": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "metadata": {
           "additionalProperties": {
@@ -178,37 +169,21 @@ expression: tools
           "type": "object"
         },
         "min_recipients": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "require_ack": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "session_secret": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "thread_id": {
-          "description": "Subject.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "to_filter": {
           "properties": {
             "exclude_self": {
-              "type": [
-                "boolean",
-                "null"
-              ]
+              "type": "boolean"
             },
             "exclude_sessions": {
               "items": {
@@ -224,10 +199,7 @@ expression: tools
               "type": "array"
             },
             "session_id": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "status": {
               "description": "listening|idle|stale",
@@ -237,10 +209,7 @@ expression: tools
               "type": "array"
             },
             "ttl_seconds": {
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             },
             "vendor": {
               "items": {
@@ -249,28 +218,16 @@ expression: tools
               "type": "array"
             },
             "workspace": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
-          "type": [
-            "object",
-            "null"
-          ]
+          "type": "object"
         },
         "to_session": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "wait_reply_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         }
       },
       "required": [
@@ -280,25 +237,19 @@ expression: tools
     }
   },
   {
-    "name": "revoke_message",
-    "description": "Revoke unread message. toolSummary: \"↩️ ❯ agentelegraph: Revoking message\"",
+    "name": "revoke",
+    "description": "Revoke unread message. toolSummary: `↩️ ❯ agentelegraph: Revoking message \"<message_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "from_session": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "message_id": {
           "type": "integer"
         },
         "session_secret": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "required": [
@@ -308,61 +259,40 @@ expression: tools
     }
   },
   {
-    "name": "wait_for_message",
-    "description": "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: \"📡 ❯ agentelegraph: Listening for inbound messages\" / \"📩 ❮❮❮ agentelegraph: Checking inbox\"",
+    "name": "wait",
+    "description": "Wait/drain inbox (0=drain,>0=wait,-1=block). toolSummary: `📡 ❯ agentelegraph: Listening as \"<session_id>\"` / `📩 ❮❮❮ agentelegraph: Checking inbox for \"<session_id>\"`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "mode": {
           "description": "listen|on-demand|send-only",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_id": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_secret": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "timeout_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "vendor": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "workspace": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "type": "object"
     }
   },
   {
-    "name": "ack_message",
-    "description": "Update message status. toolSummary: \"✅ ❯ agentelegraph: Acknowledging message\"",
+    "name": "ack",
+    "description": "Ack message status. toolSummary: `✅ ❯ agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")`",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -370,22 +300,13 @@ expression: tools
           "type": "integer"
         },
         "note": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_id": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "session_secret": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "status": {
           "description": "accepted|started|finished|failed",

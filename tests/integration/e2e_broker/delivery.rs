@@ -435,12 +435,12 @@ async fn recipient_liveness_warnings_and_revoke_message_work_over_mcp() {
     let mut sender = McpHttpClient::connect(&base_url, "agy-sender").await;
     let mut receiver = McpHttpClient::connect(&base_url, "codex-receiver").await;
 
-    // 1. Verify `revoke_message` is exposed in tools/list.
+    // 1. Verify `revoke` is exposed in tools/list.
     let listed_tools = sender.list_tools().await;
     let tools = listed_tools["tools"].as_array().unwrap();
     assert!(
-        tools.iter().any(|t| t["name"] == "revoke_message"),
-        "revoke_message must be listed in tools/list"
+        tools.iter().any(|t| t["name"] == "revoke"),
+        "revoke must be listed in tools/list"
     );
 
     sender
