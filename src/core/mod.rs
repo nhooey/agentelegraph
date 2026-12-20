@@ -16,8 +16,9 @@ pub use display::{
     InboundDisplayCapability, InboundMessageSummary, MessageCard, MultiMessageCard,
     MultiRecipientItem, OutboundAwarenessItem, OutboundAwarenessSection, PreviewMode,
     ProgrammaticRenderPolicy, RenderTarget, SessionRow, append_awareness_footer,
-    build_caller_awareness_footer, detect_render_target, display_capability,
-    format_activity_snapshot, format_caller_awareness_footer, format_humantime_ms,
+    build_caller_awareness_footer, build_unread_alert_card, build_unread_alert_card_parts,
+    detect_render_target, display_capability, format_activity_snapshot,
+    format_caller_awareness_footer, format_duration_seconds, format_humantime_ms,
     format_inbound_batch_plain_summaries_with_style, format_inbound_batch_plain_with_style,
     format_inbound_message_with_style, format_inbound_plain_summary_with_style,
     format_inbound_plain_with_style, format_message_card, format_message_with_style,
@@ -25,8 +26,10 @@ pub use display::{
     format_outbound_confirmation_with_style, format_recipient_warning,
     format_registration_with_style, format_registration_with_style_and_duration,
     format_relative_age, format_revoke_with_style, format_sessions_with_style,
-    format_tool_result_card, format_utc_timestamp, inbound_display_capability, parse_columns_env,
-    render_caller_awareness_footer, render_example_exchange, render_example_exchange_with_width,
+    format_tool_result_card, format_unread_alert, format_unread_alert_plain_with_style,
+    format_unread_alert_with_style, format_utc_timestamp, inbound_display_capability,
+    parse_columns_env, render_caller_awareness_footer, render_card, render_example_exchange,
+    render_example_exchange_with_width,
 };
 pub use env::SCRUBBED_ROLE_ENV_VARS;
 pub use filter::{

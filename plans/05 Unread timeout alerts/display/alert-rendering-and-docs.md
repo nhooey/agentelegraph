@@ -1,16 +1,26 @@
 ---
-state: proposed
+state: implemented
 needs:
   - durable-alert-state
   - sweeper-and-anti-loop
 touches:
   - README.md
   - docs/cli-and-mcp.md
+  - docs/multi-bot-workflows.md
   - skills/agentelegraph/SKILL.md
-  - src/broker/
+  - src/broker/tests/alerts.rs
+  - src/broker/wait.rs
   - src/channels/mod.rs
-  - src/core/display/
-observed-commit: 9c9f6b6
+  - src/cli/broker/wait.rs
+  - src/core/display/alert.rs
+  - src/core/display/awareness.rs
+  - src/core/display/card.rs
+  - src/core/display/format.rs
+  - src/core/display/mod.rs
+  - src/core/display/tests.rs
+  - src/core/display/tool_card.rs
+  - src/core/mod.rs
+observed-commit: ed48fbc
 ---
 
 # Alert card rendering and documentation

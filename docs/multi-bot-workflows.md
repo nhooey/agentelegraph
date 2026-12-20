@@ -130,6 +130,13 @@ messages:
 
 When `messages.redeliver_on_ack_timeout` is `true`, `wait` atomically re-queues expired unacknowledged messages ahead of draining until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
 
+## Delayed unread-timeout alerts
+
+Every `send` defaults to a one-shot unread-timeout alert after `300` seconds (`messages.default_unread_alert_after_seconds`, polled every `messages.unread_alert_poll_interval_ms`, default `1000` ms) if the message remains `pending`.
+Pass `notify_if_unread_after_seconds: 0` for fire-and-forget messages (or set `messages.default_unread_alert_after_seconds: 0` broker-wide), and customize the alert banner prefix via `display.unread_alert_prefix` (default `"⏳ ❯"`).
+Synthetic alert notifications never schedule follow-up alerts (eliminating alert loops) and are suppressed for delivered, revoked, `send-only`, or inactive/expired senders.
+When an unread-timeout alert arrives, inspect `unread_alert_at` and `unread_alert_sent_at` via `query`, `agentelegraph query messages`, or `agentelegraph unread`, follow up, or call `revoke` while the message is still pending.
+
 ## Additive-only messaging grants and identity roles
 
 Messaging access control uses a purely additive, order-independent grants model with zero `deny` rules and no rule-precedence traps.

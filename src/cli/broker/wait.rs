@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    CardRenderContext, DisplayFormat, MessageCard, RenderTarget, TimestampMs, format_message_card,
-    format_relative_age,
+    CardRenderContext, DisplayFormat, MessageCard, RenderTarget, TimestampMs,
+    build_unread_alert_card_parts, format_message_card, format_relative_age,
+    is_unread_timeout_alert_metadata, render_card,
 };
 use agentelegraph::protocol::http::{WaitForMessageParams, WaitForMessageResponse};
 use agentelegraph::util::now_unix_ms;
@@ -29,6 +30,21 @@ pub fn format_wait_response(
                 .messages
                 .iter()
                 .map(|msg| {
+                    let ctx = CardRenderContext {
+                        fmt: display,
+                        target,
+                        terminal_width: None,
+                    };
+                    if is_unread_timeout_alert_metadata(&msg.metadata) {
+                        let card = build_unread_alert_card_parts(
+                            msg.id.as_i64(),
+                            msg.thread_id.as_deref(),
+                            msg.body.as_deref().unwrap_or(""),
+                            &msg.metadata,
+                            display,
+                        );
+                        return render_card(&card, &ctx);
+                    }
                     let sent_age = msg
                         .status
                         .delivered_at()
@@ -43,11 +59,7 @@ pub fn format_wait_response(
                             sent_age: sent_age.as_deref(),
                             body: msg.body.as_deref().unwrap_or(""),
                         },
-                        &CardRenderContext {
-                            fmt: display,
-                            target,
-                            terminal_width: None,
-                        },
+                        &ctx,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -173,7 +185,10 @@ pub async fn run(
 mod tests {
     use std::collections::BTreeMap;
 
-    use agentelegraph::core::{DeliveryStatus, MessageId, SessionId};
+    use agentelegraph::core::{
+        BROKER_SYSTEM_SESSION_ID, DeliveryStatus, MessageId, RecipientStatus, SessionId,
+        UnreadTimeoutAlertMeta,
+    };
     use agentelegraph::protocol::mcp::WaitMessageItem;
 
     use super::*;
@@ -229,5 +244,46 @@ mod tests {
             format_wait_response(&delivered, 0, &display, RenderTarget::Plain, Some(now));
         assert!(rendered.contains("peer-a"));
         assert!(rendered.contains("all green"));
+
+        let alert_delivered = WaitForMessageResponse {
+            messages: vec![WaitMessageItem {
+                id: MessageId::new(99).unwrap(),
+                from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID).unwrap(),
+                to_session: SessionId::parse("me").unwrap(),
+                thread_id: Some("Release".to_owned()),
+                body: Some(
+                    "Unread after 5m: message #42 to \"reviewer\" is still pending (recipient status: idle)."
+                        .to_owned(),
+                ),
+                metadata: UnreadTimeoutAlertMeta {
+                    original_message_id: MessageId::new(42).unwrap(),
+                    original_to_session: SessionId::parse("reviewer").unwrap(),
+                    recipient_status: RecipientStatus::Idle,
+                    waited_seconds: 300,
+                }
+                .to_metadata(),
+                status: DeliveryStatus::Delivered { at: now },
+                created_at: TimestampMs::new(1_700_000_001_000).unwrap(),
+                require_ack: false,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 1,
+            }],
+            timed_out: false,
+            cancelled: false,
+            broker_restarting: false,
+            echo_rendered: false,
+            rendered: None,
+            session_secret: None,
+        };
+        assert_eq!(
+            format_wait_response(
+                &alert_delivered,
+                0,
+                &display,
+                RenderTarget::Plain,
+                Some(now)
+            ),
+            "⏳ ❯ Unread after 5m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still pending, idle)"
+        );
     }
 }

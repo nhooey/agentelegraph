@@ -5,12 +5,15 @@
 //! `systemMessage` confirmations) so every harness formats identical cards from
 //! structured responses when `echo_rendered` is `false`.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
-use crate::core::model::{RegisterMode, TimestampMs};
+use crate::core::model::{RegisterMode, TimestampMs, is_unread_timeout_alert_metadata};
 use crate::core::query::CallerAwareness;
 
 use super::InboundMessageSummary;
+use super::alert::build_unread_alert_card_parts;
 use super::awareness::append_awareness_footer;
 use super::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
@@ -357,11 +360,33 @@ fn parse_inbound_summary(value: &Value) -> Option<InboundMessageSummary<'_>> {
     })
 }
 
+fn parse_string_metadata(value: Option<&Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn build_inbound_card(
     value: &Value,
     fmt: &DisplayFormat,
     fallback_now_ms: Option<i64>,
 ) -> Option<DisplayCard> {
+    let obj = value.as_object()?;
+    let metadata = parse_string_metadata(obj.get("metadata"));
+    if is_unread_timeout_alert_metadata(&metadata) {
+        let id = obj.get("id").and_then(Value::as_i64)?;
+        let thread_id = non_empty_str(obj.get("thread_id"));
+        let body = obj.get("body").and_then(Value::as_str).unwrap_or("");
+        return Some(build_unread_alert_card_parts(
+            id, thread_id, body, &metadata, fmt,
+        ));
+    }
+
     let summary = parse_inbound_summary(value)?;
     let sent_age = summary.created_at.and_then(|created| {
         let end = summary

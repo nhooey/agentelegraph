@@ -68,6 +68,8 @@ async fn register_session(broker: &BrokerService, id: &str, mode: Option<Registe
                 vendor: "codex".to_owned(),
                 workspace: "/repo/app".to_owned(),
                 description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel: Some(false),
                 session_secret: None,
                 mode,
@@ -616,6 +618,8 @@ async fn run_send_only_suppression_suite(store_factory: impl Fn() -> Box<dyn Bro
                 vendor: "codex".to_owned(),
                 workspace: "/repo/app".to_owned(),
                 description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
                 supports_claude_channel: Some(false),
                 session_secret: Some(sender_secret.clone()),
                 mode: Some(RegisterMode::Listen),
@@ -1456,4 +1460,71 @@ async fn background_sweeper_stops_cleanly_on_broker_begin_shutdown() {
 
     let _ = broker.begin_shutdown();
     sweeper.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_message_renders_synthetic_unread_timeout_alert_with_compact_alert_formatter() {
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(InMemoryStore::new()),
+        clock.clone(),
+        3600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    // Codex sessions have `echo_rendered: true`, exercising `WaitOutcome::into_response`.
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    let orig_id = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("Release check"),
+            body: "Ready to deploy?",
+            notify_after: Some(300),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    // Advance 5 minutes so the unread-timeout alert becomes due and fires.
+    clock.set_millis(310_000).unwrap();
+    let enqueued = broker.process_due_unread_alerts(ts(310_000)).await.unwrap();
+    assert_eq!(enqueued, 1);
+
+    let (_sid, envelope) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("alice".to_owned()),
+                session_secret: Some(alice_secret),
+                timeout_seconds: Some(0),
+                vendor: None,
+                workspace: None,
+                description: None,
+                mode: None,
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(envelope.data.echo_rendered);
+    let rendered = envelope.data.rendered.as_deref().unwrap();
+    let expected_header = format!(
+        "⏳ ❯ Unread after 5m: 🤖·`bob`  🧵·`\"Release check\"`  🔖·`{orig_id}` (still pending, idle)"
+    );
+    assert!(
+        rendered.starts_with(&expected_header),
+        "expected compact unread alert card, got: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("📩 ❮❮❮"),
+        "synthetic unread alert must not use generic inbound peer header: {rendered:?}"
+    );
 }

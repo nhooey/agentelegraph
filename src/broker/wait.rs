@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::{
     CommandEnvelope, DisplayFormat, DomainError, MessageRecord, RenderTarget, SessionId,
-    TimestampMs, format_inbound_message_with_style,
+    TimestampMs, format_inbound_message_with_style, format_unread_alert_with_style,
+    is_unread_timeout_alert,
 };
 use crate::protocol::mcp::{
     RegisterParams, WaitForMessageParams, WaitForMessageResponse, WaitMessageItem,
@@ -45,13 +46,22 @@ impl WaitOutcome {
                     let rendered = records
                         .iter()
                         .map(|msg| {
-                            format_inbound_message_with_style(
-                                msg,
-                                now,
-                                display,
-                                RenderTarget::Markdown,
-                                None,
-                            )
+                            if is_unread_timeout_alert(msg) {
+                                format_unread_alert_with_style(
+                                    msg,
+                                    display,
+                                    RenderTarget::Markdown,
+                                    None,
+                                )
+                            } else {
+                                format_inbound_message_with_style(
+                                    msg,
+                                    now,
+                                    display,
+                                    RenderTarget::Markdown,
+                                    None,
+                                )
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
