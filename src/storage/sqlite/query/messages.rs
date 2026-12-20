@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use sea_query::{
-    Expr, ExprTrait, JoinType, Order, Query as SeaQuery, SelectStatement, SqliteQueryBuilder,
+    Condition, Expr, ExprTrait, JoinType, Order, Query as SeaQuery, SelectStatement,
+    SqliteQueryBuilder,
 };
 use sea_query_rusqlite::RusqliteBinder;
 
@@ -240,6 +241,14 @@ pub(super) fn build_messages_select(
 
     apply_message_session_joins(&mut stmt, true, true);
     apply_message_filter(&mut stmt, filter, ctx, ttl_seconds);
+
+    if include_body && let Some(caller) = ctx.caller_session {
+        stmt.cond_where(
+            Condition::any()
+                .add(Expr::col((TableAlias::Messages, Messages::FromSession)).eq(caller.as_str()))
+                .add(Expr::col((TableAlias::Messages, Messages::ToSession)).eq(caller.as_str())),
+        );
+    }
 
     match query.effective_sort() {
         QuerySort::CreatedDesc => {

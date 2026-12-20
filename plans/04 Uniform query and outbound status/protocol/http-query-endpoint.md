@@ -1,12 +1,12 @@
 ---
-state: proposed
+state: implemented
 needs:
   - uniform-query-and-piggyback
 touches:
   - src/protocol/http.rs
   - src/server/http.rs
   - src/client/mod.rs
-observed-commit: 9c9f6b6
+  - src/storage/sqlite/query/messages.rs
 ---
 
 # Uniform HTTP POST /query endpoint and client
@@ -18,14 +18,15 @@ observed-commit: 9c9f6b6
 
 ## Desired state
 
-- `src/server/http.rs` mounts `POST /query` (consolidating `GET /sessions`, `GET /messages`, and `GET /activity` while enforcing caller auth headers whenever message bodies are requested), accepting the shared typed `Query` JSON payload and returning `200 OK` with `QueryResponse` (or `400 Bad Request` with `ApiErrorResponse` on invalid filter bounds / malformed JSON, `401`/`403` on unauthorized message-body reads, and `503 Service Unavailable` on storage errors).
+- `src/server/http.rs` mounts `POST /query` alongside existing management routes, accepting the shared typed `Query` JSON payload and returning `200 OK` with `CommandEnvelope<QueryResponse>` (or `400 Bad Request` with `ApiErrorResponse` on invalid filter bounds / malformed JSON, `401`/`403` on unauthorized or cross-pair message-body reads, and `503 Service Unavailable` on storage errors).
 - `GET /healthz`, `POST /sessions/register`, `POST /messages/send`, `POST /messages/wait`, `POST /messages/revoke`, `POST /messages/{id}/status`, and `POST /waiters/cancel` stay mounted unchanged.
-- `src/protocol/http.rs` re-exports or wraps the shared `Query` / `QueryResponse` DTOs from `src/core/query.rs` with zero `SessionSummaryDto` or `SessionsResponse` types.
-- `BrokerClient` in `src/client/mod.rs` exposes `client.query(&Query)` sending `POST /query` with a JSON body and deserializing `QueryResponse`.
+- `src/protocol/http.rs` re-exports the shared `Query`, `QueryResponse`, `CommandEnvelope`, and `CallerAwareness` DTOs from `src/core/query/`.
+- `BrokerClient` in `src/client/mod.rs` exposes `client.query(&Query)` and `client.query_with_auth(&Query, Option<&str>, Option<&str>)` sending `POST /query` with a JSON body and optional auth headers and deserializing `CommandEnvelope<QueryResponse>`.
+- Legacy `GET /sessions`, `GET /messages`, `GET /activity`, `SessionSummaryDto`, `SessionsResponse`, and `BrokerClient::sessions` remain mounted until `uniform-query-cli` and `plugins-hooks-docs-and-tests` migrate and retire them.
 
 ## Transition
 
-- Remove `SessionSummaryDto` and `SessionsResponse` from `src/protocol/http.rs` and expose the shared `Query` / `QueryResponse` wire types.
-- Replace `.route("/sessions", get(sessions_handler))` (and consolidate the read-only `GET /messages` and `GET /activity` query handlers) with `.route("/query", post(query_handler))` in `src/server/http.rs`, returning `400` on `DomainError` validation failures and enforcing session auth on message-body queries.
-- Replace `BrokerClient::sessions` with `BrokerClient::query` in `src/client/mod.rs`.
-- Add HTTP integration tests covering `POST /query` across `sessions`, `messages`, `threads`, and `summary` views, `400` validation errors, auth enforcement on message bodies, and non-destructive peek invariants.
+- Re-export `Query`, `QueryResponse`, `CommandEnvelope`, and `CallerAwareness` from `src/protocol/http.rs` while keeping `SessionSummaryDto` and `SessionsResponse` intact until downstream retirement.
+- Mount `.route("/query", post(query_handler))` in `src/server/http.rs` with `400` validation errors, `401` header authentication enforcement for message-body reads and optional supplied credentials, `403` rejection of foreign pair body filters, and SQL-level participant scoping in `src/storage/sqlite/query/messages.rs`.
+- Add `BrokerClient::query` and `BrokerClient::query_with_auth` in `src/client/mod.rs` while keeping `BrokerClient::sessions` intact until downstream retirement.
+- Add HTTP and client tests covering `POST /query` across `sessions`, `messages`, `threads`, and `summary` views, `400` validation errors, `401`/`403` auth and participant-scoping enforcement on message bodies, piggybacked `caller_awareness`, `exclude_self`, and non-destructive peek invariants.
