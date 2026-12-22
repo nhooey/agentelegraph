@@ -8,8 +8,8 @@ use crate::core::{
     AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow,
     DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery,
     MessageId, MessageRecord, RedeliveryPolicy, SendMessageInput, SessionId, TimestampMs,
-    WaitingRequestRow, classify_stored_recipient_status, compute_ack_deadline, elapsed_ms_since,
-    is_ack_lease_expired, normalize_optional_text, validate_ack_note, validate_ack_parts,
+    WaitingRequestRow, classify_stored_recipient_status, elapsed_ms_since, is_ack_lease_expired,
+    next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note, validate_ack_parts,
     validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 use crate::storage::{StorageError, StoredMessage};
@@ -53,6 +53,7 @@ struct RawPendingRow {
     delivery_attempts: i64,
     unread_alert_at_ms: Option<i64>,
     unread_alert_sent_at_ms: Option<i64>,
+    ack_expiry_alert_sent_at_ms: Option<i64>,
 }
 
 impl RawPendingRow {
@@ -74,6 +75,7 @@ impl RawPendingRow {
             delivery_attempts: row.get(13)?,
             unread_alert_at_ms: row.get(14)?,
             unread_alert_sent_at_ms: row.get(15)?,
+            ack_expiry_alert_sent_at_ms: row.get(16)?,
         })
     }
 
@@ -87,12 +89,21 @@ impl RawPendingRow {
         let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
         let require_ack = self.require_ack != 0;
         let ack_timeout_seconds = decode_ack_timeout_seconds(self.ack_timeout_seconds)?;
-        let ack_deadline_at_ms =
-            compute_ack_deadline(require_ack, ack_timeout_seconds, delivered_at);
+        let ack_deadline_at_ms = next_ack_deadline_on_ack(
+            DeliveryState::Delivered,
+            require_ack,
+            ack_timeout_seconds,
+            ack_state,
+            delivered_at,
+        );
         let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?.saturating_add(1);
         let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
         let unread_alert_sent_at = self
             .unread_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let ack_expiry_alert_sent_at = self
+            .ack_expiry_alert_sent_at_ms
             .map(TimestampMs::new)
             .transpose()?;
         Ok(MessageRecord {
@@ -119,6 +130,7 @@ impl RawPendingRow {
             ack_expired: false,
             unread_alert_at,
             unread_alert_sent_at,
+            ack_expiry_alert_sent_at,
         })
     }
 }
@@ -144,6 +156,7 @@ struct RawFullMessageRow {
     delivery_attempts: i64,
     unread_alert_at_ms: Option<i64>,
     unread_alert_sent_at_ms: Option<i64>,
+    ack_expiry_alert_sent_at_ms: Option<i64>,
 }
 
 impl RawFullMessageRow {
@@ -169,6 +182,7 @@ impl RawFullMessageRow {
             delivery_attempts: row.get(17)?,
             unread_alert_at_ms: row.get(18)?,
             unread_alert_sent_at_ms: row.get(19)?,
+            ack_expiry_alert_sent_at_ms: row.get(20)?,
         })
     }
 
@@ -198,6 +212,10 @@ impl RawFullMessageRow {
             .unread_alert_sent_at_ms
             .map(TimestampMs::new)
             .transpose()?;
+        let ack_expiry_alert_sent_at = self
+            .ack_expiry_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
         Ok(MessageRecord {
             id: MessageId::new(self.id)?,
             from_session,
@@ -222,6 +240,7 @@ impl RawFullMessageRow {
             ack_expired: false,
             unread_alert_at,
             unread_alert_sent_at,
+            ack_expiry_alert_sent_at,
         })
     }
 
@@ -232,13 +251,30 @@ impl RawFullMessageRow {
     }
 }
 
+pub(super) const SQL_REQUEUE_EXPIRED_PRE_START_LEASES: &str = "
+UPDATE messages
+SET delivery_state = 'pending',
+    delivered_at_ms = NULL,
+    ack_state = 'unacked',
+    ack_updated_at_ms = NULL,
+    ack_note = NULL,
+    ack_deadline_at_ms = NULL,
+    ack_expiry_alert_sent_at_ms = NULL
+WHERE to_session = ?1
+  AND delivery_state = 'delivered'
+  AND require_ack = 1
+  AND ack_state IN ('unacked', 'accepted')
+  AND ack_deadline_at_ms IS NOT NULL
+  AND ack_deadline_at_ms <= ?2
+  AND delivery_attempts < ?3";
+
 pub(super) const SQL_SELECT_DUE_UNREAD_ALERTS: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
     body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
     ack_state, ack_updated_at_ms, ack_note,
     require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms
+    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
 FROM messages
 WHERE delivery_state = 'pending'
   AND unread_alert_at_ms IS NOT NULL
@@ -247,13 +283,30 @@ WHERE delivery_state = 'pending'
 ORDER BY unread_alert_at_ms ASC, id ASC
 LIMIT ?2";
 
+pub(super) const SQL_SELECT_DUE_ACK_EXPIRY_ALERTS: &str = "
+SELECT
+    id, from_session, to_session, thread_id, idempotency_key,
+    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
+    ack_state, ack_updated_at_ms, ack_note,
+    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
+    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
+FROM messages
+WHERE delivery_state = 'delivered'
+  AND require_ack = 1
+  AND ack_state = 'started'
+  AND ack_deadline_at_ms IS NOT NULL
+  AND ack_deadline_at_ms <= ?1
+  AND ack_expiry_alert_sent_at_ms IS NULL
+ORDER BY ack_deadline_at_ms ASC, id ASC
+LIMIT ?2";
+
 pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = "
 SELECT
     id, from_session, to_session, thread_id, idempotency_key,
     body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
     ack_state, ack_updated_at_ms, ack_note,
     require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms
+    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
 FROM (
     SELECT * FROM (
         SELECT
@@ -261,7 +314,7 @@ FROM (
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
             ack_state, ack_updated_at_ms, ack_note,
             require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms
+            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
         FROM messages
         WHERE from_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -275,7 +328,7 @@ FROM (
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
             ack_state, ack_updated_at_ms, ack_note,
             require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms
+            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
         FROM messages
         WHERE to_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
@@ -294,7 +347,7 @@ SELECT * FROM (
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
         ack_state, ack_updated_at_ms, ack_note,
         require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms
+        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
     FROM messages
     WHERE from_session = ?1
       AND id > ?2
@@ -309,7 +362,7 @@ SELECT * FROM (
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
         ack_state, ack_updated_at_ms, ack_note,
         require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms
+        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
     FROM messages
     WHERE to_session = ?1
       AND id > ?2
@@ -326,7 +379,7 @@ SELECT
     body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
     ack_state, ack_updated_at_ms, ack_note,
     require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms
+    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
 FROM (
     SELECT * FROM (
         SELECT
@@ -334,7 +387,7 @@ FROM (
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
             ack_state, ack_updated_at_ms, ack_note,
             require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms
+            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
         FROM messages
         WHERE from_session = ?1
           AND to_session = ?2
@@ -349,7 +402,7 @@ FROM (
             body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
             ack_state, ack_updated_at_ms, ack_note,
             require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms
+            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
         FROM messages
         WHERE from_session = ?2
           AND to_session = ?1
@@ -369,7 +422,7 @@ SELECT * FROM (
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
         ack_state, ack_updated_at_ms, ack_note,
         require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms
+        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
     FROM messages
     WHERE from_session = ?1
       AND to_session = ?2
@@ -385,7 +438,7 @@ SELECT * FROM (
         body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
         ack_state, ack_updated_at_ms, ack_note,
         require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms
+        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
     FROM messages
     WHERE from_session = ?2
       AND to_session = ?1
@@ -498,7 +551,13 @@ impl RawWaitingRequestRow {
             thread_id: self.thread_id,
             delivery_state,
             ack_state,
-            ack_expired: is_ack_lease_expired(require_ack, ack_state, ack_deadline_at_ms, now),
+            ack_expired: is_ack_lease_expired(
+                delivery_state,
+                require_ack,
+                ack_state,
+                ack_deadline_at_ms,
+                now,
+            ),
             delivery_attempts,
             waiting_ms: elapsed_ms_since(now, created_at),
             recipient_status,
@@ -750,7 +809,8 @@ impl SqliteStore {
                         ack_deadline_at_ms,
                         delivery_attempts,
                         unread_alert_at_ms,
-                        unread_alert_sent_at_ms
+                        unread_alert_sent_at_ms,
+                        ack_expiry_alert_sent_at_ms
                      FROM messages
                      WHERE from_session = ?1 AND idempotency_key = ?2
                      LIMIT 1",
@@ -847,6 +907,7 @@ impl SqliteStore {
                 ack_expired: false,
                 unread_alert_at: input.unread_alert_at,
                 unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
             },
             deduplicated: false,
         })
@@ -864,17 +925,7 @@ impl SqliteStore {
 
         if redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0 {
             tx.execute(
-                "UPDATE messages
-                 SET delivery_state = 'pending',
-                     delivered_at_ms = NULL,
-                     ack_deadline_at_ms = NULL
-                 WHERE to_session = ?1
-                   AND delivery_state = 'delivered'
-                   AND require_ack = 1
-                   AND ack_state = 'unacked'
-                   AND ack_deadline_at_ms IS NOT NULL
-                   AND ack_deadline_at_ms <= ?2
-                   AND delivery_attempts < ?3",
+                SQL_REQUEUE_EXPIRED_PRE_START_LEASES,
                 params![
                     session_id.as_str(),
                     now.as_i64(),
@@ -901,7 +952,8 @@ impl SqliteStore {
                     ack_timeout_seconds,
                     delivery_attempts,
                     unread_alert_at_ms,
-                    unread_alert_sent_at_ms
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
                  FROM messages
                  WHERE to_session = ?1 AND delivery_state = 'pending'
                  ORDER BY id ASC",
@@ -965,7 +1017,7 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let matched_row: Option<RawPendingRow> = tx
+        let matched_row: Option<RawFullMessageRow> = tx
             .query_row(
                 "SELECT
                     id,
@@ -975,15 +1027,20 @@ impl SqliteStore {
                     idempotency_key,
                     body,
                     metadata_json,
+                    delivery_state,
                     created_at_ms,
+                    delivered_at_ms,
+                    revoked_at_ms,
                     ack_state,
                     ack_updated_at_ms,
                     ack_note,
                     require_ack,
                     ack_timeout_seconds,
+                    ack_deadline_at_ms,
                     delivery_attempts,
                     unread_alert_at_ms,
-                    unread_alert_sent_at_ms
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
                  FROM messages
                  WHERE to_session = ?1
                    AND from_session = ?2
@@ -995,7 +1052,7 @@ impl SqliteStore {
                            ?5 != 0
                            AND delivery_state = 'delivered'
                            AND require_ack = 1
-                           AND ack_state = 'unacked'
+                           AND ack_state IN ('unacked', 'accepted')
                            AND ack_deadline_at_ms IS NOT NULL
                            AND ack_deadline_at_ms <= ?6
                            AND delivery_attempts < ?7
@@ -1012,12 +1069,28 @@ impl SqliteStore {
                     now.as_i64(),
                     max_attempts,
                 ],
-                RawPendingRow::from_row,
+                RawFullMessageRow::from_row,
             )
             .optional()?;
 
         let delivered = matched_row
-            .map(|row| row.into_delivered_record(now))
+            .map(|row| -> Result<MessageRecord, StorageError> {
+                let record = row.into_record()?;
+                let pending = if record.status.is_pending() {
+                    record
+                } else {
+                    record.requeue_expired().map_err(|state| {
+                        StorageError::Domain(DomainError::InvalidDeliveryState {
+                            value: state.as_str().to_owned(),
+                        })
+                    })?
+                };
+                pending.deliver(now).map_err(|state| {
+                    StorageError::Domain(DomainError::InvalidDeliveryState {
+                        value: state.as_str().to_owned(),
+                    })
+                })
+            })
             .transpose()?;
 
         if let Some(ref msg) = delivered {
@@ -1025,13 +1098,21 @@ impl SqliteStore {
                 "UPDATE messages
                  SET delivery_state = 'delivered',
                      delivered_at_ms = ?1,
-                     ack_deadline_at_ms = ?2,
-                     delivery_attempts = ?3
-                 WHERE id = ?4",
+                     ack_state = ?2,
+                     ack_updated_at_ms = ?3,
+                     ack_note = ?4,
+                     ack_deadline_at_ms = ?5,
+                     delivery_attempts = ?6,
+                     ack_expiry_alert_sent_at_ms = ?7
+                 WHERE id = ?8",
                 params![
                     now.as_i64(),
+                    msg.ack_state.as_str(),
+                    msg.ack_updated_at_ms.map(TimestampMs::as_i64),
+                    msg.ack_note.as_deref(),
                     msg.ack_deadline_at_ms.map(TimestampMs::as_i64),
                     i64::from(msg.delivery_attempts),
+                    msg.ack_expiry_alert_sent_at.map(TimestampMs::as_i64),
                     msg.id.as_i64(),
                 ],
             )?;
@@ -1082,7 +1163,8 @@ impl SqliteStore {
                     ack_deadline_at_ms,
                     delivery_attempts,
                     unread_alert_at_ms,
-                    unread_alert_sent_at_ms
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -1110,13 +1192,18 @@ impl SqliteStore {
 
         tx.execute(
             "UPDATE messages
-             SET delivery_state = 'revoked', revoked_at_ms = ?1
+             SET delivery_state = 'revoked',
+                 revoked_at_ms = ?1,
+                 ack_deadline_at_ms = NULL
              WHERE id = ?2 AND delivery_state = 'pending'",
             params![now.as_i64(), message_id.as_i64()],
         )?;
         tx.commit()?;
 
-        row.into_record_with_status(row_from, revoked_status)
+        let mut revoked = row.into_record_with_status(row_from, revoked_status)?;
+        revoked.ack_deadline_at_ms = None;
+        revoked.ack_expired = false;
+        Ok(revoked)
     }
 
     pub(super) fn get_message_sql(
@@ -1147,7 +1234,8 @@ impl SqliteStore {
                     ack_deadline_at_ms,
                     delivery_attempts,
                     unread_alert_at_ms,
-                    unread_alert_sent_at_ms
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
                  FROM messages
                  WHERE id = ?1",
                 params![message_id.as_i64()],
@@ -1201,7 +1289,8 @@ impl SqliteStore {
                     ack_deadline_at_ms,
                     delivery_attempts,
                     unread_alert_at_ms,
-                    unread_alert_sent_at_ms
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
                  FROM messages
                  WHERE id = ?1",
                 params![input.message_id.as_i64()],
@@ -1229,26 +1318,116 @@ impl SqliteStore {
             input.status,
             input.message_id,
         )?;
+        let (next_status, next_delivery_attempts) = match record.status {
+            DeliveryStatus::Pending => (
+                DeliveryStatus::Delivered { at: input.now },
+                record.delivery_attempts.saturating_add(1),
+            ),
+            other @ (DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. }) => {
+                (other, record.delivery_attempts)
+            }
+        };
+        let (next_delivery_state, next_delivered_at, _) = next_status.to_parts();
+        let ack_deadline_at_ms = next_ack_deadline_on_ack(
+            next_delivery_state,
+            record.require_ack,
+            record.ack_timeout_seconds,
+            next_ack_state,
+            input.now,
+        );
+        let ack_expiry_alert_sent_at = if next_ack_state.is_terminal() {
+            record.ack_expiry_alert_sent_at
+        } else {
+            None
+        };
 
         tx.execute(
             "UPDATE messages
-             SET ack_state = ?1, ack_updated_at_ms = ?2, ack_note = ?3
-             WHERE id = ?4",
+             SET delivery_state = ?1,
+                 delivered_at_ms = ?2,
+                 delivery_attempts = ?3,
+                 ack_state = ?4,
+                 ack_updated_at_ms = ?5,
+                 ack_note = ?6,
+                 ack_deadline_at_ms = ?7,
+                 ack_expiry_alert_sent_at_ms = ?8
+             WHERE id = ?9",
             params![
+                next_delivery_state.as_str(),
+                next_delivered_at.map(TimestampMs::as_i64),
+                i64::from(next_delivery_attempts),
                 next_ack_state.as_str(),
                 input.now.as_i64(),
                 ack_note.as_deref(),
+                ack_deadline_at_ms.map(TimestampMs::as_i64),
+                ack_expiry_alert_sent_at.map(TimestampMs::as_i64),
                 input.message_id.as_i64(),
             ],
         )?;
         tx.commit()?;
 
         Ok(MessageRecord {
+            status: next_status,
+            delivery_attempts: next_delivery_attempts,
             ack_state: next_ack_state,
             ack_updated_at_ms: Some(input.now),
             ack_note,
+            ack_deadline_at_ms,
+            ack_expired: false,
+            ack_expiry_alert_sent_at,
             ..record
         })
+    }
+
+    pub(super) fn claim_due_ack_expiry_alerts_sql(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let due_rows: Vec<RawFullMessageRow> = {
+            let mut stmt = tx.prepare(SQL_SELECT_DUE_ACK_EXPIRY_ALERTS)?;
+            let mapped = stmt.query_map(
+                params![now.as_i64(), limit_i64],
+                RawFullMessageRow::from_row,
+            )?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let claimed: Vec<MessageRecord> = due_rows
+            .into_iter()
+            .map(|row| {
+                let mut record = row.into_record()?;
+                record.ack_expiry_alert_sent_at = Some(now);
+                Ok(record)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+
+        if !claimed.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE messages
+                 SET ack_expiry_alert_sent_at_ms = ?1
+                 WHERE id = ?2
+                   AND delivery_state = 'delivered'
+                   AND require_ack = 1
+                   AND ack_state = 'started'
+                   AND ack_expiry_alert_sent_at_ms IS NULL",
+            )?;
+            for msg in &claimed {
+                update.execute(params![now.as_i64(), msg.id.as_i64()])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(claimed)
     }
 
     pub(super) fn claim_due_unread_alerts_sql(

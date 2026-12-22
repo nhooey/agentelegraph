@@ -5,9 +5,10 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
-    BROKER_SYSTEM_SESSION_ID, DomainError, MessageRecord, RecipientStatus, RegisterMode,
-    SendMessageInput, SessionId, SessionRecord, TimestampMs, UnreadTimeoutAlertMeta,
-    elapsed_ms_since, format_humantime_ms, is_unread_timeout_alert,
+    AckTimeoutAlertMeta, BROKER_SYSTEM_SESSION_ID, DomainError, MessageRecord, RecipientStatus,
+    RegisterMode, SendMessageInput, SessionId, SessionRecord, TimestampMs, UnreadTimeoutAlertMeta,
+    elapsed_ms_since, format_humantime_ms, is_ack_timeout_alert, is_broker_alert,
+    is_unread_timeout_alert,
 };
 
 use super::service::{BrokerError, BrokerService};
@@ -53,7 +54,7 @@ pub(super) fn classify_live_session_status(
     }
 }
 
-/// Pure anti-loop and sender-eligibility evaluator for a claimed due unread alert.
+/// Pure anti-loop and sender-eligibility evaluator for a claimed due broker alert.
 pub(super) fn decide_unread_alert(
     original: &MessageRecord,
     sender: Option<&SessionRecord>,
@@ -61,7 +62,7 @@ pub(super) fn decide_unread_alert(
     now: TimestampMs,
     ttl_seconds: u64,
 ) -> UnreadAlertDecision {
-    if is_unread_timeout_alert(original) {
+    if is_broker_alert(original) {
         return UnreadAlertDecision::Suppress(AlertSuppressionReason::SyntheticAlert);
     }
     let Some(sender_record) = sender else {
@@ -119,6 +120,118 @@ pub(super) fn build_unread_timeout_alert_input(
     })
 }
 
+/// Pure builder constructing the broker-originated synthetic ack-timeout notification
+/// addressed back to `original.from_session` when a `started` message's lease expires.
+///
+/// Unconditionally sets `unread_alert_at: None`, `idempotency_key: None`, `require_ack: false`,
+/// and canonical [`AckTimeoutAlertMeta`] metadata so synthetic alerts can never schedule
+/// follow-up alerts or collide with peer messages.
+pub(super) fn build_ack_timeout_alert_input(
+    original: &MessageRecord,
+    recipient_status: RecipientStatus,
+    now: TimestampMs,
+) -> Result<SendMessageInput, DomainError> {
+    let since = original
+        .ack_updated_at_ms
+        .or_else(|| original.status.delivered_at())
+        .unwrap_or(original.created_at);
+    let waited_ms = elapsed_ms_since(now, since);
+    let waited_seconds = waited_ms / 1_000;
+    let meta = AckTimeoutAlertMeta {
+        original_message_id: original.id,
+        original_to_session: original.to_session.clone(),
+        ack_state: original.ack_state,
+        recipient_status,
+        waited_seconds,
+    };
+    let waited_label = format_humantime_ms(waited_ms);
+    let body = format!(
+        "Ack lease expired after {waited_label}: message #{} to \"{}\" is still {} (recipient status: {}).",
+        original.id,
+        original.to_session,
+        original.ack_state.as_str(),
+        recipient_status.as_str(),
+    );
+
+    Ok(SendMessageInput {
+        from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID)?,
+        to_session: original.from_session.clone(),
+        thread_id: original.thread_id.clone(),
+        idempotency_key: None,
+        body,
+        metadata: meta.to_metadata(),
+        require_ack: false,
+        ack_timeout_seconds: None,
+        unread_alert_at: None,
+        now,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertSweepKind {
+    UnreadTimeout,
+    AckExpiry,
+}
+
+impl AlertSweepKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::UnreadTimeout => "unread timeout",
+            Self::AckExpiry => "ack timeout",
+        }
+    }
+
+    fn build_input(
+        self,
+        original: &MessageRecord,
+        recipient_status: RecipientStatus,
+        now: TimestampMs,
+    ) -> Result<SendMessageInput, DomainError> {
+        match self {
+            Self::UnreadTimeout => {
+                build_unread_timeout_alert_input(original, recipient_status, now)
+            }
+            Self::AckExpiry => build_ack_timeout_alert_input(original, recipient_status, now),
+        }
+    }
+
+    fn assert_claimed(self, original: &MessageRecord, now: TimestampMs) {
+        match self {
+            Self::UnreadTimeout => debug_assert_eq!(
+                original.unread_alert_sent_at,
+                Some(now),
+                "claimed unread alert must record unread_alert_sent_at = now"
+            ),
+            Self::AckExpiry => debug_assert_eq!(
+                original.ack_expiry_alert_sent_at,
+                Some(now),
+                "claimed ack expiry alert must record ack_expiry_alert_sent_at = now"
+            ),
+        }
+    }
+
+    fn assert_stored(self, stored: &MessageRecord) {
+        debug_assert!(
+            stored.unread_alert_at.is_none(),
+            "synthetic broker alert must never schedule a follow-up alert"
+        );
+        debug_assert!(
+            !stored.require_ack,
+            "synthetic broker alert must never require ack"
+        );
+        match self {
+            Self::UnreadTimeout => debug_assert!(
+                is_unread_timeout_alert(stored),
+                "synthetic unread alert must carry unread_timeout_alert metadata"
+            ),
+            Self::AckExpiry => debug_assert!(
+                is_ack_timeout_alert(stored),
+                "synthetic ack alert must carry ack_timeout_alert metadata"
+            ),
+        }
+    }
+}
+
 impl BrokerService {
     /// Atomically claims all currently due unread-timeout alerts at `now` in bounded batches,
     /// suppresses ineligible or anti-loop candidates without retrying them, enqueues synthetic
@@ -136,6 +249,39 @@ impl BrokerService {
         now: TimestampMs,
         batch_limit: usize,
     ) -> Result<usize, BrokerError> {
+        self.process_due_alerts_of_kind(AlertSweepKind::UnreadTimeout, now, batch_limit)
+            .await
+    }
+
+    /// Atomically claims all currently due `started` ack-expiry alerts at `now` in bounded
+    /// batches, suppresses ineligible or anti-loop candidates without retrying them, enqueues
+    /// synthetic `ack_timeout_alert` notifications for eligible senders, and wakes each eligible
+    /// sender through both `WakeupHub` and `PushChannelRegistry`.
+    ///
+    /// Returns the total number of synthetic ack-timeout alert notifications enqueued.
+    pub async fn process_due_ack_expiry_alerts(
+        &self,
+        now: TimestampMs,
+    ) -> Result<usize, BrokerError> {
+        self.process_due_ack_expiry_alerts_with_batch_limit(now, DEFAULT_UNREAD_ALERT_BATCH_LIMIT)
+            .await
+    }
+
+    pub(super) async fn process_due_ack_expiry_alerts_with_batch_limit(
+        &self,
+        now: TimestampMs,
+        batch_limit: usize,
+    ) -> Result<usize, BrokerError> {
+        self.process_due_alerts_of_kind(AlertSweepKind::AckExpiry, now, batch_limit)
+            .await
+    }
+
+    async fn process_due_alerts_of_kind(
+        &self,
+        kind: AlertSweepKind,
+        now: TimestampMs,
+        batch_limit: usize,
+    ) -> Result<usize, BrokerError> {
         if batch_limit == 0 {
             return Ok(0);
         }
@@ -146,17 +292,20 @@ impl BrokerService {
         loop {
             let (claimed_count, enqueued_batch, batch_error) = {
                 let mut store = self.store.lock().await;
-                let claimed = store.claim_due_unread_alerts(now, batch_limit)?;
+                let claimed = match kind {
+                    AlertSweepKind::UnreadTimeout => {
+                        store.claim_due_unread_alerts(now, batch_limit)?
+                    }
+                    AlertSweepKind::AckExpiry => {
+                        store.claim_due_ack_expiry_alerts(now, batch_limit)?
+                    }
+                };
                 let claimed_count = claimed.len();
                 let mut enqueued = Vec::with_capacity(claimed_count);
                 let mut batch_error = None;
 
                 for original in claimed {
-                    debug_assert_eq!(
-                        original.unread_alert_sent_at,
-                        Some(now),
-                        "claimed unread alert must record unread_alert_sent_at = now"
-                    );
+                    kind.assert_claimed(&original, now);
 
                     let sender = match store.get_session(&original.from_session) {
                         Ok(session) => session,
@@ -178,8 +327,9 @@ impl BrokerService {
                                 original_message_id = original.id.as_i64(),
                                 from_session = %original.from_session,
                                 to_session = %original.to_session,
+                                alert_kind = kind.label(),
                                 ?reason,
-                                "suppressing unread timeout alert"
+                                "suppressing broker alert"
                             );
                             continue;
                         }
@@ -199,28 +349,20 @@ impl BrokerService {
                         now,
                         ttl_seconds,
                     );
-                    let alert_input =
-                        match build_unread_timeout_alert_input(&original, recipient_status, now) {
-                            Ok(input) => input,
-                            Err(err) => {
-                                batch_error = Some(BrokerError::Domain(err));
-                                break;
-                            }
-                        };
+                    let alert_input = match kind.build_input(&original, recipient_status, now) {
+                        Ok(input) => input,
+                        Err(err) => {
+                            batch_error = Some(BrokerError::Domain(err));
+                            break;
+                        }
+                    };
 
                     match store.send_message(alert_input) {
                         Ok(stored) => {
-                            debug_assert!(
-                                stored.message.unread_alert_at.is_none(),
-                                "synthetic unread alert must never schedule a follow-up alert"
-                            );
-                            debug_assert!(
-                                is_unread_timeout_alert(&stored.message),
-                                "synthetic unread alert must carry unread_timeout_alert metadata"
-                            );
+                            kind.assert_stored(&stored.message);
                             debug_assert!(
                                 !stored.deduplicated,
-                                "synthetic unread alert must never collide on idempotency_key"
+                                "synthetic broker alert must never collide on idempotency_key"
                             );
                             enqueued.push(stored.message);
                         }
@@ -252,8 +394,8 @@ impl BrokerService {
     }
 
     /// Spawns a supervised background task that polls storage every
-    /// `messages.unread_alert_poll_interval_ms` for due unread-timeout alerts until `cancel`
-    /// (or broker shutdown) triggers.
+    /// `messages.unread_alert_poll_interval_ms` for due unread-timeout alerts and expired
+    /// `started` acknowledgment leases until `cancel` (or broker shutdown) triggers.
     ///
     /// Non-fatal clock or storage errors are logged via `tracing::warn!` without terminating
     /// the sweeper loop.
@@ -286,6 +428,12 @@ impl BrokerService {
                                     tracing::warn!(
                                         error = %err,
                                         "unread alert sweeper tick failed"
+                                    );
+                                }
+                                if let Err(err) = broker.process_due_ack_expiry_alerts(now).await {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "ack expiry alert sweeper tick failed"
                                     );
                                 }
                             }

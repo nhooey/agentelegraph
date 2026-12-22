@@ -80,8 +80,9 @@ agentelegraph send agnes "Run release checks" --thread "Release" --idempotency-k
 
 ## Explicit acknowledgments and progress status
 
-Recipients report task handoff progress through an orthogonal acknowledgment state machine (`unacked` -> `accepted` -> `started` -> `finished` | `failed`) without mutating delivery state or draining queues.
-Valid transitions may skip intermediate states (for example `unacked` -> `finished`), revoked messages reject acknowledgments, and terminal states (`finished` and `failed`) reject further transitions with `409 Conflict`.
+Recipients report task handoff progress through an orthogonal acknowledgment state machine (`unacked` -> `accepted` -> `started` -> `finished` | `failed`) without draining other queued messages.
+Acknowledging a still-`pending` message (for example, one pushed over Claude Code MCP Channels without a `wait` drain) atomically marks it `delivered` (incrementing `delivery_attempts`) and arms or clears its `require_ack` lease so it cannot trigger a false unread-timeout alert, be revoked, or be re-drained.
+Valid transitions may skip intermediate states (for example `unacked` -> `finished`) or repeat non-terminal states (`accepted` -> `accepted`, `started` -> `started`) as progress heartbeats, revoked messages reject acknowledgments, and terminal states (`finished` and `failed`) reject further transitions with `409 Conflict`.
 
 Only the message recipient (`to_session`) may call the `ack` MCP tool, `POST /messages/{id}/status`, or `agentelegraph ack` (optional `--note` up to `500` UTF-8 bytes):
 
@@ -117,7 +118,8 @@ agentelegraph send agnes "Apply schema migration" --thread "Deploy" --require-ac
 
 When `require_ack` is `true` and `ack_timeout_seconds` is omitted, the broker applies `messages.default_ack_timeout_seconds` (default `60`).
 Delivering a `require_ack` message increments `delivery_attempts` and stamps `ack_deadline_at_ms = delivered_at + ack_timeout_seconds * 1000`.
-If the recipient crashes before acknowledging, once the deadline passes while `ack_state` stays `unacked`, `GET /messages/{id}`, `agentelegraph status --message`, `POST /query`, `agentelegraph query messages`, and `agentelegraph activity` surface `ack_expired: true`.
+Acknowledging with non-terminal `accepted` or `started` (including repeated `accepted` or `started` heartbeats) renews `ack_deadline_at_ms = now + ack_timeout_seconds * 1000`, while terminal `finished` and `failed` clear `ack_deadline_at_ms` so the lease can no longer expire.
+If the recipient crashes before reaching a terminal state, once the deadline passes while `ack_state` is `unacked`, `accepted`, or `started`, `GET /messages/{id}`, `agentelegraph status --message`, `POST /query`, `agentelegraph query messages`, and `agentelegraph activity` surface `ack_expired: true`.
 
 Enable opt-in bounded automatic redelivery under `messages` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml`:
 
@@ -128,7 +130,8 @@ messages:
   max_delivery_attempts: 3
 ```
 
-When `messages.redeliver_on_ack_timeout` is `true`, `wait` atomically re-queues expired unacknowledged messages ahead of draining until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
+When `messages.redeliver_on_ack_timeout` is `true`, `wait` atomically re-queues expired pre-start (`unacked` or `accepted`) messages ahead of draining (resetting `ack_state` back to `unacked` with cleared `ack_updated_at_ms` and `ack_note`) until `delivery_attempts` reaches `messages.max_delivery_attempts`, after which redelivery stops and `ack_expired: true` stays surfaced.
+Once a message reaches `started`, the broker never auto-requeues it even when `messages.redeliver_on_ack_timeout` is `true` (avoiding duplicate side effects); instead, when its lease lapses, the alert sweeper emits a single synthetic `ack_timeout_alert` notification from `agentelegraph` back to the sender.
 
 ## Delayed unread-timeout alerts
 

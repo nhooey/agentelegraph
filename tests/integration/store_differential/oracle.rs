@@ -162,6 +162,14 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.claim_due_unread_alerts(now, limit)
     }
 
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.claim_due_ack_expiry_alerts(now, limit)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.0.prune_expired(now, ttl_seconds)
     }
@@ -352,6 +360,14 @@ impl BrokerStore for TempSqliteStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner_mut().claim_due_unread_alerts(now, limit)
+    }
+
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner_mut().claim_due_ack_expiry_alerts(now, limit)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
@@ -776,6 +792,24 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                         msg.id, msg.ack_state, msg.ack_updated_at_ms
                     )));
                 }
+                if !matches!(msg.status, DeliveryStatus::Delivered { .. }) {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (ack_message): acknowledged message {} must be Delivered, got {:?}",
+                        msg.id, msg.status
+                    )));
+                }
+                if msg.delivery_attempts == 0 {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (ack_message): acknowledged message {} had delivery_attempts == 0",
+                        msg.id
+                    )));
+                }
+                if msg.ack_state.is_terminal() && msg.ack_deadline_at_ms.is_some() {
+                    return Err(TestCaseError::fail(format!(
+                        "step {step} (ack_message): terminal message {} retained ack_deadline_at_ms={:?}",
+                        msg.id, msg.ack_deadline_at_ms
+                    )));
+                }
             }
         }
         StoreOp::ListSessions { ttl_seconds } => {
@@ -810,6 +844,14 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let ref_res = reference.revoke_message(&caller, message_id, now);
             let cand_res = candidate.revoke_message(&caller, message_id, now);
             compare_results("revoke_message", step, &ref_res, &cand_res)?;
+            if let Ok(ref revoked) = ref_res
+                && (revoked.ack_deadline_at_ms.is_some() || revoked.is_ack_expired(now))
+            {
+                return Err(TestCaseError::fail(format!(
+                    "step {step} (revoke_message): revoked message {} must have no deadline and !is_ack_expired",
+                    revoked.id
+                )));
+            }
         }
         StoreOp::ClaimDueUnreadAlerts { limit } => {
             let now = tracker.now();
@@ -818,6 +860,15 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             compare_results("claim_due_unread_alerts", step, &ref_res, &cand_res)?;
             if let Ok(ref claimed) = ref_res {
                 assert_claimed_alerts_invariants(step, now, *limit, claimed)?;
+            }
+        }
+        StoreOp::ClaimDueAckExpiryAlerts { limit } => {
+            let now = tracker.now();
+            let ref_res = reference.claim_due_ack_expiry_alerts(now, *limit);
+            let cand_res = candidate.claim_due_ack_expiry_alerts(now, *limit);
+            compare_results("claim_due_ack_expiry_alerts", step, &ref_res, &cand_res)?;
+            if let Ok(ref claimed) = ref_res {
+                assert_claimed_ack_expiry_alerts_invariants(step, now, *limit, claimed)?;
             }
         }
         StoreOp::PruneExpired { ttl_seconds } => {
@@ -905,6 +956,62 @@ fn assert_claimed_alerts_invariants(
             return Err(TestCaseError::fail(format!(
                 "step {step} (claim_due_unread_alerts): claimed message {} had unread_alert_sent_at={:?}, expected Some({now:?})",
                 msg.id, msg.unread_alert_sent_at
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn assert_claimed_ack_expiry_alerts_invariants(
+    step: usize,
+    now: TimestampMs,
+    limit: usize,
+    claimed: &[MessageRecord],
+) -> Result<(), TestCaseError> {
+    if claimed.len() > limit {
+        return Err(TestCaseError::fail(format!(
+            "step {step} (claim_due_ack_expiry_alerts): returned {} rows exceeding limit {limit}",
+            claimed.len()
+        )));
+    }
+    for pair in claimed.windows(2) {
+        let lhs = (pair[0].ack_deadline_at_ms, pair[0].id);
+        let rhs = (pair[1].ack_deadline_at_ms, pair[1].id);
+        if lhs >= rhs {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): expected strictly ascending (ack_deadline_at_ms, id), saw {lhs:?} then {rhs:?}"
+            )));
+        }
+    }
+    for msg in claimed {
+        if !matches!(msg.status, DeliveryStatus::Delivered { .. }) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): claimed non-delivered message {} ({:?})",
+                msg.id, msg.status
+            )));
+        }
+        if !msg.require_ack {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): claimed non-require_ack message {}",
+                msg.id
+            )));
+        }
+        if msg.ack_state != agentelegraph::core::AckState::Started {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): claimed message {} with ack_state={:?}, expected Started",
+                msg.id, msg.ack_state
+            )));
+        }
+        if msg.ack_deadline_at_ms.is_none_or(|d| d > now) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): claimed message {} with deadline={:?} > now={now:?}",
+                msg.id, msg.ack_deadline_at_ms
+            )));
+        }
+        if msg.ack_expiry_alert_sent_at != Some(now) {
+            return Err(TestCaseError::fail(format!(
+                "step {step} (claim_due_ack_expiry_alerts): claimed message {} had ack_expiry_alert_sent_at={:?}, expected Some({now:?})",
+                msg.id, msg.ack_expiry_alert_sent_at
             )));
         }
     }

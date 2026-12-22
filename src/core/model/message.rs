@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::delivery::{
-    AckState, AckStatus, DeliveryState, DeliveryStatus, compute_ack_deadline, is_ack_lease_expired,
-    validate_ack_parts, validate_ack_timeout_seconds,
+    AckState, AckStatus, DeliveryState, DeliveryStatus, is_ack_lease_expired,
+    next_ack_deadline_on_ack, validate_ack_parts, validate_ack_timeout_seconds,
 };
 use super::ids::{IdempotencyKey, MessageBody, MessageId, SessionId, TimestampMs};
 use super::normalize_optional_text;
@@ -42,6 +42,7 @@ pub struct MessageRecord {
     pub ack_expired: bool,
     pub unread_alert_at: Option<TimestampMs>,
     pub unread_alert_sent_at: Option<TimestampMs>,
+    pub ack_expiry_alert_sent_at: Option<TimestampMs>,
 }
 
 impl MessageRecord {
@@ -63,11 +64,13 @@ impl MessageRecord {
             && self.ack_timeout_seconds == ack_timeout_seconds
     }
 
-    /// Computes purely whether this `require_ack` message is still unacknowledged at or past its
-    /// delivery-assigned acknowledgment deadline at `now`.
+    /// Computes purely whether this delivered `require_ack` message is in a non-terminal
+    /// acknowledgment state (`unacked`, `accepted`, or `started`) at or past its acknowledgment
+    /// deadline at `now`.
     #[must_use]
     pub const fn is_ack_expired(&self, now: TimestampMs) -> bool {
         is_ack_lease_expired(
+            self.status.state(),
             self.require_ack,
             self.ack_state,
             self.ack_deadline_at_ms,
@@ -83,11 +86,17 @@ impl MessageRecord {
     }
 
     /// Transitions this pending record to `Delivered { at }`, incrementing `delivery_attempts`
-    /// and computing `ack_deadline_at_ms` when `require_ack` is enabled.
+    /// and computing `ack_deadline_at_ms` when `require_ack` is enabled and `ack_state` is
+    /// non-terminal.
     pub fn deliver(self, at: TimestampMs) -> Result<Self, DeliveryState> {
         let status = self.status.deliver(at)?;
-        let ack_deadline_at_ms =
-            compute_ack_deadline(self.require_ack, self.ack_timeout_seconds, at);
+        let ack_deadline_at_ms = next_ack_deadline_on_ack(
+            DeliveryState::Delivered,
+            self.require_ack,
+            self.ack_timeout_seconds,
+            self.ack_state,
+            at,
+        );
         let delivery_attempts = self.delivery_attempts.saturating_add(1);
         Ok(Self {
             status,
@@ -99,13 +108,19 @@ impl MessageRecord {
     }
 
     /// Transitions a delivered message whose acknowledgment lease expired back to `Pending`,
-    /// clearing `delivered_at` and `ack_deadline_at_ms` while preserving `delivery_attempts`.
+    /// clearing `delivered_at`, `ack_deadline_at_ms`, and any pre-start acknowledgment state
+    /// (`ack_state` -> `Unacked`, `ack_updated_at_ms` -> `None`, `ack_note` -> `None`) while
+    /// preserving `delivery_attempts`.
     pub fn requeue_expired(self) -> Result<Self, DeliveryState> {
         let status = self.status.requeue_expired()?;
         Ok(Self {
             status,
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
             ack_deadline_at_ms: None,
             ack_expired: false,
+            ack_expiry_alert_sent_at: None,
             ..self
         })
     }
@@ -142,6 +157,8 @@ struct MessageRecordWireRef<'a> {
     unread_alert_at: Option<TimestampMs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unread_alert_sent_at: Option<TimestampMs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_expiry_alert_sent_at: Option<TimestampMs>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +196,8 @@ struct MessageRecordWire {
     unread_alert_at: Option<TimestampMs>,
     #[serde(default)]
     unread_alert_sent_at: Option<TimestampMs>,
+    #[serde(default)]
+    ack_expiry_alert_sent_at: Option<TimestampMs>,
 }
 
 impl Serialize for MessageRecord {
@@ -206,6 +225,7 @@ impl Serialize for MessageRecord {
             ack_expired: self.ack_expired,
             unread_alert_at: self.unread_alert_at,
             unread_alert_sent_at: self.unread_alert_sent_at,
+            ack_expiry_alert_sent_at: self.ack_expiry_alert_sent_at,
         }
         .serialize(serializer)
     }
@@ -244,6 +264,7 @@ impl<'de> Deserialize<'de> for MessageRecord {
             ack_expired: wire.ack_expired,
             unread_alert_at: wire.unread_alert_at,
             unread_alert_sent_at: wire.unread_alert_sent_at,
+            ack_expiry_alert_sent_at: wire.ack_expiry_alert_sent_at,
         })
     }
 }

@@ -199,6 +199,9 @@ pub enum StoreOp {
     ClaimDueUnreadAlerts {
         limit: usize,
     },
+    ClaimDueAckExpiryAlerts {
+        limit: usize,
+    },
     PruneExpired {
         ttl_seconds: u64,
     },
@@ -557,6 +560,9 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let claim_due_alerts = prop::sample::select(&[0_usize, 1, 2, 5, 50][..])
         .prop_map(|limit| StoreOp::ClaimDueUnreadAlerts { limit });
 
+    let claim_due_ack_expiry_alerts = prop::sample::select(&[0_usize, 1, 2, 5, 50][..])
+        .prop_map(|limit| StoreOp::ClaimDueAckExpiryAlerts { limit });
+
     let get_message = (arb_session_idx(), arb_message_target())
         .prop_map(|(caller_idx, target)| StoreOp::GetMessage { caller_idx, target });
 
@@ -632,6 +638,7 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (8, ack_message.boxed()),
         (6, revoke.boxed()),
         (8, claim_due_alerts.boxed()),
+        (8, claim_due_ack_expiry_alerts.boxed()),
         (6, advance.boxed()),
         (4, exit.boxed()),
         (4, list_sessions.boxed()),

@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::core::{
-    DisplayFormat, MessageRecord, RenderTarget, SessionId, format_inbound_plain_with_style,
-    format_unread_alert_with_style, is_unread_timeout_alert,
+    DisplayFormat, MessageRecord, RenderTarget, SessionId, format_broker_alert_with_style,
+    format_inbound_plain_with_style, is_broker_alert,
 };
 
 /// MCP notification method emitted to connected Claude Code channel peers.
@@ -289,8 +289,8 @@ impl PushChannelRegistry {
 }
 
 fn format_channel_content(message: &MessageRecord, fmt: &DisplayFormat) -> String {
-    if is_unread_timeout_alert(message) {
-        format_unread_alert_with_style(message, fmt, RenderTarget::Plain, None)
+    if is_broker_alert(message) {
+        format_broker_alert_with_style(message, fmt, RenderTarget::Plain, None)
     } else {
         format_inbound_plain_with_style(message, fmt)
     }
@@ -366,6 +366,7 @@ mod tests {
             ack_expired: false,
             unread_alert_at: None,
             unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
         }
     }
 
@@ -498,6 +499,7 @@ mod tests {
             ack_expired: false,
             unread_alert_at: None,
             unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
         };
 
         let expected =
@@ -515,7 +517,7 @@ mod tests {
         );
 
         // LocalEventBridge receives the same formatted alert card.
-        let registry = PushChannelRegistry::with_display_format(default_fmt);
+        let registry = PushChannelRegistry::with_display_format(default_fmt.clone());
         let target = SessionId::parse("claude-sender").unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         registry.register(target, PushDriver::LocalEventBridge(tx));
@@ -527,5 +529,25 @@ mod tests {
         );
         let received = rx.recv().await.unwrap();
         assert_eq!(received.formatted_content, expected);
+
+        // Synthetic ack_timeout_alert also routes through the alert formatter on MCP channels.
+        let mut ack_alert = alert.clone();
+        ack_alert.body = "Ack lease expired after 2m: message #42 to \"reviewer\" is still started (recipient status: stale).".to_owned();
+        ack_alert.metadata = crate::core::AckTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: SessionId::parse("reviewer").unwrap(),
+            ack_state: AckState::Started,
+            recipient_status: RecipientStatus::Stale,
+            waited_seconds: 120,
+        }
+        .to_metadata();
+        let ack_expected = "⏳ ❯ Ack lease expired after 2m: 🤖·reviewer  🧵·\"PR review\"  🔖·42 (still started, stale)";
+        let ack_notif = build_channel_notification_with_style(&ack_alert, &default_fmt);
+        let ack_params = ack_notif.params.unwrap();
+        assert_eq!(ack_params["content"], ack_expected);
+        assert_eq!(
+            ack_params["meta"]["agentelegraph.kind"],
+            "ack_timeout_alert"
+        );
     }
 }

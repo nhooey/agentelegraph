@@ -195,6 +195,7 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
         ack_expired: false,
         unread_alert_at: Some(ts(470_000)),
         unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
     };
     let redacted = MessageQueryRow::from_record(
         &record,

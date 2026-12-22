@@ -214,6 +214,7 @@ fn message_record_wire_json_preserves_exact_schema_and_rejects_impossible_states
         ack_expired: false,
         unread_alert_at: None,
         unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
     };
 
     // Pending omits revoked_at, idempotency_key, ack_updated_at_ms, ack_note, unread_alert_at, unread_alert_sent_at (when None) and serializes delivered_at as null.
@@ -386,8 +387,14 @@ fn ack_state_transition_matrix_enforces_all_valid_and_invalid_transitions() {
                                 | AckStatus::Failed
                         ) | (
                             AckState::Accepted,
+                            AckStatus::Accepted
+                                | AckStatus::Started
+                                | AckStatus::Finished
+                                | AckStatus::Failed
+                        ) | (
+                            AckState::Started,
                             AckStatus::Started | AckStatus::Finished | AckStatus::Failed
-                        ) | (AckState::Started, AckStatus::Finished | AckStatus::Failed)
+                        )
                     );
                 let res = validate_ack_transition(delivery_state, current, requested, msg_id);
                 if expected_ok {
@@ -417,6 +424,12 @@ fn ack_state_transition_matrix_enforces_all_valid_and_invalid_transitions() {
     assert!(!AckState::Started.is_terminal());
     assert!(AckState::Finished.is_terminal());
     assert!(AckState::Failed.is_terminal());
+
+    assert!(AckState::Unacked.is_requeueable_on_timeout());
+    assert!(AckState::Accepted.is_requeueable_on_timeout());
+    assert!(!AckState::Started.is_requeueable_on_timeout());
+    assert!(!AckState::Finished.is_requeueable_on_timeout());
+    assert!(!AckState::Failed.is_requeueable_on_timeout());
 
     // Round-trip parsing of AckState and AckStatus strings.
     for state in all_states {
@@ -961,10 +974,11 @@ mod prop_tests {
             ack_expired: false,
             unread_alert_at: None,
             unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
         };
         assert!(!pending.is_ack_expired(t(999_999)));
 
-        let delivered = pending.deliver(t(2_000)).unwrap();
+        let delivered = pending.clone().deliver(t(2_000)).unwrap();
         assert_eq!(delivered.delivery_attempts, 1);
         assert_eq!(delivered.ack_deadline_at_ms, Some(t(32_000)));
         assert!(!delivered.is_ack_expired(t(31_999)));
@@ -972,13 +986,132 @@ mod prop_tests {
         assert!(delivered.clone().with_ack_expired(t(32_000)).ack_expired);
         assert!(!delivered.clone().with_ack_expired(t(31_999)).ack_expired);
 
-        // Once acknowledged, is_ack_expired is always false.
-        let acked = MessageRecord {
+        // Non-terminal accepted and started leases expire once past their (renewed) deadline;
+        // pending, revoked, and terminal finished/failed states clear the deadline and never expire.
+        let policy = RedeliveryPolicy::enabled(3);
+        let accepted = MessageRecord {
             ack_state: AckState::Accepted,
             ack_updated_at_ms: Some(t(5_000)),
+            ack_note: Some("queued".to_owned()),
+            ack_deadline_at_ms: next_ack_deadline_on_ack(
+                DeliveryState::Delivered,
+                true,
+                Some(30),
+                AckState::Accepted,
+                t(5_000),
+            ),
             ..delivered.clone()
         };
-        assert!(!acked.is_ack_expired(t(99_000)));
+        assert_eq!(accepted.ack_deadline_at_ms, Some(t(35_000)));
+        assert!(!accepted.is_ack_expired(t(34_999)));
+        assert!(accepted.is_ack_expired(t(35_000)));
+        assert!(policy.should_requeue(&accepted, t(35_000)));
+
+        // Non-delivered states never receive a deadline or report ack_expired.
+        assert_eq!(
+            next_ack_deadline_on_ack(
+                DeliveryState::Pending,
+                true,
+                Some(30),
+                AckState::Started,
+                t(5_000)
+            ),
+            None
+        );
+        assert_eq!(
+            next_ack_deadline_on_ack(
+                DeliveryState::Revoked,
+                true,
+                Some(30),
+                AckState::Started,
+                t(5_000)
+            ),
+            None
+        );
+        assert!(!is_ack_lease_expired(
+            DeliveryState::Pending,
+            true,
+            AckState::Started,
+            Some(t(1_000)),
+            t(99_000)
+        ));
+        assert!(!is_ack_lease_expired(
+            DeliveryState::Revoked,
+            true,
+            AckState::Started,
+            Some(t(1_000)),
+            t(99_000)
+        ));
+
+        // Delivering a pre-acked terminal message never stamps a non-NULL ack_deadline_at_ms.
+        let pre_finished = MessageRecord {
+            ack_state: AckState::Finished,
+            ack_updated_at_ms: Some(t(1_500)),
+            ..pending.clone()
+        };
+        let delivered_pre_finished = pre_finished.deliver(t(2_000)).unwrap();
+        assert_eq!(delivered_pre_finished.ack_deadline_at_ms, None);
+        assert!(!delivered_pre_finished.is_ack_expired(t(99_000)));
+
+        // Re-queueing an expired accepted message resets ack state/note/timestamp cleanly.
+        let requeued_accepted = accepted.requeue_expired().unwrap();
+        assert_eq!(requeued_accepted.status, DeliveryStatus::Pending);
+        assert_eq!(requeued_accepted.ack_state, AckState::Unacked);
+        assert_eq!(requeued_accepted.ack_updated_at_ms, None);
+        assert_eq!(requeued_accepted.ack_note, None);
+        assert_eq!(requeued_accepted.ack_deadline_at_ms, None);
+        assert_eq!(requeued_accepted.delivery_attempts, 1);
+
+        let started = MessageRecord {
+            ack_state: AckState::Started,
+            ack_updated_at_ms: Some(t(10_000)),
+            ack_deadline_at_ms: next_ack_deadline_on_ack(
+                DeliveryState::Delivered,
+                true,
+                Some(30),
+                AckState::Started,
+                t(10_000),
+            ),
+            ..delivered.clone()
+        };
+        assert_eq!(started.ack_deadline_at_ms, Some(t(40_000)));
+        assert!(!started.is_ack_expired(t(39_999)));
+        assert!(started.is_ack_expired(t(40_000)));
+        // Safe redelivery invariant: never auto-requeue after started.
+        assert!(!policy.should_requeue(&started, t(40_000)));
+
+        for terminal_state in [AckState::Finished, AckState::Failed] {
+            let terminal_deadline = next_ack_deadline_on_ack(
+                DeliveryState::Delivered,
+                true,
+                Some(30),
+                terminal_state,
+                t(12_000),
+            );
+            assert_eq!(terminal_deadline, None);
+            let terminal = MessageRecord {
+                ack_state: terminal_state,
+                ack_updated_at_ms: Some(t(12_000)),
+                ack_deadline_at_ms: terminal_deadline,
+                ..delivered.clone()
+            };
+            assert!(!terminal.is_ack_expired(t(99_000)));
+            assert!(!policy.should_requeue(&terminal, t(99_000)));
+        }
+
+        // AckTimeoutAlertMeta round-trips through metadata cleanly.
+        let ack_meta = AckTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: SessionId::parse("agnes").unwrap(),
+            ack_state: AckState::Started,
+            recipient_status: RecipientStatus::Stale,
+            waited_seconds: 90,
+        };
+        let encoded = ack_meta.to_metadata();
+        assert!(is_ack_timeout_alert_metadata(&encoded));
+        assert!(is_broker_alert_metadata(&encoded));
+        assert!(!is_unread_timeout_alert_metadata(&encoded));
+        assert_eq!(AckTimeoutAlertMeta::from_metadata(&encoded), Some(ack_meta));
 
         // Re-queueing clears delivered_at and ack_deadline_at_ms while keeping delivery_attempts = 1.
         let requeued = delivered.requeue_expired().unwrap();

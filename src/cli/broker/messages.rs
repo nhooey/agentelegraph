@@ -12,9 +12,9 @@ use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, MessageFilter,
     MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
-    RenderTarget, TimestampMs, append_awareness_footer, build_unread_alert_card_parts,
-    format_message_card, format_relative_age, is_unread_timeout_alert_metadata,
-    normalize_optional_text, render_card,
+    RenderTarget, TimestampMs, append_awareness_footer, build_broker_alert_card_parts,
+    format_message_card, format_relative_age, is_broker_alert_metadata, normalize_optional_text,
+    render_card,
 };
 use agentelegraph::util::now_unix_ms;
 
@@ -167,8 +167,8 @@ pub fn format_message_rows(
                 target,
                 terminal_width: None,
             };
-            if is_unread_timeout_alert_metadata(&msg.metadata) {
-                let card = build_unread_alert_card_parts(
+            if is_broker_alert_metadata(&msg.metadata) {
+                let card = build_broker_alert_card_parts(
                     msg.id.as_i64(),
                     msg.thread_id.as_deref(),
                     msg.body.as_deref().unwrap_or(""),
@@ -376,6 +376,7 @@ mod tests {
                 ack_expired: true,
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
             },
             MessageQueryRow {
                 id: MessageId::new(2).unwrap(),
@@ -402,6 +403,7 @@ mod tests {
                 ack_expired: false,
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
             },
         ];
         let rendered = format_message_rows(
@@ -463,17 +465,42 @@ mod tests {
             ack_expired: false,
             unread_alert_at: None,
             unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
         };
 
         assert_eq!(
             format_message_rows(
-                &[alert_row],
+                std::slice::from_ref(&alert_row),
                 Some("hank"),
                 &display,
                 RenderTarget::Plain,
                 Some(now),
             ),
             "⏳ ❯ Unread after 5m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still pending, idle)"
+        );
+
+        let mut ack_alert_row = alert_row;
+        ack_alert_row.body = Some(
+            "Ack lease expired after 2m: message #42 to \"reviewer\" is still started (recipient status: stale)."
+                .to_owned(),
+        );
+        ack_alert_row.metadata = agentelegraph::core::AckTimeoutAlertMeta {
+            original_message_id: MessageId::new(42).unwrap(),
+            original_to_session: SessionId::parse("reviewer").unwrap(),
+            ack_state: AckState::Started,
+            recipient_status: RecipientStatus::Stale,
+            waited_seconds: 120,
+        }
+        .to_metadata();
+        assert_eq!(
+            format_message_rows(
+                &[ack_alert_row],
+                Some("hank"),
+                &display,
+                RenderTarget::Plain,
+                Some(now),
+            ),
+            "⏳ ❯ Ack lease expired after 2m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still started, stale)"
         );
     }
 

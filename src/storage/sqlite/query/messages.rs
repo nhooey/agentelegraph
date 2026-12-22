@@ -254,6 +254,7 @@ pub(super) fn build_messages_select(
         (TableAlias::Messages, Messages::DeliveryAttempts),
         (TableAlias::Messages, Messages::UnreadAlertAtMs),
         (TableAlias::Messages, Messages::UnreadAlertSentAtMs),
+        (TableAlias::Messages, Messages::AckExpiryAlertSentAtMs),
     ])
     .expr_as(sender_status_expr, QueryAlias::SenderStatus)
     .expr_as(recipient_status_expr, QueryAlias::RecipientStatus)
@@ -316,6 +317,7 @@ struct RawMessageQueryRow {
     delivery_attempts: i64,
     unread_alert_at_ms: Option<i64>,
     unread_alert_sent_at_ms: Option<i64>,
+    ack_expiry_alert_sent_at_ms: Option<i64>,
     sender_status: String,
     recipient_status: String,
 }
@@ -343,8 +345,9 @@ impl RawMessageQueryRow {
             delivery_attempts: row.get(17)?,
             unread_alert_at_ms: row.get(18)?,
             unread_alert_sent_at_ms: row.get(19)?,
-            sender_status: row.get(20)?,
-            recipient_status: row.get(21)?,
+            ack_expiry_alert_sent_at_ms: row.get(20)?,
+            sender_status: row.get(21)?,
+            recipient_status: row.get(22)?,
         })
     }
 
@@ -367,6 +370,10 @@ impl RawMessageQueryRow {
         let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
         let unread_alert_sent_at = self
             .unread_alert_sent_at_ms
+            .map(TimestampMs::new)
+            .transpose()?;
+        let ack_expiry_alert_sent_at = self
+            .ack_expiry_alert_sent_at_ms
             .map(TimestampMs::new)
             .transpose()?;
         let sender_status = Some(parse_recipient_status(&self.sender_status)?);
@@ -398,9 +405,16 @@ impl RawMessageQueryRow {
             ack_timeout_seconds,
             ack_deadline_at_ms,
             delivery_attempts,
-            ack_expired: is_ack_lease_expired(require_ack, ack_state, ack_deadline_at_ms, now),
+            ack_expired: is_ack_lease_expired(
+                state,
+                require_ack,
+                ack_state,
+                ack_deadline_at_ms,
+                now,
+            ),
             unread_alert_at,
             unread_alert_sent_at,
+            ack_expiry_alert_sent_at,
         })
     }
 }

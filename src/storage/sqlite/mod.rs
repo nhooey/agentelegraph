@@ -224,6 +224,14 @@ impl BrokerStore for SqliteStore {
         self.claim_due_unread_alerts_sql(now, limit)
     }
 
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.claim_due_ack_expiry_alerts_sql(now, limit)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.prune_expired_sql(now, ttl_seconds)
     }

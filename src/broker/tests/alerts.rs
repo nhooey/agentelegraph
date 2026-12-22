@@ -1300,6 +1300,14 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.claim_due_unread_alerts(now, limit)
     }
 
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.inner.claim_due_ack_expiry_alerts(now, limit)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.inner.prune_expired(now, ttl_seconds)
     }
@@ -1526,5 +1534,390 @@ async fn wait_for_message_renders_synthetic_unread_timeout_alert_with_compact_al
     assert!(
         !rendered.contains("📩 ❮❮❮"),
         "synthetic unread alert must not use generic inbound peer header: {rendered:?}"
+    );
+}
+
+#[tokio::test]
+async fn started_ack_lease_expiry_emits_single_alert_respects_suppression_and_rearms_on_heartbeat()
+{
+    use crate::core::{AckState, AckStatus, AckTimeoutAlertMeta};
+    use crate::protocol::mcp::AckMessageParams;
+
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock.clone(),
+        60,
+        MessagesConfig {
+            default_ack_timeout_seconds: 10,
+            redeliver_on_ack_timeout: true,
+            max_delivery_attempts: 3,
+            default_unread_alert_after_seconds: 0,
+            ..MessagesConfig::default()
+        },
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let send_only_secret =
+        register_session(&broker, "sender-only", Some(RegisterMode::SendOnly)).await;
+    let bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // 1. Send require_ack messages from alice and send-only sender to bob.
+    let m_started = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("Deploy".to_owned()),
+                body: "deploy v2".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    let m_accepted = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                to_session: Some("bob".to_owned()),
+                body: "pre-start only".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    let m_send_only = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("sender-only".to_owned()),
+                session_secret: Some(send_only_secret),
+                to_session: Some("bob".to_owned()),
+                body: "from send-only".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    // Bob drains all three at t = 10_000.
+    let drained = drain_inbox(&broker, "bob", &bob_secret).await;
+    assert_eq!(drained.len(), 3);
+
+    // At t = 12_000: bob starts m_started & m_send_only, and only accepts m_accepted.
+    clock.set_millis(12_000).unwrap();
+    for (id, status) in [
+        (m_started, AckStatus::Started),
+        (m_send_only, AckStatus::Started),
+        (m_accepted, AckStatus::Accepted),
+    ] {
+        broker
+            .ack_message(
+                AckMessageParams {
+                    message_id: id.as_i64(),
+                    status,
+                    note: None,
+                    session_id: Some("bob".to_owned()),
+                    session_secret: Some(bob_secret.clone()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Before renewed deadline (22_000): zero alerts due.
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(21_999))
+            .await
+            .unwrap(),
+        0
+    );
+
+    // At t = 22_000: m_started emits 1 alert to alice; m_send_only is claimed & suppressed; m_accepted is ignored.
+    clock.set_millis(22_000).unwrap();
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(22_000))
+            .await
+            .unwrap(),
+        1
+    );
+    // Repeated tick at t = 23_000 emits 0 (at-most-once per lease).
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(23_000))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let alice_alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(alice_alerts.len(), 1);
+    let alert = &alice_alerts[0];
+    assert_eq!(alert.from_session, sid(BROKER_SYSTEM_SESSION_ID));
+    assert!(!alert.require_ack);
+    assert_eq!(alert.unread_alert_at, None);
+    assert_eq!(
+        AckTimeoutAlertMeta::from_metadata(&alert.metadata),
+        Some(AckTimeoutAlertMeta {
+            original_message_id: m_started,
+            original_to_session: sid("bob"),
+            ack_state: AckState::Started,
+            recipient_status: RecipientStatus::Idle,
+            waited_seconds: 10,
+        })
+    );
+
+    // Heartbeating `started -> started` at t = 25_000 renews deadline to 35_000 and re-arms alerting.
+    clock.set_millis(25_000).unwrap();
+    broker
+        .ack_message(
+            AckMessageParams {
+                message_id: m_started.as_i64(),
+                status: AckStatus::Started,
+                note: Some("resumed".to_owned()),
+                session_id: Some("bob".to_owned()),
+                session_secret: Some(bob_secret),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(34_999))
+            .await
+            .unwrap(),
+        0
+    );
+    clock.set_millis(35_000).unwrap();
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(35_000))
+            .await
+            .unwrap(),
+        1
+    );
+    let second_alerts = drain_inbox(&broker, "alice", &alice_secret).await;
+    assert_eq!(second_alerts.len(), 1);
+    assert_eq!(
+        AckTimeoutAlertMeta::from_metadata(&second_alerts[0].metadata)
+            .unwrap()
+            .original_message_id,
+        m_started
+    );
+}
+
+#[tokio::test]
+async fn ack_timeout_alert_covers_wait_render_suppression_anti_loop_and_multi_batch() {
+    use crate::core::{ALERT_KIND_ACK_TIMEOUT, AckStatus};
+    use crate::protocol::mcp::AckMessageParams;
+
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let broker = build_broker(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        clock.clone(),
+        30,
+        MessagesConfig {
+            default_ack_timeout_seconds: 10,
+            redeliver_on_ack_timeout: false,
+            max_delivery_attempts: 3,
+            default_unread_alert_after_seconds: 0,
+            ..MessagesConfig::default()
+        },
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let exited_secret =
+        register_session(&broker, "exited-sender", Some(RegisterMode::Listen)).await;
+    let bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // 5 started messages from alice to exercise multi-batch claiming (batch_limit = 2).
+    let mut alice_ids = Vec::new();
+    for i in 0..5_i64 {
+        let id = broker
+            .send_message(
+                SendMessageParams {
+                    from_session: Some("alice".to_owned()),
+                    session_secret: Some(alice_secret.clone()),
+                    to_session: Some("bob".to_owned()),
+                    thread_id: Some(format!("Batch-{i}")),
+                    body: format!("job {i}"),
+                    require_ack: Some(true),
+                    ack_timeout_seconds: Some(10),
+                    ..SendMessageParams::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .data
+            .message
+            .unwrap()
+            .id;
+        alice_ids.push(id);
+    }
+
+    // Message from a sender who will exit before the lease lapses (SenderInactive).
+    let exited_msg = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("exited-sender".to_owned()),
+                session_secret: Some(exited_secret),
+                to_session: Some("bob".to_owned()),
+                body: "from exited".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    // Manually injected started messages for SenderUnregistered and SyntheticAlert anti-loop.
+    let (ghost_msg, synthetic_msg) = {
+        let mut store = broker.store.lock().await;
+        let ghost = store
+            .send_message(SendMessageInput {
+                from_session: sid("ghost-sender"),
+                to_session: sid("bob"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "from unregistered".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(10),
+                unread_alert_at: None,
+                now: ts(10_000),
+            })
+            .unwrap()
+            .message
+            .id;
+        let synthetic = store
+            .send_message(SendMessageInput {
+                from_session: sid("alice"),
+                to_session: sid("bob"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "manually tagged ack alert".to_owned(),
+                metadata: BTreeMap::from([(
+                    ALERT_META_KIND_KEY.to_owned(),
+                    ALERT_KIND_ACK_TIMEOUT.to_owned(),
+                )]),
+                require_ack: true,
+                ack_timeout_seconds: Some(10),
+                unread_alert_at: None,
+                now: ts(10_000),
+            })
+            .unwrap()
+            .message
+            .id;
+        (ghost, synthetic)
+    };
+
+    // Bob drains and starts all 8 messages at t = 11_000 (deadline = 21_000).
+    let _ = drain_inbox(&broker, "bob", &bob_secret).await;
+    clock.set_millis(11_000).unwrap();
+    for id in alice_ids
+        .iter()
+        .copied()
+        .chain([exited_msg, ghost_msg, synthetic_msg])
+    {
+        broker
+            .ack_message(
+                AckMessageParams {
+                    message_id: id.as_i64(),
+                    status: AckStatus::Started,
+                    note: None,
+                    session_id: Some("bob".to_owned()),
+                    session_secret: Some(bob_secret.clone()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Mark exited-sender as exited before sweep.
+    {
+        let mut store = broker.store.lock().await;
+        store
+            .mark_session_exited(&sid("exited-sender"), ts(12_000))
+            .unwrap();
+    }
+
+    // Sweep at t = 21_000 with batch_limit = 2 -> enqueues 5 alerts for alice, suppresses exited/ghost/synthetic.
+    clock.set_millis(21_000).unwrap();
+    let enqueued = broker
+        .process_due_ack_expiry_alerts_with_batch_limit(ts(21_000), 2)
+        .await
+        .unwrap();
+    assert_eq!(enqueued, 5);
+
+    // WaitOutcome::into_response renders synthetic ack_timeout_alert via compact alert banner (echo_rendered: true).
+    let (_sid, envelope) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("alice".to_owned()),
+                session_secret: Some(alice_secret),
+                timeout_seconds: Some(0),
+                vendor: None,
+                workspace: None,
+                description: None,
+                mode: None,
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(envelope.data.messages.len(), 5);
+    assert!(envelope.data.echo_rendered);
+    let rendered = envelope.data.rendered.as_deref().unwrap();
+    let expected_first = format!(
+        "⏳ ❯ Ack lease expired after 10s: 🤖·`bob`  🧵·`\"Batch-0\"`  🔖·`{}` (still started, idle)",
+        alice_ids[0]
+    );
+    assert!(
+        rendered.contains(&expected_first),
+        "expected compact ack alert card in rendered wait response, got: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("📩 ❮❮❮"),
+        "synthetic ack alert must not use generic inbound peer header: {rendered:?}"
     );
 }

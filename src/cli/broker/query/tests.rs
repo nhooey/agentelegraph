@@ -311,6 +311,7 @@ fn build_query_table_projects_sessions_messages_threads_and_summary_ir() {
         ack_expired: true,
         unread_alert_at: None,
         unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
     };
     let meta_ir = build_query_table(&QueryResponse::Messages(vec![meta_row.clone()]), false);
     assert_eq!(

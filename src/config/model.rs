@@ -154,7 +154,7 @@ pub struct MessagesConfig {
     /// Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).
     #[schemars(range(min = 1))]
     pub default_ack_timeout_seconds: u64,
-    /// Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
+    /// Opt-in flag to atomically re-queue expired pre-start (`unacked` or `accepted`, never `started`) `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
     pub redeliver_on_ack_timeout: bool,
     /// Maximum total delivery attempts before opt-in ack-timeout redelivery stops and `ack_expired: true` stays surfaced (>= 1).
     #[schemars(range(min = 1))]

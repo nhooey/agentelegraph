@@ -243,7 +243,7 @@ $defs:
         format: uint32
         minimum: 1
       redeliver_on_ack_timeout:
-        description: Opt-in flag to atomically re-queue expired unacknowledged `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
+        description: Opt-in flag to atomically re-queue expired pre-start (`unacked` or `accepted`, never `started`) `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
         type: boolean
       unread_alert_poll_interval_ms:
         description: Upper bound in milliseconds on how often the background unread-alert sweeper polls storage for due deadlines (>= 100).
