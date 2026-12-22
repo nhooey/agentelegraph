@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    ALERT_META_ORIGINAL_MESSAGE_ID_KEY, ALERT_META_ORIGINAL_TO_SESSION_KEY,
-    ALERT_META_RECIPIENT_STATUS_KEY, ALERT_META_WAITED_SECONDS_KEY, MessageId, MessageRecord,
-    RecipientStatus, SessionId, UnreadTimeoutAlertMeta,
+    ALERT_META_ACK_STATE_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+    ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
+    ALERT_META_WAITED_SECONDS_KEY, AckState, AckTimeoutAlertMeta, MessageId, MessageRecord,
+    RecipientStatus, SessionId, UnreadTimeoutAlertMeta, is_ack_timeout_alert_metadata,
 };
 
 use super::card::{CardRenderContext, render_card, thread_badge};
@@ -196,4 +197,212 @@ pub fn format_unread_alert(
 #[must_use]
 pub fn format_unread_alert_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
     format_unread_alert_with_style(msg, fmt, RenderTarget::Plain, None)
+}
+
+fn build_structured_ack_timeout_alert_card(
+    meta: &AckTimeoutAlertMeta,
+    thread_id: Option<&str>,
+    body: &str,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let waited = format_duration_seconds(meta.waited_seconds);
+    let prefix = format!(
+        "{} Ack lease expired after {waited}:",
+        fmt.unread_alert_prefix
+    );
+    let badges = [
+        Some(DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: meta.original_to_session.as_str().to_owned(),
+            style: BadgeStyle::Code,
+        }),
+        thread_badge(thread_id, fmt),
+        Some(DisplayBadge {
+            emoji: fmt.sequence_emoji.clone(),
+            value: meta.original_message_id.to_string(),
+            style: BadgeStyle::Code,
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let raw_lines = normalized_body_lines(body);
+    let body_lines = if raw_lines.len() > 1 {
+        raw_lines.into_iter().map(ToOwned::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+
+    DisplayCard {
+        prefix,
+        badges,
+        suffix: Some(format!(
+            "(still {}, {})",
+            meta.ack_state.as_str(),
+            meta.recipient_status.as_str()
+        )),
+        recipients: None,
+        body_lines,
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+fn build_fallback_ack_timeout_alert_card(
+    message_id: i64,
+    thread_id: Option<&str>,
+    body: &str,
+    metadata: &BTreeMap<String, String>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let prefix = metadata
+        .get(ALERT_META_WAITED_SECONDS_KEY)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or_else(
+            || format!("{} Ack lease expired:", fmt.unread_alert_prefix),
+            |secs| {
+                format!(
+                    "{} Ack lease expired after {}:",
+                    fmt.unread_alert_prefix,
+                    format_duration_seconds(secs)
+                )
+            },
+        );
+
+    let session_badge = metadata
+        .get(ALERT_META_ORIGINAL_TO_SESSION_KEY)
+        .and_then(|raw| SessionId::parse(raw).ok())
+        .map(|session| DisplayBadge {
+            emoji: fmt.session_emoji.clone(),
+            value: session.as_str().to_owned(),
+            style: BadgeStyle::Code,
+        });
+
+    let seq_id = metadata
+        .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .and_then(|id| MessageId::new(id).ok())
+        .map_or(message_id, MessageId::as_i64);
+    let seq_badge = DisplayBadge {
+        emoji: fmt.sequence_emoji.clone(),
+        value: seq_id.to_string(),
+        style: BadgeStyle::Code,
+    };
+
+    let badges = [session_badge, thread_badge(thread_id, fmt), Some(seq_badge)]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let ack_state = metadata
+        .get(ALERT_META_ACK_STATE_KEY)
+        .and_then(|raw| AckState::parse(raw).ok())
+        .map(AckState::as_str);
+    let recipient_status = metadata
+        .get(ALERT_META_RECIPIENT_STATUS_KEY)
+        .and_then(|raw| RecipientStatus::parse(raw).ok())
+        .map(RecipientStatus::as_str);
+    let suffix = match (ack_state, recipient_status) {
+        (Some(ack), Some(status)) => Some(format!("(still {ack}, {status})")),
+        (Some(ack), None) => Some(format!("(still {ack})")),
+        (None, Some(status)) => Some(format!("({status})")),
+        (None, None) => None,
+    };
+
+    DisplayCard {
+        prefix,
+        badges,
+        suffix,
+        recipients: None,
+        body_lines: normalized_body_lines(body)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+        warnings: Vec::new(),
+        underline_when_empty: false,
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for a synthetic ack-timeout alert from raw message fields.
+#[must_use]
+pub fn build_ack_timeout_alert_card_parts(
+    message_id: i64,
+    thread_id: Option<&str>,
+    body: &str,
+    metadata: &BTreeMap<String, String>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    if let Some(meta) = AckTimeoutAlertMeta::from_metadata(metadata) {
+        return build_structured_ack_timeout_alert_card(&meta, thread_id, body, fmt);
+    }
+
+    build_fallback_ack_timeout_alert_card(message_id, thread_id, body, metadata, fmt)
+}
+
+/// Builds a pure [`DisplayCard`] IR for a synthetic ack-timeout alert [`MessageRecord`].
+#[must_use]
+pub fn build_ack_timeout_alert_card(msg: &MessageRecord, fmt: &DisplayFormat) -> DisplayCard {
+    build_ack_timeout_alert_card_parts(
+        msg.id.as_i64(),
+        msg.thread_id.as_deref(),
+        &msg.body,
+        &msg.metadata,
+        fmt,
+    )
+}
+
+/// Builds a pure [`DisplayCard`] IR for any broker-originated synthetic alert
+/// (`unread_timeout_alert` or `ack_timeout_alert`) from raw message fields.
+#[must_use]
+pub fn build_broker_alert_card_parts(
+    message_id: i64,
+    thread_id: Option<&str>,
+    body: &str,
+    metadata: &BTreeMap<String, String>,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    if is_ack_timeout_alert_metadata(metadata) {
+        build_ack_timeout_alert_card_parts(message_id, thread_id, body, metadata, fmt)
+    } else {
+        build_unread_alert_card_parts(message_id, thread_id, body, metadata, fmt)
+    }
+}
+
+/// Builds a pure [`DisplayCard`] IR for any broker-originated synthetic alert [`MessageRecord`].
+#[must_use]
+pub fn build_broker_alert_card(msg: &MessageRecord, fmt: &DisplayFormat) -> DisplayCard {
+    build_broker_alert_card_parts(
+        msg.id.as_i64(),
+        msg.thread_id.as_deref(),
+        &msg.body,
+        &msg.metadata,
+        fmt,
+    )
+}
+
+/// Formats any broker-originated synthetic alert [`MessageRecord`] using [`DisplayFormat`],
+/// [`RenderTarget`], and an optional detected `terminal_width`.
+#[must_use]
+pub fn format_broker_alert_with_style(
+    msg: &MessageRecord,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+    terminal_width: Option<u16>,
+) -> String {
+    render_card(
+        &build_broker_alert_card(msg, fmt),
+        &CardRenderContext {
+            fmt,
+            target,
+            terminal_width,
+        },
+    )
+}
+
+/// Formats any broker-originated synthetic alert [`MessageRecord`] as compact plain text using
+/// [`DisplayFormat`].
+#[must_use]
+pub fn format_broker_alert_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
+    format_broker_alert_with_style(msg, fmt, RenderTarget::Plain, None)
 }

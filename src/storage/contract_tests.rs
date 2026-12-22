@@ -1726,7 +1726,8 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
         .revoke_message(&sid("hank"), m_revoked.id, ts(1_150))
         .unwrap();
 
-    // Acking m_pending_ack while still pending preserves its ack fields through drain_unread.
+    // Acking m_pending_ack while still pending (e.g. after MCP Channel push) atomically promotes
+    // it to Delivered, increments delivery_attempts, prevents revocation, and excludes it from drain_unread.
     let pre_acked = store
         .ack_message(AckMessageInput {
             caller_session: sid("agnes"),
@@ -1736,17 +1737,27 @@ fn contract_ack_message_and_get_message_parity<S: BrokerStore>(make_store: fn() 
             now: ts(1_160),
         })
         .unwrap();
-    assert_eq!(pre_acked.status, DeliveryStatus::Pending);
+    assert_eq!(
+        pre_acked.status,
+        DeliveryStatus::Delivered { at: ts(1_160) }
+    );
+    assert_eq!(pre_acked.delivery_attempts, 1);
     assert_eq!(pre_acked.ack_state, AckState::Accepted);
+    assert_eq!(pre_acked.ack_updated_at_ms, Some(ts(1_160)));
+    assert_eq!(pre_acked.ack_note.as_deref(), Some("seen early"));
+    assert!(matches!(
+        store.revoke_message(&sid("hank"), m_pending_ack.id, ts(1_170)),
+        Err(StorageError::Domain(DomainError::MessageNotRevocable {
+            state: DeliveryState::Delivered,
+            ..
+        }))
+    ));
 
     let drained = store
         .drain_unread(&sid("agnes"), ts(1_200), RedeliveryPolicy::DISABLED)
         .unwrap();
-    assert_eq!(drained.len(), 3);
-    let drained_pre = drained.iter().find(|m| m.id == m_pending_ack.id).unwrap();
-    assert_eq!(drained_pre.ack_state, AckState::Accepted);
-    assert_eq!(drained_pre.ack_updated_at_ms, Some(ts(1_160)));
-    assert_eq!(drained_pre.ack_note.as_deref(), Some("seen early"));
+    assert_eq!(drained.len(), 2);
+    assert!(drained.iter().all(|m| m.id != m_pending_ack.id));
 
     // Unknown message ID -> UnknownMessage.
     let missing = MessageId::new(9_999).unwrap();
@@ -2101,7 +2112,8 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
     assert_eq!(claimed.delivery_attempts, 1);
     assert_eq!(claimed.ack_deadline_at_ms, Some(ts(56_000)));
 
-    store
+    // Accepting at t = 52_000 renews the 5s lease deadline to 57_000.
+    let accepted = store
         .ack_message(AckMessageInput {
             caller_session: sid("agnes"),
             message_id: acked_msg.id,
@@ -2110,12 +2122,205 @@ fn contract_ack_lease_expiry_and_bounded_redelivery_parity<S: BrokerStore>(make_
             now: ts(52_000),
         })
         .unwrap();
-    let after_ack_drain = store
-        .drain_unread(&sid("agnes"), ts(60_000), RedeliveryPolicy::enabled(3))
+    assert_eq!(accepted.ack_deadline_at_ms, Some(ts(57_000)));
+    let before_renewed_expiry = store
+        .drain_unread(&sid("agnes"), ts(56_999), RedeliveryPolicy::enabled(3))
         .unwrap();
-    assert!(after_ack_drain.is_empty());
+    assert!(before_renewed_expiry.is_empty());
     let loaded_acked = store.get_message(&sid("hank"), acked_msg.id).unwrap();
-    assert!(!loaded_acked.is_ack_expired(ts(60_000)));
+    assert!(!loaded_acked.is_ack_expired(ts(56_999)));
+    assert!(loaded_acked.is_ack_expired(ts(57_000)));
+
+    // Crashing after `accepted` past the renewed deadline (57_000) requeues cleanly with ack_state reset to Unacked.
+    let redelivered_after_accepted = store
+        .drain_unread(&sid("agnes"), ts(58_000), RedeliveryPolicy::enabled(3))
+        .unwrap();
+    assert_eq!(redelivered_after_accepted.len(), 1);
+    assert_eq!(redelivered_after_accepted[0].id, acked_msg.id);
+    assert_eq!(redelivered_after_accepted[0].ack_state, AckState::Unacked);
+    assert_eq!(redelivered_after_accepted[0].ack_updated_at_ms, None);
+    assert_eq!(redelivered_after_accepted[0].ack_note, None);
+    assert_eq!(redelivered_after_accepted[0].delivery_attempts, 2);
+    assert_eq!(
+        redelivered_after_accepted[0].ack_deadline_at_ms,
+        Some(ts(63_000))
+    );
+
+    // Transitioning to `started` renews the deadline (and repeated `started` heartbeats renew again).
+    let started_1 = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: acked_msg.id,
+            status: AckStatus::Started,
+            note: Some("step 1".to_owned()),
+            now: ts(59_000),
+        })
+        .unwrap();
+    assert_eq!(started_1.ack_deadline_at_ms, Some(ts(64_000)));
+    let started_2 = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: acked_msg.id,
+            status: AckStatus::Started,
+            note: Some("step 2".to_owned()),
+            now: ts(61_000),
+        })
+        .unwrap();
+    assert_eq!(started_2.ack_deadline_at_ms, Some(ts(66_000)));
+    assert!(
+        store
+            .claim_due_ack_expiry_alerts(ts(65_999), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once the `started` lease lapses at 66_000, it is NEVER auto-requeued even when redelivery is enabled,
+    // `is_ack_expired` is true, and `claim_due_ack_expiry_alerts` claims it atomically once.
+    assert!(
+        store
+            .drain_unread(&sid("agnes"), ts(66_000), RedeliveryPolicy::enabled(3))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .drain_matching_reply(
+                &sid("agnes"),
+                &sid("hank"),
+                Some("ReplyLease"),
+                ts(50_000),
+                ts(66_000),
+                RedeliveryPolicy::enabled(3),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let expired_started = store.get_message(&sid("hank"), acked_msg.id).unwrap();
+    assert!(expired_started.is_ack_expired(ts(66_000)));
+    assert_eq!(expired_started.ack_state, AckState::Started);
+    assert_eq!(expired_started.delivery_attempts, 2);
+
+    let claimed_alerts = store.claim_due_ack_expiry_alerts(ts(66_000), 10).unwrap();
+    assert_eq!(claimed_alerts.len(), 1);
+    assert_eq!(claimed_alerts[0].id, acked_msg.id);
+    assert_eq!(claimed_alerts[0].ack_expiry_alert_sent_at, Some(ts(66_000)));
+    assert!(
+        store
+            .claim_due_ack_expiry_alerts(ts(66_500), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Transitioning to terminal `finished` clears ack_deadline_at_ms so ack_expired stays false,
+    // while preserving the historical `ack_expiry_alert_sent_at` audit timestamp.
+    let finished = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: acked_msg.id,
+            status: AckStatus::Finished,
+            note: Some("done".to_owned()),
+            now: ts(67_000),
+        })
+        .unwrap();
+    assert_eq!(finished.ack_deadline_at_ms, None);
+    assert!(!finished.is_ack_expired(ts(999_000)));
+    assert_eq!(finished.ack_expiry_alert_sent_at, Some(ts(66_000)));
+
+    // 8b. Acknowledging a still-pending require_ack message (e.g. Claude MCP Channel push) promotes
+    //     it to Delivered, arms its lease deadline, prevents unread alerts/revoke, and fires ack-expiry alert.
+    let pushed_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("ChannelPush".to_owned()),
+            idempotency_key: None,
+            body: "pushed via channel".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            unread_alert_at: Some(ts(68_500)),
+            now: ts(68_000),
+        })
+        .unwrap()
+        .message;
+    let pushed_started = store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: pushed_msg.id,
+            status: AckStatus::Started,
+            note: Some("picked up from push".to_owned()),
+            now: ts(68_100),
+        })
+        .unwrap();
+    assert_eq!(
+        pushed_started.status,
+        DeliveryStatus::Delivered { at: ts(68_100) }
+    );
+    assert_eq!(pushed_started.delivery_attempts, 1);
+    assert_eq!(pushed_started.ack_deadline_at_ms, Some(ts(73_100)));
+    assert!(
+        store
+            .claim_due_unread_alerts(ts(69_000), 10)
+            .unwrap()
+            .is_empty()
+    );
+    let pushed_claimed = store.claim_due_ack_expiry_alerts(ts(73_100), 10).unwrap();
+    assert_eq!(pushed_claimed.len(), 1);
+    assert_eq!(pushed_claimed[0].id, pushed_msg.id);
+
+    // 8c. drain_matching_reply requeues an expired `accepted` message cleanly, resetting ack fields.
+    let reply_accepted = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: Some("ReplyAcceptedReset".to_owned()),
+            idempotency_key: None,
+            body: "accepted then crashed".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            unread_alert_at: None,
+            now: ts(69_000),
+        })
+        .unwrap()
+        .message;
+    let _ = store
+        .drain_matching_reply(
+            &sid("agnes"),
+            &sid("hank"),
+            Some("ReplyAcceptedReset"),
+            ts(69_000),
+            ts(69_100),
+            RedeliveryPolicy::enabled(3),
+        )
+        .unwrap()
+        .expect("first reply delivery");
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: reply_accepted.id,
+            status: AckStatus::Accepted,
+            note: Some("pre-crash note".to_owned()),
+            now: ts(69_200),
+        })
+        .unwrap();
+    let redelivered_reply = store
+        .drain_matching_reply(
+            &sid("agnes"),
+            &sid("hank"),
+            Some("ReplyAcceptedReset"),
+            ts(69_000),
+            ts(74_200),
+            RedeliveryPolicy::enabled(3),
+        )
+        .unwrap()
+        .expect("expired accepted reply must requeue cleanly");
+    assert_eq!(redelivered_reply.id, reply_accepted.id);
+    assert_eq!(redelivered_reply.delivery_attempts, 2);
+    assert_eq!(redelivered_reply.ack_state, AckState::Unacked);
+    assert_eq!(redelivered_reply.ack_updated_at_ms, None);
+    assert_eq!(redelivered_reply.ack_note, None);
+    assert_eq!(redelivered_reply.ack_deadline_at_ms, Some(ts(79_200)));
 
     // 9. drain_matching_reply redelivers only the matching expired message, leaving unrelated expired messages untouched.
     let other_msg = store
@@ -2273,7 +2478,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
         .revoke_message(&sid("ops"), m4_revoked.id, ts(12_500))
         .unwrap();
 
-    // In-flight require_ack (started) + expired require_ack + terminal finished require_ack.
+    // In-flight require_ack (started, renewed deadline > now) + expired require_ack + terminal finished require_ack.
     let m5_started = store
         .send_message(SendMessageInput {
             from_session: sid("hank"),
@@ -2283,7 +2488,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
             body: "CONTRACT_SECRET_5".to_owned(),
             metadata: BTreeMap::new(),
             require_ack: true,
-            ack_timeout_seconds: Some(30),
+            ack_timeout_seconds: Some(60),
             unread_alert_at: None,
             now: ts(20_000),
         })

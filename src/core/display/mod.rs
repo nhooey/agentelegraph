@@ -28,15 +28,16 @@ mod wrap;
 mod tests;
 
 use crate::core::model::{
-    ClientVendor, MessageRecord, RecipientStatus, RegisterMode, TimestampMs,
-    is_unread_timeout_alert,
+    ClientVendor, MessageRecord, RecipientStatus, RegisterMode, TimestampMs, is_broker_alert,
 };
 
 use self::format::format_denoted_field;
 
 pub use self::activity::format_activity_snapshot;
 pub use self::alert::{
-    build_unread_alert_card, build_unread_alert_card_parts, format_unread_alert,
+    build_ack_timeout_alert_card, build_ack_timeout_alert_card_parts, build_broker_alert_card,
+    build_broker_alert_card_parts, build_unread_alert_card, build_unread_alert_card_parts,
+    format_broker_alert_plain_with_style, format_broker_alert_with_style, format_unread_alert,
     format_unread_alert_plain_with_style, format_unread_alert_with_style,
 };
 pub use self::awareness::{
@@ -172,10 +173,10 @@ impl<'a> From<&'a MessageRecord> for InboundMessageSummary<'a> {
 
 /// Formats an inbound message as plain text using the provided [`DisplayFormat`].
 ///
-/// Synthetic unread-timeout alert records are routed through [`format_unread_alert_plain_with_style`].
+/// Synthetic broker alert records are routed through [`format_broker_alert_plain_with_style`].
 pub fn format_inbound_plain_with_style(msg: &MessageRecord, fmt: &DisplayFormat) -> String {
-    if is_unread_timeout_alert(msg) {
-        return format_unread_alert_plain_with_style(msg, fmt);
+    if is_broker_alert(msg) {
+        return format_broker_alert_plain_with_style(msg, fmt);
     }
     format_inbound_plain_summary_with_style(&InboundMessageSummary::from(msg), fmt)
 }
@@ -228,7 +229,7 @@ pub fn format_inbound_plain_summary_with_style(
 /// `delivered_at.unwrap_or(now)`) using [`DisplayFormat`], [`RenderTarget`], and an
 /// optional detected `terminal_width`.
 ///
-/// Synthetic unread-timeout alert records are routed through [`format_unread_alert_with_style`].
+/// Synthetic broker alert records are routed through [`format_broker_alert_with_style`].
 pub fn format_inbound_message_with_style(
     msg: &MessageRecord,
     now: TimestampMs,
@@ -236,8 +237,8 @@ pub fn format_inbound_message_with_style(
     target: RenderTarget,
     terminal_width: Option<u16>,
 ) -> String {
-    if is_unread_timeout_alert(msg) {
-        return format_unread_alert_with_style(msg, fmt, target, terminal_width);
+    if is_broker_alert(msg) {
+        return format_broker_alert_with_style(msg, fmt, target, terminal_width);
     }
     let sent_age = format_relative_age(msg.status.delivered_at().unwrap_or(now), msg.created_at);
     format_message_card(

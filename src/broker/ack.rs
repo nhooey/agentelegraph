@@ -8,7 +8,8 @@ use super::service::{BrokerError, BrokerService};
 
 impl BrokerService {
     /// Transitions a message's recipient acknowledgment status (`accepted`, `started`, `finished`,
-    /// `failed`) without mutating its delivery state or draining any queues.
+    /// `failed`), atomically promoting a still-`pending` message (such as one pushed via MCP
+    /// Channels) to `delivered` without draining other queued messages.
     ///
     /// Enforces `session_secret` / bound-session authentication and recipient-only (`to_session`)
     /// authorization.

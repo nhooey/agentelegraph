@@ -45,6 +45,7 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         ack_expired: false,
         unread_alert_at: None,
         unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
     }
 }
 
@@ -1541,4 +1542,101 @@ mod layout_proptests {
             prop_assert_eq!(display_width_str(divider), expected_divider_width);
         }
     }
+}
+
+#[test]
+fn ack_timeout_alert_ir_covers_structured_multiline_and_fallback_metadata() {
+    use crate::core::model::{
+        ALERT_KIND_ACK_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_TO_SESSION_KEY, AckState,
+        AckTimeoutAlertMeta, RecipientStatus,
+    };
+
+    let fmt = shipped_display_format();
+    let meta = AckTimeoutAlertMeta {
+        original_message_id: MessageId::new(42).unwrap(),
+        original_to_session: SessionId::parse("agnes").unwrap(),
+        ack_state: AckState::Started,
+        recipient_status: RecipientStatus::Stale,
+        waited_seconds: 120,
+    };
+    let mut msg = sample_message(
+        99,
+        "agentelegraph",
+        Some("Deploy"),
+        "Ack lease expired after 2m: message #42 to \"agnes\" is still started (recipient status: stale).",
+    );
+    msg.metadata = meta.to_metadata();
+
+    let card = build_broker_alert_card(&msg, &fmt);
+    assert_eq!(
+        card.prefix,
+        format!("{} Ack lease expired after 2m:", fmt.unread_alert_prefix)
+    );
+    assert_eq!(card.badges.len(), 3);
+    assert_eq!(card.badges[0].value, "agnes");
+    assert_eq!(card.badges[1].value, "Deploy");
+    assert_eq!(card.badges[2].value, "42");
+    assert_eq!(card.suffix.as_deref(), Some("(still started, stale)"));
+    assert!(card.body_lines.is_empty());
+
+    let plain = format_inbound_plain_with_style(&msg, &fmt);
+    assert_eq!(
+        plain,
+        "⏳ ❯ Ack lease expired after 2m: 🤖·agnes  🧵·\"Deploy\"  🔖·42 (still started, stale)"
+    );
+
+    // Multiline detail preserves lines verbatim.
+    msg.body = "line 1\nline 2".to_owned();
+    let multiline_card = build_ack_timeout_alert_card(&msg, &fmt);
+    assert_eq!(multiline_card.body_lines, vec!["line 1", "line 2"]);
+
+    // Partial metadata falls back gracefully without panicking.
+    let partial = BTreeMap::from([
+        (
+            ALERT_META_KIND_KEY.to_owned(),
+            ALERT_KIND_ACK_TIMEOUT.to_owned(),
+        ),
+        (
+            ALERT_META_ORIGINAL_TO_SESSION_KEY.to_owned(),
+            "agnes".to_owned(),
+        ),
+    ]);
+    let fallback = build_broker_alert_card_parts(77, None, "stalled worker", &partial, &fmt);
+    assert_eq!(
+        fallback.prefix,
+        format!("{} Ack lease expired:", fmt.unread_alert_prefix)
+    );
+    assert_eq!(fallback.badges.len(), 2);
+    assert_eq!(fallback.badges[0].value, "agnes");
+    assert_eq!(fallback.badges[1].value, "77");
+    assert_eq!(fallback.suffix, None);
+    assert_eq!(fallback.body_lines, vec!["stalled worker"]);
+
+    // Tool-card JSON envelope (`build_inbound_card`) renders ack_timeout_alert via alert IR.
+    let wait_envelope = serde_json::json!({
+        "messages": [{
+            "id": 99,
+            "from_session": "agentelegraph",
+            "to_session": "hank",
+            "thread_id": "Deploy",
+            "body": "Ack lease expired after 2m: message #42 to \"agnes\" is still started (recipient status: stale).",
+            "metadata": meta.to_metadata(),
+            "created_at": 1_700_000_000_000_i64,
+            "delivered_at": 1_700_000_001_000_i64,
+        }],
+        "timed_out": false,
+        "cancelled": false
+    });
+    let tool_rendered = format_tool_result_card(
+        "wait",
+        &wait_envelope,
+        &fmt,
+        RenderTarget::Plain,
+        1_700_000_002_000,
+    )
+    .expect("tool card must render ack_timeout_alert");
+    assert_eq!(
+        tool_rendered,
+        "⏳ ❯ Ack lease expired after 2m: 🤖·agnes  🧵·\"Deploy\"  🔖·42 (still started, stale)"
+    );
 }

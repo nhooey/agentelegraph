@@ -200,6 +200,12 @@ impl AckState {
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Finished | Self::Failed)
     }
+
+    /// Returns `true` when an expired lease in this acknowledgment state may be auto-requeued
+    /// (`unacked` or `accepted`; never `started`, `finished`, or `failed`).
+    pub const fn is_requeueable_on_timeout(self) -> bool {
+        matches!(self, Self::Unacked | Self::Accepted)
+    }
 }
 
 impl fmt::Display for AckState {
@@ -289,8 +295,8 @@ pub fn validate_ack_note(raw: Option<&str>) -> Result<Option<String>, DomainErro
 ///
 /// Valid transitions (when `delivery_state != DeliveryState::Revoked`):
 /// - `unacked` -> `accepted` | `started` | `finished` | `failed`
-/// - `accepted` -> `started` | `finished` | `failed`
-/// - `started` -> `finished` | `failed`
+/// - `accepted` -> `accepted` | `started` | `finished` | `failed`
+/// - `started` -> `started` | `finished` | `failed`
 /// - Terminal `finished` and `failed` reject all further transitions.
 pub fn validate_ack_transition(
     delivery_state: DeliveryState,
@@ -314,8 +320,11 @@ pub fn validate_ack_transition(
             AckStatus::Accepted | AckStatus::Started | AckStatus::Finished | AckStatus::Failed
         ) | (
             AckState::Accepted,
+            AckStatus::Accepted | AckStatus::Started | AckStatus::Finished | AckStatus::Failed
+        ) | (
+            AckState::Started,
             AckStatus::Started | AckStatus::Finished | AckStatus::Failed
-        ) | (AckState::Started, AckStatus::Finished | AckStatus::Failed)
+        )
     );
 
     if allowed {
@@ -385,12 +394,17 @@ impl RedeliveryPolicy {
         }
     }
 
-    /// Returns `true` when `msg` is an expired, unacknowledged `require_ack` delivered message
-    /// still below `max_delivery_attempts` and eligible for atomic pre-drain re-queueing at `now`.
+    /// Returns `true` when `msg` is an expired, pre-start (`unacked` or `accepted`) `require_ack`
+    /// delivered message still below `max_delivery_attempts` and eligible for atomic pre-drain
+    /// re-queueing at `now`.
+    ///
+    /// Messages in `started` are never auto-requeued even when `redeliver_on_ack_timeout` is
+    /// enabled, preventing duplicate execution of in-progress side effects.
     #[must_use]
     pub const fn should_requeue(&self, msg: &MessageRecord, now: TimestampMs) -> bool {
         self.redeliver_on_ack_timeout
             && matches!(msg.status, DeliveryStatus::Delivered { .. })
+            && msg.ack_state.is_requeueable_on_timeout()
             && msg.is_ack_expired(now)
             && msg.delivery_attempts < self.max_delivery_attempts
     }
@@ -470,17 +484,40 @@ pub fn compute_ack_deadline(
     }
 }
 
-/// Computes purely whether a `require_ack` message is still unacknowledged at or past its
-/// delivery-assigned acknowledgment deadline at `now`.
+/// Computes the updated `ack_deadline_at_ms` for a message in `delivery_state` with
+/// `next_ack_state` at `now`.
+///
+/// - Only delivered, non-terminal (`unacked`, `accepted`, `started`) `require_ack` messages
+///   carry an active lease deadline (`now + ack_timeout_seconds`).
+/// - Pending, revoked, and terminal (`finished`, `failed`) states clear the deadline to `None`.
+#[must_use]
+pub fn next_ack_deadline_on_ack(
+    delivery_state: DeliveryState,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+    next_ack_state: AckState,
+    now: TimestampMs,
+) -> Option<TimestampMs> {
+    if !matches!(delivery_state, DeliveryState::Delivered) || next_ack_state.is_terminal() {
+        None
+    } else {
+        compute_ack_deadline(require_ack, ack_timeout_seconds, now)
+    }
+}
+
+/// Computes purely whether a delivered `require_ack` message is in a non-terminal acknowledgment
+/// state (`unacked`, `accepted`, or `started`) at or past its acknowledgment deadline at `now`.
 #[must_use]
 pub const fn is_ack_lease_expired(
+    delivery_state: DeliveryState,
     require_ack: bool,
     ack_state: AckState,
     ack_deadline_at_ms: Option<TimestampMs>,
     now: TimestampMs,
 ) -> bool {
-    require_ack
-        && matches!(ack_state, AckState::Unacked)
+    matches!(delivery_state, DeliveryState::Delivered)
+        && require_ack
+        && !ack_state.is_terminal()
         && match ack_deadline_at_ms {
             Some(deadline) => now.as_i64() >= deadline.as_i64(),
             None => false,
@@ -533,17 +570,24 @@ pub const ALERT_META_KIND_KEY: &str = "agentelegraph.kind";
 /// Metadata value for [`ALERT_META_KIND_KEY`] identifying a synthetic unread-timeout alert.
 pub const ALERT_KIND_UNREAD_TIMEOUT: &str = "unread_timeout_alert";
 
-/// Metadata key recording the original pending message ID that triggered an unread-timeout alert.
+/// Metadata value for [`ALERT_META_KIND_KEY`] identifying a synthetic ack-timeout alert
+/// emitted when a `started` message's acknowledgment lease expires.
+pub const ALERT_KIND_ACK_TIMEOUT: &str = "ack_timeout_alert";
+
+/// Metadata key recording the original pending message ID that triggered an alert.
 pub const ALERT_META_ORIGINAL_MESSAGE_ID_KEY: &str = "agentelegraph.original_message_id";
 
-/// Metadata key recording the original recipient session ID whose message remained unread.
+/// Metadata key recording the original recipient session ID whose message triggered an alert.
 pub const ALERT_META_ORIGINAL_TO_SESSION_KEY: &str = "agentelegraph.original_to_session";
 
 /// Metadata key recording the original recipient's live [`RecipientStatus`] when the alert fired.
 pub const ALERT_META_RECIPIENT_STATUS_KEY: &str = "agentelegraph.recipient_status";
 
-/// Metadata key recording whole elapsed seconds between original `created_at` and alert firing.
+/// Metadata key recording whole elapsed seconds when the alert fired.
 pub const ALERT_META_WAITED_SECONDS_KEY: &str = "agentelegraph.waited_seconds";
+
+/// Metadata key recording the original message's [`AckState`] when an ack-timeout alert fired.
+pub const ALERT_META_ACK_STATE_KEY: &str = "agentelegraph.ack_state";
 
 /// Structured metadata carried by broker-originated synthetic unread-timeout alert records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -621,4 +665,102 @@ pub fn is_unread_timeout_alert_metadata(metadata: &BTreeMap<String, String>) -> 
 #[must_use]
 pub fn is_unread_timeout_alert(msg: &MessageRecord) -> bool {
     is_unread_timeout_alert_metadata(&msg.metadata)
+}
+
+/// Structured metadata carried by broker-originated synthetic ack-timeout alert records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AckTimeoutAlertMeta {
+    pub original_message_id: MessageId,
+    pub original_to_session: SessionId,
+    pub ack_state: AckState,
+    pub recipient_status: RecipientStatus,
+    pub waited_seconds: u64,
+}
+
+impl AckTimeoutAlertMeta {
+    /// Serializes this alert payload into canonical `BTreeMap<String, String>` message metadata.
+    #[must_use]
+    pub fn to_metadata(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                ALERT_META_KIND_KEY.to_owned(),
+                ALERT_KIND_ACK_TIMEOUT.to_owned(),
+            ),
+            (
+                ALERT_META_ORIGINAL_MESSAGE_ID_KEY.to_owned(),
+                self.original_message_id.to_string(),
+            ),
+            (
+                ALERT_META_ORIGINAL_TO_SESSION_KEY.to_owned(),
+                self.original_to_session.as_str().to_owned(),
+            ),
+            (
+                ALERT_META_ACK_STATE_KEY.to_owned(),
+                self.ack_state.as_str().to_owned(),
+            ),
+            (
+                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
+                self.recipient_status.as_str().to_owned(),
+            ),
+            (
+                ALERT_META_WAITED_SECONDS_KEY.to_owned(),
+                self.waited_seconds.to_string(),
+            ),
+        ])
+    }
+
+    /// Parses structured ack-timeout alert metadata from a message's metadata map,
+    /// returning `None` when the record is not a valid ack-timeout alert.
+    #[must_use]
+    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Option<Self> {
+        if !is_ack_timeout_alert_metadata(metadata) {
+            return None;
+        }
+        let original_message_id = metadata
+            .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)?
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| MessageId::new(id).ok())?;
+        let original_to_session =
+            SessionId::parse(metadata.get(ALERT_META_ORIGINAL_TO_SESSION_KEY)?.as_str()).ok()?;
+        let ack_state = AckState::parse(metadata.get(ALERT_META_ACK_STATE_KEY)?.as_str()).ok()?;
+        let recipient_status =
+            RecipientStatus::parse(metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str()).ok()?;
+        let waited_seconds = metadata
+            .get(ALERT_META_WAITED_SECONDS_KEY)?
+            .parse::<u64>()
+            .ok()?;
+        Some(Self {
+            original_message_id,
+            original_to_session,
+            ack_state,
+            recipient_status,
+            waited_seconds,
+        })
+    }
+}
+
+/// Returns `true` when `metadata` is tagged as a synthetic ack-timeout alert.
+#[must_use]
+pub fn is_ack_timeout_alert_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    metadata.get(ALERT_META_KIND_KEY).map(String::as_str) == Some(ALERT_KIND_ACK_TIMEOUT)
+}
+
+/// Returns `true` when `msg` is tagged as a synthetic ack-timeout alert.
+#[must_use]
+pub fn is_ack_timeout_alert(msg: &MessageRecord) -> bool {
+    is_ack_timeout_alert_metadata(&msg.metadata)
+}
+
+/// Returns `true` when `metadata` is tagged as any broker-originated synthetic alert
+/// (`unread_timeout_alert` or `ack_timeout_alert`).
+#[must_use]
+pub fn is_broker_alert_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    is_unread_timeout_alert_metadata(metadata) || is_ack_timeout_alert_metadata(metadata)
+}
+
+/// Returns `true` when `msg` is tagged as any broker-originated synthetic alert.
+#[must_use]
+pub fn is_broker_alert(msg: &MessageRecord) -> bool {
+    is_broker_alert_metadata(&msg.metadata)
 }

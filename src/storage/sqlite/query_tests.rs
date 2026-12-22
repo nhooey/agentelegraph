@@ -501,7 +501,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
         .drain_unread(&sid("worker-a"), ts(150_000), RedeliveryPolicy::DISABLED)
         .unwrap();
 
-    // msg2: delivered to worker-a and acknowledged as started.
+    // msg2: delivered to worker-a and acknowledged as started (renewed deadline = 170_000 + 40_000 = 210_000 > now = 200_000).
     let m2 = send_msg(
         &mut store,
         "coord",
@@ -509,7 +509,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
         Some("deploy-2"),
         "secret-2",
         160_000,
-        Some(10),
+        Some(40),
     );
     store
         .drain_unread(&sid("worker-a"), ts(165_000), RedeliveryPolicy::DISABLED)
@@ -1705,4 +1705,150 @@ fn messages_query_and_caller_awareness_project_unread_alert_timestamps() {
         awareness_after.pending_outbound[0].unread_alert_sent_at,
         Some(ts(35_000))
     );
+}
+
+#[test]
+fn query_messages_and_threads_reflect_expired_accepted_started_and_ack_expiry_alert_sent_at() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    register_session(
+        &mut store,
+        "coord",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+    register_session(
+        &mut store,
+        "worker",
+        ClientVendor::Known(Harness::Codex),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+
+    let m_accepted = send_msg(
+        &mut store,
+        "coord",
+        "worker",
+        Some("LeaseThread"),
+        "accepted work",
+        10_000,
+        Some(10),
+    );
+    let m_started = send_msg(
+        &mut store,
+        "coord",
+        "worker",
+        Some("LeaseThread"),
+        "started work",
+        10_100,
+        Some(10),
+    );
+    let m_finished = send_msg(
+        &mut store,
+        "coord",
+        "worker",
+        Some("LeaseThread"),
+        "finished work",
+        10_200,
+        Some(10),
+    );
+
+    store
+        .drain_unread(&sid("worker"), ts(11_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+
+    // Accept at 12_000 -> deadline 22_000; start at 13_000 -> deadline 23_000; finish at 14_000 -> deadline None.
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("worker"),
+            message_id: m_accepted,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(12_000),
+        })
+        .unwrap();
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("worker"),
+            message_id: m_started,
+            status: AckStatus::Started,
+            note: None,
+            now: ts(13_000),
+        })
+        .unwrap();
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("worker"),
+            message_id: m_finished,
+            status: AckStatus::Finished,
+            note: None,
+            now: ts(14_000),
+        })
+        .unwrap();
+
+    // Claim due ack expiry alert at 25_000 -> claims only m_started.
+    let claimed = store.claim_due_ack_expiry_alerts(ts(25_000), 10).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, m_started);
+
+    let ctx = StorageQueryContext::new(ts(25_000), 300);
+
+    let QueryResponse::Messages(expired_rows) = store
+        .query(
+            &Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    ack_expired: Some(true),
+                    ..MessageFilter::default()
+                }),
+                sort: Some(QuerySort::CreatedAsc),
+                ..Query::default()
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let expired_ids: Vec<MessageId> = expired_rows.iter().map(|r| r.id).collect();
+    assert_eq!(expired_ids, vec![m_accepted, m_started]);
+    assert_eq!(expired_rows[0].ack_expiry_alert_sent_at, None);
+    assert_eq!(expired_rows[1].ack_expiry_alert_sent_at, Some(ts(25_000)));
+
+    let QueryResponse::Messages(not_expired_rows) = store
+        .query(
+            &Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    ack_expired: Some(false),
+                    ..MessageFilter::default()
+                }),
+                sort: Some(QuerySort::CreatedAsc),
+                ..Query::default()
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let not_expired_ids: Vec<MessageId> = not_expired_rows.iter().map(|r| r.id).collect();
+    assert_eq!(not_expired_ids, vec![m_finished]);
+
+    let QueryResponse::Threads(threads) = store
+        .query(
+            &Query {
+                view: QueryView::Threads,
+                ..Query::default()
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Threads response");
+    };
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].ack_expired_count, 2);
 }

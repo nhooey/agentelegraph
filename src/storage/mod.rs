@@ -268,6 +268,16 @@ pub trait BrokerStore: Send {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError>;
 
+    /// Atomically selects up to `limit` delivered `require_ack` messages in `AckState::Started`
+    /// whose `ack_deadline_at_ms <= now` and `ack_expiry_alert_sent_at` is `None`, ordered by
+    /// `(ack_deadline_at_ms ASC, id ASC)`, records `ack_expiry_alert_sent_at = Some(now)`, and
+    /// returns the claimed records.
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError>;
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError>;
 
     fn load_mcp_session(
@@ -458,6 +468,16 @@ impl BrokerStore for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         let outcome = self.state.claim_due_unread_alerts(now, limit);
+        self.state = outcome.state;
+        Ok(outcome.claimed)
+    }
+
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        let outcome = self.state.claim_due_ack_expiry_alerts(now, limit);
         self.state = outcome.state;
         Ok(outcome.claimed)
     }

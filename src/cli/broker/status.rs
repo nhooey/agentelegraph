@@ -214,6 +214,7 @@ mod tests {
                 ack_expired: false,
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
             },
         };
         let rendered = format_message_status(&resp);

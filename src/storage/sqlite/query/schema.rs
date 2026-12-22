@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use sea_query::extension::sqlite::SqliteExpr;
 use sea_query::{CaseStatement, Condition, Expr, ExprTrait, Func, Iden};
 
-use crate::core::{AckState, RecipientStatus, SessionId, TimestampMs};
+use crate::core::{AckState, DeliveryState, RecipientStatus, SessionId, TimestampMs};
 use crate::storage::StorageError;
 
 /// SQLite `sessions` table and columns.
@@ -79,6 +79,7 @@ pub(super) enum Messages {
     DeliveryAttempts,
     UnreadAlertAtMs,
     UnreadAlertSentAtMs,
+    AckExpiryAlertSentAtMs,
 }
 
 impl Messages {
@@ -105,6 +106,7 @@ impl Messages {
             Self::DeliveryAttempts => "delivery_attempts",
             Self::UnreadAlertAtMs => "unread_alert_at_ms",
             Self::UnreadAlertSentAtMs => "unread_alert_sent_at_ms",
+            Self::AckExpiryAlertSentAtMs => "ack_expiry_alert_sent_at_ms",
         }
     }
 }
@@ -278,8 +280,12 @@ pub(super) fn eq_or_in_strs(expr: Expr, values: &[&str]) -> Expr {
 #[must_use]
 pub(super) fn ack_expired_condition(msg_alias: TableAlias, now_ms: i64) -> Condition {
     Condition::all()
+        .add(Expr::col((msg_alias, Messages::DeliveryState)).eq(DeliveryState::Delivered.as_str()))
         .add(Expr::col((msg_alias, Messages::RequireAck)).eq(1i64))
-        .add(Expr::col((msg_alias, Messages::AckState)).eq(AckState::Unacked.as_str()))
+        .add(
+            Expr::col((msg_alias, Messages::AckState))
+                .is_not_in([AckState::Finished.as_str(), AckState::Failed.as_str()]),
+        )
         .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).is_not_null())
         .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).lte(now_ms))
 }
@@ -288,8 +294,12 @@ pub(super) fn ack_expired_condition(msg_alias: TableAlias, now_ms: i64) -> Condi
 #[must_use]
 pub(super) fn ack_not_expired_condition(msg_alias: TableAlias, now_ms: i64) -> Condition {
     Condition::any()
+        .add(Expr::col((msg_alias, Messages::DeliveryState)).ne(DeliveryState::Delivered.as_str()))
         .add(Expr::col((msg_alias, Messages::RequireAck)).eq(0i64))
-        .add(Expr::col((msg_alias, Messages::AckState)).ne(AckState::Unacked.as_str()))
+        .add(
+            Expr::col((msg_alias, Messages::AckState))
+                .is_in([AckState::Finished.as_str(), AckState::Failed.as_str()]),
+        )
         .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).is_null())
         .add(Expr::col((msg_alias, Messages::AckDeadlineAtMs)).gt(now_ms))
 }

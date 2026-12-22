@@ -450,18 +450,19 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
     assert_eq!(items1[1]["id"], m_acked_id);
     assert_eq!(items1[1]["delivery_attempts"], 1);
 
-    // Agnes acknowledges m_acked at t0 + 2_000, then crashes without acknowledging m_crash.
+    // Agnes acknowledges m_acked as `finished` at t0 + 2_000, then crashes without acknowledging m_crash.
     clock.set_millis(t0 + 2_000).unwrap();
-    agnes
+    let finished_resp = agnes
         .call_tool(
             "ack",
             json!({
                 "message_id": m_acked_id,
-                "status": "accepted",
-                "note": "started safely"
+                "status": "finished",
+                "note": "completed safely"
             }),
         )
         .await;
+    assert!(finished_resp["message"]["ack_deadline_at_ms"].is_null());
     drop(agnes);
 
     // Advance past 10s lease expiry (t0 + 10_000).
@@ -484,7 +485,8 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .unwrap()
         .message;
     assert!(!acked_safe.ack_expired);
-    assert_eq!(acked_safe.ack_state, AckState::Accepted);
+    assert_eq!(acked_safe.ack_state, AckState::Finished);
+    assert_eq!(acked_safe.ack_deadline_at_ms, None);
 
     // Attempt 2: agnes reconnects and drains -> ONLY m_crash is redelivered with delivery_attempts = 2.
     let d2 = http
@@ -599,4 +601,267 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
     assert_eq!(reloaded.delivery_attempts, 3);
     assert!(reloaded.ack_expired);
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_ack_lease_renewal_pre_start_requeue_and_started_lapse_sender_alert() {
+    use std::collections::BTreeMap;
+
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use agentelegraph::broker::{BrokerOptions, BrokerService};
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::core::{AckTimeoutAlertMeta, BROKER_SYSTEM_SESSION_ID, RecipientStatus};
+    use agentelegraph::server::serve_with_unread_alert_sweeper;
+    use agentelegraph::storage::sqlite::SqliteStore;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("ack_lease_started_alert.sqlite3");
+
+    let t0 = 1_700_002_000_000_i64;
+    let clock = Arc::new(ManualClock::new(TimestampMs::new(t0).unwrap()));
+    let flags = FlagOverrides {
+        host: Some("127.0.0.1".to_owned()),
+        port: Some(7337),
+        db_path: Some(db_path.display().to_string()),
+        ..FlagOverrides::default()
+    };
+    let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
+    let store = SqliteStore::open(
+        &db_path,
+        config.storage.busy_timeout_ms,
+        config.storage.synchronous,
+    )
+    .unwrap();
+    let messages_config = MessagesConfig {
+        default_ack_timeout_seconds: 10,
+        redeliver_on_ack_timeout: true,
+        max_delivery_attempts: 3,
+        unread_alert_poll_interval_ms: 25,
+        default_unread_alert_after_seconds: 0,
+    };
+    let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+        .with_clock(clock.clone())
+        .with_messages_config(messages_config);
+    let broker = BrokerService::with_options(Box::new(store), options);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_with_unread_alert_sweeper(
+            listener,
+            broker,
+            &config,
+            Some(DEFAULT_SSE_KEEP_ALIVE),
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://{addr}");
+    let http = BrokerClient::from_base_url(&base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
+
+    let mut hank = McpHttpClient::connect(&base_url, "hank").await;
+    let hank_reg = hank
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/hank",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let hank_secret = hank_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let mut agnes = McpHttpClient::connect(&base_url, "agnes").await;
+    let agnes_reg = agnes
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agnes",
+                "vendor": "codex",
+                "workspace": "/repo/agnes",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let agnes_secret = agnes_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // Send two 10s require_ack messages:
+    // - m_accepted_crash: agnes accepts, then crashes before starting -> requeues cleanly with ack_state = unacked.
+    // - m_started_crash: agnes starts, heartbeats started, then crashes -> NEVER requeues, emits ack_timeout_alert.
+    let m_accepted_id = hank
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "agnes",
+                "thread_id": "AcceptedCrash",
+                "body": "pre-start work",
+                "require_ack": true,
+                "ack_timeout_seconds": 10
+            }),
+        )
+        .await["message"]["id"]
+        .as_i64()
+        .unwrap();
+    let m_started_id = hank
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "agnes",
+                "thread_id": "StartedCrash",
+                "body": "side-effecting deploy",
+                "require_ack": true,
+                "ack_timeout_seconds": 10
+            }),
+        )
+        .await["message"]["id"]
+        .as_i64()
+        .unwrap();
+
+    // Agnes drains both at t0 (deadlines t0 + 10_000).
+    let d1 = agnes
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(d1["messages"].as_array().unwrap().len(), 2);
+
+    // At t0 + 4_000: accept m_accepted (deadline -> t0 + 14_000) and start m_started (deadline -> t0 + 14_000).
+    clock.set_millis(t0 + 4_000).unwrap();
+    let acc_resp = agnes
+        .call_tool(
+            "ack",
+            json!({
+                "message_id": m_accepted_id,
+                "status": "accepted",
+                "note": "queued locally"
+            }),
+        )
+        .await;
+    assert_eq!(acc_resp["message"]["ack_deadline_at_ms"], t0 + 14_000);
+
+    let start_1 = agnes
+        .call_tool(
+            "ack",
+            json!({
+                "message_id": m_started_id,
+                "status": "started",
+                "note": "step 1"
+            }),
+        )
+        .await;
+    assert_eq!(start_1["message"]["ack_deadline_at_ms"], t0 + 14_000);
+
+    // At t0 + 10_000: heartbeat `started` on m_started -> renews deadline to t0 + 20_000.
+    clock.set_millis(t0 + 10_000).unwrap();
+    let start_2 = agnes
+        .call_tool(
+            "ack",
+            json!({
+                "message_id": m_started_id,
+                "status": "started",
+                "note": "step 2"
+            }),
+        )
+        .await;
+    assert_eq!(start_2["message"]["ack_deadline_at_ms"], t0 + 20_000);
+    drop(agnes);
+
+    // At t0 + 15_000: m_accepted_id expired (14_000) and requeues cleanly on wait; m_started_id is still live (20_000).
+    clock.set_millis(t0 + 15_000).unwrap();
+    let d2 = http
+        .wait_for_message(&WaitForMessageParams {
+            session_id: Some("agnes".to_owned()),
+            session_secret: Some(agnes_secret.clone()),
+            timeout_seconds: Some(0),
+            ..WaitForMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(d2.messages.len(), 1);
+    assert_eq!(d2.messages[0].id.as_i64(), m_accepted_id);
+    assert_eq!(d2.messages[0].delivery_attempts, 2);
+    let redelivered_accepted = http
+        .get_message(Some("hank"), Some(&hank_secret), m_accepted_id)
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert_eq!(redelivered_accepted.ack_state, AckState::Unacked);
+    assert_eq!(redelivered_accepted.ack_updated_at_ms, None);
+    assert_eq!(redelivered_accepted.ack_note, None);
+
+    // At t0 + 25_000: m_started_id lapses (deadline was t0 + 20_000).
+    // Even with redeliver_on_ack_timeout = true, m_started_id is NOT redelivered.
+    clock.set_millis(t0 + 25_000).unwrap();
+    let d3 = http
+        .wait_for_message(&WaitForMessageParams {
+            session_id: Some("agnes".to_owned()),
+            session_secret: Some(agnes_secret),
+            timeout_seconds: Some(0),
+            ..WaitForMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(
+        d3.messages.iter().all(|m| m.id.as_i64() != m_started_id),
+        "started message must never be auto-requeued"
+    );
+
+    let inspected_started = http
+        .get_message(Some("hank"), Some(&hank_secret), m_started_id)
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert!(inspected_started.ack_expired);
+    assert_eq!(inspected_started.ack_state, AckState::Started);
+    assert_eq!(inspected_started.delivery_attempts, 1);
+
+    // Sweeper emits a single synthetic ack_timeout_alert to hank.
+    let hank_inbox = http
+        .wait_for_message(&WaitForMessageParams {
+            session_id: Some("hank".to_owned()),
+            session_secret: Some(hank_secret.clone()),
+            timeout_seconds: Some(3),
+            ..WaitForMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(hank_inbox.messages.len(), 1);
+    let alert = &hank_inbox.messages[0];
+    assert_eq!(alert.from_session.as_str(), BROKER_SYSTEM_SESSION_ID);
+    assert!(!alert.require_ack);
+    let alert_record = http
+        .get_message(Some("hank"), Some(&hank_secret), alert.id.as_i64())
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .message;
+    assert_eq!(alert_record.unread_alert_at, None);
+    let parsed_meta = AckTimeoutAlertMeta::from_metadata(&alert.metadata)
+        .expect("alert must carry valid AckTimeoutAlertMeta");
+    assert_eq!(parsed_meta.original_message_id.as_i64(), m_started_id);
+    assert_eq!(parsed_meta.original_to_session.as_str(), "agnes");
+    assert_eq!(parsed_meta.ack_state, AckState::Started);
+    assert_eq!(parsed_meta.recipient_status, RecipientStatus::Idle);
+    assert_eq!(parsed_meta.waited_seconds, 15);
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
 }

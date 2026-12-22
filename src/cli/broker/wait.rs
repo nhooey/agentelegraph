@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     CardRenderContext, DisplayFormat, MessageCard, RenderTarget, TimestampMs,
-    build_unread_alert_card_parts, format_message_card, format_relative_age,
-    is_unread_timeout_alert_metadata, render_card,
+    build_broker_alert_card_parts, format_message_card, format_relative_age,
+    is_broker_alert_metadata, render_card,
 };
 use agentelegraph::protocol::http::{WaitForMessageParams, WaitForMessageResponse};
 use agentelegraph::util::now_unix_ms;
@@ -35,8 +35,8 @@ pub fn format_wait_response(
                         target,
                         terminal_width: None,
                     };
-                    if is_unread_timeout_alert_metadata(&msg.metadata) {
-                        let card = build_unread_alert_card_parts(
+                    if is_broker_alert_metadata(&msg.metadata) {
+                        let card = build_broker_alert_card_parts(
                             msg.id.as_i64(),
                             msg.thread_id.as_deref(),
                             msg.body.as_deref().unwrap_or(""),
@@ -258,6 +258,48 @@ mod tests {
                 Some(now)
             ),
             "⏳ ❯ Unread after 5m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still pending, idle)"
+        );
+
+        let ack_alert_delivered = WaitForMessageResponse {
+            messages: vec![WaitMessageItem {
+                id: MessageId::new(100).unwrap(),
+                from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID).unwrap(),
+                to_session: SessionId::parse("me").unwrap(),
+                thread_id: Some("Release".to_owned()),
+                body: Some(
+                    "Ack lease expired after 2m: message #42 to \"reviewer\" is still started (recipient status: stale)."
+                        .to_owned(),
+                ),
+                metadata: agentelegraph::core::AckTimeoutAlertMeta {
+                    original_message_id: MessageId::new(42).unwrap(),
+                    original_to_session: SessionId::parse("reviewer").unwrap(),
+                    ack_state: agentelegraph::core::AckState::Started,
+                    recipient_status: RecipientStatus::Stale,
+                    waited_seconds: 120,
+                }
+                .to_metadata(),
+                status: DeliveryStatus::Delivered { at: now },
+                created_at: TimestampMs::new(1_700_000_001_000).unwrap(),
+                require_ack: false,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 1,
+            }],
+            timed_out: false,
+            cancelled: false,
+            broker_restarting: false,
+            echo_rendered: false,
+            rendered: None,
+            session_secret: None,
+        };
+        assert_eq!(
+            format_wait_response(
+                &ack_alert_delivered,
+                0,
+                &display,
+                RenderTarget::Plain,
+                Some(now)
+            ),
+            "⏳ ❯ Ack lease expired after 2m: 🤖·reviewer  🧵·\"Release\"  🔖·42 (still started, stale)"
         );
     }
 }

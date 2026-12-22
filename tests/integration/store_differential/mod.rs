@@ -184,6 +184,14 @@ impl BrokerStore for FaultyExitStore {
         self.0.claim_due_unread_alerts(now, limit)
     }
 
+    fn claim_due_ack_expiry_alerts(
+        &mut self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.0.claim_due_ack_expiry_alerts(now, limit)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.0.prune_expired(now, ttl_seconds)
     }

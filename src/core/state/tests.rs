@@ -1394,24 +1394,25 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
         DeliveryStatus::Delivered { at: ts(220) }
     );
 
-    // Repeated accepted -> accepted rejected.
-    assert_eq!(
-        accepted.state.ack_message(AckMessageInput {
+    // Idempotent accepted -> accepted heartbeat updates timestamp and note cleanly.
+    let accepted_heartbeat = accepted
+        .state
+        .ack_message(AckMessageInput {
             caller_session: sid("agnes"),
             message_id: m1.message.id,
             status: AckStatus::Accepted,
-            note: None,
+            note: Some("still queued".to_owned()),
             now: ts(241),
-        }),
-        Err(DomainError::InvalidAckTransition {
-            message_id: m1.message.id,
-            delivery_state: DeliveryState::Delivered,
-            current: AckState::Accepted,
-            requested: AckStatus::Accepted,
         })
+        .unwrap();
+    assert_eq!(accepted_heartbeat.message.ack_state, AckState::Accepted);
+    assert_eq!(accepted_heartbeat.message.ack_updated_at_ms, Some(ts(241)));
+    assert_eq!(
+        accepted_heartbeat.message.ack_note.as_deref(),
+        Some("still queued")
     );
 
-    let started = accepted
+    let started = accepted_heartbeat
         .state
         .ack_message(AckMessageInput {
             caller_session: sid("agnes"),
@@ -1424,6 +1425,24 @@ fn ack_message_and_get_message_enforce_transitions_auth_and_preserve_delivery_st
     assert_eq!(started.message.ack_state, AckState::Started);
     assert_eq!(started.message.ack_updated_at_ms, Some(ts(250)));
     assert_eq!(started.message.ack_note, None);
+
+    // Idempotent started -> started heartbeat updates timestamp cleanly.
+    let started_heartbeat = started
+        .state
+        .ack_message(AckMessageInput {
+            caller_session: sid("agnes"),
+            message_id: m1.message.id,
+            status: AckStatus::Started,
+            note: Some("50% done".to_owned()),
+            now: ts(255),
+        })
+        .unwrap();
+    assert_eq!(started_heartbeat.message.ack_state, AckState::Started);
+    assert_eq!(started_heartbeat.message.ack_updated_at_ms, Some(ts(255)));
+    assert_eq!(
+        started_heartbeat.message.ack_note.as_deref(),
+        Some("50% done")
+    );
 
     // Backward started -> accepted rejected.
     assert_eq!(

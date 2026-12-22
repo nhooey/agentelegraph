@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::core::model::{RegisterMode, TimestampMs, is_unread_timeout_alert_metadata};
+use crate::core::model::{RegisterMode, TimestampMs, is_broker_alert_metadata};
 use crate::core::query::CallerAwareness;
 
 use super::InboundMessageSummary;
-use super::alert::build_unread_alert_card_parts;
+use super::alert::build_broker_alert_card_parts;
 use super::awareness::append_awareness_footer;
 use super::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
@@ -378,11 +378,11 @@ fn build_inbound_card(
 ) -> Option<DisplayCard> {
     let obj = value.as_object()?;
     let metadata = parse_string_metadata(obj.get("metadata"));
-    if is_unread_timeout_alert_metadata(&metadata) {
+    if is_broker_alert_metadata(&metadata) {
         let id = obj.get("id").and_then(Value::as_i64)?;
         let thread_id = non_empty_str(obj.get("thread_id"));
         let body = obj.get("body").and_then(Value::as_str).unwrap_or("");
-        return Some(build_unread_alert_card_parts(
+        return Some(build_broker_alert_card_parts(
             id, thread_id, body, &metadata, fmt,
         ));
     }

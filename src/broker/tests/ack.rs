@@ -442,3 +442,269 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
     assert_eq!(recent.len(), 1);
     assert!(recent[0].ack_expired);
 }
+
+#[tokio::test]
+async fn broker_ack_renews_lease_on_accepted_and_started_and_clears_on_terminal() {
+    use tokio_util::sync::CancellationToken;
+
+    use crate::config::MessagesConfig;
+    use crate::protocol::mcp::WaitForMessageParams;
+
+    let clock = Arc::new(ManualClock::new(TimestampMs::new(10_000).unwrap()));
+    let sessions_config = SessionsConfig {
+        ttl_seconds: 3600,
+        max_wait_seconds: 0,
+        identities: BTreeMap::new(),
+    };
+    let messages_config = MessagesConfig {
+        default_ack_timeout_seconds: 10,
+        redeliver_on_ack_timeout: true,
+        max_delivery_attempts: 3,
+        ..MessagesConfig::default()
+    };
+    let options = BrokerOptions::new(sessions_config, shipped_display_format())
+        .with_messages_config(messages_config)
+        .with_clock(clock.clone());
+    let broker = BrokerService::with_options(Box::new(InMemoryStore::new()), options);
+
+    let hank = broker
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let agnes = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agnes".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    let sent = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank.session_secret.clone()),
+                to_session: Some("agnes".to_owned()),
+                body: "run task".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+
+    // Drain at t = 10_000 -> deadline 20_000.
+    let (_, d1) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1.data.messages.len(), 1);
+    assert_eq!(
+        d1.data.messages[0].ack_deadline_at_ms,
+        Some(TimestampMs::new(20_000).unwrap())
+    );
+
+    // Accept at t = 14_000 -> renews deadline to 24_000.
+    clock.set_millis(14_000).unwrap();
+    let accepted = broker
+        .ack_message(
+            AckMessageParams {
+                message_id: sent.id.as_i64(),
+                status: AckStatus::Accepted,
+                note: Some("queued".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message;
+    assert_eq!(
+        accepted.ack_deadline_at_ms,
+        Some(TimestampMs::new(24_000).unwrap())
+    );
+
+    // Crash after `accepted`: at t = 24_000, ack_expired is true and wait requeues cleanly with ack_state = unacked.
+    clock.set_millis(24_000).unwrap();
+    let expired_accepted = broker
+        .get_message(
+            Some("hank"),
+            Some(&hank.session_secret),
+            sent.id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert!(expired_accepted.ack_expired);
+    assert_eq!(expired_accepted.ack_state, AckState::Accepted);
+
+    let (_, d2) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d2.data.messages.len(), 1);
+    assert_eq!(d2.data.messages[0].delivery_attempts, 2);
+    let redelivered_rec = broker
+        .get_message(
+            Some("hank"),
+            Some(&hank.session_secret),
+            sent.id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(redelivered_rec.ack_state, AckState::Unacked);
+    assert_eq!(redelivered_rec.ack_updated_at_ms, None);
+    assert_eq!(redelivered_rec.ack_note, None);
+
+    // Transition to `started` at t = 25_000 (deadline 35_000), heartbeat `started` at t = 30_000 (deadline 40_000).
+    clock.set_millis(25_000).unwrap();
+    let started_1 = broker
+        .ack_message(
+            AckMessageParams {
+                message_id: sent.id.as_i64(),
+                status: AckStatus::Started,
+                note: Some("phase 1".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message;
+    assert_eq!(
+        started_1.ack_deadline_at_ms,
+        Some(TimestampMs::new(35_000).unwrap())
+    );
+
+    clock.set_millis(30_000).unwrap();
+    let started_2 = broker
+        .ack_message(
+            AckMessageParams {
+                message_id: sent.id.as_i64(),
+                status: AckStatus::Started,
+                note: Some("phase 2".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message;
+    assert_eq!(
+        started_2.ack_deadline_at_ms,
+        Some(TimestampMs::new(40_000).unwrap())
+    );
+
+    // At t = 40_000, started lease lapses -> ack_expired is true, and wait does NOT requeue.
+    clock.set_millis(40_000).unwrap();
+    let expired_started = broker
+        .get_message(
+            Some("hank"),
+            Some(&hank.session_secret),
+            sent.id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert!(expired_started.ack_expired);
+    assert_eq!(expired_started.ack_state, AckState::Started);
+
+    let (_, d3) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(d3.data.messages.is_empty());
+
+    // Transitioning to terminal `failed` clears ack_deadline_at_ms so ack_expired stays false.
+    clock.set_millis(41_000).unwrap();
+    let failed = broker
+        .ack_message(
+            AckMessageParams {
+                message_id: sent.id.as_i64(),
+                status: AckStatus::Failed,
+                note: Some("aborted".to_owned()),
+                session_id: Some("agnes".to_owned()),
+                session_secret: Some(agnes.session_secret.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message;
+    assert_eq!(failed.ack_deadline_at_ms, None);
+    clock.set_millis(999_000).unwrap();
+    let inspected_failed = broker
+        .get_message(
+            Some("hank"),
+            Some(&hank.session_secret),
+            sent.id.as_i64(),
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    assert!(!inspected_failed.ack_expired);
+}

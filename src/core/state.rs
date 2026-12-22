@@ -6,9 +6,9 @@ use crate::core::model::{
     MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput,
     SessionId, SessionRecord, SessionSecret, TimestampMs, WaitingRequestRow, Workspace,
     classify_stored_recipient_status, elapsed_ms_since, message_activity_at,
-    normalize_optional_text, resolve_registration, resolve_session_attributes, validate_ack_note,
-    validate_ack_transition, validate_conversation_id, validate_send_ack_lease,
-    validate_session_metadata,
+    next_ack_deadline_on_ack, normalize_optional_text, resolve_registration,
+    resolve_session_attributes, validate_ack_note, validate_ack_transition,
+    validate_conversation_id, validate_send_ack_lease, validate_session_metadata,
 };
 
 #[cfg(test)]
@@ -290,6 +290,7 @@ impl BrokerState {
             ack_expired: false,
             unread_alert_at: input.unread_alert_at,
             unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
         };
 
         let messages = self
@@ -471,6 +472,8 @@ impl BrokerState {
 
         let revoked = MessageRecord {
             status,
+            ack_deadline_at_ms: None,
+            ack_expired: false,
             ..existing.clone()
         };
 
@@ -499,11 +502,15 @@ impl BrokerState {
     }
 
     /// Transitions a message's recipient acknowledgment status (`accepted`, `started`, `finished`,
-    /// `failed`) without mutating its [`DeliveryStatus`].
+    /// `failed`).
     ///
-    /// Enforces recipient-only authorization (`to_session == caller_session`), rejects `revoked`
-    /// messages and invalid state transitions with [`DomainError::InvalidAckTransition`], and
-    /// validates `note` length (`<= MAX_ACK_NOTE_BYTES` UTF-8 bytes).
+    /// When the message is still [`DeliveryStatus::Pending`] (for example, pushed via MCP
+    /// Channels without a `wait` drain), atomically promotes it to `Delivered { at: input.now }`
+    /// and increments `delivery_attempts` so `require_ack` leases, `unread_timeout_alert`
+    /// suppression, and `revoke` guards stay consistent. Enforces recipient-only authorization
+    /// (`to_session == caller_session`), rejects `revoked` messages and invalid state transitions
+    /// with [`DomainError::InvalidAckTransition`], and validates `note` length
+    /// (`<= MAX_ACK_NOTE_BYTES` UTF-8 bytes).
     pub fn ack_message(&self, input: AckMessageInput) -> Result<AckOutcome, DomainError> {
         let ack_note = validate_ack_note(input.note.as_deref())?;
         let Some(existing) = self.messages.get(&input.message_id) else {
@@ -523,11 +530,37 @@ impl BrokerState {
             input.status,
             input.message_id,
         )?;
+        let (next_status, next_delivery_attempts) = match existing.status {
+            DeliveryStatus::Pending => (
+                DeliveryStatus::Delivered { at: input.now },
+                existing.delivery_attempts.saturating_add(1),
+            ),
+            other @ (DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. }) => {
+                (other, existing.delivery_attempts)
+            }
+        };
+        let ack_deadline_at_ms = next_ack_deadline_on_ack(
+            next_status.state(),
+            existing.require_ack,
+            existing.ack_timeout_seconds,
+            next_ack_state,
+            input.now,
+        );
+        let ack_expiry_alert_sent_at = if next_ack_state.is_terminal() {
+            existing.ack_expiry_alert_sent_at
+        } else {
+            None
+        };
 
         let updated_message = MessageRecord {
+            status: next_status,
+            delivery_attempts: next_delivery_attempts,
             ack_state: next_ack_state,
             ack_updated_at_ms: Some(input.now),
             ack_note,
+            ack_deadline_at_ms,
+            ack_expired: false,
+            ack_expiry_alert_sent_at,
             ..existing.clone()
         };
 
@@ -596,6 +629,80 @@ impl BrokerState {
                 let updated = if claimed_ids.contains(id) {
                     MessageRecord {
                         unread_alert_sent_at: Some(now),
+                        ..msg.clone()
+                    }
+                } else {
+                    msg.clone()
+                };
+                (*id, updated)
+            })
+            .collect();
+
+        let claimed: Vec<MessageRecord> = eligible
+            .into_iter()
+            .filter_map(|(_, id)| messages.get(&id).cloned())
+            .collect();
+
+        ClaimDueAlertsOutcome {
+            state: Self {
+                sessions: self.sessions.clone(),
+                session_secrets: self.session_secrets.clone(),
+                messages,
+                next_message_id: self.next_message_id,
+            },
+            claimed,
+        }
+    }
+
+    /// Atomically claims up to `limit` delivered `require_ack` messages in `AckState::Started`
+    /// whose `ack_deadline_at_ms <= now` and `ack_expiry_alert_sent_at` is `None`, ordered
+    /// deterministically by `(ack_deadline_at_ms ASC, id ASC)`, marking each claimed message with
+    /// `ack_expiry_alert_sent_at = Some(now)` without changing its delivery or ack state.
+    #[must_use]
+    pub fn claim_due_ack_expiry_alerts(
+        &self,
+        now: TimestampMs,
+        limit: usize,
+    ) -> ClaimDueAlertsOutcome {
+        if limit == 0 {
+            return ClaimDueAlertsOutcome {
+                state: self.clone(),
+                claimed: Vec::new(),
+            };
+        }
+
+        let mut eligible: Vec<(TimestampMs, MessageId)> = self
+            .messages
+            .values()
+            .filter_map(|msg| {
+                let deadline = msg.ack_deadline_at_ms?;
+                (matches!(msg.status, DeliveryStatus::Delivered { .. })
+                    && msg.require_ack
+                    && msg.ack_state == AckState::Started
+                    && deadline <= now
+                    && msg.ack_expiry_alert_sent_at.is_none())
+                .then_some((deadline, msg.id))
+            })
+            .collect();
+        eligible.sort_unstable();
+        eligible.truncate(limit);
+
+        if eligible.is_empty() {
+            return ClaimDueAlertsOutcome {
+                state: self.clone(),
+                claimed: Vec::new(),
+            };
+        }
+
+        let claimed_ids: std::collections::BTreeSet<MessageId> =
+            eligible.iter().map(|(_, id)| *id).collect();
+        let messages: BTreeMap<MessageId, MessageRecord> = self
+            .messages
+            .iter()
+            .map(|(id, msg)| {
+                let updated = if claimed_ids.contains(id) {
+                    MessageRecord {
+                        ack_expiry_alert_sent_at: Some(now),
                         ..msg.clone()
                     }
                 } else {

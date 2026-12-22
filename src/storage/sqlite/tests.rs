@@ -1065,3 +1065,289 @@ fn sqlite_explain_claim_due_unread_alerts_uses_partial_index_without_table_scan_
         "claim_due_unread_alerts must not use a temp B-tree sort; plan:\n{joined}"
     );
 }
+
+#[test]
+fn sqlite_migration_0014_adds_ack_expiry_alert_column_index_and_persists_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy-pre-0014.sqlite3");
+
+    // 1. Seed a database migrated only through 0013 (missing 0014).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < 14) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1000)",
+                params![version],
+            )
+            .unwrap();
+        }
+        for (id, sec) in [("sender", "sec-s"), ("receiver", "sec-r")] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, supports_claude_channel,
+                    registered_at_ms, last_seen_at_ms, session_secret, mode, exited_at_ms,
+                    conversation_id, metadata_json
+                 ) VALUES (?1, 'codex', '/repo', NULL, 0, 1000, 1000, ?2, 'listen', NULL, NULL, '{}')",
+                params![id, sec],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO messages (
+                id, from_session, to_session, thread_id, body, metadata_json,
+                delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, idempotency_key,
+                ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds,
+                ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms
+             ) VALUES
+             (
+                1, 'sender', 'receiver', 'legacy', 'pre-0014 started', '{}',
+                'delivered', 1100, 1200, NULL, NULL,
+                'started', 1300, 'running', 1, 5, 6300, 1, NULL, NULL
+             ),
+             (
+                2, 'sender', 'receiver', 'legacy', 'pre-0014 finished stale deadline', '{}',
+                'delivered', 1100, 1200, NULL, NULL,
+                'finished', 1400, 'done', 1, 5, 6200, 1, NULL, NULL
+             ),
+             (
+                3, 'sender', 'receiver', 'legacy', 'pre-0014 revoked stale deadline', '{}',
+                'revoked', 1100, NULL, 1500, NULL,
+                'unacked', NULL, NULL, 1, 5, 6200, 0, NULL, NULL
+             )",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Reopen via SqliteStore::open -> detects missing version 14 via BTreeSet and applies 0014 cleanly.
+    use crate::core::MessageId;
+    {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        let index_exists: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' AND name = 'idx_messages_due_ack_expiry_alerts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            index_exists, 1,
+            "migration 0014 must create idx_messages_due_ack_expiry_alerts"
+        );
+
+        let legacy = store
+            .get_message(&sid("sender"), MessageId::new(1).unwrap())
+            .unwrap();
+        assert_eq!(legacy.ack_expiry_alert_sent_at, None);
+
+        // Migration 0014 clears stale non-NULL ack_deadline_at_ms on legacy finished and revoked rows.
+        let legacy_finished = store
+            .get_message(&sid("sender"), MessageId::new(2).unwrap())
+            .unwrap();
+        assert_eq!(legacy_finished.ack_deadline_at_ms, None);
+        let legacy_revoked = store
+            .get_message(&sid("sender"), MessageId::new(3).unwrap())
+            .unwrap();
+        assert_eq!(legacy_revoked.ack_deadline_at_ms, None);
+
+        let claimed = store.claim_due_ack_expiry_alerts(ts(7_000), 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, MessageId::new(1).unwrap());
+        assert_eq!(claimed[0].ack_expiry_alert_sent_at, Some(ts(7_000)));
+    }
+
+    // 3. Reopen database: claimed row stays marked and is never double-claimed across restart.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    reopened.migrate().unwrap();
+    let reloaded = reopened
+        .get_message(&sid("sender"), MessageId::new(1).unwrap())
+        .unwrap();
+    assert_eq!(reloaded.ack_expiry_alert_sent_at, Some(ts(7_000)));
+    assert!(
+        reopened
+            .claim_due_ack_expiry_alerts(ts(9_000), 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sqlite_explain_claim_due_ack_expiry_alerts_uses_partial_index_without_table_scan_or_temp_sort() {
+    use super::messages::SQL_SELECT_DUE_ACK_EXPIRY_ALERTS;
+    use crate::core::{AckMessageInput, AckStatus};
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    for (name, secret) in [("sender", "sec-s"), ("receiver", "sec-r")] {
+        store
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse(secret).unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+    }
+    for i in 0..50_i64 {
+        let msg = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                idempotency_key: None,
+                body: format!("job-{i}"),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(10),
+                unread_alert_at: None,
+                now: ts(1_000 + i * 100),
+            })
+            .unwrap()
+            .message;
+        store
+            .drain_unread(
+                &sid("receiver"),
+                ts(2_000 + i * 100),
+                RedeliveryPolicy::DISABLED,
+            )
+            .unwrap();
+        if i % 5 == 0 {
+            store
+                .ack_message(AckMessageInput {
+                    caller_session: sid("receiver"),
+                    message_id: msg.id,
+                    status: AckStatus::Started,
+                    note: None,
+                    now: ts(3_000 + i * 100),
+                })
+                .unwrap();
+        }
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let explain_sql = format!("EXPLAIN QUERY PLAN {SQL_SELECT_DUE_ACK_EXPIRY_ALERTS}");
+    let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params![25_000_i64, 10_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let joined = plan.join("\n");
+    assert!(
+        joined.contains("idx_messages_due_ack_expiry_alerts"),
+        "claim_due_ack_expiry_alerts must use partial index idx_messages_due_ack_expiry_alerts; plan:\n{joined}"
+    );
+    assert!(
+        !joined.to_ascii_uppercase().contains("SCAN MESSAGES"),
+        "claim_due_ack_expiry_alerts must not full-table SCAN messages; plan:\n{joined}"
+    );
+    assert!(
+        !joined
+            .to_ascii_uppercase()
+            .contains("USE TEMP B-TREE FOR ORDER BY"),
+        "claim_due_ack_expiry_alerts must not use a temp B-tree sort; plan:\n{joined}"
+    );
+}
+
+#[test]
+fn sqlite_explain_requeue_expired_pre_start_leases_uses_partial_index_without_table_scan() {
+    use super::messages::SQL_REQUEUE_EXPIRED_PRE_START_LEASES;
+    use crate::core::{AckMessageInput, AckStatus};
+
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    for (name, secret) in [("sender", "sec-s"), ("receiver", "sec-r")] {
+        store
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse(secret).unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+    }
+    for i in 0..50_i64 {
+        let msg = store
+            .send_message(SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("receiver"),
+                thread_id: None,
+                idempotency_key: None,
+                body: format!("job-{i}"),
+                metadata: BTreeMap::new(),
+                require_ack: i % 4 == 0,
+                ack_timeout_seconds: (i % 4 == 0).then_some(10),
+                unread_alert_at: None,
+                now: ts(1_000 + i * 100),
+            })
+            .unwrap()
+            .message;
+        store
+            .drain_unread(
+                &sid("receiver"),
+                ts(2_000 + i * 100),
+                RedeliveryPolicy::DISABLED,
+            )
+            .unwrap();
+        if i % 8 == 0 {
+            store
+                .ack_message(AckMessageInput {
+                    caller_session: sid("receiver"),
+                    message_id: msg.id,
+                    status: AckStatus::Accepted,
+                    note: None,
+                    now: ts(2_500 + i * 100),
+                })
+                .unwrap();
+        }
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let explain_sql = format!("EXPLAIN QUERY PLAN {SQL_REQUEUE_EXPIRED_PRE_START_LEASES}");
+    let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params!["receiver", 25_000_i64, 3_i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let joined = plan.join("\n");
+    assert!(
+        joined.contains("idx_messages_ack_lease_expiry"),
+        "drain_unread requeue UPDATE must use partial index idx_messages_ack_lease_expiry; plan:\n{joined}"
+    );
+    assert!(
+        !joined.to_ascii_uppercase().contains("SCAN MESSAGES"),
+        "drain_unread requeue UPDATE must not full-table SCAN messages; plan:\n{joined}"
+    );
+}
