@@ -28,9 +28,11 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
         hank_id.clone(),
         ResolvedStaticIdentity {
             secret: hank_secret.clone(),
+            secret_env: None,
             allow_takeover: true,
             description: Some("Permanent Hank".to_owned()),
             roles: BTreeSet::new(),
+            wake: None,
         },
     )]);
 

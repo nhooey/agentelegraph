@@ -43,6 +43,54 @@ When `hank` switches from `claude-code` to `codex`, call `register` with the sam
 
 With `allow_takeover: true`, the broker immediately updates `vendor` in place, cancels the superseded harness's parked `wait` listener or Claude channel subscriber, keeps pending and delivered messages intact, and returns `recent_messages` scoped to `hank`.
 
+## Waking idle headless bots with `wake_command`
+
+Configure an operator-owned `wake_command` under `sessions.identities.<session_id>` so the broker can spawn a one-shot headless bot across any of the four supported harnesses (`codex`, `claude-code`, `opencode`, `antigravity`) whenever a peer message arrives and the identity has no active `wait` listener or push channel subscriber.
+
+```yaml
+sessions:
+  identities:
+    codex-worker:
+      secret_env: CODEX_WORKER_SECRET
+      description: "Headless Codex worker"
+      wake_command: ["codex", "exec", "Drain pending agentelegraph messages for codex-worker and reply."]
+      wake_cooldown_seconds: 30
+      wake_timeout_seconds: 300
+      wake_working_dir: "/srv/repos/app"
+    claude-worker:
+      secret_env: CLAUDE_WORKER_SECRET
+      description: "Headless Claude Code worker"
+      wake_command: ["claude", "-p", "Drain pending agentelegraph messages for claude-worker and reply."]
+      wake_cooldown_seconds: 30
+      wake_timeout_seconds: 300
+      wake_working_dir: "/srv/repos/app"
+    opencode-worker:
+      secret_env: OPENCODE_WORKER_SECRET
+      description: "Headless OpenCode worker"
+      wake_command: ["opencode", "run", "Drain pending agentelegraph messages for opencode-worker and reply."]
+      wake_cooldown_seconds: 30
+      wake_timeout_seconds: 300
+      wake_working_dir: "/srv/repos/app"
+    agy-worker:
+      secret_env: AGY_WORKER_SECRET
+      description: "Headless Antigravity worker"
+      wake_command: ["agy", "--print", "Drain pending agentelegraph messages for agy-worker and reply."]
+      wake_cooldown_seconds: 30
+      wake_timeout_seconds: 300
+      wake_working_dir: "/srv/repos/app"
+```
+
+### Wake guardrails and environment contract
+
+- **Operator-config-only `argv`:** `wake_command`, `wake_cooldown_seconds` (default `30`, range `1..=86400`), `wake_timeout_seconds` (default `300`, range `1..=86400`), and `wake_working_dir` (supporting leading `~/` expansion) live exclusively in broker YAML configuration and are never settable via MCP or HTTP.
+- **Direct exec without a shell:** The broker executes `wake_command[0]` directly with `wake_command[1..]` via `Command::new` (never `sh -c`) and never interpolates message bodies or session secrets into `argv`.
+- **Environment isolation and sanitized metadata:** Before spawning, the broker scrubs sibling identities' `secret_env` variables (preserving only the target identity's own `secret_env`, if configured), `AGENTELEGRAPH_SESSION_SECRET`, parent harness/multiplexer variables (`CLAUDECODE`, `ANTIGRAVITY_*`, `CMUX_*`, `TMUX*`), and any stale `AGENTELEGRAPH_*` variables.
+  Spawned wake processes receive `AGENTELEGRAPH_SESSION_ID`, `AGENTELEGRAPH_MESSAGE_ID`, `AGENTELEGRAPH_FROM_SESSION`, optional sanitized `AGENTELEGRAPH_THREAD_ID` (control characters stripped, capped at `256` UTF-8 bytes), and—when the listener address is known, with wildcard `0.0.0.0`/`::` normalized to loopback—both `AGENTELEGRAPH_HOST` / `AGENTELEGRAPH_PORT` and `AGENTELEGRAPH__SERVER__HOST` / `AGENTELEGRAPH__SERVER__PORT` so MCP clients and `agentelegraph wait --timeout 0` connect automatically.
+- **Idle-only dispatch and cold starts:** Arrivals are skipped whenever the target identity already has an active parked `wait` listener or an active Claude MCP Channel push subscriber.
+  Direct `send` calls to a configured `sessions.identities.<id>` with `wake_command` work even on a cold start before that bot has ever registered (seeding a dormant `stale` row until it registers), while `to_filter` broadcasts match dormant or exited bots only when the filter explicitly includes `status: ["stale"]`.
+- **Single-flight, cooldown, and deferred follow-up:** At most one wake process runs per identity at a time; arrivals during an in-flight wake or within `wake_cooldown_seconds` coalesce into a single deferred follow-up check so unread messages are never stranded, and hung processes (plus their Unix process group) are terminated after `wake_timeout_seconds` or on broker shutdown.
+- **Anti-loop suppression:** Synthetic broker alerts (`from_session: "agentelegraph"` or metadata containing `agentelegraph.kind`) and deduplicated idempotent retries never trigger `wake_command`.
+
 ### Fetching conversation history
 
 Query previously delivered or pending messages scoped strictly to `from_session == caller` or `to_session == caller` via `agentelegraph messages` (default limit `50`, maximum `200`):

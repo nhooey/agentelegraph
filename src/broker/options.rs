@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{DisplayFormat, SessionId};
 use crate::hooks::timing::default_register_timing_dir;
 
 use super::clock::{Clock, SystemClock};
 use super::identities::ResolvedStaticIdentity;
+use super::wake::{WakeEndpoint, WakeExecutor};
 
 /// Configuration options controlling [`super::BrokerService`] behavior.
 #[derive(Clone, Debug)]
@@ -22,6 +25,9 @@ pub struct BrokerOptions {
     pub antigravity_user_markdown_safe: bool,
     pub static_identities: BTreeMap<SessionId, ResolvedStaticIdentity>,
     pub policy: PolicyConfig,
+    pub wake_executor: Option<Arc<dyn WakeExecutor>>,
+    pub wake_endpoint: Option<WakeEndpoint>,
+    pub shutdown_token: Option<CancellationToken>,
 }
 
 impl BrokerOptions {
@@ -39,6 +45,9 @@ impl BrokerOptions {
             antigravity_user_markdown_safe: true,
             static_identities: BTreeMap::new(),
             policy: PolicyConfig::default(),
+            wake_executor: None,
+            wake_endpoint: None,
+            shutdown_token: None,
         }
     }
 
@@ -98,6 +107,28 @@ impl BrokerOptions {
     #[must_use]
     pub fn with_policy(mut self, policy: PolicyConfig) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Overrides the [`WakeExecutor`] used to run per-identity `wake_command` invocations.
+    #[must_use]
+    pub fn with_wake_executor(mut self, executor: Arc<dyn WakeExecutor>) -> Self {
+        self.wake_executor = Some(executor);
+        self
+    }
+
+    /// Configures the broker listen host and port exported to woken subprocesses via
+    /// `AGENTELEGRAPH_HOST` and `AGENTELEGRAPH_PORT`.
+    #[must_use]
+    pub fn with_wake_endpoint(mut self, endpoint: WakeEndpoint) -> Self {
+        self.wake_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Overrides the shared [`CancellationToken`] signalled during broker shutdown.
+    #[must_use]
+    pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
+        self.shutdown_token = Some(shutdown_token);
         self
     }
 }

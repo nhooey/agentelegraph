@@ -14,6 +14,7 @@ mod query;
 mod register;
 mod send;
 mod wait;
+mod wake;
 
 use std::collections::BTreeMap;
 

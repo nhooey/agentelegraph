@@ -766,3 +766,178 @@ fn rejects_invalid_unread_alert_values_and_unknown_fields() {
         );
     }
 }
+
+#[test]
+fn accepts_valid_identity_wake_command_settings_and_rejects_invalid_values() {
+    let valid_yaml = r#"
+sessions:
+  identities:
+    codex-bot:
+      secret_env: CODEX_BOT_SECRET
+      wake_command: ["codex", "exec", "Check agentelegraph inbox and handle pending tasks."]
+      wake_cooldown_seconds: 45
+      wake_timeout_seconds: 180
+      wake_working_dir: "~/repos/app"
+    default-bot:
+      secret_env: DEFAULT_BOT_SECRET
+"#;
+    let effective = load_config(
+        Some((Path::new("user.yaml"), valid_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+
+    let codex_bot = effective
+        .config
+        .sessions
+        .identities
+        .get("codex-bot")
+        .unwrap();
+    assert_eq!(
+        codex_bot.wake_command,
+        vec![
+            "codex".to_owned(),
+            "exec".to_owned(),
+            "Check agentelegraph inbox and handle pending tasks.".to_owned(),
+        ]
+    );
+    assert_eq!(codex_bot.wake_cooldown_seconds, 45);
+    assert_eq!(codex_bot.wake_timeout_seconds, 180);
+    assert_eq!(
+        codex_bot.wake_working_dir.as_deref(),
+        Some(Path::new("~/repos/app"))
+    );
+
+    let default_bot = effective
+        .config
+        .sessions
+        .identities
+        .get("default-bot")
+        .unwrap();
+    assert!(default_bot.wake_command.is_empty());
+    assert_eq!(
+        default_bot.wake_cooldown_seconds,
+        DEFAULT_WAKE_COOLDOWN_SECONDS
+    );
+    assert_eq!(
+        default_bot.wake_timeout_seconds,
+        DEFAULT_WAKE_TIMEOUT_SECONDS
+    );
+    assert_eq!(default_bot.wake_working_dir, None);
+
+    // Reject empty or whitespace-only argv[0].
+    for bad_argv0 in ["", "   "] {
+        let yaml = format!(
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_command: [{bad_argv0:?}, \"--flag\"]\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. }
+                    if key == "sessions.identities.bot.wake_command[0]"
+            ),
+            "expected InvalidValue for bad wake_command[0] {bad_argv0:?}, got {err:?}"
+        );
+    }
+
+    // Reject 0 or over-max wake_cooldown_seconds.
+    for bad_cooldown in [0_u64, MAX_WAKE_COOLDOWN_SECONDS + 1] {
+        let yaml = format!(
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_cooldown_seconds: {bad_cooldown}\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. }
+                    if key == "sessions.identities.bot.wake_cooldown_seconds"
+            ),
+            "expected InvalidValue for wake_cooldown_seconds={bad_cooldown}, got {err:?}"
+        );
+    }
+
+    // Reject 0 or over-max wake_timeout_seconds.
+    for bad_timeout in [0_u64, MAX_WAKE_TIMEOUT_SECONDS + 1] {
+        let yaml = format!(
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_timeout_seconds: {bad_timeout}\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. }
+                    if key == "sessions.identities.bot.wake_timeout_seconds"
+            ),
+            "expected InvalidValue for wake_timeout_seconds={bad_timeout}, got {err:?}"
+        );
+    }
+
+    // Reject empty or whitespace-only wake_working_dir.
+    for bad_dir in ["", "   "] {
+        let yaml = format!(
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_working_dir: {bad_dir:?}\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. }
+                    if key == "sessions.identities.bot.wake_working_dir"
+            ),
+            "expected InvalidValue for wake_working_dir {bad_dir:?}, got {err:?}"
+        );
+    }
+
+    // Reject NUL bytes in wake_command arguments and wake_working_dir.
+    let nul_arg = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_command: [\"codex\", \"arg\\0bad\"]\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        nul_arg,
+        ConfigError::InvalidValue { ref key, .. }
+            if key == "sessions.identities.bot.wake_command[1]"
+    ));
+
+    let nul_dir = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_working_dir: \"/tmp/bad\\0dir\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        nul_dir,
+        ConfigError::InvalidValue { ref key, .. }
+            if key == "sessions.identities.bot.wake_working_dir"
+    ));
+}

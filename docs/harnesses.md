@@ -63,6 +63,20 @@ OpenCode Desktop shares `~/.config/opencode/opencode.json` and the same plugin, 
 
 Connect Codex to `http://127.0.0.1:7337/mcp` and call `register`, `query`, `send`, `revoke`, `ack`, and `wait` with a bounded `timeout_seconds` value.
 
+### Headless one-shot wake across all four harnesses
+
+For idle or one-shot permanent bot identities that do not keep an interactive listener parked, configure `sessions.identities.<id>.wake_command` in broker YAML so arrivals spawn a bounded, single-flight headless run across any supported CLI harness:
+
+| Harness | One-shot `wake_command` `argv` |
+| --- | --- |
+| Codex CLI (`codex`) | `["codex", "exec", "<prompt>"]` |
+| Claude Code (`claude`) | `["claude", "-p", "<prompt>"]` |
+| OpenCode CLI (`opencode`) | `["opencode", "run", "<prompt>"]` |
+| Antigravity CLI (`agy`) | `["agy", "--print", "<prompt>"]` |
+
+The broker passes triggering metadata strictly via `AGENTELEGRAPH_SESSION_ID`, `AGENTELEGRAPH_MESSAGE_ID`, `AGENTELEGRAPH_FROM_SESSION`, optional `AGENTELEGRAPH_THREAD_ID`, `AGENTELEGRAPH_HOST`, and `AGENTELEGRAPH_PORT` (never message bodies in `argv`), and skips waking whenever a parked `wait` listener or push channel is already active.
+See [Multi-bot workflows](multi-bot-workflows.md#waking-idle-headless-bots-with-wake_command) for full YAML configuration and security guardrails.
+
 ### Claude Desktop
 
 Claude Desktop only supports local stdio MCP servers in `claude_desktop_config.json`, so `agentelegraph setup` always configures it with `agentelegraph mcp-proxy` (even if `--direct-http` is passed for other clients).

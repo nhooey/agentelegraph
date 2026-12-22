@@ -578,6 +578,30 @@ $defs:
         type:
         - string
         - 'null'
+      wake_command:
+        description: Optional operator-configured `argv` array executed directly (never shell-interpolated) to wake this identity when a message arrives while no listener or push channel is active.
+        type: array
+        items:
+          type: string
+      wake_cooldown_seconds:
+        description: Minimum cooldown interval in seconds between wake invocations for this identity (1..=86400; defaults to 30).
+        type: integer
+        format: uint64
+        default: 30
+        maximum: 86400
+        minimum: 1
+      wake_timeout_seconds:
+        description: Maximum wall-clock timeout in seconds before a running wake process is terminated (1..=86400; defaults to 300).
+        type: integer
+        format: uint64
+        default: 300
+        maximum: 86400
+        minimum: 1
+      wake_working_dir:
+        description: Optional working directory for the spawned wake process (supports leading `~/` expansion).
+        type:
+        - string
+        - 'null'
     additionalProperties: false
   StorageBackendConfig:
     description: Named storage backend definition under `plugins.storage.backends.<alias>`.

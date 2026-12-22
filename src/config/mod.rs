@@ -28,8 +28,9 @@ use cli_plugin_config::{EnvKeyCase, LoadSpec, NamedYaml};
 
 pub use model::{
     AppConfig, ConfigError, ConfigParseError, ConfigWarning, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
-    DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DisplayConfig, EffectiveConfig, ExternalPluginConfig,
-    FlagOverrides, HooksConfig, LaunchConfig, LogLevel, LoggingConfig,
+    DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DEFAULT_WAKE_COOLDOWN_SECONDS, DEFAULT_WAKE_TIMEOUT_SECONDS,
+    DisplayConfig, EffectiveConfig, ExternalPluginConfig, FlagOverrides, HooksConfig, LaunchConfig,
+    LogLevel, LoggingConfig, MAX_WAKE_COOLDOWN_SECONDS, MAX_WAKE_TIMEOUT_SECONDS,
     MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MessagesConfig, MultiplexerFallback,
     MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PolicyConfig,
     PolicyGrant, ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig, RestartPolicy,
@@ -40,6 +41,7 @@ pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
 
 use legacy::bridge_legacy_keys;
 use validate::validate_config;
+pub(crate) use validate::validate_identity_wake_fields;
 
 /// Application name used for XDG config discovery and `AGENTELEGRAPH__*` env overrides.
 pub const APP_NAME: &str = "agentelegraph";

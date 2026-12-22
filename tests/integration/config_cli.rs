@@ -1009,3 +1009,97 @@ fn documented_cli_subcommands_and_flags_match_compiled_binary() {
         );
     }
 }
+
+#[test]
+fn config_check_and_show_validate_identity_wake_command_settings() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let valid_path = dir.path().join("wake-valid.yaml");
+    write_fixture(
+        &valid_path,
+        r#"
+sessions:
+  identities:
+    codex-worker:
+      secret_env: CODEX_WORKER_SECRET
+      wake_command: ["codex", "exec", "Drain pending agentelegraph messages and reply."]
+      wake_cooldown_seconds: 45
+      wake_timeout_seconds: 180
+      wake_working_dir: "/srv/repos/app"
+"#,
+    );
+
+    let ok_check = isolated_cmd(dir.path())
+        .args(["config", "check", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(
+        ok_check.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    let ok_show = isolated_cmd(dir.path())
+        .args(["config", "show", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    assert!(ok_show.status.success());
+    let parsed: AppConfig = serde_yaml_ng::from_slice(&ok_show.stdout).unwrap();
+    let worker = parsed.sessions.identities.get("codex-worker").unwrap();
+    assert_eq!(
+        worker.wake_command,
+        vec![
+            "codex".to_owned(),
+            "exec".to_owned(),
+            "Drain pending agentelegraph messages and reply.".to_owned(),
+        ]
+    );
+    assert_eq!(worker.wake_cooldown_seconds, 45);
+    assert_eq!(worker.wake_timeout_seconds, 180);
+    assert_eq!(
+        worker.wake_working_dir.as_deref(),
+        Some(Path::new("/srv/repos/app"))
+    );
+
+    // Reject whitespace-only wake_command[0], zero cooldown, zero timeout, and empty working dir.
+    let invalid_cases = [
+        (
+            "wake-blank-argv0.yaml",
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_command: [\"   \"]\n",
+            "sessions.identities.bot.wake_command[0]",
+        ),
+        (
+            "wake-zero-cooldown.yaml",
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_cooldown_seconds: 0\n",
+            "sessions.identities.bot.wake_cooldown_seconds",
+        ),
+        (
+            "wake-zero-timeout.yaml",
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_timeout_seconds: 0\n",
+            "sessions.identities.bot.wake_timeout_seconds",
+        ),
+        (
+            "wake-empty-cwd.yaml",
+            "sessions:\n  identities:\n    bot:\n      secret_env: BOT_SECRET\n      wake_working_dir: \"\"\n",
+            "sessions.identities.bot.wake_working_dir",
+        ),
+    ];
+
+    for (filename, yaml, expected_key) in invalid_cases {
+        let path = dir.path().join(filename);
+        write_fixture(&path, yaml);
+        let out = isolated_cmd(dir.path())
+            .args(["config", "check", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "case {filename}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_key),
+            "case {filename}: expected {expected_key} in stderr:\n{stderr}"
+        );
+    }
+}

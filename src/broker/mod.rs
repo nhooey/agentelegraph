@@ -13,6 +13,7 @@ mod register;
 mod send;
 mod service;
 mod wait;
+pub mod wake;
 
 #[cfg(test)]
 mod tests;
@@ -28,3 +29,11 @@ pub use identities::{
 pub use options::BrokerOptions;
 pub use service::{BrokerError, BrokerService, HealthMetrics};
 pub use wait::WaitOutcome;
+pub use wake::{
+    ENV_WAKE_FROM_SESSION, ENV_WAKE_HOST, ENV_WAKE_MESSAGE_ID, ENV_WAKE_PORT, ENV_WAKE_SESSION_ID,
+    ENV_WAKE_THREAD_ID, IdentityWakeState, MAX_WAKE_THREAD_ID_BYTES, PendingWake,
+    ProcessWakeExecutor, ResolvedWakeConfig, WakeDecision, WakeDispatchStatus, WakeDispatcher,
+    WakeEndpoint, WakeExecutionOutcome, WakeExecutor, WakeReadinessProbe, WakeRequest,
+    WakeSkipReason, cooldown_remaining, evaluate_wake_eligibility, is_synthetic_broker_message,
+    sanitize_wake_env_thread_id, sibling_secret_env_vars,
+};

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use agentelegraph::broker::{BrokerOptions, BrokerService, Clock};
+use agentelegraph::broker::{BrokerOptions, BrokerService, Clock, WakeEndpoint};
 use agentelegraph::client::mcp::McpHttpClient as SharedMcpHttpClient;
 use agentelegraph::config::{FlagOverrides, load_config, load_shipped_defaults};
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
@@ -18,6 +18,7 @@ use agentelegraph::storage::sqlite::SqliteStore;
 
 pub(crate) struct TestServer {
     pub(crate) base_url: String,
+    pub(crate) broker: BrokerService,
     shutdown_tx: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -130,16 +131,20 @@ impl TestServer {
         store: SqliteStore,
         config: agentelegraph::config::AppConfig,
         sse_keep_alive: Option<Duration>,
-        broker_options: BrokerOptions,
+        mut broker_options: BrokerOptions,
     ) -> Self {
-        let broker = BrokerService::with_options(Box::new(store), broker_options);
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        if broker_options.wake_endpoint.is_none() {
+            broker_options =
+                broker_options.with_wake_endpoint(WakeEndpoint::from_socket_addr(addr));
+        }
+        let broker = BrokerService::with_options(Box::new(store), broker_options);
+        let server_broker = broker.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         let handle = tokio::spawn(async move {
-            serve_with_sse_keep_alive(listener, broker, &config, sse_keep_alive, async {
+            serve_with_sse_keep_alive(listener, server_broker, &config, sse_keep_alive, async {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -148,9 +153,14 @@ impl TestServer {
 
         Self {
             base_url: format!("http://{addr}"),
+            broker,
             shutdown_tx: Some(shutdown_tx),
             handle,
         }
+    }
+
+    pub(crate) async fn drain_wake_tasks(&self) {
+        self.broker.drain_wake_tasks().await;
     }
 
     pub(crate) async fn stop(mut self) {
