@@ -66,12 +66,13 @@ fn conversation_state_atomic_write_permissions_and_merge() {
     assert_eq!(third.updated_at_ms, 3_000);
 
     // No temporary files remain after atomic rename.
-    let entries: Vec<String> = std::fs::read_dir(&state_dir)
+    let json_entries: Vec<String> = std::fs::read_dir(&state_dir)
         .unwrap()
         .flatten()
+        .filter(|e| e.path().is_file())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, vec!["conv-abc-123.json".to_owned()]);
+    assert_eq!(json_entries, vec!["conv-abc-123.json".to_owned()]);
 
     #[cfg(unix)]
     {
@@ -86,12 +87,78 @@ fn conversation_state_atomic_write_permissions_and_merge() {
         assert_eq!(file_mode, 0o600);
     }
 
-    // Unsafe characters in conversation_id are sanitized into a single filename inside state_dir.
+    // Unsafe characters in conversation_id are sanitized with a deterministic hash suffix inside state_dir.
     let sanitized_path = conversation_state_path(&state_dir, "../conv/1:2").unwrap();
     assert_eq!(sanitized_path.parent(), Some(state_dir.as_path()));
+    let sanitized_name = sanitized_path.file_name().and_then(|n| n.to_str()).unwrap();
+    assert!(
+        sanitized_name.starts_with("___conv_1_2-") && sanitized_name.ends_with(".json"),
+        "unexpected sanitized filename: {sanitized_name}"
+    );
+}
+
+#[test]
+fn conversation_state_concurrent_updates_preserve_distinct_fields_under_file_lock() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = Arc::new(dir.path().join("antigravity"));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let s1 = Arc::clone(&state_dir);
+    let b1 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        for i in 0..20 {
+            record_conversation_title(&s1, "conv-concurrent", "agy-title", 1_000 + i).unwrap();
+        }
+    });
+
+    let s2 = Arc::clone(&state_dir);
+    let b2 = Arc::clone(&barrier);
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        for i in 0..20 {
+            record_registration_credentials(
+                &s2,
+                "conv-concurrent",
+                "agy-session",
+                "sec-concurrent",
+                2_000 + i,
+            )
+            .unwrap();
+        }
+    });
+
+    let s3 = Arc::clone(&state_dir);
+    let b3 = Arc::clone(&barrier);
+    let t3 = std::thread::spawn(move || {
+        b3.wait();
+        for i in 0..20 {
+            record_resume_token_handled(&s3, "conv-concurrent", "resume-tok-1", 3_000 + i).unwrap();
+        }
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
+
+    let final_state = load_conversation_state(&state_dir, "conv-concurrent").unwrap();
+    assert_eq!(final_state.title.as_deref(), Some("agy-title"));
     assert_eq!(
-        sanitized_path.file_name().and_then(|n| n.to_str()),
-        Some("___conv_1_2.json")
+        final_state.session_id.as_ref().map(SessionId::as_str),
+        Some("agy-session")
+    );
+    assert_eq!(
+        final_state
+            .session_secret
+            .as_ref()
+            .map(SessionSecret::as_str),
+        Some("sec-concurrent")
+    );
+    assert_eq!(
+        final_state.last_resume_token.as_deref(),
+        Some("resume-tok-1")
     );
 }
 

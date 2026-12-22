@@ -1,15 +1,20 @@
-//! Per-session secret cache lookup and owner-only persistence for Claude Code hooks.
+//! Per-session secret cache lookup and owner-only persistence for Claude Code hooks,
+//! backed by [`crate::hooks::state_store`].
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
-use crate::util::xdg::{app_state_dir, sanitize_filename_component};
+use crate::core::Harness;
+use crate::hooks::state_store::{
+    CredentialUpdate, SessionCredentialRecord, default_harness_state_dir,
+    find_credential_in_dir_by_session_id, load_credential_in_dir, now_unix_ms,
+    save_credential_in_dir,
+};
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/secrets` (falling back to `~/.local/state/agentelegraph/secrets`).
 pub fn default_secrets_dir() -> Option<PathBuf> {
-    app_state_dir().map(|dir| dir.join("secrets"))
+    default_harness_state_dir(Harness::ClaudeCode)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,58 +25,29 @@ pub struct CachedSessionState {
     pub mode: Option<String>,
 }
 
-fn secret_cache_path(secrets_dir: &Path, claude_session_id: &str) -> Option<PathBuf> {
-    sanitize_filename_component(claude_session_id)
-        .map(|stem| secrets_dir.join(format!("{stem}.json")))
+fn record_to_cached_state(record: SessionCredentialRecord) -> Option<CachedSessionState> {
+    Some(CachedSessionState {
+        session_id: record.session_id?,
+        session_secret: record.session_secret?,
+        mode: record.mode,
+    })
 }
 
 pub fn load_cached_secret(
     secrets_dir: &Path,
     claude_session_id: &str,
 ) -> Option<CachedSessionState> {
-    let path = secret_cache_path(secrets_dir, claude_session_id)?;
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<CachedSessionState>(&contents).ok()
+    load_credential_in_dir(secrets_dir, claude_session_id).and_then(record_to_cached_state)
 }
 
-/// Scans `secrets_dir` for the most recently modified cached Claude session entry matching
+/// Scans `secrets_dir` for the most recently updated cached Claude session entry matching
 /// `session_id` with a non-empty `session_secret`.
 pub fn find_cached_secret_by_session_id(
     secrets_dir: &Path,
     session_id: &str,
 ) -> Option<CachedSessionState> {
-    let target = session_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let entries = std::fs::read_dir(secrets_dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, CachedSessionState)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(state) = serde_json::from_str::<CachedSessionState>(&contents) else {
-            continue;
-        };
-        if state.session_id.trim() != target || state.session_secret.trim().is_empty() {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if best
-            .as_ref()
-            .is_none_or(|(best_mtime, _)| mtime >= *best_mtime)
-        {
-            best = Some((mtime, state));
-        }
-    }
-    best.map(|(_, state)| state)
+    find_credential_in_dir_by_session_id(secrets_dir, Harness::ClaudeCode, session_id)
+        .and_then(record_to_cached_state)
 }
 
 pub(super) fn save_cached_secret(
@@ -79,18 +55,28 @@ pub(super) fn save_cached_secret(
     claude_session_id: &str,
     state: &CachedSessionState,
 ) -> Result<(), std::io::Error> {
-    let Some(path) = secret_cache_path(secrets_dir, claude_session_id) else {
-        return Ok(());
+    let update = CredentialUpdate {
+        session_id: Some(state.session_id.as_str()),
+        session_secret: Some(state.session_secret.as_str()),
+        vendor: Some(Harness::ClaudeCode.adapter().canonical_vendor_label()),
+        mode: state.mode.as_deref(),
+        workspace: None,
     };
-    ensure_owner_only_dir(secrets_dir)?;
-    let payload = serde_json::to_string_pretty(state)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    write_owner_only_atomic(&path, payload.as_bytes())
+    save_credential_in_dir(
+        secrets_dir,
+        Harness::ClaudeCode,
+        claude_session_id,
+        update,
+        now_unix_ms(),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::hooks::state_store::entry_path;
+
     use super::*;
 
     #[test]
@@ -132,12 +118,21 @@ mod tests {
         )
         .unwrap();
 
-        let entries: Vec<String> = std::fs::read_dir(&secrets_dir)
+        let json_entries: Vec<String> = std::fs::read_dir(&secrets_dir)
             .unwrap()
             .flatten()
+            .filter(|e| e.path().is_file())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["___session_abc_1.json".to_owned()]);
+        let expected_path = entry_path(&secrets_dir, "../session/abc:1").unwrap();
+        let expected_name = expected_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(expected_name.starts_with("___session_abc_1-"));
+        assert!(expected_name.ends_with(".json"));
+        assert_eq!(json_entries, vec![expected_name]);
 
         #[cfg(unix)]
         {
@@ -148,7 +143,7 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(dir_mode, 0o700);
-            let file_mode = std::fs::metadata(secrets_dir.join("___session_abc_1.json"))
+            let file_mode = std::fs::metadata(&expected_path)
                 .unwrap()
                 .permissions()
                 .mode()
