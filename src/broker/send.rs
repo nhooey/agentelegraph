@@ -6,11 +6,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
 use crate::core::{
-    CommandEnvelope, DomainError, IdempotencyKey, MAX_QUERY_LIMIT, MessageBody, MessageId,
-    MessageRecord, MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus,
-    RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
-    check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
-    format_inbound_message_with_style, format_multi_message_with_style,
+    ClientVendor, CommandEnvelope, DomainError, IdempotencyKey, MAX_QUERY_LIMIT, MessageBody,
+    MessageId, MessageRecord, MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus,
+    RegisterInput, RegisterMode, RenderTarget, SendMessageInput, SendTarget, SessionFilter,
+    SessionId, TimestampMs, check_recipient_count_guard, evaluate_broadcast_send,
+    evaluate_direct_send, format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
     resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
     validate_idempotency_key, validate_wait_reply_seconds,
@@ -191,17 +191,51 @@ impl BrokerService {
             now,
         } = request;
 
-        // Enforce peer ACL before touching storage so denied sends neither write rows
-        // nor disclose target existence / active peers via `UnknownTargetSession`.
+        // Enforce peer ACL and validate body before touching storage so denied or malformed
+        // sends neither seed dormant rows nor disclose target existence / active peers.
         evaluate_direct_send(
             &self.policy,
             &self.identity_roles,
             &from_session,
             &to_session,
         )?;
+        let _ = MessageBody::parse(&body)?;
 
         let (stored, recipient_last_seen_at, recipient_exited) = {
             let mut store = self.store.lock().await;
+            // Cold-start seeding for configured permanent identities with `wake_command`:
+            // if the identity has never registered yet on this database, insert a dormant
+            // exited `on-demand` row (so status reports `Stale` until it registers without
+            // recording epoch-0 timestamps) so direct sends enqueue durably and wake it.
+            if store.get_session(&to_session)?.is_none()
+                && let Some(identity) = self.static_identities.get(&to_session)
+                && let Some(ref wake_cfg) = identity.wake
+            {
+                let dormant_workspace = wake_cfg
+                    .working_dir
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .filter(|ws| !ws.trim().is_empty() && !ws.starts_with("/nix/store"))
+                    .unwrap_or_else(|| "/".to_owned());
+                store.register(RegisterInput {
+                    session_id: to_session.clone(),
+                    vendor: ClientVendor::parse("static")?,
+                    workspace: dormant_workspace,
+                    description: identity.description.clone(),
+                    conversation_id: None,
+                    metadata: std::collections::BTreeMap::new(),
+                    supports_claude_channel: false,
+                    mode: RegisterMode::OnDemand,
+                    caller_already_bound: false,
+                    provided_secret: Some(identity.secret.clone()),
+                    generated_secret: identity.secret.clone(),
+                    has_active_listener: false,
+                    session_ttl_seconds: self.sessions_config.ttl_seconds,
+                    static_identity: Some(identity.policy()),
+                    now,
+                })?;
+                store.mark_session_exited(&to_session, now)?;
+            }
             let stored = match store.send_message(SendMessageInput {
                 from_session,
                 to_session: to_session.clone(),
@@ -274,6 +308,9 @@ impl BrokerService {
             || woke_reply
             || push_outcome.is_pushed()
             || self.channels.has_subscriber(&to_session);
+        if !deduplicated {
+            let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
+        }
         let recipient_status = if !has_listener && recipient_exited {
             RecipientStatus::Stale
         } else {
@@ -611,6 +648,7 @@ impl BrokerService {
                 || woke_reply
                 || push_outcome.is_pushed()
                 || self.channels.has_subscriber(&message.to_session);
+            let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
             let recipient_status = if !has_listener && initial_status == RecipientStatus::Stale {
                 RecipientStatus::Stale
             } else {

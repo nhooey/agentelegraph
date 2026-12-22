@@ -34,12 +34,14 @@ fn broker_with_policy_and_identities(
 fn static_identity(secret: &str, roles: &[&str]) -> ResolvedStaticIdentity {
     ResolvedStaticIdentity {
         secret: SessionSecret::parse(secret).unwrap(),
+        secret_env: None,
         allow_takeover: true,
         description: None,
         roles: roles
             .iter()
             .map(|r| (*r).to_owned())
             .collect::<BTreeSet<_>>(),
+        wake: None,
     }
 }
 

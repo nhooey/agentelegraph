@@ -30,9 +30,11 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
             hank_id.clone(),
             ResolvedStaticIdentity {
                 secret: hank_secret.clone(),
+                secret_env: None,
                 allow_takeover: true,
                 description: Some("Permanent Hank".to_owned()),
                 roles: BTreeSet::new(),
+                wake: None,
             },
         )]);
         TestServer::default_broker_options().with_static_identities(static_identities)

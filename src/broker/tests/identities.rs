@@ -42,6 +42,10 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
                 description: Some("  Permanent Hank  ".to_owned()),
                 allow_takeover: true,
                 roles: vec!["coordinator".to_owned(), "ops".to_owned()],
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         ),
         (
@@ -52,6 +56,10 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
                 description: Some("   ".to_owned()),
                 allow_takeover: false,
                 roles: Vec::new(),
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         ),
     ]);
@@ -92,6 +100,74 @@ fn resolves_static_identities_from_env_and_file_with_trimming_tilde_and_redactio
 }
 
 #[test]
+fn resolves_static_identity_wake_config_with_tilde_expansion_and_rejects_invalid_wake() {
+    let configured = BTreeMap::from([(
+        "codex-bot".to_owned(),
+        StaticIdentityConfig {
+            secret_env: Some("CODEX_SECRET".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: vec!["codex".to_owned(), "exec".to_owned(), "handle".to_owned()],
+            wake_cooldown_seconds: 45,
+            wake_timeout_seconds: 180,
+            wake_working_dir: Some(PathBuf::from("~/repos/app")),
+        },
+    )]);
+
+    let envs = BTreeMap::from([("CODEX_SECRET".to_owned(), "codex-fixed-secret".to_owned())]);
+    let resolved = resolve_static_identities_with(
+        &configured,
+        Some(Path::new("/home/tester")),
+        env_reader(envs.clone()),
+        file_reader(BTreeMap::new()),
+    )
+    .unwrap();
+
+    let bot = resolved
+        .get(&SessionId::parse("codex-bot").unwrap())
+        .unwrap();
+    assert_eq!(bot.secret_env.as_deref(), Some("CODEX_SECRET"));
+    let wake = bot.wake.as_ref().unwrap();
+    assert_eq!(wake.command, vec!["codex", "exec", "handle"]);
+    assert_eq!(wake.cooldown_seconds, 45);
+    assert_eq!(wake.timeout_seconds, 180);
+    assert_eq!(
+        wake.working_dir,
+        Some(PathBuf::from("/home/tester/repos/app"))
+    );
+
+    // Reject NUL byte in wake_command and wake_working_dir.
+    let bad_nul = BTreeMap::from([(
+        "bad-bot".to_owned(),
+        StaticIdentityConfig {
+            secret_env: Some("CODEX_SECRET".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: vec!["codex".to_owned(), "bad\0arg".to_owned()],
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+    )]);
+    let err = resolve_static_identities_with(
+        &bad_nul,
+        None,
+        env_reader(envs),
+        file_reader(BTreeMap::new()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        StaticIdentityResolutionError::InvalidWakeConfig { ref session_id, .. }
+            if session_id == "bad-bot"
+    ));
+}
+
+#[test]
 fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_leaking_values() {
     let empty_env = env_reader(BTreeMap::new());
     let empty_files = file_reader(BTreeMap::new());
@@ -106,6 +182,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 description: None,
                 allow_takeover: true,
                 roles: Vec::new(),
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         )]),
         None,
@@ -129,6 +209,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 description: None,
                 allow_takeover: true,
                 roles: Vec::new(),
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         )]),
         None,
@@ -152,6 +236,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 description: None,
                 allow_takeover: true,
                 roles: Vec::new(),
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         )]),
         None,
@@ -182,6 +270,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
                 description: None,
                 allow_takeover: true,
                 roles: Vec::new(),
+                wake_command: Vec::new(),
+                wake_cooldown_seconds: 30,
+                wake_timeout_seconds: 300,
+                wake_working_dir: None,
             },
         )]),
         None,
@@ -208,6 +300,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
             description: None,
             allow_takeover: true,
             roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
         },
         StaticIdentityConfig {
             secret_env: Some("A".to_owned()),
@@ -215,6 +311,10 @@ fn rejects_missing_blank_invalid_and_ambiguous_static_identity_secrets_without_l
             description: None,
             allow_takeover: true,
             roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
         },
     ] {
         let err = resolve_static_identities_with(
@@ -245,18 +345,22 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
             hank_id.clone(),
             ResolvedStaticIdentity {
                 secret: hank_secret.clone(),
+                secret_env: None,
                 allow_takeover: true,
                 description: Some("Default Hank Description".to_owned()),
                 roles: BTreeSet::new(),
+                wake: None,
             },
         ),
         (
             locked_id.clone(),
             ResolvedStaticIdentity {
                 secret: locked_secret.clone(),
+                secret_env: None,
                 allow_takeover: false,
                 description: Some("Locked Bot".to_owned()),
                 roles: BTreeSet::new(),
+                wake: None,
             },
         ),
     ]);

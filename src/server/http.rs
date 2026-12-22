@@ -298,16 +298,19 @@ where
         sse_keep_alive,
         mcp_cancellation.clone(),
     );
+    let shutdown_broker = broker.clone();
     let graceful_shutdown = async move {
         shutdown.await;
-        let drained = broker.begin_shutdown();
+        let drained = shutdown_broker.begin_shutdown();
         tracing::info!(
             drained_waiters = drained,
             "broker shutdown requested; draining parked listeners"
         );
         if drained > 0 {
             let deadline = tokio::time::Instant::now() + SHUTDOWN_WAITER_DRAIN_TIMEOUT;
-            while broker.active_waiter_count() > 0 && tokio::time::Instant::now() < deadline {
+            while shutdown_broker.active_waiter_count() > 0
+                && tokio::time::Instant::now() < deadline
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // Allow flushed JSON-RPC responses to finish writing before tearing down MCP streams.
@@ -315,9 +318,11 @@ where
         }
         mcp_cancellation.cancel();
     };
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(graceful_shutdown)
-        .await
+        .await;
+    broker.shutdown_wake_tasks().await;
+    serve_result
 }
 
 /// Runs the HTTP server on `listener` alongside a supervised background unread-alert sweeper

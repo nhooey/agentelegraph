@@ -10,3 +10,4 @@ mod lifecycle;
 mod policy;
 mod sessions;
 mod support;
+mod wake;

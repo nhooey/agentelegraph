@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use agentelegraph::broker::{BrokerOptions, BrokerService, resolve_static_identities};
+use agentelegraph::broker::{
+    BrokerOptions, BrokerService, WakeEndpoint, resolve_static_identities,
+};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
 use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_unread_alert_sweeper};
@@ -49,14 +51,6 @@ async fn run_server(
     )?;
     let agy_version = detect_agy_version();
     let antigravity_user_markdown_safe = is_user_markdown_safe(agy_version.as_deref());
-    let broker = BrokerService::with_options(
-        Box::new(store),
-        BrokerOptions::new(config.sessions.clone(), config.display.clone())
-            .with_messages_config(config.messages.clone())
-            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
-            .with_static_identities(static_identities)
-            .with_policy(config.policy.clone()),
-    );
 
     let bind_addr = config.bind_addr()?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
@@ -72,6 +66,16 @@ async fn run_server(
         }
     })?;
     let local_addr = listener.local_addr()?;
+
+    let broker = BrokerService::with_options(
+        Box::new(store),
+        BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_messages_config(config.messages.clone())
+            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
+            .with_static_identities(static_identities)
+            .with_policy(config.policy.clone())
+            .with_wake_endpoint(WakeEndpoint::from_socket_addr(local_addr)),
+    );
     tracing::info!(
         addr = %local_addr,
         mcp_path = %config.server.mcp_path,

@@ -108,6 +108,26 @@ const fn default_allow_takeover() -> bool {
     true
 }
 
+/// Default minimum cooldown interval in seconds between wake invocations for a static identity.
+pub const DEFAULT_WAKE_COOLDOWN_SECONDS: u64 = 30;
+
+/// Maximum allowed wake cooldown interval in seconds (24 hours).
+pub const MAX_WAKE_COOLDOWN_SECONDS: u64 = 86_400;
+
+/// Default maximum execution timeout in seconds for a spawned wake process.
+pub const DEFAULT_WAKE_TIMEOUT_SECONDS: u64 = 300;
+
+/// Maximum allowed wake process execution timeout in seconds (24 hours).
+pub const MAX_WAKE_TIMEOUT_SECONDS: u64 = 86_400;
+
+const fn default_wake_cooldown_seconds() -> u64 {
+    DEFAULT_WAKE_COOLDOWN_SECONDS
+}
+
+const fn default_wake_timeout_seconds() -> u64 {
+    DEFAULT_WAKE_TIMEOUT_SECONDS
+}
+
 /// Pre-provisioned permanent bot identity configuration under `sessions.identities.<session_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +148,20 @@ pub struct StaticIdentityConfig {
     /// Optional role names attached to this permanent identity for `role:<name>` selectors in `policy.grants`.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Optional operator-configured `argv` array executed directly (never shell-interpolated) to wake this identity when a message arrives while no listener or push channel is active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_command: Vec<String>,
+    /// Minimum cooldown interval in seconds between wake invocations for this identity (1..=86400; defaults to 30).
+    #[serde(default = "default_wake_cooldown_seconds")]
+    #[schemars(range(min = 1, max = 86_400))]
+    pub wake_cooldown_seconds: u64,
+    /// Maximum wall-clock timeout in seconds before a running wake process is terminated (1..=86400; defaults to 300).
+    #[serde(default = "default_wake_timeout_seconds")]
+    #[schemars(range(min = 1, max = 86_400))]
+    pub wake_timeout_seconds: u64,
+    /// Optional working directory for the spawned wake process (supports leading `~/` expansion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_working_dir: Option<PathBuf>,
 }
 
 /// Session liveness, `wait`, and permanent bot identity configuration.

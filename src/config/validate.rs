@@ -7,9 +7,9 @@ use crate::core::{
 };
 
 use super::model::{
-    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig,
-    MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig, PolicyConfig, StaticIdentityConfig,
-    StorageBackendConfig,
+    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MAX_WAKE_COOLDOWN_SECONDS,
+    MAX_WAKE_TIMEOUT_SECONDS, MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig,
+    PolicyConfig, StaticIdentityConfig, StorageBackendConfig,
 };
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
@@ -259,6 +259,85 @@ fn validate_plugins_config(config: &AppConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Shared pure validation for per-identity `wake_*` configuration fields, reused by both
+/// config validation and startup static-identity resolution.
+///
+/// Returns `Err((field_suffix, bad_value, reason))` on the first invariant violation.
+pub(crate) fn validate_identity_wake_fields(
+    wake_command: &[String],
+    wake_cooldown_seconds: u64,
+    wake_timeout_seconds: u64,
+    wake_working_dir: Option<&std::path::Path>,
+) -> Result<(), (String, String, String)> {
+    if let Some(argv0) = wake_command.first()
+        && argv0.trim().is_empty()
+    {
+        return Err((
+            "wake_command[0]".to_owned(),
+            argv0.clone(),
+            "must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    for (idx, arg) in wake_command.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err((
+                format!("wake_command[{idx}]"),
+                arg.replace('\0', "\\0"),
+                "must not contain NUL bytes".to_owned(),
+            ));
+        }
+    }
+    if wake_cooldown_seconds == 0 {
+        return Err((
+            "wake_cooldown_seconds".to_owned(),
+            "0".to_owned(),
+            "must be >= 1".to_owned(),
+        ));
+    }
+    if wake_cooldown_seconds > MAX_WAKE_COOLDOWN_SECONDS {
+        return Err((
+            "wake_cooldown_seconds".to_owned(),
+            wake_cooldown_seconds.to_string(),
+            format!("must be <= {MAX_WAKE_COOLDOWN_SECONDS}"),
+        ));
+    }
+    if wake_timeout_seconds == 0 {
+        return Err((
+            "wake_timeout_seconds".to_owned(),
+            "0".to_owned(),
+            "must be >= 1".to_owned(),
+        ));
+    }
+    if wake_timeout_seconds > MAX_WAKE_TIMEOUT_SECONDS {
+        return Err((
+            "wake_timeout_seconds".to_owned(),
+            wake_timeout_seconds.to_string(),
+            format!("must be <= {MAX_WAKE_TIMEOUT_SECONDS}"),
+        ));
+    }
+    if let Some(working_dir) = wake_working_dir {
+        if working_dir.as_os_str().is_empty()
+            || working_dir
+                .to_str()
+                .is_some_and(|raw| raw.trim().is_empty())
+        {
+            return Err((
+                "wake_working_dir".to_owned(),
+                working_dir.display().to_string(),
+                "must not be empty".to_owned(),
+            ));
+        }
+        if working_dir.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err((
+                "wake_working_dir".to_owned(),
+                working_dir.display().to_string().replace('\0', "\\0"),
+                "must not contain NUL bytes".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_static_identities(
     identities: &std::collections::BTreeMap<String, StaticIdentityConfig>,
 ) -> Result<(), ConfigError> {
@@ -329,6 +408,15 @@ fn validate_static_identities(
                     reason,
                 ));
             }
+        }
+
+        if let Err((field, value, reason)) = validate_identity_wake_fields(
+            &identity.wake_command,
+            identity.wake_cooldown_seconds,
+            identity.wake_timeout_seconds,
+            identity.wake_working_dir.as_deref(),
+        ) {
+            return Err(invalid_value(format!("{prefix}.{field}"), value, reason));
         }
     }
     Ok(())

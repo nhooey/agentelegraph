@@ -26,14 +26,22 @@ pub const ENV_MCP_PATH: &str = "AGENTELEGRAPH_MCP_PATH";
 pub const ENV_DB_PATH: &str = "AGENTELEGRAPH_DB_PATH";
 /// Environment variable specifying the directory for register timing records.
 pub const ENV_REGISTER_TIMING_DIR: &str = "AGENTELEGRAPH_REGISTER_TIMING_DIR";
+/// Layered config override for `server.host`.
+pub const ENV_SERVER_HOST_OVERRIDE: &str = "AGENTELEGRAPH__SERVER__HOST";
 /// Layered config override for `server.port`.
 pub const ENV_SERVER_PORT_OVERRIDE: &str = "AGENTELEGRAPH__SERVER__PORT";
 /// Layered config override for `launch.sync_mux_title`.
 pub const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
-/// Environment variable carrying an explicit broker `session_id` for CLI commands.
+/// Environment variable carrying an explicit broker `session_id` for CLI commands and woken bots.
 pub const ENV_SESSION_ID: &str = "AGENTELEGRAPH_SESSION_ID";
 /// Environment variable carrying an explicit broker `session_secret` for CLI commands.
 pub const ENV_SESSION_SECRET: &str = "AGENTELEGRAPH_SESSION_SECRET";
+/// Environment variable carrying the triggering message ID for per-identity `wake_command`.
+pub const ENV_WAKE_MESSAGE_ID: &str = "AGENTELEGRAPH_MESSAGE_ID";
+/// Environment variable carrying the sender session ID for per-identity `wake_command`.
+pub const ENV_WAKE_FROM_SESSION: &str = "AGENTELEGRAPH_FROM_SESSION";
+/// Environment variable carrying the sanitized triggering thread ID for per-identity `wake_command`.
+pub const ENV_WAKE_THREAD_ID: &str = "AGENTELEGRAPH_THREAD_ID";
 
 /// Antigravity conversation ID injected by the host runtime.
 pub const ENV_ANTIGRAVITY_CONVERSATION_ID: &str = "ANTIGRAVITY_CONVERSATION_ID";
@@ -105,6 +113,7 @@ pub const SCRUBBED_ROLE_ENV_VARS: &[&str] = &[
     ENV_MCP_PATH,
     ENV_DB_PATH,
     ENV_REGISTER_TIMING_DIR,
+    ENV_SERVER_HOST_OVERRIDE,
     ENV_SERVER_PORT_OVERRIDE,
 ];
 

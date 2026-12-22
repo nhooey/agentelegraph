@@ -411,45 +411,55 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
             SessionId::parse("coord").unwrap(),
             ResolvedStaticIdentity {
                 secret: SessionSecret::parse("coord-secret").unwrap(),
+                secret_env: None,
                 allow_takeover: true,
                 description: None,
                 roles: BTreeSet::from(["coordinator".to_owned()]),
+                wake: None,
             },
         ),
         (
             SessionId::parse("worker-fast").unwrap(),
             ResolvedStaticIdentity {
                 secret: SessionSecret::parse("fast-secret").unwrap(),
+                secret_env: None,
                 allow_takeover: true,
                 description: None,
                 roles: BTreeSet::from(["worker".to_owned()]),
+                wake: None,
             },
         ),
         (
             SessionId::parse("worker-slow").unwrap(),
             ResolvedStaticIdentity {
                 secret: SessionSecret::parse("slow-secret").unwrap(),
+                secret_env: None,
                 allow_takeover: true,
                 description: None,
                 roles: BTreeSet::from(["worker".to_owned()]),
+                wake: None,
             },
         ),
         (
             SessionId::parse("worker-exited").unwrap(),
             ResolvedStaticIdentity {
                 secret: SessionSecret::parse("exited-secret").unwrap(),
+                secret_env: None,
                 allow_takeover: true,
                 description: None,
                 roles: BTreeSet::from(["worker".to_owned()]),
+                wake: None,
             },
         ),
         (
             SessionId::parse("vault").unwrap(),
             ResolvedStaticIdentity {
                 secret: SessionSecret::parse("vault-secret").unwrap(),
+                secret_env: None,
                 allow_takeover: true,
                 description: None,
                 roles: BTreeSet::from(["secrets".to_owned()]),
+                wake: None,
             },
         ),
     ]);

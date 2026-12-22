@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::StaticIdentityConfig;
+use crate::config::{StaticIdentityConfig, validate_identity_wake_fields};
 use crate::core::{
     DomainError, SessionId, SessionSecret, StaticIdentityPolicy, normalize_optional_text,
     validate_role_name,
 };
+
+use super::wake::ResolvedWakeConfig;
 
 /// Startup-resolved permanent bot identity held in memory by [`super::BrokerService`].
 ///
@@ -15,9 +17,12 @@ use crate::core::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStaticIdentity {
     pub secret: SessionSecret,
+    /// Optional environment variable name that supplied `secret` (never the secret value itself).
+    pub secret_env: Option<String>,
     pub allow_takeover: bool,
     pub description: Option<String>,
     pub roles: BTreeSet<String>,
+    pub wake: Option<ResolvedWakeConfig>,
 }
 
 impl ResolvedStaticIdentity {
@@ -66,6 +71,8 @@ pub enum StaticIdentityResolutionError {
         role: String,
         reason: &'static str,
     },
+    #[error("static identity {session_id:?} has invalid wake configuration: {reason}")]
+    InvalidWakeConfig { session_id: String, reason: String },
 }
 
 /// Pure secret-resolution helper for `sessions.identities` using injectable environment
@@ -99,13 +106,16 @@ where
                         })
                 })
                 .collect::<Result<BTreeSet<String>, _>>()?;
+            let wake = resolve_entry_wake(raw_id, entry, home_dir)?;
             Ok((
                 session_id,
                 ResolvedStaticIdentity {
                     secret,
+                    secret_env: entry.secret_env.clone(),
                     allow_takeover: entry.allow_takeover,
                     description,
                     roles,
+                    wake,
                 },
             ))
         })
@@ -209,4 +219,38 @@ fn resolve_secret_file_path(path: &Path, home_dir: Option<&Path>) -> PathBuf {
         || path.to_path_buf(),
         |raw| cli_plugin_config::expand_tilde(raw, home_dir),
     )
+}
+
+fn resolve_entry_wake(
+    raw_id: &str,
+    entry: &StaticIdentityConfig,
+    home_dir: Option<&Path>,
+) -> Result<Option<ResolvedWakeConfig>, StaticIdentityResolutionError> {
+    if let Err((field, _, reason)) = validate_identity_wake_fields(
+        &entry.wake_command,
+        entry.wake_cooldown_seconds,
+        entry.wake_timeout_seconds,
+        entry.wake_working_dir.as_deref(),
+    ) {
+        return Err(StaticIdentityResolutionError::InvalidWakeConfig {
+            session_id: raw_id.to_owned(),
+            reason: format!("{field}: {reason}"),
+        });
+    }
+
+    if entry.wake_command.is_empty() {
+        return Ok(None);
+    }
+
+    let working_dir = entry
+        .wake_working_dir
+        .as_deref()
+        .map(|path| resolve_secret_file_path(path, home_dir));
+
+    Ok(Some(ResolvedWakeConfig {
+        command: entry.wake_command.clone(),
+        cooldown_seconds: entry.wake_cooldown_seconds,
+        timeout_seconds: entry.wake_timeout_seconds,
+        working_dir,
+    }))
 }

@@ -1,7 +1,10 @@
 //! `BrokerService` struct definition, constructors, health metrics, session listing, and shared helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,11 +14,12 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
-    ActivityQuery, ActivitySnapshot, ClientVendor, DEFAULT_HISTORY_LIMIT, DeliveryState,
-    DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MessageFilter,
-    MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, Query, QueryResponse, QueryView,
-    RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings, SessionFilter, SessionId,
-    SessionRow, SummaryGroupBy, format_sessions_with_style, normalize_optional_text,
+    ALERT_META_KIND_KEY, ActivityQuery, ActivitySnapshot, BROKER_SYSTEM_SESSION_ID, ClientVendor,
+    DEFAULT_HISTORY_LIMIT, DeliveryState, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT,
+    MAX_QUERY_LIMIT, MessageFilter, MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy,
+    Query, QueryResponse, QueryView, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings,
+    SessionFilter, SessionId, SessionRow, SummaryGroupBy, format_sessions_with_style,
+    normalize_optional_text,
 };
 use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
@@ -25,6 +29,7 @@ use super::clock::Clock;
 use super::hub::WakeupHub;
 use super::identities::ResolvedStaticIdentity;
 use super::options::BrokerOptions;
+use super::wake::{ProcessWakeExecutor, WakeDispatchStatus, WakeDispatcher, WakeReadinessProbe};
 
 /// Typed errors produced by broker operations.
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +108,87 @@ pub struct BrokerService {
     pub(super) timing_dir: Option<PathBuf>,
     pub(super) mcp_tools_listed_count: Arc<AtomicU64>,
     pub(super) shutdown_token: CancellationToken,
+    pub(super) wake_dispatcher: WakeDispatcher,
+}
+
+struct BrokerWakeProbe {
+    store: Arc<Mutex<Box<dyn BrokerStore>>>,
+    hub: WakeupHub,
+    channels: PushChannelRegistry,
+    clock: Arc<dyn Clock>,
+    ttl_seconds: u64,
+}
+
+impl fmt::Debug for BrokerWakeProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerWakeProbe").finish_non_exhaustive()
+    }
+}
+
+impl WakeReadinessProbe for BrokerWakeProbe {
+    fn has_pending_messages(
+        &self,
+        session_id: SessionId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let store = Arc::clone(&self.store);
+        let clock = Arc::clone(&self.clock);
+        let ttl_seconds = self.ttl_seconds;
+        Box::pin(async move {
+            let Ok(now) = clock.now_ms() else {
+                return false;
+            };
+            let ctx = StorageQueryContext::new(now, ttl_seconds);
+            let pending_query = Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    to_session: Some(session_id.as_str().to_owned()),
+                    state: vec![DeliveryState::Pending],
+                    ..MessageFilter::default()
+                }),
+                limit: Some(MAX_QUERY_LIMIT),
+                include_body: false,
+                ..Query::default()
+            };
+            let store_guard = store.lock().await;
+            match store_guard.query(&pending_query, &ctx) {
+                Ok(QueryResponse::Messages(rows)) => rows.iter().any(|row| {
+                    row.to_session == session_id
+                        && row.from_session.as_str() != BROKER_SYSTEM_SESSION_ID
+                        && !row.metadata.contains_key(ALERT_META_KIND_KEY)
+                }),
+                Ok(
+                    QueryResponse::Sessions(_)
+                    | QueryResponse::Threads(_)
+                    | QueryResponse::Summary(_),
+                ) => false,
+                Err(StorageError::Unsupported(_)) => {
+                    let history_query = MessageHistoryQuery {
+                        caller_session: session_id.clone(),
+                        peer: None,
+                        thread_id: None,
+                        since_id: None,
+                        limit: MAX_HISTORY_LIMIT,
+                    };
+                    store_guard.list_messages(&history_query).is_ok_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.to_session == session_id
+                                && matches!(row.status, crate::core::DeliveryStatus::Pending)
+                                && !super::wake::is_synthetic_broker_message(row)
+                        })
+                    })
+                }
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn has_active_listener(&self, session_id: &SessionId) -> bool {
+        self.hub.has_active_waiter(session_id) || self.channels.has_subscriber(session_id)
+    }
+
+    fn now_ms(&self) -> Option<crate::core::TimestampMs> {
+        self.clock.now_ms().ok()
+    }
 }
 
 impl BrokerService {
@@ -117,16 +203,41 @@ impl BrokerService {
             antigravity_user_markdown_safe,
             static_identities,
             policy,
+            wake_executor,
+            wake_endpoint,
+            shutdown_token,
         } = options;
         let identity_roles: RoleBindings = static_identities
             .iter()
             .filter(|(_, identity)| !identity.roles.is_empty())
             .map(|(session_id, identity)| (session_id.clone(), identity.roles.clone()))
             .collect();
+        let all_secret_env_vars: BTreeSet<String> = static_identities
+            .values()
+            .filter_map(|identity| identity.secret_env.clone())
+            .collect();
+        let store = Arc::new(Mutex::new(store));
+        let hub = WakeupHub::new();
+        let channels = PushChannelRegistry::with_display_format(display.clone());
+        let shutdown_token = shutdown_token.unwrap_or_default();
+        let probe: Arc<dyn WakeReadinessProbe> = Arc::new(BrokerWakeProbe {
+            store: Arc::clone(&store),
+            hub: hub.clone(),
+            channels: channels.clone(),
+            clock: Arc::clone(&clock),
+            ttl_seconds: sessions_config.ttl_seconds,
+        });
+        let wake_dispatcher = WakeDispatcher::with_context(
+            wake_executor.unwrap_or_else(|| Arc::new(ProcessWakeExecutor)),
+            wake_endpoint,
+            all_secret_env_vars,
+            Some(probe),
+            shutdown_token.clone(),
+        );
         Self {
-            store: Arc::new(Mutex::new(store)),
-            hub: WakeupHub::new(),
-            channels: PushChannelRegistry::with_display_format(display.clone()),
+            store,
+            hub,
+            channels,
             sessions_config,
             messages_config,
             static_identities: Arc::new(static_identities),
@@ -137,7 +248,8 @@ impl BrokerService {
             antigravity_user_markdown_safe,
             timing_dir,
             mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
-            shutdown_token: CancellationToken::new(),
+            shutdown_token,
+            wake_dispatcher,
         }
     }
 
@@ -221,6 +333,43 @@ impl BrokerService {
     /// Returns the transport-agnostic [`PushChannelRegistry`] backing live push delivery.
     pub const fn push_channels(&self) -> &PushChannelRegistry {
         &self.channels
+    }
+
+    /// Evaluates per-identity `wake_command` eligibility for `message` and spawns a supervised
+    /// wake subprocess when the recipient is configured, idle, and outside its cooldown window.
+    pub(super) async fn maybe_wake_recipient(
+        &self,
+        message: &crate::core::MessageRecord,
+        has_active_listener: bool,
+        now: crate::core::TimestampMs,
+    ) -> WakeDispatchStatus {
+        let identity = self.static_identities.get(&message.to_session);
+        let wake_config = identity.and_then(|id| id.wake.as_ref());
+        let target_secret_env = identity.and_then(|id| id.secret_env.as_deref());
+        self.wake_dispatcher
+            .maybe_wake_with_secret_env(
+                message,
+                wake_config,
+                target_secret_env,
+                has_active_listener,
+                now,
+            )
+            .await
+    }
+
+    /// Cancels all in-flight per-identity wake tasks and awaits their clean termination.
+    pub async fn shutdown_wake_tasks(&self) {
+        self.wake_dispatcher.shutdown().await;
+    }
+
+    /// Awaits all currently spawned per-identity wake tasks without cancelling them.
+    pub async fn drain_wake_tasks(&self) {
+        self.wake_dispatcher.drain_tasks().await;
+    }
+
+    /// Returns the number of identities with an in-flight wake process.
+    pub async fn in_flight_wake_count(&self) -> usize {
+        self.wake_dispatcher.in_flight_count().await
     }
 
     /// Checks storage readiness and returns live session, pending message, and channel counts.
