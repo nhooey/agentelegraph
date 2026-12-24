@@ -675,6 +675,7 @@ mod prop_tests {
                         last_seen_at: *last_seen_at,
                         exited_at: None,
                         secret: secret.as_ref(),
+                        session_epoch: 1,
                     },
                 };
 
@@ -796,6 +797,7 @@ mod prop_tests {
             static_identity: Some(StaticIdentityPolicy {
                 secret: configured_secret.clone(),
                 allow_takeover,
+                dormant_seed: false,
             }),
             now: TimestampMs::new(now_ms).unwrap(),
         };
@@ -837,6 +839,7 @@ mod prop_tests {
             last_seen_at: TimestampMs::new(5_000).unwrap(),
             exited_at: None,
             secret: Some(&configured_secret),
+            session_epoch: 1,
         };
 
         // 3. Active session with matching secret and allow_takeover=true produces TakeoverExisting.
@@ -878,6 +881,7 @@ mod prop_tests {
             last_seen_at: TimestampMs::new(5_000).unwrap(),
             exited_at: Some(TimestampMs::new(5_500).unwrap()),
             secret: Some(&configured_secret),
+            session_epoch: 1,
         };
         assert_eq!(
             decide_registration(
@@ -898,14 +902,16 @@ mod prop_tests {
             unauth
         );
 
-        // 6. After TTL expiry or clean exit with matching secret, even allow_takeover=false refreshes.
+        // 6. After TTL expiry or clean exit with matching secret, even allow_takeover=false
+        //    reclaims ownership, increments session_epoch, and marks superseded_existing=true.
         let expired_res = resolve_registration(
             present_live,
             &make_input(Some(configured_secret.clone()), false, false, false, 70_000),
         )
         .unwrap();
         assert!(!expired_res.created);
-        assert!(!expired_res.superseded_existing);
+        assert!(expired_res.superseded_existing);
+        assert_eq!(expired_res.session_epoch, 2);
         assert_eq!(expired_res.session_secret, configured_secret);
 
         let exited_res = resolve_registration(
@@ -914,7 +920,8 @@ mod prop_tests {
         )
         .unwrap();
         assert!(!exited_res.created);
-        assert!(!exited_res.superseded_existing);
+        assert!(exited_res.superseded_existing);
+        assert_eq!(exited_res.session_epoch, 2);
         assert_eq!(exited_res.session_secret, configured_secret);
     }
 
@@ -1330,6 +1337,7 @@ mod prop_tests {
             registered_at: now,
             last_seen_at: now,
             exited_at: None,
+            session_epoch: 1,
         };
         let empty_json = serde_json::to_value(&empty_record).unwrap();
         assert!(empty_json.get("conversation_id").is_none());

@@ -116,7 +116,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&a),
+            Some(&super::bound(&a)),
         )
         .await
         .unwrap();
@@ -150,7 +150,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&la),
+            Some(&super::bound(&la)),
         )
         .await
         .unwrap_err();
@@ -178,7 +178,7 @@ async fn zero_config_open_vs_enforce_true_lockdown() {
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&la),
+            Some(&super::bound(&la)),
         )
         .await
         .unwrap_err();
@@ -256,7 +256,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&hank),
+            Some(&super::bound(&hank)),
         )
         .await
         .unwrap();
@@ -277,7 +277,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&hank),
+            Some(&super::bound(&hank)),
         )
         .await
         .unwrap();
@@ -307,7 +307,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     idempotency_key: None,
                     ..SendMessageParams::default()
                 },
-                Some(&hank),
+                Some(&super::bound(&hank)),
             )
             .await
             .unwrap_err();
@@ -350,7 +350,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     idempotency_key: None,
                     ..SendMessageParams::default()
                 },
-                Some(&agnes),
+                Some(&super::bound(&agnes)),
             )
             .await
             .unwrap_err();
@@ -387,7 +387,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                     idempotency_key: None,
                     ..SendMessageParams::default()
                 },
-                Some(&hank),
+                Some(&super::bound(&hank)),
             )
             .await
             .unwrap_err();
@@ -426,7 +426,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&hank),
+            Some(&super::bound(&hank)),
         )
         .await
         .unwrap_err();
@@ -461,7 +461,7 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
                 idempotency_key: None,
                 ..SendMessageParams::default()
             },
-            Some(&hank),
+            Some(&super::bound(&hank)),
         )
         .await
         .unwrap();

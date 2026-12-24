@@ -556,7 +556,7 @@ impl BrokerService {
         caller_session: Option<&str>,
         session_secret: Option<&str>,
         filter: &ListMessagesQueryParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
     ) -> Result<MessageHistoryResponse, BrokerError> {
         let caller_session = self
             .resolve_authorized_session(bound_session, caller_session, session_secret)
@@ -630,15 +630,22 @@ impl BrokerService {
         Ok(())
     }
 
-    /// Associates a persisted `Mcp-Session-Id` with its bound broker `SessionId`.
+    /// Returns the active ownership epoch for `session_id` if present.
+    pub async fn session_epoch(&self, session_id: &SessionId) -> Result<Option<u64>, BrokerError> {
+        let store = self.store.lock().await;
+        Ok(store.get_session(session_id)?.map(|s| s.session_epoch))
+    }
+
+    /// Associates a persisted `Mcp-Session-Id` with its bound broker `(SessionId, session_epoch)`.
     pub async fn bind_mcp_session(
         &self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
     ) -> Result<(), BrokerError> {
         let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
-        store.bind_mcp_session(mcp_session_id, bound_session_id, now)?;
+        store.bind_mcp_session(mcp_session_id, bound_session_id, session_epoch, now)?;
         Ok(())
     }
 
@@ -648,15 +655,18 @@ impl BrokerService {
     pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
         let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
-        let bound_session_id = store
+        let bound = store
             .load_mcp_session(mcp_session_id)?
-            .and_then(|stored| stored.bound_session_id);
+            .and_then(|stored| stored.bound_session_id.map(|id| (id, stored.session_epoch)));
         store.delete_mcp_session(mcp_session_id)?;
-        if let Some(session_id) = bound_session_id {
-            self.channels.unregister(&session_id);
-            self.hub.cancel_waiter(&session_id);
-            if !self.has_active_listener(&session_id) {
-                store.mark_session_exited(&session_id, now)?;
+        if let Some((session_id, bound_epoch)) = bound {
+            let active_epoch = store.get_session(&session_id)?.map(|s| s.session_epoch);
+            if active_epoch == Some(bound_epoch) {
+                self.channels.unregister(&session_id);
+                self.hub.cancel_waiter(&session_id);
+                if !self.has_active_listener(&session_id) {
+                    store.mark_session_exited(&session_id, now)?;
+                }
             }
         }
         Ok(())

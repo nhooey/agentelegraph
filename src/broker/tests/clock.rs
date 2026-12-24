@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerOptions, BrokerService, Clock, ManualClock, SystemClock};
 use crate::config::SessionsConfig;
-use crate::core::{DeliveryStatus, DomainError, ProgrammaticRenderPolicy, SessionId, TimestampMs};
+use crate::core::{DeliveryStatus, DomainError, ProgrammaticRenderPolicy, TimestampMs};
 use crate::protocol::mcp::{
     ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
     WaitForMessageParams,
@@ -226,8 +226,6 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
 
     // Send two messages at t = 70_500 and t = 70_600; revoke the second at t = 70_700.
     clock.set_millis(70_500).unwrap();
-    let beta_id = SessionId::parse("beta").unwrap();
-    let alpha_id = SessionId::parse("alpha").unwrap();
     let sent_keep = broker
         .send_message(
             SendMessageParams {
@@ -245,7 +243,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 wait_reply_seconds: None,
                 ..SendMessageParams::default()
             },
-            Some(&beta_id),
+            Some(&reg_beta.session.binding()),
         )
         .await
         .unwrap();
@@ -272,7 +270,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 wait_reply_seconds: None,
                 ..SendMessageParams::default()
             },
-            Some(&beta_id),
+            Some(&reg_beta.session.binding()),
         )
         .await
         .unwrap();
@@ -285,7 +283,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 session_secret: Some(reg_beta.session_secret),
                 message_id: sent_revoke.data.message.as_ref().unwrap().id.as_i64(),
             },
-            Some(&beta_id),
+            Some(&reg_beta.session.binding()),
         )
         .await
         .unwrap()
@@ -310,7 +308,7 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
                 description: None,
                 mode: None,
             },
-            Some(&alpha_id),
+            Some(&reclaimed.session.binding()),
             None,
             CancellationToken::new(),
         )

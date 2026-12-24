@@ -177,12 +177,12 @@ impl Drop for McpSessionCancelGuard {
 /// and advertising experimental push-channel capabilities.
 ///
 /// One instance is created per Streamable HTTP `Mcp-Session-Id` connection, so
-/// `bound_session` binds this HTTP connection to its registered `SessionId`.
+/// `bound_session` binds this HTTP connection to its registered `(SessionId, session_epoch)`.
 #[derive(Clone)]
 pub struct BrokerMcpHandler {
     broker: BrokerService,
     tools: Vec<Tool>,
-    bound_session: Arc<Mutex<Option<SessionId>>>,
+    bound_session: Arc<Mutex<Option<(SessionId, u64)>>>,
     bind_barrier: BindBarrier,
     session_cancellations: McpSessionCancellations,
 }
@@ -206,45 +206,57 @@ impl BrokerMcpHandler {
         }
     }
 
-    fn current_bound_session(&self) -> Option<SessionId> {
+    fn current_bound_session(&self) -> Option<(SessionId, u64)> {
         self.bound_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn set_bound_session(&self, session_id: SessionId) {
+    fn set_bound_session(&self, session_id: SessionId, session_epoch: u64) {
         let mut guard = self
             .bound_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(session_id);
+        *guard = Some((session_id, session_epoch));
     }
 
-    async fn persist_bound_session(&self, mcp_session_id: Option<&str>, session_id: SessionId) {
+    async fn persist_bound_session(
+        &self,
+        mcp_session_id: Option<&str>,
+        session_id: SessionId,
+        session_epoch: u64,
+    ) {
         if let Some(mcp_id) = mcp_session_id
-            && let Err(err) = self.broker.bind_mcp_session(mcp_id, &session_id).await
+            && let Err(err) = self
+                .broker
+                .bind_mcp_session(mcp_id, &session_id, session_epoch)
+                .await
         {
             tracing::warn!(
                 mcp_session_id = mcp_id,
                 session_id = %session_id,
+                session_epoch,
                 error = %err,
                 "failed to persist bound session for MCP transport session"
             );
         }
-        self.set_bound_session(session_id);
+        self.set_bound_session(session_id, session_epoch);
     }
 
-    async fn resolve_bound_session(&self, mcp_session_id: Option<&str>) -> Option<SessionId> {
-        if let Some(id) = self.current_bound_session() {
-            return Some(id);
+    async fn resolve_bound_session(
+        &self,
+        mcp_session_id: Option<&str>,
+    ) -> Option<(SessionId, u64)> {
+        if let Some(bound) = self.current_bound_session() {
+            return Some(bound);
         }
         if let Some(mcp_id) = mcp_session_id
             && let Ok(Some(stored)) = self.broker.load_mcp_session(mcp_id).await
             && let Some(restored) = stored.bound_session_id
         {
-            self.set_bound_session(restored.clone());
-            return Some(restored);
+            self.set_bound_session(restored.clone(), stored.session_epoch);
+            return Some((restored, stored.session_epoch));
         }
         None
     }
@@ -253,9 +265,9 @@ impl BrokerMcpHandler {
         &self,
         mcp_session_id: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Option<SessionId> {
-        if let Some(id) = self.current_bound_session() {
-            return Some(id);
+    ) -> Option<(SessionId, u64)> {
+        if let Some(bound) = self.current_bound_session() {
+            return Some(bound);
         }
         self.bind_barrier.wait_if_in_flight(cancel).await;
         self.resolve_bound_session(mcp_session_id).await
@@ -264,19 +276,25 @@ impl BrokerMcpHandler {
     async fn resolve_query_caller(
         &self,
         params: &QueryParams,
-        bound: Option<&SessionId>,
+        bound: Option<&(SessionId, u64)>,
     ) -> Result<Option<SessionId>, BrokerError> {
         if has_non_empty(params.caller_session.as_deref())
             || has_non_empty(params.session_secret.as_deref())
         {
-            let candidate = resolve_query_caller_candidate(params, bound);
+            let candidate = resolve_query_caller_candidate(params, bound.map(|(id, _)| id));
             let authorized = self
                 .broker
                 .resolve_authorized_session(bound, candidate, params.session_secret.as_deref())
                 .await?;
             Ok(Some(authorized))
+        } else if bound.is_some() {
+            let authorized = self
+                .broker
+                .resolve_authorized_session(bound, None, None)
+                .await?;
+            Ok(Some(authorized))
         } else {
-            Ok(bound.cloned())
+            Ok(None)
         }
     }
 
@@ -327,6 +345,7 @@ impl BrokerMcpHandler {
                 self.persist_bound_session(
                     mcp_session_id.as_deref(),
                     resp.data.session.session_id.clone(),
+                    resp.data.session.session_epoch,
                 )
                 .await;
                 drop(_register_guard);
@@ -379,27 +398,31 @@ impl BrokerMcpHandler {
         let bound = self
             .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &cancel)
             .await;
-        let requested_from = params.from_session.clone();
+        let authorized = match self
+            .broker
+            .resolve_authorized_session_with_epoch(
+                bound.as_ref(),
+                params.from_session.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await
+        {
+            Ok(authorized) => authorized,
+            Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
+        };
         match self
             .broker
-            .send_message_with_cancel(params, bound.as_ref(), cancel)
+            .send_message_with_cancel(params, Some(&authorized), cancel)
             .await
         {
             Ok(resp) => {
-                if let Some(ref msg) = resp.data.message {
-                    if bound.as_ref() != Some(&msg.from_session) {
-                        self.persist_bound_session(
-                            mcp_session_id.as_deref(),
-                            msg.from_session.clone(),
-                        )
-                        .await;
-                    }
-                } else if let Some(ref raw) = requested_from
-                    && let Ok(parsed) = SessionId::parse(raw)
-                    && bound.as_ref() != Some(&parsed)
-                {
-                    self.persist_bound_session(mcp_session_id.as_deref(), parsed)
-                        .await;
+                if bound.as_ref() != Some(&authorized) {
+                    self.persist_bound_session(
+                        mcp_session_id.as_deref(),
+                        authorized.0,
+                        authorized.1,
+                    )
+                    .await;
                 }
                 ok_json_result(&resp)
             }
@@ -420,12 +443,25 @@ impl BrokerMcpHandler {
         let bound = self
             .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
             .await;
-        match self.broker.revoke_message(params, bound.as_ref()).await {
+        let authorized = match self
+            .broker
+            .resolve_authorized_session_with_epoch(
+                bound.as_ref(),
+                params.from_session.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await
+        {
+            Ok(authorized) => authorized,
+            Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
+        };
+        match self.broker.revoke_message(params, Some(&authorized)).await {
             Ok(resp) => {
-                if bound.as_ref() != Some(&resp.data.message.from_session) {
+                if bound.as_ref() != Some(&authorized) {
                     self.persist_bound_session(
                         mcp_session_id.as_deref(),
-                        resp.data.message.from_session.clone(),
+                        authorized.0,
+                        authorized.1,
                     )
                     .await;
                 }
@@ -448,12 +484,25 @@ impl BrokerMcpHandler {
         let bound = self
             .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
             .await;
-        match self.broker.ack_message(params, bound.as_ref()).await {
+        let authorized = match self
+            .broker
+            .resolve_authorized_session_with_epoch(
+                bound.as_ref(),
+                params.session_id.as_deref(),
+                params.session_secret.as_deref(),
+            )
+            .await
+        {
+            Ok(authorized) => authorized,
+            Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
+        };
+        match self.broker.ack_message(params, Some(&authorized)).await {
             Ok(resp) => {
-                if bound.as_ref() != Some(&resp.data.message.to_session) {
+                if bound.as_ref() != Some(&authorized) {
                     self.persist_bound_session(
                         mcp_session_id.as_deref(),
-                        resp.data.message.to_session.clone(),
+                        authorized.0,
+                        authorized.1,
                     )
                     .await;
                 }
@@ -513,10 +562,14 @@ impl BrokerMcpHandler {
             bound.as_ref(),
             peer,
             cancel,
-            move |session_id| async move {
-                if bound_for_bind.as_ref() != Some(&session_id) {
+            move |session_id, session_epoch| async move {
+                if bound_for_bind.as_ref() != Some(&(session_id.clone(), session_epoch)) {
                     handler_for_bind
-                        .persist_bound_session(mcp_id_for_bind.as_deref(), session_id)
+                        .persist_bound_session(
+                            mcp_id_for_bind.as_deref(),
+                            session_id,
+                            session_epoch,
+                        )
                         .await;
                 }
                 drop(bind_guard.take());
@@ -1320,5 +1373,117 @@ mod tests {
         .await;
         assert_eq!(sent["matched_sessions"], json!(["alice"]));
         assert_eq!(sent["recipients_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn send_with_wait_reply_binds_authorization_time_epoch_even_if_reclaimed_mid_wait() {
+        let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+        let broker = test_broker(&clock);
+
+        let alice_initial = BrokerMcpHandler::new(broker.clone());
+        let alice_reg = call_ok(
+            &alice_initial,
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "codex",
+                "workspace": "/repo/alice",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+        assert_eq!(alice_reg["session"]["session_epoch"], 1);
+        let alice_old_secret = alice_reg["session_secret"].as_str().unwrap().to_owned();
+
+        let bob = BrokerMcpHandler::new(broker.clone());
+        call_ok(
+            &bob,
+            "register",
+            json!({
+                "session_id": "bob",
+                "vendor": "codex",
+                "workspace": "/repo/bob",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+
+        // Unbound connection sends as `alice` (epoch 1) and blocks waiting for `bob`'s reply.
+        let stale_sender = BrokerMcpHandler::new(broker.clone());
+        let sender_task = {
+            let handler = stale_sender.clone();
+            tokio::spawn(async move {
+                call_ok(
+                    &handler,
+                    "send",
+                    json!({
+                        "from_session": "alice",
+                        "session_secret": alice_old_secret,
+                        "to_session": "bob",
+                        "body": "ping before reclaim",
+                        "wait_reply_seconds": 5
+                    }),
+                )
+                .await
+            })
+        };
+
+        // Wait until `alice`'s message arrives for `bob` and the reply waiter is parked.
+        let bob_wait = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let res = call_ok(&bob, "wait", json!({ "timeout_seconds": 0 })).await;
+                if !res["messages"].as_array().unwrap().is_empty() {
+                    return res;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("bob must receive ping");
+        assert_eq!(bob_wait["messages"].as_array().unwrap().len(), 1);
+
+        // Advance clock past TTL (3600s default) and reclaim `alice` on a brand-new handler -> epoch 2.
+        clock.advance_ms(4_000_000);
+        let alice_new = BrokerMcpHandler::new(broker.clone());
+        let reclaimed = call_ok(
+            &alice_new,
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "antigravity",
+                "workspace": "/repo/alice-new",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+        assert_eq!(reclaimed["created"], true);
+        assert_eq!(reclaimed["session"]["session_epoch"], 2);
+
+        // `bob` replies so `sender_task` completes and persists its binding.
+        call_ok(
+            &bob,
+            "send",
+            json!({
+                "to_session": "alice",
+                "body": "pong"
+            }),
+        )
+        .await;
+        let _send_resp = tokio::time::timeout(Duration::from_secs(2), sender_task)
+            .await
+            .expect("parked send must complete after reply")
+            .unwrap();
+
+        // `stale_sender` must have bound authorization-time epoch 1 (NOT post-reclaim epoch 2),
+        // so any subsequent tool call fails closed with UnauthorizedSession.
+        assert_eq!(
+            stale_sender.current_bound_session(),
+            Some((crate::core::SessionId::parse("alice").unwrap(), 1))
+        );
+        let err = call_err(&stale_sender, "wait", json!({ "timeout_seconds": 0 })).await;
+        assert!(
+            err.contains("unauthorized"),
+            "expected unauthorized error for stale epoch binding, got: {err}"
+        );
     }
 }

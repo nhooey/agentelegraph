@@ -53,6 +53,10 @@ pub(super) const MIGRATIONS: &[(i64, &str)] = &[
         14,
         include_str!("../../../migrations/0014_ack_expiry_alerts.sql"),
     ),
+    (
+        15,
+        include_str!("../../../migrations/0015_session_epoch.sql"),
+    ),
 ];
 
 impl SqliteStore {

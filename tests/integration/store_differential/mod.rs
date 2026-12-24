@@ -227,10 +227,15 @@ impl BrokerStore for FaultyExitStore {
         &mut self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
         updated_at_ms: TimestampMs,
     ) -> Result<(), StorageError> {
-        self.0
-            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+        self.0.bind_mcp_session(
+            mcp_session_id,
+            bound_session_id,
+            session_epoch,
+            updated_at_ms,
+        )
     }
 
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {

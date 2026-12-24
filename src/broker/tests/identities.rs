@@ -594,7 +594,7 @@ async fn static_identity_takeover_cancels_waiter_and_unregisters_push_channel_an
                 include_recent_messages: None,
                 ..RegisterParams::default()
             },
-            Some(&locked_id),
+            Some(&super::bound(&locked_id)),
             None,
         )
         .await

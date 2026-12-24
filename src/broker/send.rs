@@ -81,7 +81,7 @@ impl BrokerService {
     pub async fn send_message(
         &self,
         params: SendMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         self.send_message_with_cancel(params, bound_session, CancellationToken::new())
             .await
@@ -92,7 +92,7 @@ impl BrokerService {
     pub async fn send_message_with_cancel(
         &self,
         params: SendMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
         cancel: CancellationToken,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let from_session = self
@@ -233,7 +233,7 @@ impl BrokerService {
                     generated_secret: identity.secret.clone(),
                     has_active_listener: false,
                     session_ttl_seconds: self.sessions_config.ttl_seconds,
-                    static_identity: Some(identity.policy()),
+                    static_identity: Some(identity.dormant_seed_policy()),
                     now,
                 })?;
                 store.mark_session_exited(&to_session, now)?;
@@ -737,7 +737,7 @@ impl BrokerService {
     pub async fn revoke_message(
         &self,
         params: RevokeMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
     ) -> Result<CommandEnvelope<RevokeMessageResponse>, BrokerError> {
         let from_session = self
             .resolve_authorized_session(

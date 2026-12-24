@@ -28,6 +28,10 @@ pub(super) fn shipped_display_format() -> DisplayFormat {
     load_shipped_defaults().unwrap().config.display
 }
 
+pub(super) fn bound(session_id: &crate::core::SessionId) -> (crate::core::SessionId, u64) {
+    (session_id.clone(), crate::core::DEFAULT_SESSION_EPOCH)
+}
+
 pub(super) fn test_broker() -> BrokerService {
     BrokerService::new(
         Box::new(InMemoryStore::new()),

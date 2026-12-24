@@ -77,6 +77,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_claim_and_enqueue_due_alerts_parity(make_store);
     contract_prune_expired(make_store);
     contract_mcp_sessions_round_trip(make_store);
+    contract_session_epoch_and_activity_refresh(make_store);
 }
 
 fn contract_health_check<S: BrokerStore>(make_store: fn() -> S) {
@@ -289,10 +290,12 @@ fn contract_static_identity_takeover_and_unauth_rejection<S: BrokerStore>(make_s
     let allow_policy = StaticIdentityPolicy {
         secret: hank_secret.clone(),
         allow_takeover: true,
+        dormant_seed: false,
     };
     let locked_policy = StaticIdentityPolicy {
         secret: hank_secret.clone(),
         allow_takeover: false,
+        dormant_seed: false,
     };
 
     // Register a peer to exchange messages with hank.
@@ -1340,12 +1343,12 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
             require_ack: false,
             ack_timeout_seconds: None,
             unread_alert_at: None,
-            now: ts(50_200),
+            now: ts(1_500),
         })
         .unwrap();
 
     // At now = 60_000 with ttl = 30s, cutoff = 30_000:
-    // stale (1_000) < 30_000 -> pruned; boundary (30_000) >= 30_000 -> kept; active (50_000) -> kept.
+    // stale (1_500) < 30_000 -> pruned; boundary (30_000) >= 30_000 -> kept; active (50_100) -> kept.
     let removed = store.prune_expired(ts(60_000), 30).unwrap();
     assert_eq!(removed, 1);
 
@@ -1382,31 +1385,36 @@ fn contract_mcp_sessions_round_trip<S: BrokerStore>(make_store: fn() -> S) {
             mcp_session_id: mcp_id.to_owned(),
             initialize_params_json: r#"{"protocolVersion":"2025-03-26"}"#.to_owned(),
             bound_session_id: None,
+            session_epoch: 1,
             updated_at_ms: ts(1_000),
         })
         .unwrap();
     let saved = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(saved.bound_session_id, None);
+    assert_eq!(saved.session_epoch, 1);
     assert_eq!(saved.updated_at_ms, ts(1_000));
 
     store
-        .bind_mcp_session(mcp_id, &sid("peer-1"), ts(2_000))
+        .bind_mcp_session(mcp_id, &sid("peer-1"), 2, ts(2_000))
         .unwrap();
     let bound = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(bound.bound_session_id, Some(sid("peer-1")));
+    assert_eq!(bound.session_epoch, 2);
     assert_eq!(bound.updated_at_ms, ts(2_000));
 
-    // Re-saving with bound_session_id = None preserves existing binding.
+    // Re-saving with bound_session_id = None preserves existing binding and epoch.
     store
         .save_mcp_session(&StoredMcpSession {
             mcp_session_id: mcp_id.to_owned(),
             initialize_params_json: r#"{"protocolVersion":"2025-06-18"}"#.to_owned(),
             bound_session_id: None,
+            session_epoch: 1,
             updated_at_ms: ts(3_000),
         })
         .unwrap();
     let reloaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(reloaded.bound_session_id, Some(sid("peer-1")));
+    assert_eq!(reloaded.session_epoch, 2);
     assert_eq!(
         reloaded.initialize_params_json,
         r#"{"protocolVersion":"2025-06-18"}"#
@@ -2567,7 +2575,8 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
         .unwrap()
         .message;
 
-    // Exited session becomes Stale in storage-level status; ops last seen at 11_000 is Stale at 75_000 with TTL=60.
+    // Exited session becomes Stale in storage-level status; ops (sent at 50_000) and hank
+    // (sent at 22_000) remain Idle at 75_000 with TTL=60 because send refreshes last_seen_at.
     store
         .mark_session_exited(&sid("agnes"), ts(60_000))
         .unwrap();
@@ -2599,7 +2608,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
     assert_eq!(snap.waiting_requests[0].waiting_ms, 65_000);
     assert_eq!(
         snap.waiting_requests[0].recipient_status,
-        RecipientStatus::Stale
+        RecipientStatus::Idle
     );
 
     assert_eq!(snap.waiting_requests[1].waiting_ms, 55_000);
@@ -2622,7 +2631,7 @@ fn contract_activity_snapshot_parity<S: BrokerStore>(make_store: fn() -> S) {
     );
     assert_eq!(
         snap.waiting_requests[3].recipient_status,
-        RecipientStatus::Stale
+        RecipientStatus::Idle
     );
 
     // Waiting-only mode omits conversations cleanly.
@@ -3298,6 +3307,287 @@ fn contract_claim_and_enqueue_due_alerts_parity<S: BrokerStore>(make_store: fn()
             .claimed_count,
         0
     );
+}
+
+fn contract_session_epoch_and_activity_refresh<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+
+    // 1. Dynamic session starts at epoch 1, preserves epoch on refresh, increments on reclaim,
+    //    and deletes superseded mcp_sessions rows for that session_id while keeping peers intact.
+    let first = store
+        .register(register_input("worker", Harness::Codex, "sec-1", 1_000, 60))
+        .unwrap();
+    assert_eq!(first.session.session_epoch, 1);
+
+    let bystander = store
+        .register(register_input(
+            "peer",
+            Harness::Antigravity,
+            "sec-p",
+            1_000,
+            60,
+        ))
+        .unwrap();
+    assert_eq!(bystander.session.session_epoch, 1);
+
+    for (mcp_id, target, epoch) in [
+        ("mcp-worker-old", sid("worker"), 1),
+        ("mcp-peer", sid("peer"), 1),
+    ] {
+        store
+            .save_mcp_session(&StoredMcpSession {
+                mcp_session_id: mcp_id.to_owned(),
+                initialize_params_json: "{}".to_owned(),
+                bound_session_id: Some(target),
+                session_epoch: epoch,
+                updated_at_ms: ts(1_000),
+            })
+            .unwrap();
+    }
+
+    let refreshed = store
+        .register(RegisterInput {
+            provided_secret: Some(first.session_secret.clone()),
+            ..register_input("worker", Harness::Codex, "sec-unused", 2_000, 60)
+        })
+        .unwrap();
+    assert_eq!(refreshed.session.session_epoch, 1);
+    assert!(store.load_mcp_session("mcp-worker-old").unwrap().is_some());
+
+    let reclaimed = store
+        .register(register_input(
+            "worker",
+            Harness::OpenCode,
+            "sec-2",
+            100_000,
+            60,
+        ))
+        .unwrap();
+    assert!(reclaimed.created);
+    assert_eq!(reclaimed.session.session_epoch, 2);
+    assert!(
+        store.load_mcp_session("mcp-worker-old").unwrap().is_none(),
+        "reclaiming an expired session must delete superseded mcp_sessions rows"
+    );
+    assert!(
+        store.load_mcp_session("mcp-peer").unwrap().is_some(),
+        "reclaiming worker must not delete unrelated peer mcp_sessions rows"
+    );
+
+    // 2. Dormant static-identity seeding starts at epoch 0 so first real registration lands cleanly
+    //    on epoch 1, while live static takeover AND expired/exited static reclamation increment
+    //    session_epoch and delete superseded mcp_sessions rows.
+    let bot_secret = sec("bot-static-secret");
+    let bot_dormant_policy = StaticIdentityPolicy {
+        secret: bot_secret.clone(),
+        allow_takeover: true,
+        dormant_seed: true,
+    };
+    let bot_policy = StaticIdentityPolicy {
+        secret: bot_secret.clone(),
+        allow_takeover: true,
+        dormant_seed: false,
+    };
+    let bot_locked_policy = StaticIdentityPolicy {
+        secret: bot_secret.clone(),
+        allow_takeover: false,
+        dormant_seed: false,
+    };
+    let seeded = store
+        .register(RegisterInput {
+            provided_secret: Some(bot_secret.clone()),
+            static_identity: Some(bot_dormant_policy),
+            ..register_input("bot", Harness::Codex, "ignored", 100_000, 60)
+        })
+        .unwrap();
+    assert_eq!(seeded.session.session_epoch, 0);
+    assert!(store.mark_session_exited(&sid("bot"), ts(100_000)).unwrap());
+
+    let first_real = store
+        .register(RegisterInput {
+            provided_secret: Some(bot_secret.clone()),
+            static_identity: Some(bot_policy.clone()),
+            ..register_input("bot", Harness::ClaudeCode, "ignored", 101_000, 60)
+        })
+        .unwrap();
+    assert_eq!(
+        first_real.session.session_epoch, 1,
+        "first real registration of a dormant seeded static identity must land on epoch 1"
+    );
+    assert!(!first_real.superseded_existing);
+
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: "mcp-bot-old".to_owned(),
+            initialize_params_json: "{}".to_owned(),
+            bound_session_id: Some(sid("bot")),
+            session_epoch: 1,
+            updated_at_ms: ts(101_000),
+        })
+        .unwrap();
+
+    let taken_over = store
+        .register(RegisterInput {
+            provided_secret: Some(bot_secret.clone()),
+            has_active_listener: true,
+            static_identity: Some(bot_policy),
+            ..register_input("bot", Harness::Codex, "ignored", 102_000, 60)
+        })
+        .unwrap();
+    assert!(taken_over.superseded_existing);
+    assert_eq!(taken_over.session.session_epoch, 2);
+    assert!(
+        store.load_mcp_session("mcp-bot-old").unwrap().is_none(),
+        "static-identity takeover must delete superseded mcp_sessions rows"
+    );
+
+    // Expired/exited static-identity reclamation by a new connection (even with allow_takeover=false)
+    // must also increment session_epoch and delete superseded mcp_sessions rows.
+    store
+        .save_mcp_session(&StoredMcpSession {
+            mcp_session_id: "mcp-bot-epoch2".to_owned(),
+            initialize_params_json: "{}".to_owned(),
+            bound_session_id: Some(sid("bot")),
+            session_epoch: 2,
+            updated_at_ms: ts(102_000),
+        })
+        .unwrap();
+    let reclaimed_expired_static = store
+        .register(RegisterInput {
+            provided_secret: Some(bot_secret),
+            has_active_listener: false,
+            static_identity: Some(bot_locked_policy),
+            ..register_input("bot", Harness::OpenCode, "ignored", 200_000, 60)
+        })
+        .unwrap();
+    assert!(reclaimed_expired_static.superseded_existing);
+    assert_eq!(reclaimed_expired_static.session.session_epoch, 3);
+    assert!(
+        store.load_mcp_session("mcp-bot-epoch2").unwrap().is_none(),
+        "reclaiming an expired static identity must delete superseded mcp_sessions rows"
+    );
+
+    // 3. send_message, ack_message, and revoke_message advance last_seen_at = MAX(last_seen_at, now)
+    //    past ttl_seconds and clear exited_at for the acting session.
+    store
+        .register(RegisterInput {
+            mode: RegisterMode::SendOnly,
+            ..register_input("sender", Harness::Codex, "sec-s", 10_000, 60)
+        })
+        .unwrap();
+    store
+        .register(RegisterInput {
+            mode: RegisterMode::OnDemand,
+            ..register_input("receiver", Harness::ClaudeCode, "sec-r", 10_000, 60)
+        })
+        .unwrap();
+
+    // Mark both exited, then advance well past ttl_seconds (60s -> 120_000ms).
+    assert!(
+        store
+            .mark_session_exited(&sid("sender"), ts(11_000))
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_session_exited(&sid("receiver"), ts(11_000))
+            .unwrap()
+    );
+
+    let sent = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: None,
+            idempotency_key: Some(IdempotencyKey::parse("act-k1").unwrap()),
+            body: "keepalive via send".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(120_000),
+        })
+        .unwrap()
+        .message;
+    let sender_after_send = store.get_session(&sid("sender")).unwrap().unwrap();
+    assert_eq!(sender_after_send.last_seen_at, ts(120_000));
+    assert_eq!(sender_after_send.exited_at, None);
+
+    // Monotonicity: an older timestamp must never regress last_seen_at.
+    let _dedup = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: None,
+            idempotency_key: Some(IdempotencyKey::parse("act-k1").unwrap()),
+            body: "keepalive via send".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(50_000),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .get_session(&sid("sender"))
+            .unwrap()
+            .unwrap()
+            .last_seen_at,
+        ts(120_000)
+    );
+
+    // ack_message refreshes receiver's last_seen_at and clears exited_at.
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("receiver"),
+            message_id: sent.id,
+            status: AckStatus::Accepted,
+            note: None,
+            now: ts(125_000),
+        })
+        .unwrap();
+    let receiver_after_ack = store.get_session(&sid("receiver")).unwrap().unwrap();
+    assert_eq!(receiver_after_ack.last_seen_at, ts(125_000));
+    assert_eq!(receiver_after_ack.exited_at, None);
+
+    // revoke_message refreshes sender's last_seen_at and clears exited_at.
+    let revocable = store
+        .send_message(SendMessageInput {
+            from_session: sid("sender"),
+            to_session: sid("receiver"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "will revoke".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(126_000),
+        })
+        .unwrap()
+        .message;
+    assert!(
+        store
+            .mark_session_exited(&sid("sender"), ts(127_000))
+            .unwrap()
+    );
+    store
+        .revoke_message(&sid("sender"), revocable.id, ts(130_000))
+        .unwrap();
+    let sender_after_revoke = store.get_session(&sid("sender")).unwrap().unwrap();
+    assert_eq!(sender_after_revoke.last_seen_at, ts(130_000));
+    assert_eq!(sender_after_revoke.exited_at, None);
+
+    // Both sender and receiver remain visible in list_sessions at t = 150_000 (ttl = 60s).
+    let active_ids: Vec<String> = store
+        .list_sessions(ts(150_000), 60)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.session_id.as_str().to_owned())
+        .collect();
+    assert!(active_ids.contains(&"sender".to_owned()));
+    assert!(active_ids.contains(&"receiver".to_owned()));
 }
 
 fn make_in_memory_store() -> InMemoryStore {

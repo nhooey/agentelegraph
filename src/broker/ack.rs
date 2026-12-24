@@ -16,7 +16,7 @@ impl BrokerService {
     pub async fn ack_message(
         &self,
         params: AckMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
     ) -> Result<CommandEnvelope<AckMessageResponse>, BrokerError> {
         let caller_session = self
             .resolve_authorized_session(
@@ -53,7 +53,7 @@ impl BrokerService {
         caller_session: Option<&str>,
         session_secret: Option<&str>,
         message_id: i64,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
     ) -> Result<MessageStatusResponse, BrokerError> {
         let caller_session = self
             .resolve_authorized_session(bound_session, caller_session, session_secret)

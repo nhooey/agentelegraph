@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::core::{
-    ClientVendor, ExistingSession, PeerSummary, RegisterInput, RegisterMode, SessionId,
-    SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
+    ClientVendor, DEFAULT_SESSION_EPOCH, ExistingSession, PeerSummary, RegisterInput, RegisterMode,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, normalize_optional_text,
     resolve_registration, resolve_session_attributes, validate_conversation_id,
     validate_session_metadata,
 };
@@ -26,6 +26,7 @@ struct RawSessionRow {
     conversation_id: Option<String>,
     metadata_json: String,
     exited_at: Option<i64>,
+    session_epoch: i64,
 }
 
 impl RawSessionRow {
@@ -33,6 +34,13 @@ impl RawSessionRow {
         let exited_at = match row.as_ref().column_index("exited_at_ms") {
             Ok(idx) => row.get(idx)?,
             Err(rusqlite::Error::InvalidColumnName(_)) => None,
+            Err(err) => return Err(err),
+        };
+        let session_epoch = match row.as_ref().column_index("session_epoch") {
+            Ok(idx) => row.get(idx)?,
+            Err(rusqlite::Error::InvalidColumnName(_)) => {
+                i64::try_from(DEFAULT_SESSION_EPOCH).unwrap_or(1)
+            }
             Err(err) => return Err(err),
         };
         Ok(Self {
@@ -47,8 +55,13 @@ impl RawSessionRow {
             conversation_id: row.get(8)?,
             metadata_json: row.get(9)?,
             exited_at,
+            session_epoch,
         })
     }
+}
+
+fn decode_session_epoch(raw: i64) -> u64 {
+    u64::try_from(raw).unwrap_or(0)
 }
 
 fn decode_session_record(raw: RawSessionRow) -> Result<SessionRecord, StorageError> {
@@ -65,6 +78,7 @@ fn decode_session_record(raw: RawSessionRow) -> Result<SessionRecord, StorageErr
         registered_at: TimestampMs::new(raw.registered_at)?,
         last_seen_at: TimestampMs::new(raw.last_seen_at)?,
         exited_at: raw.exited_at.map(TimestampMs::new).transpose()?,
+        session_epoch: decode_session_epoch(raw.session_epoch),
     })
 }
 
@@ -85,7 +99,8 @@ pub(super) fn get_session_in_conn(
                 last_seen_at_ms,
                 conversation_id,
                 metadata_json,
-                exited_at_ms
+                exited_at_ms,
+                session_epoch
              FROM sessions
              WHERE session_id = ?1",
             params![session_id.as_str()],
@@ -201,10 +216,11 @@ impl SqliteStore {
             Option<String>,
             Option<String>,
             String,
+            i64,
         );
         let existing: Option<ExistingRow> = tx
             .query_row(
-                "SELECT registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret, conversation_id, metadata_json
+                "SELECT registered_at_ms, last_seen_at_ms, exited_at_ms, session_secret, conversation_id, metadata_json, session_epoch
                  FROM sessions
                  WHERE session_id = ?1",
                 params![input.session_id.as_str()],
@@ -216,6 +232,7 @@ impl SqliteStore {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
@@ -228,6 +245,7 @@ impl SqliteStore {
             secret: Option<SessionSecret>,
             conversation_id: Option<String>,
             metadata: BTreeMap<String, String>,
+            session_epoch: u64,
         }
 
         let existing_parsed = match existing {
@@ -238,6 +256,7 @@ impl SqliteStore {
                 raw_secret,
                 conversation_id,
                 raw_metadata_json,
+                raw_epoch,
             )) => {
                 let secret = raw_secret
                     .as_deref()
@@ -252,6 +271,7 @@ impl SqliteStore {
                     secret,
                     conversation_id,
                     metadata,
+                    session_epoch: decode_session_epoch(raw_epoch),
                 })
             }
             None => None,
@@ -263,6 +283,7 @@ impl SqliteStore {
                 last_seen_at: parsed.last_seen_at,
                 exited_at: parsed.exited_at,
                 secret: parsed.secret.as_ref(),
+                session_epoch: parsed.session_epoch,
             },
             None => ExistingSession::Absent,
         };
@@ -277,6 +298,7 @@ impl SqliteStore {
             incoming_metadata,
         )?;
         let metadata_json = serde_json::to_string(&metadata)?;
+        let session_epoch_sql = i64::try_from(resolution.session_epoch).unwrap_or(i64::MAX);
 
         tx.execute(
             "INSERT INTO sessions (
@@ -291,8 +313,9 @@ impl SqliteStore {
                 registered_at_ms,
                 last_seen_at_ms,
                 exited_at_ms,
-                session_secret
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)
+                session_secret,
+                session_epoch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)
              ON CONFLICT(session_id) DO UPDATE SET
                 vendor = excluded.vendor,
                 workspace = excluded.workspace,
@@ -304,7 +327,8 @@ impl SqliteStore {
                 registered_at_ms = excluded.registered_at_ms,
                 last_seen_at_ms = excluded.last_seen_at_ms,
                 exited_at_ms = NULL,
-                session_secret = excluded.session_secret",
+                session_secret = excluded.session_secret,
+                session_epoch = excluded.session_epoch",
             params![
                 input.session_id.as_str(),
                 input.vendor.as_label(),
@@ -317,8 +341,16 @@ impl SqliteStore {
                 resolution.registered_at.as_i64(),
                 input.now.as_i64(),
                 resolution.session_secret.as_str(),
+                session_epoch_sql,
             ],
         )?;
+
+        if resolution.created || resolution.superseded_existing {
+            tx.execute(
+                "DELETE FROM mcp_sessions WHERE bound_session_id = ?1",
+                params![input.session_id.as_str()],
+            )?;
+        }
 
         tx.commit()?;
 
@@ -335,6 +367,7 @@ impl SqliteStore {
                 registered_at: resolution.registered_at,
                 last_seen_at: input.now,
                 exited_at: None,
+                session_epoch: resolution.session_epoch,
             },
             session_secret: resolution.session_secret,
             created: resolution.created,

@@ -144,7 +144,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 body: "SECRET_PUSH_BODY".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -162,7 +162,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 body: "SECRET_IDLE_BODY".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -181,7 +181,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 body: "retracted".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -196,7 +196,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 from_session: None,
                 session_secret: None,
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -213,7 +213,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&waiter_coord_id),
+                Some(&super::bound(&waiter_coord_id)),
                 None,
                 waiter_cancel,
             )
@@ -371,7 +371,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&push_id),
+            Some(&super::bound(&push_id)),
             None,
             CancellationToken::new(),
         )
@@ -386,7 +386,7 @@ async fn query_covers_all_views_live_liveness_and_non_destructive_peeks() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&idle_id),
+            Some(&super::bound(&idle_id)),
             None,
             CancellationToken::new(),
         )
@@ -543,7 +543,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&waiter_fast_id),
+                Some(&super::bound(&waiter_fast_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -566,7 +566,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                 body: "blocked broadcast".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap_err();
@@ -587,7 +587,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                 body: "too many".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap_err();
@@ -616,7 +616,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                 body: "dry check".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -638,7 +638,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                 body: "wake listening worker".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -670,7 +670,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                 body: "for relaunch".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -687,7 +687,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
                     timeout_seconds: Some(0),
                     ..WaitForMessageParams::default()
                 },
-                Some(untouched),
+                Some(&super::bound(untouched)),
                 None,
                 CancellationToken::new(),
             )
@@ -801,7 +801,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "first".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -818,7 +818,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "second".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -834,7 +834,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "third".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap()
@@ -851,7 +851,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "heads up".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&idle_id),
+            Some(&super::bound(&idle_id)),
         )
         .await
         .unwrap()
@@ -867,7 +867,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "fresh".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -936,7 +936,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 mode: Some(RegisterMode::Listen),
                 ..RegisterParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
             None,
         )
         .await
@@ -964,7 +964,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 from_session: None,
                 session_secret: None,
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -1000,7 +1000,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
             None,
             CancellationToken::new(),
         )
@@ -1057,7 +1057,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 session_id: None,
                 session_secret: None,
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -1072,7 +1072,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "for programmatic peer".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord_id),
+            Some(&super::bound(&coord_id)),
         )
         .await
         .unwrap();
@@ -1083,7 +1083,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 body: "from prog".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&prog_id),
+            Some(&super::bound(&prog_id)),
         )
         .await
         .unwrap();
@@ -1142,7 +1142,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                     body: "out".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&a_id),
+                Some(&super::bound(&a_id)),
             )
             .await
             .unwrap();
@@ -1153,7 +1153,7 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                     body: "in".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&b_id),
+                Some(&super::bound(&b_id)),
             )
             .await
             .unwrap();
@@ -1253,7 +1253,7 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
                 body: "stays pending".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex_id),
+            Some(&super::bound(&codex_id)),
         )
         .await
         .unwrap();
@@ -1264,7 +1264,7 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
                 body: "gets delivered".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&agy_id),
+            Some(&super::bound(&agy_id)),
         )
         .await
         .unwrap();
@@ -1274,7 +1274,7 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&codex_id),
+            Some(&super::bound(&codex_id)),
             None,
             CancellationToken::new(),
         )
@@ -1287,7 +1287,7 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
                 body: "gets revoked".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex_id),
+            Some(&super::bound(&codex_id)),
         )
         .await
         .unwrap()
@@ -1302,7 +1302,7 @@ async fn health_metrics_uses_summary_queries_for_active_sessions_and_pending_mes
                 from_session: None,
                 session_secret: None,
             },
-            Some(&codex_id),
+            Some(&super::bound(&codex_id)),
         )
         .await
         .unwrap();
@@ -1370,7 +1370,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 body: "uses default".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender_id),
+            Some(&super::bound(&sender_id)),
         )
         .await
         .unwrap()
@@ -1388,7 +1388,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 notify_if_unread_after_seconds: Some(0),
                 ..SendMessageParams::default()
             },
-            Some(&sender_id),
+            Some(&super::bound(&sender_id)),
         )
         .await
         .unwrap()
@@ -1406,7 +1406,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 notify_if_unread_after_seconds: Some(30),
                 ..SendMessageParams::default()
             },
-            Some(&sender_id),
+            Some(&super::bound(&sender_id)),
         )
         .await
         .unwrap()
@@ -1427,7 +1427,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 notify_if_unread_after_seconds: Some(45),
                 ..SendMessageParams::default()
             },
-            Some(&sender_id),
+            Some(&super::bound(&sender_id)),
         )
         .await
         .unwrap()
@@ -1518,7 +1518,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 body: "no default alert".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&s1),
+            Some(&super::bound(&s1)),
         )
         .await
         .unwrap()
@@ -1535,7 +1535,7 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
                 notify_if_unread_after_seconds: Some(60),
                 ..SendMessageParams::default()
             },
-            Some(&s1),
+            Some(&super::bound(&s1)),
         )
         .await
         .unwrap()

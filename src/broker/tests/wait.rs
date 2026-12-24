@@ -66,7 +66,7 @@ async fn wait_for_message_wakes_immediately_on_send() {
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&agy_id),
+                Some(&super::bound(&agy_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -82,7 +82,7 @@ async fn wait_for_message_wakes_immediately_on_send() {
                 body: "ping from codex".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex_reg.session.session_id),
+            Some(&codex_reg.session.binding()),
         )
         .await
         .unwrap();
@@ -130,7 +130,7 @@ async fn wait_for_message_returns_timed_out_when_empty() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&reg.session.session_id),
+            Some(&reg.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -196,7 +196,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&agy_id),
+                Some(&super::bound(&agy_id)),
                 None,
                 waiter_cancel,
             )
@@ -224,7 +224,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
                 body: "delivered to live waiter".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
         )
         .await
         .unwrap();
@@ -236,7 +236,7 @@ async fn cancelled_wait_for_message_exits_without_draining_subsequent_message() 
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -307,7 +307,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&first_id),
+                Some(&super::bound(&first_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -328,7 +328,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&second_id),
+                Some(&super::bound(&second_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -353,7 +353,7 @@ async fn newer_wait_for_message_supersedes_previous_waiter_without_stealing_mess
                 body: "only for live waiter".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
         )
         .await
         .unwrap();
@@ -426,7 +426,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&active_id),
+                Some(&super::bound(&active_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -445,7 +445,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
                 timeout_seconds: Some(-1),
                 ..WaitForMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
             None,
             pre_cancelled,
         )
@@ -463,7 +463,7 @@ async fn pre_cancelled_wait_for_message_does_not_drain_or_supersede_active_waite
                 body: "active waiter unaffected".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
         )
         .await
         .unwrap();
@@ -537,7 +537,7 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&waiter_id),
+                Some(&super::bound(&waiter_id)),
                 None,
                 waiter_cancel,
             )
@@ -639,7 +639,7 @@ async fn wait_for_message_auto_registers_unbound_session_and_unknown_target_list
                 body: "hello".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&claude.session.session_id),
+            Some(&claude.session.binding()),
         )
         .await
         .unwrap_err();
@@ -801,7 +801,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 body: single_body.clone(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -812,7 +812,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -848,7 +848,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                         body: body.clone(),
                         ..SendMessageParams::default()
                     },
-                    Some(&sender.session.session_id),
+                    Some(&sender.session.binding()),
                 )
                 .await
                 .unwrap();
@@ -861,7 +861,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -892,7 +892,7 @@ async fn wait_for_message_serializes_each_body_once_for_large_messages_and_batch
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&claude.session.session_id),
+            Some(&claude.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -930,6 +930,7 @@ async fn wait_for_message_with_on_bind_awaits_async_bind_before_parking_waiter()
             mcp_session_id: mcp_id.to_owned(),
             initialize_params_json: "{}".to_owned(),
             bound_session_id: None,
+            session_epoch: 1,
             updated_at_ms: TimestampMs::new(1_700_000_000_000).unwrap(),
         })
         .await
@@ -956,11 +957,11 @@ async fn wait_for_message_with_on_bind_awaits_async_bind_before_parking_waiter()
                 None,
                 None,
                 waiter_cancel,
-                move |session_id| async move {
+                move |session_id, session_epoch| async move {
                     let _ = bind_started_tx.send(());
                     let _ = release_bind_rx.await;
                     bind_broker
-                        .bind_mcp_session(mcp_id, &session_id)
+                        .bind_mcp_session(mcp_id, &session_id, session_epoch)
                         .await
                         .unwrap();
                 },
@@ -1052,7 +1053,7 @@ async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflictin
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&reg.session.session_id),
+            Some(&reg.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -1074,7 +1075,7 @@ async fn bound_wait_for_message_accepts_matching_metadata_and_rejects_conflictin
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&reg.session.session_id),
+            Some(&reg.session.binding()),
             None,
             CancellationToken::new(),
         )

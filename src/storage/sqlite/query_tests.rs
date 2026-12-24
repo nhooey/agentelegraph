@@ -1102,7 +1102,7 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
         "caller",
         None,
         "in2",
-        480_000,
+        100_000,
         None,
     );
 

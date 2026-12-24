@@ -128,6 +128,7 @@ impl SessionStore for BrokerMcpSessionStore {
                     mcp_session_id: session_id,
                     initialize_params_json,
                     bound_session_id: None,
+                    session_epoch: crate::core::DEFAULT_SESSION_EPOCH,
                     updated_at_ms,
                 })
                 .await

@@ -42,12 +42,13 @@ pub use message::{
     MessageHistoryQuery, MessageRecord, SendMessageInput,
 };
 pub use session::{
-    ClientVendor, ExistingSession, MAX_CONVERSATION_ID_BYTES, MAX_SESSION_METADATA_ENTRIES,
-    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, PeerSummary, RecipientStatus,
-    RegisterInput, RegisterMode, RegistrationDecision, RegistrationResolution, SessionRecord,
-    StaticIdentityPolicy, authorize_registration, decide_registration, is_session_reclaimable,
-    normalize_safe_metadata_value, resolve_registration, resolve_session_attributes,
-    validate_conversation_id, validate_session_metadata,
+    ClientVendor, DEFAULT_SESSION_EPOCH, ExistingSession, MAX_CONVERSATION_ID_BYTES,
+    MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES,
+    PeerSummary, RecipientStatus, RegisterInput, RegisterMode, RegistrationDecision,
+    RegistrationResolution, SessionRecord, StaticIdentityPolicy, authorize_registration,
+    decide_registration, is_session_reclaimable, normalize_safe_metadata_value,
+    resolve_registration, resolve_session_attributes, validate_conversation_id,
+    validate_session_metadata,
 };
 
 /// Trims an optional text field, collapsing blank strings to `None`.

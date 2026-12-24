@@ -68,10 +68,12 @@ pub fn static_policy_for(session_name: &str) -> Option<StaticIdentityPolicy> {
         STATIC_TAKEOVER_SESSION => Some(StaticIdentityPolicy {
             secret: parse_secret("sec-static-takeover"),
             allow_takeover: true,
+            dormant_seed: false,
         }),
         STATIC_LOCKED_SESSION => Some(StaticIdentityPolicy {
             secret: parse_secret("sec-static-locked"),
             allow_takeover: false,
+            dormant_seed: false,
         }),
         _ => None,
     }
