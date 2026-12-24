@@ -783,7 +783,7 @@ mod tests {
                 if file.path.to_string_lossy().contains(".gemini") {
                     assert_eq!(
                         parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)"
+                        "(.*(agentelegraph|broker).*[_:/](register|wait|send|revoke|ack|query)$|call_mcp_tool)"
                     );
                     assert_eq!(
                         parsed["hooks"]["PostToolUse"][0]["matcher"],
@@ -792,7 +792,7 @@ mod tests {
                 } else {
                     assert_eq!(
                         parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "^mcp__.*agentelegraph.*__(register|wait)$"
+                        "^mcp__.*agentelegraph.*__(register|wait|send|revoke|ack|query)$"
                     );
                     assert_eq!(
                         parsed["hooks"]["PostToolUse"][0]["matcher"],

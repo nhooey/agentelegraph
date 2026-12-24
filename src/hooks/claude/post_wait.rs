@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::core::{DisplayFormat, RenderTarget, format_tool_result_card};
+use crate::core::{DisplayFormat, ProgrammaticRenderPolicy, RenderTarget, format_tool_result_card};
 use crate::hooks::{is_wait_tool_name, matches_mcp_tool_name, unwrap_tool_response_json_matching};
 use crate::util::now_unix_ms;
 
@@ -55,7 +55,14 @@ pub fn evaluate_post_wait_for_message_with_style(
         }
     })?;
 
-    if envelope.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+    let echo_rendered = envelope.get("echo_rendered").and_then(Value::as_bool);
+    if is_send || is_revoke {
+        if echo_rendered != Some(false) {
+            return None;
+        }
+    } else if fmt.programmatic_render == ProgrammaticRenderPolicy::Never
+        || echo_rendered == Some(true)
+    {
         return None;
     }
 
@@ -311,23 +318,35 @@ mod tests {
             .to_owned();
         assert_eq!(revoke_out, "↩️ ❯ 🤖·agy-1  🔖·5 revoked");
 
+        // Real QueryResponse wire payload (no fabricated `echo_rendered` field).
+        let now = TimestampMs::new(1_700_000_000_000).unwrap();
+        let query_response =
+            crate::core::QueryResponse::Sessions(vec![crate::core::SessionQueryRow {
+                session_id: crate::core::SessionId::parse("agy-1").unwrap(),
+                vendor: crate::core::ClientVendor::parse("antigravity").unwrap(),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: std::collections::BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: crate::core::RegisterMode::Listen,
+                status: crate::core::RecipientStatus::Idle,
+                registered_at: now,
+                last_seen_at: now,
+                unread_count: 0,
+            }]);
+        let mut query_wire = serde_json::to_value(&query_response).unwrap();
+        assert!(query_wire.get("echo_rendered").is_none());
+        query_wire["caller_awareness"] = serde_json::json!({
+            "pending_outbound_total": 0,
+            "pending_inbound_count": 2
+        });
         let list_payload = serde_json::json!({
             "tool_name": "mcp__agentelegraph__query",
             "tool_response": {
-                "view": "sessions",
-                "items": [
-                    {
-                        "session_id": "agy-1",
-                        "vendor": "antigravity",
-                        "unread_count": 0,
-                        "workspace": "/repo"
-                    }
-                ],
-                "echo_rendered": false,
-                "caller_awareness": {
-                    "pending_outbound_total": 0,
-                    "pending_inbound_count": 2
-                }
+                "content": [
+                    { "type": "text", "text": serde_json::to_string(&query_wire).unwrap() }
+                ]
             }
         })
         .to_string();
@@ -343,15 +362,39 @@ mod tests {
             "expected caller_awareness footer, got: {list_out}"
         );
 
+        // Real AckMessageResponse wire payload (no fabricated `echo_rendered` field).
+        let ack_response = crate::protocol::mcp::AckMessageResponse {
+            message: crate::core::MessageRecord {
+                id: crate::core::MessageId::new(9).unwrap(),
+                from_session: crate::core::SessionId::parse("agy-1").unwrap(),
+                to_session: crate::core::SessionId::parse("claude-1").unwrap(),
+                thread_id: None,
+                idempotency_key: None,
+                body: "task".to_owned(),
+                metadata: std::collections::BTreeMap::new(),
+                status: crate::core::DeliveryStatus::Delivered { at: now },
+                created_at: now,
+                ack_state: crate::core::AckState::Finished,
+                ack_updated_at_ms: Some(now),
+                ack_note: Some("done".to_owned()),
+                require_ack: true,
+                ack_timeout_seconds: Some(60),
+                ack_deadline_at_ms: None,
+                delivery_attempts: 1,
+                ack_expired: false,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
+            },
+        };
+        let ack_wire = serde_json::to_value(&ack_response).unwrap();
+        assert!(ack_wire.get("echo_rendered").is_none());
         let ack_payload = serde_json::json!({
             "tool_name": "mcp__agentelegraph__ack",
             "tool_response": {
-                "message": {
-                    "id": 9,
-                    "ack_state": "finished",
-                    "ack_note": "done"
-                },
-                "echo_rendered": false
+                "content": [
+                    { "type": "text", "text": serde_json::to_string(&ack_response).unwrap() }
+                ]
             }
         })
         .to_string();
@@ -361,6 +404,20 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_eq!(ack_out, "✅ ❯ 🔖·9 finished (done)");
+
+        // programmatic_render == Never suppresses query and ack cards.
+        let never_fmt = DisplayFormat {
+            programmatic_render: ProgrammaticRenderPolicy::Never,
+            ..default_fmt.clone()
+        };
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style(&list_payload, &never_fmt),
+            None
+        );
+        assert_eq!(
+            evaluate_post_wait_for_message_with_style(&ack_payload, &never_fmt),
+            None
+        );
 
         // echo_rendered: true suppresses duplicate hook systemMessage.
         let echo_true_send = serde_json::json!({

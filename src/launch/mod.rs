@@ -331,7 +331,8 @@ fn resolve_launch_program(harness: Harness, bin_override: Option<&Path>) -> Stri
 
 /// Builds a direct [`LaunchSpec`] that bypasses `agentelegraph` completely:
 /// strips `--no-agentelegraph`, `--no-register`, and `--session-title` before `--`,
-/// injects no `/agentelegraph register` prompt, and sets no `AGENTELEGRAPH_LAUNCH_*` env vars.
+/// injects no `/agentelegraph register` prompt, sets `AGENTELEGRAPH_DISABLE=1` so child
+/// harness hooks short-circuit cleanly, and sets no `AGENTELEGRAPH_LAUNCH_*` env vars.
 #[must_use]
 pub fn build_direct_launch_spec(
     harness: Harness,
@@ -343,7 +344,7 @@ pub fn build_direct_launch_spec(
     LaunchSpec {
         program: resolve_launch_program(harness, bin_override),
         args: filtered_args,
-        env: Vec::new(),
+        env: vec![(ENV_DISABLE.to_owned(), "1".to_owned())],
     }
 }
 
@@ -379,7 +380,8 @@ pub fn exec_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io:
 }
 
 /// Executes a bypassed direct `spec`, additionally scrubbing any inherited
-/// `AGENTELEGRAPH_LAUNCH_MODE` and `AGENTELEGRAPH_LAUNCH_NAME` environment variables
+/// `AGENTELEGRAPH_LAUNCH_MODE`, `AGENTELEGRAPH_LAUNCH_NAME`, and
+/// `AGENTELEGRAPH_LAUNCH_RESUME_TOKEN` environment variables
 /// so child harnesses and hooks do not see stale registration context.
 pub fn exec_direct_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, std::io::Error> {
     exec_launch_with_scrub(spec, true)
@@ -394,6 +396,7 @@ fn exec_launch_with_scrub(
     if scrub_launch_env {
         cmd.env_remove(ENV_LAUNCH_MODE);
         cmd.env_remove(ENV_LAUNCH_NAME);
+        cmd.env_remove(ENV_LAUNCH_RESUME_TOKEN);
     }
     for (key, value) in &spec.env {
         cmd.env(key, value);

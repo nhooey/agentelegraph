@@ -22,6 +22,7 @@ fn conversation_state_atomic_write_permissions_and_merge() {
             title: Some("agy-main".to_owned()),
             session_id: None,
             session_secret: None,
+            mode: None,
             last_resume_token: None,
             host_runtime: None,
             app_data_dir: None,

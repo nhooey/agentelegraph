@@ -9,7 +9,18 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use agentelegraph::launch::{ENV_DISABLE, is_disable_env_value};
+
 use crate::cli::HookCommand;
+
+/// Returns `true` when `AGENTELEGRAPH_DISABLE` is set to a truthy value (`1`, `true`, `yes`, `on`),
+/// instructing hook entrypoints to short-circuit cleanly without contacting the broker or mutating state.
+pub(super) fn is_hooks_disabled_from_env() -> bool {
+    std::env::var(ENV_DISABLE)
+        .ok()
+        .as_deref()
+        .is_some_and(is_disable_env_value)
+}
 
 enum SyncHookAction {
     ClaudePreRegister,

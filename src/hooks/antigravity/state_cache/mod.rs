@@ -20,6 +20,7 @@ use crate::hooks::state_store::default_harness_state_dir;
 use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
 use crate::util::xdg::non_empty_trimmed;
 
+pub(crate) use self::conversation::record_registration_credentials_clearing_stale_title_with_mode;
 pub use self::conversation::{
     AntigravityConversationState, ConversationId, ConversationStateUpdate, conversation_state_path,
     find_conversation_state_by_session_id, load_conversation_state, merge_conversation_state,

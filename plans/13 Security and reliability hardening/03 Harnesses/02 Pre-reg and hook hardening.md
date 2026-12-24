@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - unified-credential-store-and-patcher
 touches:

@@ -8,9 +8,13 @@ use agentelegraph::hooks::{HookDecision, claude, timing};
 use agentelegraph::launch::sync_mux_title_from_env;
 use agentelegraph::util::now_unix_ms;
 
+use super::is_hooks_disabled_from_env;
 use super::stdin::{read_process_stdin_async, read_stdin_or_report};
 
 pub(super) async fn run_session_start() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -26,6 +30,9 @@ pub(super) async fn run_session_start() -> ExitCode {
 }
 
 pub(super) async fn run_prompt_submit() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -47,6 +54,9 @@ pub(super) fn run_pre_register(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_stdin_or_report(reader, stderr) else {
         return ExitCode::FAILURE;
     };
@@ -65,6 +75,9 @@ pub(super) fn run_post_register(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_stdin_or_report(reader, stderr) else {
         return ExitCode::FAILURE;
     };
@@ -89,6 +102,9 @@ pub(super) fn run_post_wait_for_message(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_stdin_or_report(reader, stderr) else {
         return ExitCode::FAILURE;
     };

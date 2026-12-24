@@ -192,7 +192,7 @@ async fn antigravity_hook_syncs_unset_title_and_blocks_mismatch() {
 }
 
 #[tokio::test]
-async fn antigravity_hook_errors_on_non_2xx_update_conversation() {
+async fn antigravity_hook_degrades_gracefully_on_conversation_service_rpc_errors() {
     let app = Router::new()
         .route(
             "/product.v1.ConversationService/GetConversation",
@@ -205,10 +205,11 @@ async fn antigravity_hook_errors_on_non_2xx_update_conversation() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
     });
 
+    let state_dir = tempfile::tempdir().unwrap();
     let env = ConversationServiceEnv {
         ls_address: addr.to_string(),
         csrf_token: "test-token".to_owned(),
@@ -216,14 +217,68 @@ async fn antigravity_hook_errors_on_non_2xx_update_conversation() {
     };
 
     let payload = json!({
+        "conversationId": "conv-1",
         "tool_name": "agentelegraph:register",
         "tool_input": { "session_id": "agy-alpha" },
     })
     .to_string();
-    let err = evaluate_payload(&payload, Some(&env)).await.unwrap_err();
-    assert!(
-        matches!(err, HookError::Http(_)),
-        "expected HookError::Http, got: {err:?}"
+    // Non-2xx UpdateConversation degrades cleanly (fail-open) without persisting an unconfirmed title.
+    let outcome =
+        evaluate_pre_register_with_state(&payload, Some(&env), Some(state_dir.path()), None, 1_000)
+            .await
+            .expect("UpdateConversation HTTP error must degrade fail-open");
+    assert_eq!(
+        outcome.decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "session_id": "agy-alpha",
+            "vendor": "antigravity",
+            "conversation_id": "conv-1",
+        }))
+    );
+    assert!(load_conversation_state(state_dir.path(), "conv-1").is_none());
+    server.abort();
+
+    // Unreachable GetConversation degrades to cached state (injecting cached secret + enforcing cached title).
+    record_conversation_title(state_dir.path(), "conv-2", "agy-cached", 1_000).unwrap();
+    record_registration_credentials(
+        state_dir.path(),
+        "conv-2",
+        "agy-cached",
+        "sec-cached-fallback",
+        1_000,
+    )
+    .unwrap();
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let broken_env = ConversationServiceEnv {
+        ls_address: closed_addr.to_string(),
+        csrf_token: "test-token".to_owned(),
+        conversation_id: "conv-2".to_owned(),
+    };
+    let cached_payload = json!({
+        "conversationId": "conv-2",
+        "tool_name": "agentelegraph:register",
+        "tool_input": {},
+    })
+    .to_string();
+    let fallback_outcome = evaluate_pre_register_with_state(
+        &cached_payload,
+        Some(&broken_env),
+        Some(state_dir.path()),
+        None,
+        2_000,
+    )
+    .await
+    .expect("GetConversation HTTP error must degrade to cached fallback");
+    assert_eq!(
+        fallback_outcome.decision,
+        HookDecision::AllowWithUpdatedInput(json!({
+            "session_id": "agy-cached",
+            "session_secret": "sec-cached-fallback",
+            "vendor": "antigravity",
+            "conversation_id": "conv-2",
+        }))
     );
 }
 
@@ -1053,6 +1108,7 @@ fn decide_pre_register_pure_core_handles_live_cached_and_wait_paths() {
         title: Some("agy-pure".to_owned()),
         session_id: Some(SessionId::parse("agy-pure").unwrap()),
         session_secret: Some(SessionSecret::parse("sec-pure-1").unwrap()),
+        mode: None,
         last_resume_token: None,
         host_runtime: None,
         app_data_dir: None,
@@ -1144,10 +1200,10 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
         ]),
     };
 
-    // 1. Direct register: prefers env conversation_id over payload conversationId and merges
-    //    safe pane metadata with existing caller metadata without overwriting explicit keys.
+    // 1. Direct register: prefers stdin payload conversationId over env conversation_id
+    //    and merges safe pane metadata with existing caller metadata without overwriting explicit keys.
     let direct_payload = json!({
-        "conversationId": "conv-payload-fallback",
+        "conversationId": "conv-payload-preferred",
         "tool_name": "mcp_agentelegraph_broker_register",
         "tool_input": {
             "session_id": "agy-meta",
@@ -1169,7 +1225,7 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
                 "vendor": "antigravity",
                 "workspace": "/work/repo",
                 "mode": "listen",
-                "conversation_id": "conv-env-preferred",
+                "conversation_id": "conv-payload-preferred",
                 "metadata": {
                     "cmux_pane": "surface:explicit",
                     "cmux_workspace": "ws-main",
@@ -1178,6 +1234,22 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
                 }
             }
         })
+    );
+
+    // 1b. When stdin payload omits conversationId, falls back to env context.conversation_id.
+    let no_stdin_conv = json!({
+        "tool_name": "mcp_agentelegraph_broker_register",
+        "tool_input": { "session_id": "agy-meta" }
+    })
+    .to_string();
+    let env_fallback =
+        decide_pre_register(&no_stdin_conv, LiveTitleLookup::Unavailable, None, &ctx).unwrap();
+    assert_eq!(
+        env_fallback
+            .outcome
+            .decision
+            .to_antigravity_pre_tool_use_json()["overwrite"]["conversation_id"],
+        json!("conv-env-preferred")
     );
 
     // 2. CallMcpTool register: falls back to payload conversationId when env is absent,
@@ -1283,4 +1355,145 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
     )
     .unwrap();
     assert_eq!(sparse.outcome.decision, HookDecision::Allow);
+}
+
+#[test]
+fn decide_pre_register_patches_all_authenticated_tools_for_direct_and_case_insensitive_call_mcp_tool()
+ {
+    use super::super::state_cache::ConversationId;
+
+    let cached = AntigravityConversationState {
+        conversation_id: ConversationId::parse("conv-6tool").unwrap(),
+        title: Some("agy-on-demand".to_owned()),
+        session_id: Some(SessionId::parse("agy-on-demand").unwrap()),
+        session_secret: Some(SessionSecret::parse("sec-agy-6tool").unwrap()),
+        mode: Some("on-demand".to_owned()),
+        last_resume_token: None,
+        host_runtime: None,
+        app_data_dir: None,
+        updated_at_ms: 1_000,
+    };
+    let ctx = AntigravityPreRegisterContext::default();
+
+    // 1. Direct MCP tool calls (e.g. --direct-http) for send, revoke, ack, query.
+    for (tool_name, tool_input, expected_overwrite) in [
+        (
+            "mcp_agentelegraph_broker_send",
+            json!({ "to_session": "peer", "body": "hello" }),
+            json!({
+                "to_session": "peer",
+                "body": "hello",
+                "from_session": "agy-on-demand",
+                "session_secret": "sec-agy-6tool",
+            }),
+        ),
+        (
+            "mcp_agentelegraph_broker_revoke",
+            json!({ "message_id": 5 }),
+            json!({
+                "message_id": 5,
+                "from_session": "agy-on-demand",
+                "session_secret": "sec-agy-6tool",
+            }),
+        ),
+        (
+            "mcp_agentelegraph_broker_ack",
+            json!({ "message_id": 5, "status": "finished" }),
+            json!({
+                "message_id": 5,
+                "status": "finished",
+                "session_id": "agy-on-demand",
+                "session_secret": "sec-agy-6tool",
+            }),
+        ),
+        (
+            "mcp_agentelegraph_broker_query",
+            json!({ "view": "messages", "include_body": true }),
+            json!({
+                "view": "messages",
+                "include_body": true,
+                "caller_session": "agy-on-demand",
+                "session_secret": "sec-agy-6tool",
+            }),
+        ),
+    ] {
+        let payload = json!({
+            "conversationId": "conv-6tool",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        })
+        .to_string();
+        let decided =
+            decide_pre_register(&payload, LiveTitleLookup::Unavailable, Some(&cached), &ctx)
+                .unwrap();
+        assert_eq!(
+            decided.outcome.decision.to_antigravity_pre_tool_use_json(),
+            json!({
+                "decision": "allow",
+                "overwrite": expected_overwrite,
+            }),
+            "failed for {tool_name}"
+        );
+    }
+
+    // 2. Case-insensitive call_mcp_tool (camelCase serverName/toolName/arguments) preserves key casing.
+    let camel_call = json!({
+        "conversationId": "conv-6tool",
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "serverName": "agentelegraph_broker",
+                "toolName": "query",
+                "arguments": { "view": "messages" }
+            }
+        }
+    })
+    .to_string();
+    let camel_decided = decide_pre_register(
+        &camel_call,
+        LiveTitleLookup::Unavailable,
+        Some(&cached),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        camel_decided
+            .outcome
+            .decision
+            .to_antigravity_pre_tool_use_json(),
+        json!({
+            "decision": "allow",
+            "overwrite": {
+                "serverName": "agentelegraph_broker",
+                "toolName": "query",
+                "arguments": {
+                    "view": "messages",
+                    "caller_session": "agy-on-demand",
+                    "session_secret": "sec-agy-6tool",
+                }
+            }
+        })
+    );
+
+    // 3. Mismatched target session never receives cached session_secret.
+    let spoof_send = json!({
+        "conversationId": "conv-6tool",
+        "tool_name": "mcp_agentelegraph_broker_send",
+        "tool_input": { "from_session": "other-peer", "to_session": "bob", "body": "spoof" }
+    })
+    .to_string();
+    let spoof_decided = decide_pre_register(
+        &spoof_send,
+        LiveTitleLookup::Unavailable,
+        Some(&cached),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        spoof_decided
+            .outcome
+            .decision
+            .to_antigravity_pre_tool_use_json(),
+        json!({ "decision": "allow" })
+    );
 }

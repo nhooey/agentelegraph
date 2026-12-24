@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{SessionId, SessionSecret};
+use crate::core::{RegisterMode, SessionId, SessionSecret};
 use crate::hooks::state_store;
 use crate::util::xdg::non_empty_trimmed;
 
@@ -92,6 +92,8 @@ pub struct AntigravityConversationState {
     )]
     pub session_secret: Option<SessionSecret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_resume_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_runtime: Option<AntigravityHostRuntime>,
@@ -106,6 +108,7 @@ pub struct ConversationStateUpdate<'a> {
     pub title: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub session_secret: Option<&'a str>,
+    pub mode: Option<&'a str>,
     pub host_runtime: Option<AntigravityHostRuntime>,
     pub app_data_dir: Option<&'a str>,
 }
@@ -135,6 +138,11 @@ pub fn merge_conversation_state(
         .session_secret
         .and_then(|raw| SessionSecret::parse(raw).ok())
         .or_else(|| existing.as_ref().and_then(|s| s.session_secret.clone()));
+    let mode = update
+        .mode
+        .and_then(|raw| RegisterMode::parse(raw).ok().map(RegisterMode::as_str))
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|s| s.mode.clone()));
 
     let last_resume_token = existing.as_ref().and_then(|s| s.last_resume_token.clone());
     let host_runtime = update
@@ -149,6 +157,7 @@ pub fn merge_conversation_state(
         title,
         session_id,
         session_secret,
+        mode,
         last_resume_token,
         host_runtime,
         app_data_dir,
@@ -269,6 +278,7 @@ pub fn record_registration_credentials_with_provenance(
             title: None,
             session_id: Some(clean_sid),
             session_secret: Some(clean_secret),
+            mode: None,
             host_runtime,
             app_data_dir,
         },
@@ -330,6 +340,52 @@ pub fn record_registration_credentials_clearing_stale_title_with_provenance(
                     title: None,
                     session_id: Some(clean_sid),
                     session_secret: Some(clean_secret),
+                    mode: None,
+                    host_runtime,
+                    app_data_dir,
+                },
+                now_ms,
+            )
+        },
+    )
+}
+
+/// Variant of [`record_registration_credentials_clearing_stale_title_with_provenance`]
+/// that also persists `mode` in the same atomic write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_registration_credentials_clearing_stale_title_with_mode(
+    state_dir: &Path,
+    conversation_id: &str,
+    session_id: &str,
+    session_secret: &str,
+    mode: Option<&str>,
+    host_runtime: Option<AntigravityHostRuntime>,
+    app_data_dir: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<AntigravityConversationState>, std::io::Error> {
+    let (Some(clean_sid), Some(clean_secret)) = (
+        non_empty_trimmed(Some(session_id)),
+        non_empty_trimmed(Some(session_secret)),
+    ) else {
+        return Ok(None);
+    };
+    state_store::update_locked_json(
+        state_dir,
+        conversation_id,
+        |mut existing: Option<AntigravityConversationState>| {
+            if let Some(ref mut prev) = existing
+                && non_empty_trimmed(prev.title.as_deref()) != Some(clean_sid)
+            {
+                prev.title = None;
+            }
+            merge_conversation_state(
+                existing,
+                conversation_id,
+                ConversationStateUpdate {
+                    title: None,
+                    session_id: Some(clean_sid),
+                    session_secret: Some(clean_secret),
+                    mode,
                     host_runtime,
                     app_data_dir,
                 },

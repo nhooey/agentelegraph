@@ -4,11 +4,9 @@ mod name_prompt;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
 
 use agentelegraph::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT, EXIT_BROKER_UNAVAILABLE};
 use agentelegraph::config::{FlagOverrides, PromptNamePolicy, load_from_environment};
@@ -17,6 +15,9 @@ use agentelegraph::hooks::antigravity::{
     default_state_dir, load_surface_conversation_state, resolve_surface_key_from_env,
 };
 use agentelegraph::hooks::codex::resolve_codex_identity_from_env;
+use agentelegraph::hooks::state_store::{
+    CredentialUpdate, default_harness_state_dir, load_credential_in_dir, save_credential_in_dir,
+};
 use agentelegraph::hooks::timing::{
     RegisterTimingRecord, default_register_timing_dir, record_register_timing,
 };
@@ -36,7 +37,7 @@ use agentelegraph::launch::{
     should_use_pty_proxy, snapshot_mcp_tools_listed_count,
 };
 use agentelegraph::protocol::http::RegisterParams;
-use agentelegraph::util::xdg::{app_state_dir, non_empty_trimmed};
+use agentelegraph::util::xdg::non_empty_trimmed;
 use agentelegraph::util::{format_shell_command_with_env, now_unix_ms};
 
 use crate::cli::BrokerEndpointArgs;
@@ -56,60 +57,8 @@ pub struct LaunchRequest<'a> {
     pub extra_args: &'a [String],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct CodexCachedState {
-    session_id: String,
-    session_secret: String,
-    mode: String,
-    workspace: String,
-}
-
-fn default_codex_state_dir() -> Option<PathBuf> {
-    app_state_dir().map(|dir| dir.join("codex"))
-}
-
-fn codex_state_file_path(state_dir: &Path, session_id: &str) -> Option<PathBuf> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let sanitized: String = trimmed
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
-        return None;
-    }
-    Some(state_dir.join(format!("{sanitized}.json")))
-}
-
-fn load_codex_cached_state(state_dir: &Path, session_id: &str) -> Option<CodexCachedState> {
-    let path = codex_state_file_path(state_dir, session_id)?;
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<CodexCachedState>(&contents).ok()
-}
-
-fn save_codex_cached_state(
-    state_dir: &Path,
-    state: &CodexCachedState,
-) -> Result<(), std::io::Error> {
-    let Some(path) = codex_state_file_path(state_dir, &state.session_id) else {
-        return Ok(());
-    };
-    agentelegraph::util::fs::ensure_owner_only_dir(state_dir)?;
-    let payload = serde_json::to_string_pretty(state)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    agentelegraph::util::fs::write_owner_only_atomic(&path, payload.as_bytes())
-}
-
 /// Attempts loopback HTTP `POST /sessions/register` for a Codex session before `exec`,
-/// caching returned credentials under `state_dir` (`0o600`).
+/// caching returned credentials under `state_dir` (`0o600`) via [`agentelegraph::hooks::state_store`].
 ///
 /// Returns `true` when pre-registration succeeds; returns `false` cleanly on connectivity
 /// or broker errors so the launcher degrades to the prompt flow.
@@ -124,16 +73,18 @@ async fn pre_register_codex_session(
 ) -> bool {
     let workspace_str = workspace.to_string_lossy().into_owned();
     let cached_secret = state_dir
-        .and_then(|dir| load_codex_cached_state(dir, session_name))
-        .filter(|cached| cached.session_id == session_name)
-        .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)).map(ToOwned::to_owned));
+        .and_then(|dir| load_credential_in_dir(dir, session_name))
+        .filter(|cached| cached.session_id.as_deref() == Some(session_name))
+        .and_then(|cached| {
+            non_empty_trimmed(cached.session_secret.as_deref()).map(ToOwned::to_owned)
+        });
 
     let Ok(client) = BrokerClient::from_socket_addr(bind_addr, DEFAULT_REGISTER_TIMEOUT) else {
         return false;
     };
     let params = RegisterParams {
         session_id: Some(session_name.to_owned()),
-        vendor: "codex".to_owned(),
+        vendor: Harness::Codex.adapter().canonical_vendor_label().to_owned(),
         workspace: workspace_str.clone(),
         description: None,
         conversation_id: normalize_injectable_conversation_id(conversation_id),
@@ -154,13 +105,20 @@ async fn pre_register_codex_session(
     };
 
     if let Some(dir) = state_dir {
-        let cached = CodexCachedState {
-            session_id: reg.session.session_id.as_str().to_owned(),
-            session_secret: reg.session_secret,
-            mode: reg.mode.as_str().to_owned(),
-            workspace: workspace_str,
+        let update = CredentialUpdate {
+            session_id: Some(reg.session.session_id.as_str()),
+            session_secret: Some(reg.session_secret.as_str()),
+            vendor: Some(Harness::Codex.adapter().canonical_vendor_label()),
+            mode: Some(reg.mode.as_str()),
+            workspace: Some(workspace_str.as_str()),
         };
-        let _ = save_codex_cached_state(dir, &cached);
+        let _ = save_credential_in_dir(
+            dir,
+            Harness::Codex,
+            reg.session.session_id.as_str(),
+            update,
+            now_unix_ms(),
+        );
     }
     true
 }
@@ -302,7 +260,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         && req.harness == Harness::Codex
         && let Some(session_name) = final_name.session_name.as_deref()
     {
-        let codex_state_dir = default_codex_state_dir();
+        let codex_state_dir = default_harness_state_dir(Harness::Codex);
         let codex_identity = resolve_codex_identity_from_env();
         let mut codex_metadata = collect_mux_pane_metadata_from_env();
         if let Some(identity) = codex_identity.as_ref() {
@@ -649,11 +607,16 @@ mod tests {
             )
             .await
         );
-        let cached = load_codex_cached_state(state_dir.path(), "codex-alpha").unwrap();
-        assert_eq!(cached.session_id, "codex-alpha");
-        assert_eq!(cached.mode, "on-demand");
-        assert_eq!(cached.workspace, "/tmp/codex-repo");
-        assert!(!cached.session_secret.is_empty());
+        let cached = load_credential_in_dir(state_dir.path(), "codex-alpha").unwrap();
+        assert_eq!(cached.session_id.as_deref(), Some("codex-alpha"));
+        assert_eq!(cached.mode.as_deref(), Some("on-demand"));
+        assert_eq!(cached.workspace.as_deref(), Some("/tmp/codex-repo"));
+        assert!(
+            cached
+                .session_secret
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        );
 
         let sessions = broker
             .list_sessions(
@@ -709,9 +672,9 @@ mod tests {
             )
             .await
         );
-        let refreshed = load_codex_cached_state(state_dir.path(), "codex-alpha").unwrap();
+        let refreshed = load_credential_in_dir(state_dir.path(), "codex-alpha").unwrap();
         assert_eq!(refreshed.session_secret, cached.session_secret);
-        assert_eq!(refreshed.mode, "send-only");
+        assert_eq!(refreshed.mode.as_deref(), Some("send-only"));
 
         server.abort();
 

@@ -4,15 +4,13 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use agentelegraph::core::{
-    AGENT_CONTEXT_ENV_VARS, PreviewMode, RenderTarget, detect_render_target,
+    AGENT_CONTEXT_ENV_VARS, Harness, PreviewMode, RenderTarget, detect_render_target,
 };
 use agentelegraph::hooks::antigravity::{
-    default_state_dir as default_antigravity_state_dir, find_conversation_state_by_session_id,
     load_conversation_state, load_surface_conversation_state, resolve_surface_key_with,
 };
-use agentelegraph::hooks::claude::{
-    default_secrets_dir as default_claude_secrets_dir, find_cached_secret_by_session_id,
-    load_cached_secret,
+use agentelegraph::hooks::state_store::{
+    default_harness_state_dir, find_credential_across_dirs_by_session_id, load_credential_in_dir,
 };
 use agentelegraph::launch::ENV_LAUNCH_NAME;
 use agentelegraph::util::xdg::non_empty_trimmed;
@@ -31,9 +29,12 @@ pub struct ResolvedCredentials {
 }
 
 /// Injectable environment and cache directories for hermetic credential resolution tests.
+#[derive(Debug, Default)]
 pub struct CredentialResolutionContext<'a> {
     pub antigravity_state_dir: Option<&'a Path>,
     pub claude_secrets_dir: Option<&'a Path>,
+    pub codex_state_dir: Option<&'a Path>,
+    pub opencode_state_dir: Option<&'a Path>,
     pub cwd: Option<&'a Path>,
 }
 
@@ -48,22 +49,46 @@ pub fn detect_cli_render_target() -> RenderTarget {
 }
 
 /// Resolves caller `session_id` and `session_secret` from explicit CLI flags, environment
-/// variables, Antigravity conversation/surface caches, and Claude secrets caches.
+/// variables, and unified local credential caches (`antigravity/`, `secrets/`, `codex/`,
+/// `opencode/`).
 pub fn resolve_credentials_from_env(
     explicit_session_id: Option<&str>,
     explicit_secret: Option<&str>,
 ) -> ResolvedCredentials {
-    let agy_dir = default_antigravity_state_dir();
-    let claude_dir = default_claude_secrets_dir();
+    let agy_dir = default_harness_state_dir(Harness::Antigravity);
+    let claude_dir = default_harness_state_dir(Harness::ClaudeCode);
+    let codex_dir = default_harness_state_dir(Harness::Codex);
+    let opencode_dir = default_harness_state_dir(Harness::OpenCode);
     let cwd = std::env::current_dir().ok();
     let ctx = CredentialResolutionContext {
         antigravity_state_dir: agy_dir.as_deref(),
         claude_secrets_dir: claude_dir.as_deref(),
+        codex_state_dir: codex_dir.as_deref(),
+        opencode_state_dir: opencode_dir.as_deref(),
         cwd: cwd.as_deref(),
     };
     resolve_credentials_with(explicit_session_id, explicit_secret, &ctx, |key| {
         std::env::var(key).ok()
     })
+}
+
+fn apply_ambient_credential(
+    session_id: &mut Option<String>,
+    session_secret: &mut Option<String>,
+    cached_session_id: Option<&str>,
+    cached_secret: Option<&str>,
+) {
+    let clean_cached_id = non_empty_trimmed(cached_session_id);
+    let clean_cached_secret = non_empty_trimmed(cached_secret);
+    if session_id.is_none() {
+        *session_id = clean_cached_id.map(ToOwned::to_owned);
+    }
+    if session_secret.is_none()
+        && let (Some(requested), Some(owner)) = (session_id.as_deref(), clean_cached_id)
+        && requested == owner
+    {
+        *session_secret = clean_cached_secret.map(ToOwned::to_owned);
+    }
 }
 
 /// Pure/injectable credential resolver for testing and CLI execution.
@@ -96,17 +121,21 @@ where
         && let Some(conv_id) = lookup_trimmed("ANTIGRAVITY_CONVERSATION_ID")
         && let Some(state) = load_conversation_state(agy_dir, &conv_id)
     {
-        if session_id.is_none() {
-            session_id = state
-                .session_id
-                .as_ref()
-                .map(agentelegraph::core::SessionId::as_str)
-                .or_else(|| non_empty_trimmed(state.title.as_deref()))
-                .map(ToOwned::to_owned);
-        }
-        if session_secret.is_none() {
-            session_secret = state.session_secret.as_ref().map(|s| s.as_str().to_owned());
-        }
+        let cached_sid = state
+            .session_id
+            .as_ref()
+            .map(agentelegraph::core::SessionId::as_str)
+            .or_else(|| non_empty_trimmed(state.title.as_deref()));
+        let cached_secret = state
+            .session_secret
+            .as_ref()
+            .map(agentelegraph::core::SessionSecret::as_str);
+        apply_ambient_credential(
+            &mut session_id,
+            &mut session_secret,
+            cached_sid,
+            cached_secret,
+        );
     }
 
     // 2. Antigravity surface state via CMUX_SURFACE_ID / TMUX_PANE + cwd.
@@ -116,47 +145,49 @@ where
         && let Some(surface) = load_surface_conversation_state(agy_dir, &surface_key, cwd)
     {
         let conv_state = load_conversation_state(agy_dir, surface.conversation_id.as_str());
-        if session_id.is_none() {
-            session_id = conv_state
+        let cached_sid = conv_state
+            .as_ref()
+            .and_then(|s| {
+                s.session_id
+                    .as_ref()
+                    .map(agentelegraph::core::SessionId::as_str)
+            })
+            .or_else(|| {
+                surface
+                    .session_id
+                    .as_ref()
+                    .map(agentelegraph::core::SessionId::as_str)
+            })
+            .or_else(|| {
+                conv_state
+                    .as_ref()
+                    .and_then(|s| non_empty_trimmed(s.title.as_deref()))
+            });
+        let cached_secret = conv_state.as_ref().and_then(|s| {
+            s.session_secret
                 .as_ref()
-                .and_then(|s| {
-                    s.session_id
-                        .as_ref()
-                        .map(agentelegraph::core::SessionId::as_str)
-                })
-                .or_else(|| {
-                    surface
-                        .session_id
-                        .as_ref()
-                        .map(agentelegraph::core::SessionId::as_str)
-                })
-                .or_else(|| {
-                    conv_state
-                        .as_ref()
-                        .and_then(|s| non_empty_trimmed(s.title.as_deref()))
-                })
-                .map(ToOwned::to_owned);
-        }
-        if session_secret.is_none() {
-            session_secret = conv_state
-                .as_ref()
-                .and_then(|s| s.session_secret.as_ref().map(|sec| sec.as_str().to_owned()));
-        }
+                .map(agentelegraph::core::SessionSecret::as_str)
+        });
+        apply_ambient_credential(
+            &mut session_id,
+            &mut session_secret,
+            cached_sid,
+            cached_secret,
+        );
     }
 
     // 3. Claude Code secrets cache via CLAUDE_SESSION_ID.
     if (session_id.is_none() || session_secret.is_none())
         && let Some(claude_dir) = ctx.claude_secrets_dir
         && let Some(claude_sid) = lookup_trimmed("CLAUDE_SESSION_ID")
-        && let Some(cached) = load_cached_secret(claude_dir, &claude_sid)
+        && let Some(cached) = load_credential_in_dir(claude_dir, &claude_sid)
     {
-        if session_id.is_none() {
-            session_id = non_empty_trimmed(Some(cached.session_id.as_str())).map(ToOwned::to_owned);
-        }
-        if session_secret.is_none() {
-            session_secret =
-                non_empty_trimmed(Some(cached.session_secret.as_str())).map(ToOwned::to_owned);
-        }
+        apply_ambient_credential(
+            &mut session_id,
+            &mut session_secret,
+            cached.session_id.as_deref(),
+            cached.session_secret.as_deref(),
+        );
     }
 
     // 4. Fallback session_id from AGENTELEGRAPH_LAUNCH_NAME.
@@ -164,25 +195,24 @@ where
         session_id = lookup_trimmed(ENV_LAUNCH_NAME);
     }
 
-    // 5. If session_id is known but session_secret is still missing, look up by session_id
-    //    across Antigravity state cache and Claude secrets cache.
+    // 5. If session_id is known but session_secret is still missing, look up by exact
+    //    session_id across Antigravity, Claude, Codex, and OpenCode credential stores.
     if let Some(ref sid) = session_id
         && session_secret.is_none()
     {
-        if let Some(agy_dir) = ctx.antigravity_state_dir
-            && let Some(state) = find_conversation_state_by_session_id(agy_dir, sid)
-        {
-            session_secret = state
-                .session_secret
-                .as_ref()
-                .map(|sec| sec.as_str().to_owned());
-        }
-        if session_secret.is_none()
-            && let Some(claude_dir) = ctx.claude_secrets_dir
-            && let Some(cached) = find_cached_secret_by_session_id(claude_dir, sid)
-        {
+        let dirs: Vec<(Harness, &Path)> = [
+            ctx.antigravity_state_dir
+                .map(|dir| (Harness::Antigravity, dir)),
+            ctx.claude_secrets_dir.map(|dir| (Harness::ClaudeCode, dir)),
+            ctx.codex_state_dir.map(|dir| (Harness::Codex, dir)),
+            ctx.opencode_state_dir.map(|dir| (Harness::OpenCode, dir)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(record) = find_credential_across_dirs_by_session_id(&dirs, sid) {
             session_secret =
-                non_empty_trimmed(Some(cached.session_secret.as_str())).map(ToOwned::to_owned);
+                non_empty_trimmed(record.session_secret.as_deref()).map(ToOwned::to_owned);
         }
     }
 
@@ -200,6 +230,7 @@ mod tests {
     use agentelegraph::hooks::antigravity::{
         SurfaceKey, record_registration_credentials, record_surface_conversation_state,
     };
+    use agentelegraph::hooks::state_store::{CredentialUpdate, save_credential_in_dir};
     use tempfile::TempDir;
 
     use super::*;
@@ -216,11 +247,7 @@ mod tests {
             (ENV_SESSION_ID, "env-session"),
             (ENV_SESSION_SECRET, "env-secret"),
         ]);
-        let ctx = CredentialResolutionContext {
-            antigravity_state_dir: None,
-            claude_secrets_dir: None,
-            cwd: None,
-        };
+        let ctx = CredentialResolutionContext::default();
         let resolved = resolve_credentials_with(
             Some("flag-session"),
             Some("flag-secret"),
@@ -251,8 +278,8 @@ mod tests {
 
         let ctx = CredentialResolutionContext {
             antigravity_state_dir: Some(&agy_dir),
-            claude_secrets_dir: None,
             cwd: Some(&cwd),
+            ..CredentialResolutionContext::default()
         };
 
         // Via ANTIGRAVITY_CONVERSATION_ID
@@ -275,20 +302,42 @@ mod tests {
     }
 
     #[test]
-    fn resolves_from_claude_secrets_cache() {
+    fn resolves_from_claude_and_codex_state_stores() {
         let dir = TempDir::new().unwrap();
         let claude_dir = dir.path().join("secrets");
-        std::fs::create_dir_all(&claude_dir).unwrap();
-        agentelegraph::util::fs::write_owner_only_atomic(
-            &claude_dir.join("claude-abc.json"),
-            br#"{"session_id":"claude-peer","session_secret":"sec-claude","mode":"listen"}"#,
+        let codex_dir = dir.path().join("codex");
+        save_credential_in_dir(
+            &claude_dir,
+            Harness::ClaudeCode,
+            "claude-abc",
+            CredentialUpdate {
+                session_id: Some("claude-peer"),
+                session_secret: Some("sec-claude"),
+                mode: Some("listen"),
+                ..CredentialUpdate::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        save_credential_in_dir(
+            &codex_dir,
+            Harness::Codex,
+            "codex-worker",
+            CredentialUpdate {
+                session_id: Some("codex-worker"),
+                session_secret: Some("sec-codex"),
+                mode: Some("on-demand"),
+                workspace: Some("/repo"),
+                ..CredentialUpdate::default()
+            },
+            2_000,
         )
         .unwrap();
 
         let ctx = CredentialResolutionContext {
-            antigravity_state_dir: None,
             claude_secrets_dir: Some(&claude_dir),
-            cwd: None,
+            codex_state_dir: Some(&codex_dir),
+            ..CredentialResolutionContext::default()
         };
 
         // Via CLAUDE_SESSION_ID
@@ -303,5 +352,71 @@ mod tests {
             resolve_credentials_with(Some("claude-peer"), None, &ctx, map_lookup(&empty_vars));
         assert_eq!(by_id.session_id.as_deref(), Some("claude-peer"));
         assert_eq!(by_id.session_secret.as_deref(), Some("sec-claude"));
+
+        // Via AGENTELEGRAPH_LAUNCH_NAME or explicit --from scanning Codex state store
+        let codex_env = BTreeMap::from([(ENV_LAUNCH_NAME, "codex-worker")]);
+        let codex_from_env = resolve_credentials_with(None, None, &ctx, map_lookup(&codex_env));
+        assert_eq!(codex_from_env.session_id.as_deref(), Some("codex-worker"));
+        assert_eq!(codex_from_env.session_secret.as_deref(), Some("sec-codex"));
+
+        let codex_by_flag =
+            resolve_credentials_with(Some("codex-worker"), None, &ctx, map_lookup(&empty_vars));
+        assert_eq!(codex_by_flag.session_id.as_deref(), Some("codex-worker"));
+        assert_eq!(codex_by_flag.session_secret.as_deref(), Some("sec-codex"));
+    }
+
+    #[test]
+    fn explicit_from_other_session_never_leaks_ambient_cached_secret() {
+        let dir = TempDir::new().unwrap();
+        let agy_dir = dir.path().join("antigravity");
+        let claude_dir = dir.path().join("secrets");
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        record_registration_credentials(&agy_dir, "conv-own", "agy-own", "sec-agy-own", 1_000)
+            .unwrap();
+        record_surface_conversation_state(
+            &agy_dir,
+            &SurfaceKey::Cmux("surface-1".to_owned()),
+            &cwd,
+            "conv-own",
+            Some("agy-own"),
+            1_000,
+        )
+        .unwrap();
+        save_credential_in_dir(
+            &claude_dir,
+            Harness::ClaudeCode,
+            "claude-own-uuid",
+            CredentialUpdate {
+                session_id: Some("claude-own"),
+                session_secret: Some("sec-claude-own"),
+                mode: Some("listen"),
+                ..CredentialUpdate::default()
+            },
+            1_000,
+        )
+        .unwrap();
+
+        let ctx = CredentialResolutionContext {
+            antigravity_state_dir: Some(&agy_dir),
+            claude_secrets_dir: Some(&claude_dir),
+            cwd: Some(&cwd),
+            ..CredentialResolutionContext::default()
+        };
+
+        // Ambient Antigravity conversation, surface, and Claude session all belong to other IDs.
+        let ambient_vars = BTreeMap::from([
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-own"),
+            ("CMUX_SURFACE_ID", "surface-1"),
+            ("CLAUDE_SESSION_ID", "claude-own-uuid"),
+        ]);
+        let resolved =
+            resolve_credentials_with(Some("other-peer"), None, &ctx, map_lookup(&ambient_vars));
+        assert_eq!(resolved.session_id.as_deref(), Some("other-peer"));
+        assert_eq!(
+            resolved.session_secret, None,
+            "must never leak ambient secret onto --from <other>"
+        );
     }
 }
