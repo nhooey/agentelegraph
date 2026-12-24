@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/cli/daemon/push_bridge/mod.rs
   - src/cli/daemon/push_bridge/tests.rs

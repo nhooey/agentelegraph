@@ -1,17 +1,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::http::Method;
+use axum::middleware::{self, Next};
 use tokio::net::TcpListener;
 
 use agentelegraph::broker::BrokerService;
-use agentelegraph::config::{FlagOverrides, load_config};
+use agentelegraph::config::{AppConfig, FlagOverrides, load_config};
+use agentelegraph::core::{AckState, AckTimeoutAlertMeta, MessageId, UnreadTimeoutAlertMeta};
 use agentelegraph::hooks::antigravity::record_registration_credentials;
 use agentelegraph::protocol::mcp::{RegisterParams, SendMessageParams};
 use agentelegraph::server::build_router;
 use agentelegraph::storage::sqlite::SqliteStore;
 
 use super::*;
+
+type VerifyCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 struct MockAgentApiRunner {
@@ -20,6 +26,7 @@ struct MockAgentApiRunner {
     verify_calls: Arc<Mutex<Vec<String>>>,
     unowned_conversations: Arc<Mutex<std::collections::BTreeSet<String>>>,
     fail_next: Arc<Mutex<bool>>,
+    on_verify: Arc<Mutex<Option<VerifyCallback>>>,
 }
 
 impl MockAgentApiRunner {
@@ -30,6 +37,7 @@ impl MockAgentApiRunner {
             verify_calls: Arc::new(Mutex::new(Vec::new())),
             unowned_conversations: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             fail_next: Arc::new(Mutex::new(false)),
+            on_verify: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -40,7 +48,19 @@ impl MockAgentApiRunner {
             verify_calls: Arc::new(Mutex::new(Vec::new())),
             unowned_conversations: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             fail_next: Arc::new(Mutex::new(false)),
+            on_verify: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn fail_next(&self) {
+        *self.fail_next.lock().unwrap() = true;
+    }
+
+    fn set_on_verify<F>(&self, callback: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        *self.on_verify.lock().unwrap() = Some(Arc::new(callback));
     }
 
     fn mark_unowned(&self, conversation_id: &str) {
@@ -72,9 +92,14 @@ impl AgentApiRunner for MockAgentApiRunner {
     ) -> Pin<Box<dyn Future<Output = Result<bool, AgentApiError>> + Send + 'a>> {
         let verify_calls = self.verify_calls.clone();
         let unowned = self.unowned_conversations.clone();
+        let on_verify = self.on_verify.clone();
         let conv = conversation_id.to_owned();
         Box::pin(async move {
             verify_calls.lock().unwrap().push(conv.clone());
+            let callback = on_verify.lock().unwrap().clone();
+            if let Some(cb) = callback {
+                cb(&conv);
+            }
             Ok(!unowned.lock().unwrap().contains(&conv))
         })
     }
@@ -603,4 +628,677 @@ async fn push_bridge_exits_cleanly_under_cli_runtime_and_never_drains_cli_or_uno
     }
 
     server.abort();
+}
+
+async fn spawn_broker_with_delete_counter(
+    broker: BrokerService,
+    config: &AppConfig,
+) -> (
+    std::net::SocketAddr,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let delete_count = Arc::new(AtomicUsize::new(0));
+    let counter_for_layer = delete_count.clone();
+    let app = build_router(broker, config).layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: Next| {
+            let counter = counter_for_layer.clone();
+            async move {
+                if req.method() == Method::DELETE && req.uri().path() == "/mcp" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, delete_count, server)
+}
+
+#[test]
+fn format_bridge_payload_renders_unread_and_ack_timeout_alerts_when_rendered_is_none() {
+    let display = default_display_format();
+
+    let unread_meta = UnreadTimeoutAlertMeta {
+        original_message_id: MessageId::new(17).unwrap(),
+        original_to_session: SessionId::parse("agy-desktop").unwrap(),
+        recipient_status: RecipientStatus::Idle,
+        waited_seconds: 45,
+    }
+    .to_metadata();
+    let unread_wait = json!({
+        "messages": [{
+            "id": 91,
+            "from_session": "agentelegraph",
+            "thread_id": "deploy",
+            "body": "Please review PR #42",
+            "metadata": unread_meta,
+        }],
+        "rendered": null
+    });
+    let expected_unread = render_card(
+        &build_broker_alert_card_parts(
+            91,
+            Some("deploy"),
+            "Please review PR #42",
+            &unread_meta,
+            &display,
+        ),
+        &CardRenderContext {
+            fmt: &display,
+            target: RenderTarget::Plain,
+            terminal_width: None,
+        },
+    );
+    assert_eq!(
+        format_bridge_payload(&unread_wait, &display).as_deref(),
+        Some(expected_unread.as_str())
+    );
+
+    let ack_meta = AckTimeoutAlertMeta {
+        original_message_id: MessageId::new(23).unwrap(),
+        original_to_session: SessionId::parse("agy-desktop").unwrap(),
+        ack_state: AckState::Unacked,
+        recipient_status: RecipientStatus::Listening,
+        waited_seconds: 75,
+    }
+    .to_metadata();
+    let ack_wait = json!({
+        "messages": [{
+            "id": 92,
+            "from_session": "agentelegraph",
+            "thread_id": "release",
+            "body": "Confirm rollout",
+            "metadata": ack_meta,
+        }],
+        "rendered": null
+    });
+    let expected_ack = render_card(
+        &build_broker_alert_card_parts(92, Some("release"), "Confirm rollout", &ack_meta, &display),
+        &CardRenderContext {
+            fmt: &display,
+            target: RenderTarget::Plain,
+            terminal_width: None,
+        },
+    );
+    assert_eq!(
+        format_bridge_payload(&ack_wait, &display).as_deref(),
+        Some(expected_ack.as_str())
+    );
+}
+
+#[tokio::test]
+async fn failed_agentapi_delivery_persists_0600_outbox_and_replays_across_restart() {
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let agy_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-desktop".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claude_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("claude-peer".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("claude-peer".to_owned()),
+                to_session: Some("agy-desktop".to_owned()),
+                body: "Must survive agentapi failure and bridge restart".to_owned(),
+                thread_id: Some("durability".to_owned()),
+                session_secret: Some(claude_reg.session_secret),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    record_registration_credentials(
+        state_dir.path(),
+        "conv-durable-1",
+        "agy-desktop",
+        &agy_reg.data.session_secret,
+        1_000,
+    )
+    .unwrap();
+
+    let (addr, _delete_count, server) = spawn_broker_with_delete_counter(broker, &config).await;
+    let cfg = PushBridgeConfig {
+        harness: PushBridgeHarness::AntigravityApp,
+        base_url: format!("http://{addr}"),
+        mcp_url: format!("http://{addr}{}", config.server.mcp_path),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        bridge_host_runtime: Some(AntigravityHostRuntime::App),
+        bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
+        display: config.display.clone(),
+        poll_interval: Duration::from_millis(50),
+        agentapi_timeout: Duration::from_secs(2),
+        once: true,
+    };
+
+    // First run: agentapi fails via fail_next; payload must stay in 0o600 outbox on disk.
+    let runner_before_restart = MockAgentApiRunner::available();
+    runner_before_restart.fail_next();
+    let code_first =
+        run_bridge_with_runner(&cfg, &runner_before_restart, CancellationToken::new()).await;
+    assert_eq!(code_first, ExitCode::FAILURE);
+    assert!(runner_before_restart.recorded_calls().is_empty());
+
+    let pending = load_pending_outbox_entries(state_dir.path());
+    assert_eq!(pending.len(), 1);
+    let conv_entries = &pending["conv-durable-1"];
+    assert_eq!(conv_entries.len(), 1);
+    assert!(
+        conv_entries[0]
+            .entry
+            .payload
+            .contains("Must survive agentapi failure and bridge restart")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(&conv_entries[0].path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = std::fs::metadata(conv_entries[0].path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    // Simulated restart: fresh runner and fresh bridge state replay the outbox entry and remove it.
+    let runner_after_restart = MockAgentApiRunner::available();
+    let code_second =
+        run_bridge_with_runner(&cfg, &runner_after_restart, CancellationToken::new()).await;
+    assert_eq!(code_second, ExitCode::SUCCESS);
+
+    let replayed_calls = runner_after_restart.recorded_calls();
+    assert_eq!(replayed_calls.len(), 1);
+    assert_eq!(replayed_calls[0].0, "conv-durable-1");
+    assert!(
+        replayed_calls[0]
+            .1
+            .contains("Must survive agentapi failure and bridge restart")
+    );
+    assert!(load_pending_outbox_entries(state_dir.path()).is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_session_eviction_clears_caches_and_sends_delete_mcp() {
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let agy_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-evict".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-sender".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("peer-sender".to_owned()),
+                to_session: Some("agy-evict".to_owned()),
+                body: "Initial delivery before eviction".to_owned(),
+                session_secret: Some(sender.session_secret),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    record_registration_credentials(
+        state_dir.path(),
+        "conv-evict",
+        "agy-evict",
+        &agy_reg.data.session_secret,
+        1_000,
+    )
+    .unwrap();
+
+    let (addr, delete_count, server) = spawn_broker_with_delete_counter(broker, &config).await;
+    let cfg = PushBridgeConfig {
+        harness: PushBridgeHarness::AntigravityApp,
+        base_url: format!("http://{addr}"),
+        mcp_url: format!("http://{addr}{}", config.server.mcp_path),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        bridge_host_runtime: Some(AntigravityHostRuntime::App),
+        bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
+        display: config.display.clone(),
+        poll_interval: Duration::from_millis(50),
+        agentapi_timeout: Duration::from_secs(2),
+        once: false,
+    };
+
+    let broker_client = BrokerClient::from_base_url(&cfg.base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
+    let runner = MockAgentApiRunner::available();
+    let mut mcp_clients = BTreeMap::new();
+    let mut ownership_cache = BTreeMap::new();
+    let exe = PathBuf::from("/mock/bin/agentapi");
+
+    let r1 = run_single_cycle(
+        &cfg,
+        &broker_client,
+        &mut mcp_clients,
+        &mut ownership_cache,
+        &runner,
+        &exe,
+    )
+    .await;
+    assert_eq!(r1.delivered, 1);
+    assert_eq!(mcp_clients.len(), 1);
+    assert_eq!(ownership_cache.len(), 1);
+    assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+
+    // Remove the local mapping file to simulate a departed/cleaned-up session.
+    for entry in std::fs::read_dir(state_dir.path()).unwrap().flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+
+    let r2 = run_single_cycle(
+        &cfg,
+        &broker_client,
+        &mut mcp_clients,
+        &mut ownership_cache,
+        &runner,
+        &exe,
+    )
+    .await;
+    assert_eq!(r2.failed, 0);
+    assert!(mcp_clients.is_empty());
+    assert!(ownership_cache.is_empty());
+    assert_eq!(delete_count.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_liveness_recheck_skips_drain_when_parked_waiter_attaches() {
+    use agentelegraph::protocol::mcp::WaitForMessageParams;
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let agy_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-race".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-sender".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("peer-sender".to_owned()),
+                to_session: Some("agy-race".to_owned()),
+                body: "Do not steal from live waiter".to_owned(),
+                session_secret: Some(sender.session_secret),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    record_registration_credentials(
+        state_dir.path(),
+        "conv-race",
+        "agy-race",
+        &agy_reg.data.session_secret,
+        1_000,
+    )
+    .unwrap();
+
+    let (addr, _delete_count, server) =
+        spawn_broker_with_delete_counter(broker.clone(), &config).await;
+    let cfg = PushBridgeConfig {
+        harness: PushBridgeHarness::AntigravityApp,
+        base_url: format!("http://{addr}"),
+        mcp_url: format!("http://{addr}{}", config.server.mcp_path),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        bridge_host_runtime: Some(AntigravityHostRuntime::App),
+        bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
+        display: config.display.clone(),
+        poll_interval: Duration::from_millis(50),
+        agentapi_timeout: Duration::from_secs(2),
+        once: true,
+    };
+
+    // During verify_conversation (between initial POST /query and drain), simulate a live
+    // listener draining the message via wait_for_message so the liveness re-check skips drain.
+    let runner = MockAgentApiRunner::available();
+    let broker_for_cb = broker.clone();
+    let secret_for_cb = agy_reg.data.session_secret.clone();
+    let handle = tokio::runtime::Handle::current();
+    let stolen_check = Arc::new(Mutex::new(None));
+    let stolen_for_cb = stolen_check.clone();
+    runner.set_on_verify(move |_| {
+        let b = broker_for_cb.clone();
+        let s = secret_for_cb.clone();
+        let out = stolen_for_cb.clone();
+        let drained = tokio::task::block_in_place(|| {
+            handle.block_on(async move {
+                b.wait_for_message(
+                    WaitForMessageParams {
+                        session_id: Some("agy-race".to_owned()),
+                        session_secret: Some(s),
+                        timeout_seconds: Some(0),
+                        ..WaitForMessageParams::default()
+                    },
+                    None,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+            })
+        });
+        *out.lock().unwrap() = Some(drained.1.data.messages.len());
+    });
+
+    let broker_client = BrokerClient::from_base_url(&cfg.base_url, DEFAULT_CLIENT_TIMEOUT).unwrap();
+    let mut mcp_clients = BTreeMap::new();
+    let mut ownership_cache = BTreeMap::new();
+    let exe = PathBuf::from("/mock/bin/agentapi");
+
+    let report = run_single_cycle(
+        &cfg,
+        &broker_client,
+        &mut mcp_clients,
+        &mut ownership_cache,
+        &runner,
+        &exe,
+    )
+    .await;
+    assert_eq!(
+        report,
+        CycleReport {
+            delivered: 0,
+            failed: 0
+        }
+    );
+    assert!(runner.recorded_calls().is_empty());
+    assert_eq!(*stolen_check.lock().unwrap(), Some(1));
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_sigterm_triggers_clean_shutdown_and_deletes_mcp_sessions() {
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let agy_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agy-sigterm".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("peer-sender".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("peer-sender".to_owned()),
+                to_session: Some("agy-sigterm".to_owned()),
+                body: "Establish MCP session before SIGTERM".to_owned(),
+                session_secret: Some(sender.session_secret),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    record_registration_credentials(
+        state_dir.path(),
+        "conv-sigterm",
+        "agy-sigterm",
+        &agy_reg.data.session_secret,
+        1_000,
+    )
+    .unwrap();
+
+    let (addr, delete_count, server) = spawn_broker_with_delete_counter(broker, &config).await;
+    let cfg = PushBridgeConfig {
+        harness: PushBridgeHarness::AntigravityApp,
+        base_url: format!("http://{addr}"),
+        mcp_url: format!("http://{addr}{}", config.server.mcp_path),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        bridge_host_runtime: Some(AntigravityHostRuntime::App),
+        bridge_app_data_dir: Some("/Users/dev/.gemini/antigravity".to_owned()),
+        display: config.display.clone(),
+        poll_interval: Duration::from_millis(25),
+        agentapi_timeout: Duration::from_secs(2),
+        once: false,
+    };
+
+    let runner = MockAgentApiRunner::available();
+    let shutdown = CancellationToken::new();
+    spawn_shutdown_signal_listener(shutdown.clone());
+
+    let runner_for_task = runner.clone();
+    let bridge_task =
+        tokio::spawn(async move { run_bridge_with_runner(&cfg, &runner_for_task, shutdown).await });
+
+    // Wait until the first message has been delivered so an active MCP session exists.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while runner.recorded_calls().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial delivery before SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+        .unwrap();
+
+    let exit_code = tokio::time::timeout(Duration::from_secs(5), bridge_task)
+        .await
+        .expect("push-bridge must exit promptly on SIGTERM")
+        .unwrap();
+    assert_eq!(exit_code, ExitCode::SUCCESS);
+    assert!(
+        delete_count.load(Ordering::SeqCst) >= 1,
+        "expected DELETE /mcp for active bridge session on SIGTERM shutdown"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn leading_dash_conversation_id_and_payload_are_guarded_with_double_dash() {
+    assert_eq!(
+        build_verify_conversation_args("-conv-leading-dash"),
+        ["get-conversation-metadata", "--", "-conv-leading-dash"]
+    );
+    assert_eq!(
+        build_send_message_args("-conv-leading-dash", "--flag-like-payload"),
+        [
+            "send-message",
+            "--",
+            "-conv-leading-dash",
+            "--flag-like-payload"
+        ]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.log");
+        let fake_agentapi = dir.path().join("agentapi");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nif [ \"$1\" = \"get-conversation-metadata\" ]; then\n  printf '%s\\n' '{{\"response\":{{\"conversationMetadata\":{{\"metadata\":{{\"projectId\":\"desktop-app\"}}}}}}}}'\nfi\nexit 0\n",
+            args_log.display()
+        );
+        agentelegraph::util::fs::write_atomic(&fake_agentapi, script.as_bytes()).unwrap();
+        std::fs::set_permissions(&fake_agentapi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = SystemAgentApiRunner;
+        let owned = runner
+            .verify_conversation(&fake_agentapi, "-conv-leading-dash", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(owned);
+        let verify_lines: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            verify_lines,
+            vec!["get-conversation-metadata", "--", "-conv-leading-dash"]
+        );
+
+        runner
+            .send_message(
+                &fake_agentapi,
+                "-conv-leading-dash",
+                "--flag-like-payload",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let send_lines: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            send_lines,
+            vec![
+                "send-message",
+                "--",
+                "-conv-leading-dash",
+                "--flag-like-payload"
+            ]
+        );
+    }
 }

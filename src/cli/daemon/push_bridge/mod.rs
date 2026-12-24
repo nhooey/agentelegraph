@@ -11,13 +11,15 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -26,13 +28,23 @@ use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    DisplayFormat, Query, QueryResponse, RecipientStatus, RegisterMode, SessionId, SessionQueryRow,
+    CardRenderContext, DisplayFormat, Query, QueryResponse, RecipientStatus, RegisterMode,
+    RenderTarget, SessionId, SessionQueryRow, SessionSelector, build_broker_alert_card_parts,
+    is_broker_alert_metadata, render_card,
 };
 use agentelegraph::hooks::antigravity::{
     AntigravityConversationState, AntigravityHostRuntime, antigravity_app_data_dir_from_env,
     default_state_dir, detect_antigravity_host_runtime_from_env,
 };
+use agentelegraph::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
+use agentelegraph::util::now_unix_ms;
+use agentelegraph::util::path::find_on_path;
 use agentelegraph::util::xdg::non_empty_trimmed;
+
+/// Subdirectory under `state_dir` holding owner-only (`0o600`) pending retry outbox files.
+pub const OUTBOX_DIR_NAME: &str = "outbox";
+
+static OUTBOX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Executable name injected on `PATH` by Antigravity App's sidecar runtime.
 pub const AGENTAPI_EXECUTABLE: &str = "agentapi";
@@ -171,14 +183,30 @@ pub fn parse_agentapi_conversation_ownership(
     Err(detail.to_owned())
 }
 
+/// Builds the argument vector for `agentapi get-conversation-metadata` with a `--` separator
+/// before positional arguments so leading-dash `conversation_id` values are never parsed as flags.
+#[must_use]
+pub const fn build_verify_conversation_args(conversation_id: &str) -> [&str; 3] {
+    ["get-conversation-metadata", "--", conversation_id]
+}
+
+/// Builds the argument vector for `agentapi send-message` with a `--` separator before
+/// positional arguments so leading-dash `conversation_id` or `message` values are never parsed as flags.
+#[must_use]
+pub const fn build_send_message_args<'a>(
+    conversation_id: &'a str,
+    message: &'a str,
+) -> [&'a str; 4] {
+    ["send-message", "--", conversation_id, message]
+}
+
 /// Production [`AgentApiRunner`] resolving `agentapi` from `PATH` and executing it directly.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemAgentApiRunner;
 
 impl AgentApiRunner for SystemAgentApiRunner {
     fn resolve_executable(&self) -> Option<PathBuf> {
-        let path_env = std::env::var_os("PATH")?;
-        find_executable_in_path(AGENTAPI_EXECUTABLE, &path_env)
+        find_on_path(AGENTAPI_EXECUTABLE)
     }
 
     fn verify_conversation<'a>(
@@ -191,8 +219,9 @@ impl AgentApiRunner for SystemAgentApiRunner {
         let conversation_id = conversation_id.to_owned();
         Box::pin(async move {
             let exe_display = executable.display().to_string();
+            let args = build_verify_conversation_args(&conversation_id);
             let child = Command::new(&executable)
-                .args(["get-conversation-metadata", &conversation_id])
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -242,8 +271,9 @@ impl AgentApiRunner for SystemAgentApiRunner {
         let message = message.to_owned();
         Box::pin(async move {
             let exe_display = executable.display().to_string();
+            let args = build_send_message_args(&conversation_id, &message);
             let child = Command::new(&executable)
-                .args(["send-message", &conversation_id, &message])
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -284,35 +314,143 @@ impl AgentApiRunner for SystemAgentApiRunner {
     }
 }
 
-/// Searches `path_env` for an executable file named `binary_name`.
-pub fn find_executable_in_path(binary_name: &str, path_env: &std::ffi::OsStr) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(binary_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+/// Persisted payload awaiting confirmed `agentapi send-message` delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub session_id: String,
+    pub conversation_id: String,
+    pub payload: String,
+    pub created_at_ms: i64,
+    pub sequence: u64,
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
+/// A persisted [`OutboxEntry`] paired with its on-disk path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOutboxEntry {
+    pub path: PathBuf,
+    pub entry: OutboxEntry,
+}
+
+/// Encodes `conversation_id` into a collision-free, path-traversal-safe directory component.
+#[must_use]
+pub fn encode_conversation_outbox_dir(conversation_id: &str) -> String {
+    if conversation_id.is_empty() {
+        return "_empty".to_owned();
+    }
+    let mut encoded = String::with_capacity(conversation_id.len());
+    for byte in conversation_id.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Atomically writes a pending outbox payload with `0o600` permissions under
+/// `<state_dir>/outbox/<encoded_conversation_id>/`.
+pub fn persist_outbox_entry(
+    state_dir: &Path,
+    session_id: &SessionId,
+    conversation_id: &str,
+    payload: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let outbox_root = state_dir.join(OUTBOX_DIR_NAME);
+    ensure_owner_only_dir(&outbox_root)?;
+    let conv_dir = outbox_root.join(encode_conversation_outbox_dir(conversation_id));
+    ensure_owner_only_dir(&conv_dir)?;
+
+    let created_at_ms = now_unix_ms();
+    let (sequence, path) = loop {
+        let seq = OUTBOX_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = conv_dir.join(format!("{created_at_ms:020}-{seq:010}.json"));
+        if !candidate.exists() {
+            break (seq, candidate);
+        }
     };
-    if !meta.is_file() {
-        return false;
+
+    let entry = OutboxEntry {
+        session_id: session_id.as_str().to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        payload: payload.to_owned(),
+        created_at_ms,
+        sequence,
+    };
+    let bytes = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
+    write_owner_only_atomic(&path, &bytes)?;
+    Ok(path)
+}
+
+/// Loads all pending outbox entries under `<state_dir>/outbox`, grouped by `conversation_id`
+/// and ordered deterministically by `(created_at_ms, sequence, path)`.
+#[must_use]
+pub fn load_pending_outbox_entries(state_dir: &Path) -> BTreeMap<String, Vec<StoredOutboxEntry>> {
+    let mut grouped: BTreeMap<String, Vec<StoredOutboxEntry>> = BTreeMap::new();
+    let outbox_root = state_dir.join(OUTBOX_DIR_NAME);
+    let Ok(conv_dirs) = std::fs::read_dir(&outbox_root) else {
+        return grouped;
+    };
+
+    for dir_entry in conv_dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let path = file_entry.path();
+            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_str::<OutboxEntry>(&contents) else {
+                tracing::warn!(
+                    path = %path.display(),
+                    "push-bridge: ignoring malformed outbox file"
+                );
+                continue;
+            };
+            grouped
+                .entry(entry.conversation_id.clone())
+                .or_default()
+                .push(StoredOutboxEntry { path, entry });
+        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+
+    for entries in grouped.values_mut() {
+        entries.sort_by(|a, b| {
+            (a.entry.created_at_ms, a.entry.sequence, &a.path).cmp(&(
+                b.entry.created_at_ms,
+                b.entry.sequence,
+                &b.path,
+            ))
+        });
     }
-    #[cfg(not(unix))]
+
+    grouped
+}
+
+/// Removes a confirmed outbox entry and best-effort prunes its parent conversation directory
+/// once empty.
+pub fn remove_outbox_entry(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
     {
-        true
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "push-bridge: failed to remove delivered outbox entry"
+        );
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
     }
 }
 
@@ -438,6 +576,13 @@ pub fn load_antigravity_session_mappings(
     mappings
 }
 
+fn is_session_eligible_for_drain(session: &SessionQueryRow) -> bool {
+    session.vendor.as_label() == "antigravity"
+        && session.unread_count > 0
+        && session.mode == RegisterMode::Listen
+        && session.status != RecipientStatus::Listening
+}
+
 /// Matches active `antigravity` `listen`-mode broker sessions with unread messages
 /// against local `conversation_id` mappings eligible for an Antigravity App push bridge.
 ///
@@ -454,12 +599,7 @@ pub fn match_antigravity_targets(
     let clean_bridge_dir = non_empty_trimmed(bridge_app_data_dir);
     sessions
         .iter()
-        .filter(|session| {
-            session.vendor.as_label() == "antigravity"
-                && session.unread_count > 0
-                && session.mode == RegisterMode::Listen
-                && session.status != RecipientStatus::Listening
-        })
+        .filter(|session| is_session_eligible_for_drain(session))
         .filter_map(|session| {
             let target = mappings.get(&session.session_id)?;
             if matches!(
@@ -485,11 +625,24 @@ pub fn match_antigravity_targets(
         .collect()
 }
 
+fn parse_string_metadata(value: Option<&Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Formats a `wait` JSON tool response into a plain text payload suitable for
 /// `agentapi send-message <conversation_id> <payload>`.
 ///
 /// Prefers the broker's `rendered` text when non-empty; otherwise formats each item in
-/// `messages` using `display` so the bridge stays compatible with zero-echo responses.
+/// `messages` using `display` (routing synthetic unread-timeout and ack-timeout alerts
+/// through [`build_broker_alert_card_parts`]) so the bridge stays compatible with zero-echo
+/// responses.
 #[must_use]
 pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Option<String> {
     if let Some(rendered) = wait_result
@@ -508,6 +661,29 @@ pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Op
 
     let mut cards = Vec::with_capacity(messages.len());
     for item in messages {
+        let metadata = parse_string_metadata(item.get("metadata"));
+        let thread = item
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+
+        if is_broker_alert_metadata(&metadata) {
+            let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let card = build_broker_alert_card_parts(id, thread, body, &metadata, display);
+            let rendered = render_card(
+                &card,
+                &CardRenderContext {
+                    fmt: display,
+                    target: RenderTarget::Plain,
+                    terminal_width: None,
+                },
+            );
+            cards.push(rendered);
+            continue;
+        }
+
         let from = item
             .get("from_session")
             .and_then(Value::as_str)
@@ -516,11 +692,6 @@ pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Op
             .get("id")
             .and_then(Value::as_i64)
             .map_or_else(|| "?".to_owned(), |n| n.to_string());
-        let thread = item
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty());
-        let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
 
         let mut header_parts = vec![format!(
             "{}{}{from}",
@@ -616,14 +787,56 @@ pub async fn run(
     };
 
     let shutdown = CancellationToken::new();
-    let signal_token = shutdown.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            signal_token.cancel();
-        }
-    });
+    spawn_shutdown_signal_listener(shutdown.clone());
 
     run_bridge_with_runner(&cfg, &SystemAgentApiRunner, shutdown).await
+}
+
+/// Registers `SIGINT` and (on Unix) `SIGTERM` signal handlers that cancel `shutdown`.
+///
+/// On Unix, the `SIGTERM` handler is registered synchronously before spawning the background
+/// waiter task so signal delivery cannot race against task startup.
+pub fn spawn_shutdown_signal_listener(shutdown: CancellationToken) {
+    #[cfg(unix)]
+    let terminate_signal =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        #[cfg(unix)]
+        let terminate = async move {
+            if let Some(mut sig) = terminate_signal {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {},
+            () = terminate => {},
+        }
+        shutdown.cancel();
+    });
+}
+
+async fn close_all_mcp_clients(mcp_clients: &mut BTreeMap<SessionId, McpHttpClient>) {
+    let drained = std::mem::take(mcp_clients);
+    for (session_id, client) in drained {
+        if let Err(err) = client.delete_session().await {
+            tracing::debug!(
+                session_id = %session_id,
+                error = %err,
+                "push-bridge: failed to send DELETE /mcp during shutdown"
+            );
+        }
+    }
 }
 
 /// Runs the push-bridge loop with an injectable [`AgentApiRunner`] and [`CancellationToken`].
@@ -668,9 +881,9 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
     let mut ownership_cache: BTreeMap<(String, i64), bool> = BTreeMap::new();
     let mut backoff = BackoffState::new(cfg.poll_interval, MAX_BACKOFF_DELAY);
 
-    loop {
+    let exit_code = loop {
         if shutdown.is_cancelled() {
-            return ExitCode::SUCCESS;
+            break ExitCode::SUCCESS;
         }
 
         let report = run_single_cycle(
@@ -684,7 +897,7 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
         .await;
 
         if cfg.once {
-            return if report.failed == 0 {
+            break if report.failed == 0 {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -694,13 +907,129 @@ pub async fn run_bridge_with_runner<R: AgentApiRunner>(
         let sleep_for = backoff.next_delay(report.failed > 0);
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => return ExitCode::SUCCESS,
+            () = shutdown.cancelled() => break ExitCode::SUCCESS,
             () = tokio::time::sleep(sleep_for) => {}
         }
-    }
+    };
+
+    close_all_mcp_clients(&mut mcp_clients).await;
+    exit_code
 }
 
-/// Runs one broker poll + ownership check + unread drain + `agentapi send-message` delivery cycle.
+async fn replay_pending_outbox<R: AgentApiRunner>(
+    state_dir: &Path,
+    timeout: Duration,
+    runner: &R,
+    executable: &Path,
+    report: &mut CycleReport,
+) -> BTreeSet<String> {
+    let mut blocked_conversations = BTreeSet::new();
+    let pending = load_pending_outbox_entries(state_dir);
+
+    for (conversation_id, entries) in pending {
+        for stored in entries {
+            match runner
+                .send_message(
+                    executable,
+                    &stored.entry.conversation_id,
+                    &stored.entry.payload,
+                    timeout,
+                )
+                .await
+            {
+                Ok(()) => {
+                    remove_outbox_entry(&stored.path);
+                    tracing::info!(
+                        session_id = %stored.entry.session_id,
+                        conversation_id = %stored.entry.conversation_id,
+                        "push-bridge: replayed pending outbox message via agentapi"
+                    );
+                    report.delivered += 1;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        session_id = %stored.entry.session_id,
+                        conversation_id = %stored.entry.conversation_id,
+                        path = %stored.path.display(),
+                        error = %err,
+                        "push-bridge: outbox replay via agentapi failed; retaining for retry"
+                    );
+                    report.failed += 1;
+                    blocked_conversations.insert(conversation_id.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    blocked_conversations
+}
+
+async fn evict_stale_caches(
+    sessions: &[SessionQueryRow],
+    mappings: &BTreeMap<SessionId, ConversationTarget>,
+    mcp_clients: &mut BTreeMap<SessionId, McpHttpClient>,
+    ownership_cache: &mut BTreeMap<(String, i64), bool>,
+) {
+    let active_sessions: BTreeSet<&SessionId> = sessions.iter().map(|s| &s.session_id).collect();
+
+    let stale_sessions: Vec<SessionId> = mcp_clients
+        .keys()
+        .filter(|sid| !active_sessions.contains(sid) || !mappings.contains_key(*sid))
+        .cloned()
+        .collect();
+    for sid in stale_sessions {
+        if let Some(client) = mcp_clients.remove(&sid)
+            && let Err(err) = client.delete_session().await
+        {
+            tracing::debug!(
+                session_id = %sid,
+                error = %err,
+                "push-bridge: failed to send DELETE /mcp for evicted session"
+            );
+        }
+    }
+
+    let live_ownership_keys: BTreeSet<(&str, i64)> = mappings
+        .iter()
+        .filter(|(sid, _)| active_sessions.contains(sid))
+        .map(|(_, target)| (target.conversation_id.as_str(), target.updated_at_ms))
+        .collect();
+    ownership_cache.retain(|(conv_id, updated_at_ms), _| {
+        live_ownership_keys.contains(&(conv_id.as_str(), *updated_at_ms))
+    });
+}
+
+async fn recheck_session_eligible_for_drain(
+    broker_client: &BrokerClient,
+    session_id: &SessionId,
+) -> Result<bool, String> {
+    let query = Query {
+        sessions: Some(SessionSelector {
+            session_id: Some(session_id.as_str().to_owned()),
+            ..SessionSelector::default()
+        }),
+        ..Query::default()
+    };
+    let resp = broker_client
+        .query(&query)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !resp.is_success() {
+        return Err(format!("non-success status {}", resp.status_code));
+    }
+    let envelope = resp.body.map_err(|api_err| api_err.error)?;
+    let QueryResponse::Sessions(sessions) = envelope.data else {
+        return Ok(false);
+    };
+    Ok(sessions
+        .iter()
+        .find(|row| &row.session_id == session_id)
+        .is_some_and(is_session_eligible_for_drain))
+}
+
+/// Runs one outbox replay + broker poll + eviction + ownership check + listener liveness re-check
+/// + unread drain + atomic outbox persist + `agentapi send-message` delivery cycle.
 pub async fn run_single_cycle<R: AgentApiRunner>(
     cfg: &PushBridgeConfig,
     broker_client: &BrokerClient,
@@ -710,6 +1039,20 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
     executable: &Path,
 ) -> CycleReport {
     let mut report = CycleReport::default();
+
+    let blocked_conversations = match cfg.state_dir.as_deref() {
+        Some(state_dir) => {
+            replay_pending_outbox(
+                state_dir,
+                cfg.agentapi_timeout,
+                runner,
+                executable,
+                &mut report,
+            )
+            .await
+        }
+        None => BTreeSet::new(),
+    };
 
     let sessions_resp = match broker_client.query(&Query::default()).await {
         Ok(resp) if resp.is_success() => match resp.body {
@@ -751,6 +1094,8 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
         return report;
     };
     let mappings = load_antigravity_session_mappings(state_dir);
+    evict_stale_caches(&sessions_resp, &mappings, mcp_clients, ownership_cache).await;
+
     let targets = match_antigravity_targets(
         &sessions_resp,
         &mappings,
@@ -758,6 +1103,15 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
     );
 
     for target in targets {
+        if blocked_conversations.contains(&target.conversation_id) {
+            tracing::debug!(
+                session_id = %target.session_id,
+                conversation_id = %target.conversation_id,
+                "push-bridge: skipping drain while conversation has pending outbox failure"
+            );
+            continue;
+        }
+
         let cache_key = (target.conversation_id.clone(), target.updated_at_ms);
         let owned = match ownership_cache.get(&cache_key).copied() {
             Some(cached) => cached,
@@ -788,6 +1142,28 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
                 "push-bridge: conversation is not owned by this Antigravity App host; skipping drain"
             );
             continue;
+        }
+
+        match recheck_session_eligible_for_drain(broker_client, &target.session_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    session_id = %target.session_id,
+                    conversation_id = %target.conversation_id,
+                    "push-bridge: session is no longer eligible (active listener or already drained); skipping drain"
+                );
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %target.session_id,
+                    conversation_id = %target.conversation_id,
+                    error = %err,
+                    "push-bridge: failed liveness re-check before drain; skipping drain"
+                );
+                report.failed += 1;
+                continue;
+            }
         }
 
         let client =
@@ -834,6 +1210,24 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
             continue;
         };
 
+        let outbox_path = match persist_outbox_entry(
+            state_dir,
+            &target.session_id,
+            &target.conversation_id,
+            &payload,
+        ) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::error!(
+                    session_id = %target.session_id,
+                    conversation_id = %target.conversation_id,
+                    error = %err,
+                    "push-bridge: failed to persist payload to local retry outbox before delivery"
+                );
+                None
+            }
+        };
+
         match runner
             .send_message(
                 executable,
@@ -844,6 +1238,9 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
             .await
         {
             Ok(()) => {
+                if let Some(path) = outbox_path.as_deref() {
+                    remove_outbox_entry(path);
+                }
                 tracing::info!(
                     session_id = %target.session_id,
                     conversation_id = %target.conversation_id,
@@ -855,8 +1252,9 @@ pub async fn run_single_cycle<R: AgentApiRunner>(
                 tracing::error!(
                     session_id = %target.session_id,
                     conversation_id = %target.conversation_id,
+                    outbox_path = ?outbox_path,
                     error = %err,
-                    "push-bridge: agentapi send-message failed"
+                    "push-bridge: agentapi send-message failed; payload retained in outbox for retry"
                 );
                 report.failed += 1;
             }

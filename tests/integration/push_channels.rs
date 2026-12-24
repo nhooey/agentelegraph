@@ -336,12 +336,12 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
 
     let logged = std::fs::read_to_string(&log_file).unwrap();
     assert!(
-        logged.contains("get-conversation-metadata conv-sidecar-99"),
+        logged.contains("get-conversation-metadata -- conv-sidecar-99"),
         "expected non-destructive ownership check before drain, got: {logged}"
     );
     assert!(
-        logged.contains("send-message conv-sidecar-99"),
-        "expected `send-message conv-sidecar-99`, got: {logged}"
+        logged.contains("send-message -- conv-sidecar-99"),
+        "expected `send-message -- conv-sidecar-99`, got: {logged}"
     );
     assert!(
         logged.contains("Sidecar integration message"),
