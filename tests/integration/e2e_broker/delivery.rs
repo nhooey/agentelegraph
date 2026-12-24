@@ -1280,3 +1280,496 @@ async fn serve_with_unread_alert_sweeper_delivers_due_alert_and_shuts_down_clean
         .expect("serve_with_unread_alert_sweeper must stop cleanly on shutdown")
         .unwrap();
 }
+
+#[tokio::test]
+async fn e2e_cli_send_wait_reply_dry_run_stdin_exclude_sessions_and_filter_validation() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command as TokioCommand;
+
+    let bin = env!("CARGO_BIN_EXE_agentelegraph");
+    let server = TestServer::start_in_memory().await;
+    let port = server
+        .base_url
+        .rsplit(':')
+        .next()
+        .expect("base_url must include port")
+        .to_owned();
+
+    let mut caller = McpHttpClient::connect(&server.base_url, "codex-caller").await;
+    let caller_reg = caller
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-caller",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let caller_secret = caller_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let mut peer_a = McpHttpClient::connect(&server.base_url, "peer-a").await;
+    peer_a
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-a",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    let mut peer_b = McpHttpClient::connect(&server.base_url, "peer-b").await;
+    peer_b
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-b",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    let mut peer_c = McpHttpClient::connect(&server.base_url, "peer-c").await;
+    peer_c
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "peer-c",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // 1. `agentelegraph send --wait-reply` for a `codex` caller falls back to `resp.rendered`
+    //    instead of printing a blank reply when `reply.body` is metadata-only (`None`).
+    let port_wait = port.clone();
+    let secret_wait = caller_secret.clone();
+    let cli_wait_task = tokio::spawn(async move {
+        TokioCommand::new(bin)
+            .args([
+                "send",
+                "peer-a",
+                "ping from codex",
+                "--thread",
+                "WaitReply",
+                "--wait-reply",
+                "5",
+                "--from",
+                "codex-caller",
+                "--secret",
+                &secret_wait,
+                "--port",
+                &port_wait,
+            ])
+            .output()
+            .await
+            .unwrap()
+    });
+
+    let peer_a_inbound = peer_a
+        .call_tool("wait", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(peer_a_inbound["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        peer_a_inbound["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("ping from codex")
+    );
+
+    peer_a
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "codex-caller",
+                "thread_id": "WaitReply",
+                "body": "pong back to codex"
+            }),
+        )
+        .await;
+
+    let wait_output = tokio::time::timeout(Duration::from_secs(5), cli_wait_task)
+        .await
+        .expect("CLI send --wait-reply must complete")
+        .unwrap();
+    assert!(
+        wait_output.status.success(),
+        "send --wait-reply failed: {}",
+        String::from_utf8_lossy(&wait_output.stderr)
+    );
+    let wait_stdout = String::from_utf8_lossy(&wait_output.stdout);
+    assert!(
+        wait_stdout.contains("pong back to codex"),
+        "expected codex --wait-reply stdout to include reply body from resp.rendered, got: {wait_stdout:?}"
+    );
+
+    // 2. `agentelegraph send --dry-run --filter-vendor codex --thread DryThread` renders dry-run
+    //    card listing matched sessions and preserving `--thread` without enqueueing messages.
+    let dry_out = TokioCommand::new(bin)
+        .args([
+            "send",
+            "dry-run preview",
+            "--dry-run",
+            "--filter-vendor",
+            "codex",
+            "--thread",
+            "DryThread",
+            "--max-recipients",
+            "5",
+            "--from",
+            "codex-caller",
+            "--secret",
+            &caller_secret,
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "send --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("[dry-run]"), "got: {dry_stdout:?}");
+    assert!(dry_stdout.contains("DryThread"), "got: {dry_stdout:?}");
+    assert!(dry_stdout.contains("Matched:"), "got: {dry_stdout:?}");
+    assert!(dry_stdout.contains("peer-a"), "got: {dry_stdout:?}");
+    assert!(dry_stdout.contains("peer-b"), "got: {dry_stdout:?}");
+    assert!(!dry_stdout.contains("peer-c"), "got: {dry_stdout:?}");
+
+    let peer_a_empty = peer_a
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(peer_a_empty["messages"].as_array().unwrap().is_empty());
+    let peer_b_empty = peer_b
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(peer_b_empty["messages"].as_array().unwrap().is_empty());
+
+    // 3. `agentelegraph send --stdin` delivers piped stdin body verbatim.
+    let mut stdin_child = TokioCommand::new(bin)
+        .args([
+            "send",
+            "peer-c",
+            "--stdin",
+            "--from",
+            "codex-caller",
+            "--secret",
+            &caller_secret,
+            "--port",
+            &port,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = stdin_child.stdin.take().unwrap();
+        stdin
+            .write_all(b"hello via stdin\nsecond line")
+            .await
+            .unwrap();
+    }
+    let stdin_out = stdin_child.wait_with_output().await.unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "send --stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let peer_c_stdin = peer_c
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(peer_c_stdin["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        peer_c_stdin["messages"][0]["body"],
+        "hello via stdin\nsecond line"
+    );
+
+    // 4. `agentelegraph send --exclude-sessions a,b` splits comma-delimited session IDs.
+    let excl_out = TokioCommand::new(bin)
+        .args([
+            "send",
+            "only peer-c",
+            "--filter-session-id",
+            "peer-*",
+            "--exclude-sessions",
+            "peer-a,peer-b",
+            "--max-recipients",
+            "3",
+            "--from",
+            "codex-caller",
+            "--secret",
+            &caller_secret,
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        excl_out.status.success(),
+        "send --exclude-sessions failed: {}",
+        String::from_utf8_lossy(&excl_out.stderr)
+    );
+    let peer_c_excl = peer_c
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(peer_c_excl["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(peer_c_excl["messages"][0]["body"], "only peer-c");
+    assert!(
+        peer_a
+            .call_tool("wait", json!({ "timeout_seconds": 0 }))
+            .await["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        peer_b
+            .call_tool("wait", json!({ "timeout_seconds": 0 }))
+            .await["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 5. Reject combining positional `<to_session>` with `--filter-*` across all body input modes.
+    for extra_args in [
+        vec!["peer-a", "pos body", "--filter-vendor", "codex"],
+        vec!["peer-a", "--body", "flag body", "--filter-vendor", "codex"],
+    ] {
+        let mut cmd = TokioCommand::new(bin);
+        cmd.arg("send").args(&extra_args).args([
+            "--max-recipients",
+            "5",
+            "--from",
+            "codex-caller",
+            "--secret",
+            &caller_secret,
+            "--port",
+            &port,
+        ]);
+        let out = cmd.output().await.unwrap();
+        assert!(
+            !out.status.success(),
+            "expected rejection for {extra_args:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot combine positional <to_session>"),
+            "unexpected stderr for {extra_args:?}: {stderr:?}"
+        );
+    }
+
+    let mut bad_stdin_child = TokioCommand::new(bin)
+        .args([
+            "send",
+            "peer-a",
+            "--stdin",
+            "--filter-vendor",
+            "codex",
+            "--max-recipients",
+            "5",
+            "--from",
+            "codex-caller",
+            "--secret",
+            &caller_secret,
+            "--port",
+            &port,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = bad_stdin_child.stdin.take().unwrap();
+        stdin.write_all(b"stdin body").await.unwrap();
+    }
+    let bad_stdin_out = bad_stdin_child.wait_with_output().await.unwrap();
+    assert!(!bad_stdin_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_stdin_out.stderr)
+            .contains("cannot combine positional <to_session>")
+    );
+
+    // Confirm no messages were leaked by any of the rejected invocations.
+    assert!(
+        peer_a
+            .call_tool("wait", json!({ "timeout_seconds": 0 }))
+            .await["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        peer_b
+            .call_tool("wait", json!({ "timeout_seconds": 0 }))
+            .await["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_cli_send_enforces_broker_policy() {
+    use agentelegraph::config::{PolicyConfig, PolicyGrant};
+    use tokio::process::Command as TokioCommand;
+
+    let bin = env!("CARGO_BIN_EXE_agentelegraph");
+    let opts = TestServer::default_broker_options().with_policy(PolicyConfig {
+        enforce: true,
+        grants: vec![PolicyGrant {
+            from: vec!["alice".to_owned()],
+            to: vec!["bob".to_owned()],
+            broadcast: false,
+        }],
+    });
+    let server =
+        TestServer::start_in_memory_with_broker_options(Some(DEFAULT_SSE_KEEP_ALIVE), opts).await;
+    let port = server
+        .base_url
+        .rsplit(':')
+        .next()
+        .expect("base_url must include port")
+        .to_owned();
+
+    let mut alice = McpHttpClient::connect(&server.base_url, "alice").await;
+    let alice_reg = alice
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let alice_secret = alice_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let mut bob = McpHttpClient::connect(&server.base_url, "bob").await;
+    bob.call_tool(
+        "register",
+        json!({
+            "session_id": "bob",
+            "vendor": "antigravity",
+            "workspace": "/repo/app",
+            "mode": "listen"
+        }),
+    )
+    .await;
+
+    let mut charlie = McpHttpClient::connect(&server.base_url, "charlie").await;
+    charlie
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "charlie",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // 1. Granted recipient succeeds.
+    let ok_out = TokioCommand::new(bin)
+        .args([
+            "send",
+            "bob",
+            "allowed by policy",
+            "--from",
+            "alice",
+            "--secret",
+            &alice_secret,
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "allowed policy send failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let bob_inbox = bob.call_tool("wait", json!({ "timeout_seconds": 0 })).await;
+    assert_eq!(bob_inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_inbox["messages"][0]["body"], "allowed by policy");
+
+    // 2. Denied recipient returns HTTP 403 and exits non-zero.
+    let denied_out = TokioCommand::new(bin)
+        .args([
+            "send",
+            "charlie",
+            "denied by policy",
+            "--from",
+            "alice",
+            "--secret",
+            &alice_secret,
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!denied_out.status.success());
+    let denied_stderr = String::from_utf8_lossy(&denied_out.stderr);
+    assert!(
+        denied_stderr.contains("HTTP 403"),
+        "expected HTTP 403 policy error, got: {denied_stderr:?}"
+    );
+    assert!(
+        charlie
+            .call_tool("wait", json!({ "timeout_seconds": 0 }))
+            .await["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Broadcast is denied when `allow_broadcast: false`.
+    let denied_bcast = TokioCommand::new(bin)
+        .args([
+            "send",
+            "broadcast denied",
+            "--filter-session-id",
+            "bob",
+            "--max-recipients",
+            "1",
+            "--from",
+            "alice",
+            "--secret",
+            &alice_secret,
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!denied_bcast.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied_bcast.stderr).contains("HTTP 403"),
+        "expected HTTP 403 on denied broadcast, got: {}",
+        String::from_utf8_lossy(&denied_bcast.stderr)
+    );
+
+    server.stop().await;
+}
