@@ -45,7 +45,7 @@ pub use prompt::{
 };
 #[cfg(unix)]
 pub use pty::{
-    DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PtyCancelContext,
+    DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PromptOrigin, PtyCancelContext,
     PtyPromptInjection, cancel_agy_session_waiters, cancel_agy_session_waiters_with_state_dir,
     resolve_mcp_ready_fallback_timeout, run_pty_launch, should_use_pty_proxy,
     snapshot_mcp_tools_listed_count,

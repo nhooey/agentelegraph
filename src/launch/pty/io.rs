@@ -2,6 +2,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,21 +16,22 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
 use crate::client::BrokerClient;
+use crate::core::SessionId;
 use crate::hooks::antigravity::{default_state_dir, resolve_surface_key_from_env};
 use crate::launch::LaunchSpec;
 use crate::launch::exit_banner::{ExitBannerWatcher, PromptReadyWatcher};
 use crate::util::now_unix_ms;
 
 use super::cancel::{
-    PostExitDrainCtx, drain_post_exit_banner, record_pty_exit_surface_mapping_with_state_dir,
-    spawn_cancel_waiters,
+    PostExitDrainCtx, await_cancel_handle, drain_post_exit_banner,
+    record_pty_exit_surface_mapping_with_state_dir, spawn_cancel_waiters,
 };
 use super::state_machine::{
     CancelPhase, PromptPhase, PtyEffect, PtyEvent, UserInputWatcher, format_pty_prompt_payload,
     step_pty,
 };
 use super::{
-    DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PtyCancelContext,
+    DEFAULT_MCP_READY_FALLBACK_TIMEOUT, ENV_MCP_READY_FALLBACK_MS, PromptOrigin, PtyCancelContext,
     PtyPromptInjection,
 };
 
@@ -139,18 +141,21 @@ pub(super) fn inject_prompt_into_pty(
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     user_input_seen: Arc<AtomicBool>,
     prompt: String,
+    origin: PromptOrigin,
 ) -> Option<tokio::task::JoinHandle<bool>> {
-    if user_input_seen.load(Ordering::Acquire) {
+    let cancel_on_user_input = origin == PromptOrigin::AutoRegister;
+    if cancel_on_user_input && user_input_seen.load(Ordering::Acquire) {
         return None;
     }
     Some(tokio::spawn(async move {
         let payload = format_pty_prompt_payload(&prompt);
         let writer_for_text = Arc::clone(&writer);
+        let input_for_text = Arc::clone(&user_input_seen);
         let text_ok = tokio::task::spawn_blocking(move || {
             let mut guard = writer_for_text
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if user_input_seen.load(Ordering::Acquire) {
+            if cancel_on_user_input && input_for_text.load(Ordering::Acquire) {
                 return false;
             }
             guard.write_all(&payload).is_ok() && guard.flush().is_ok()
@@ -162,10 +167,16 @@ pub(super) fn inject_prompt_into_pty(
         }
         // Separate the prompt text from CR so Ink TUI treats Enter as submit rather than paste.
         tokio::time::sleep(PROMPT_ENTER_DELAY).await;
+        if cancel_on_user_input && user_input_seen.load(Ordering::Acquire) {
+            return false;
+        }
         tokio::task::spawn_blocking(move || {
             let mut guard = writer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cancel_on_user_input && user_input_seen.load(Ordering::Acquire) {
+                return false;
+            }
             guard.write_all(b"\r").is_ok() && guard.flush().is_ok()
         })
         .await
@@ -211,6 +222,15 @@ pub async fn run_pty_launch(
     cancel_ctx: PtyCancelContext,
     prompt_injection: Option<PtyPromptInjection>,
 ) -> std::io::Result<ExitCode> {
+    run_pty_launch_with_state_dir(spec, cancel_ctx, prompt_injection, default_state_dir()).await
+}
+
+pub(super) async fn run_pty_launch_with_state_dir(
+    spec: &LaunchSpec,
+    cancel_ctx: PtyCancelContext,
+    prompt_injection: Option<PtyPromptInjection>,
+    state_dir: Option<PathBuf>,
+) -> std::io::Result<ExitCode> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(current_pty_size())
@@ -247,6 +267,9 @@ pub async fn run_pty_launch(
     let user_input_seen = Arc::new(AtomicBool::new(false));
 
     let watch_prompt = prompt_injection.is_some();
+    let watch_user_input = prompt_injection
+        .as_ref()
+        .is_some_and(|cfg| cfg.origin == PromptOrigin::AutoRegister);
     std::thread::Builder::new()
         .name("agy-pty-reader".to_owned())
         .spawn(move || {
@@ -292,8 +315,8 @@ pub async fn run_pty_launch(
         .spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 1024];
-            let mut input_watcher = watch_prompt.then(UserInputWatcher::new);
-            let mut user_input_tx = watch_prompt.then_some(user_input_tx);
+            let mut input_watcher = watch_user_input.then(UserInputWatcher::new);
+            let mut user_input_tx = watch_user_input.then_some(user_input_tx);
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
@@ -333,8 +356,12 @@ pub async fn run_pty_launch(
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sighup = signal(SignalKind::hangup())?;
 
+    let has_session_name = cancel_ctx
+        .session_name
+        .as_deref()
+        .is_some_and(|raw| SessionId::parse(raw).is_ok());
     let mut prompt_phase = PromptPhase::from_injection(prompt_injection.as_ref());
-    let mut cancel_phase = CancelPhase::Armed;
+    let mut cancel_phase = CancelPhase::new(has_session_name);
     let (fallback_timeout, mut mcp_poll_handle) = match prompt_injection {
         Some(cfg) => {
             let handle = spawn_mcp_ready_poller(
@@ -350,10 +377,12 @@ pub async fn run_pty_launch(
         }
     };
     let surface_key = resolve_surface_key_from_env();
-    let state_dir = default_state_dir();
 
     let mut fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut prompt_inject_handle: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut cancel_task: Option<tokio::task::JoinHandle<usize>> = None;
     let mut banner_open = true;
+    let mut user_input_open = watch_user_input;
 
     let exit_result = loop {
         let event = tokio::select! {
@@ -361,7 +390,17 @@ pub async fn run_pty_launch(
             res = &mut exit_rx => {
                 break res.unwrap_or_else(|_| Err(std::io::Error::other("child wait task dropped")));
             }
-            _ = &mut user_input_rx, if prompt_phase.is_waiting() => Some(PtyEvent::UserInput),
+            res = &mut user_input_rx, if user_input_open && (prompt_phase.cancels_on_user_input() || prompt_inject_handle.is_some()) => {
+                user_input_open = false;
+                if res.is_ok() {
+                    if let Some(handle) = prompt_inject_handle.take() {
+                        handle.abort();
+                    }
+                    Some(PtyEvent::UserInput)
+                } else {
+                    None
+                }
+            }
             _ = &mut prompt_ready_rx, if prompt_phase.wants_tui_ready() => Some(PtyEvent::TuiReady),
             _ = &mut mcp_ready_rx, if prompt_phase.wants_mcp_ready() => Some(PtyEvent::McpReady),
             () = async {
@@ -369,7 +408,7 @@ pub async fn run_pty_launch(
                     sleep.as_mut().await;
                 }
             }, if fallback_sleep.is_some() => Some(PtyEvent::FallbackExpired),
-            res = &mut banner_rx, if banner_open && cancel_phase.is_armed() => {
+            res = &mut banner_rx, if banner_open && !cancel_phase.has_cancelled_session() => {
                 banner_open = false;
                 res.ok().map(|conversation_id| PtyEvent::ExitBanner { conversation_id })
             }
@@ -398,14 +437,18 @@ pub async fn run_pty_launch(
                         handle.abort();
                     }
                 }
-                PtyEffect::InjectPrompt(prompt) => {
-                    let _ = inject_prompt_into_pty(
+                PtyEffect::InjectPrompt { prompt, origin } => {
+                    prompt_inject_handle = inject_prompt_into_pty(
                         Arc::clone(&writer),
                         Arc::clone(&user_input_seen),
                         prompt,
+                        origin,
                     );
                 }
                 PtyEffect::TriggerCancel { conversation_id } => {
+                    if let Some(handle) = prompt_inject_handle.take() {
+                        handle.abort();
+                    }
                     if let Some(conv_id) = conversation_id.as_deref() {
                         record_pty_exit_surface_mapping_with_state_dir(
                             &cancel_ctx,
@@ -415,9 +458,16 @@ pub async fn run_pty_launch(
                             now_unix_ms(),
                         );
                     }
-                    spawn_cancel_waiters(&cancel_ctx, conversation_id);
+                    cancel_task = Some(spawn_cancel_waiters(
+                        &cancel_ctx,
+                        conversation_id,
+                        state_dir.clone(),
+                    ));
                 }
                 PtyEffect::ForwardSignal(sig) => {
+                    if let Some(handle) = prompt_inject_handle.take() {
+                        handle.abort();
+                    }
                     forward_signal(child_pid, sig);
                 }
                 PtyEffect::ResizePty => {
@@ -428,6 +478,9 @@ pub async fn run_pty_launch(
     };
 
     if let Some(handle) = mcp_poll_handle.take() {
+        handle.abort();
+    }
+    if let Some(handle) = prompt_inject_handle.take() {
         handle.abort();
     }
 
@@ -446,6 +499,9 @@ pub async fn run_pty_launch(
         },
     )
     .await;
+    if let Some(handle) = cancel_task.take() {
+        let _ = await_cancel_handle(handle).await;
+    }
     drop(pair.master);
     drop(_raw_mode_guard);
 

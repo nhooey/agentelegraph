@@ -4,29 +4,35 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use axum::routing::post;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::BrokerService;
 use crate::config::{FlagOverrides, load_config};
-use crate::core::SessionId;
+use crate::core::{Harness, SessionId};
 use crate::hooks::antigravity::SurfaceKey;
+use crate::hooks::state_store::{CredentialUpdate, save_credential_in_dir};
+use crate::launch::LaunchSpec;
 use crate::protocol::mcp::{RegisterParams, WaitForMessageParams};
 use crate::server::build_router;
 use crate::storage::InMemoryStore;
 
-use super::PtyCancelContext;
 use super::cancel::{
     PostExitDrainCtx, cancel_agy_session_waiters_with_state_dir, drain_post_exit_banner,
-    record_pty_exit_surface_mapping_with_state_dir, resolve_cancel_session_id,
+    record_pty_exit_surface_mapping_with_state_dir, resolve_cancel_credentials,
+    resolve_cancel_session_id,
 };
-use super::io::inject_prompt_into_pty;
+use super::io::{inject_prompt_into_pty, run_pty_launch_with_state_dir};
 use super::state_machine::{CancelPhase, format_pty_prompt_payload};
+use super::{PromptOrigin, PtyCancelContext};
 
 async fn register_and_park(
     broker: &BrokerService,
@@ -357,8 +363,13 @@ async fn inject_prompt_into_pty_writes_bracketed_multiline_prompt_and_cr() {
     let user_input_seen = Arc::new(AtomicBool::new(false));
     let prompt = "/agentelegraph register as \"peer\"\n> (hint)";
 
-    let handle = inject_prompt_into_pty(writer, user_input_seen, prompt.to_owned())
-        .expect("injection must spawn when no user input was observed");
+    let handle = inject_prompt_into_pty(
+        writer,
+        user_input_seen,
+        prompt.to_owned(),
+        PromptOrigin::AutoRegister,
+    )
+    .expect("injection must spawn when no user input was observed");
     assert!(handle.await.unwrap());
 
     let mut expected = format_pty_prompt_payload(prompt);
@@ -501,7 +512,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
         reader_done_rx,
         &mut banner_rx,
         PostExitDrainCtx {
-            cancel_phase: CancelPhase::Armed,
+            cancel_phase: CancelPhase::new(false),
             cancel_ctx: &ctx,
             surface_key: Some(&drain_surface),
             state_dir: Some(state_dir.path()),
@@ -530,7 +541,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     tokio::task::yield_now().await;
     assert!(!sibling_waiter.is_finished());
 
-    // When `CancelPhase::Triggered { recorded_surface: true }` is already reached,
+    // When a session has already been cancelled and surface recorded,
     // post-exit drain must NOT cancel again.
     let (banner_tx2, mut banner_rx2) = oneshot::channel::<String>();
     let (reader_done_tx2, reader_done_rx2) = oneshot::channel::<()>();
@@ -540,7 +551,10 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
         reader_done_rx2,
         &mut banner_rx2,
         PostExitDrainCtx {
-            cancel_phase: CancelPhase::Triggered {
+            cancel_phase: CancelPhase {
+                has_session_name: false,
+                signal_forwarded: false,
+                cancelled_session: true,
                 recorded_surface: true,
             },
             cancel_ctx: &ctx,
@@ -552,7 +566,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     .await;
     assert_eq!(fired_cancelled, 0);
 
-    // When `CancelPhase::Triggered { recorded_surface: false }` (e.g. SIGTERM before banner),
+    // When a named session already cancelled on SIGTERM before the banner arrived,
     // post-exit drain still records the surface mapping without re-cancelling waiters.
     let drain_surface_2 = SurfaceKey::Cmux("surface:drain-2".to_owned());
     let (banner_tx3, mut banner_rx3) = oneshot::channel::<String>();
@@ -563,7 +577,10 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
         reader_done_rx3,
         &mut banner_rx3,
         PostExitDrainCtx {
-            cancel_phase: CancelPhase::Triggered {
+            cancel_phase: CancelPhase {
+                has_session_name: true,
+                signal_forwarded: true,
+                cancelled_session: true,
                 recorded_surface: false,
             },
             cancel_ctx: &ctx,
@@ -577,6 +594,55 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     let surface_after_sigterm =
         load_surface_conversation_state(state_dir.path(), &drain_surface_2, ws.path()).unwrap();
     assert_eq!(surface_after_sigterm.conversation_id, "conv-resumed-title");
+
+    // When SIGTERM arrived on an unnamed resumed session (signal_forwarded: true,
+    // cancelled_session: false), post-exit drain still cancels the resumed waiter!
+    let (resumed_waiter_2, resumed_secret_2) =
+        register_and_park(&broker, "resumed-sigterm-peer", "antigravity", ws.path()).await;
+    save_credential_in_dir(
+        state_dir.path(),
+        Harness::Antigravity,
+        "conv-resumed-sigterm",
+        CredentialUpdate {
+            session_id: Some("resumed-sigterm-peer"),
+            session_secret: Some(&resumed_secret_2),
+            ..CredentialUpdate::default()
+        },
+        8_000,
+    )
+    .unwrap();
+    while broker.active_waiter_count() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let drain_surface_3 = SurfaceKey::Cmux("surface:drain-3".to_owned());
+    let (banner_tx4, mut banner_rx4) = oneshot::channel::<String>();
+    let (reader_done_tx4, reader_done_rx4) = oneshot::channel::<()>();
+    banner_tx4.send("conv-resumed-sigterm".to_owned()).unwrap();
+    reader_done_tx4.send(()).unwrap();
+    let unnamed_sigterm_cancelled = drain_post_exit_banner(
+        reader_done_rx4,
+        &mut banner_rx4,
+        PostExitDrainCtx {
+            cancel_phase: CancelPhase {
+                has_session_name: false,
+                signal_forwarded: true,
+                cancelled_session: false,
+                recorded_surface: false,
+            },
+            cancel_ctx: &ctx,
+            surface_key: Some(&drain_surface_3),
+            state_dir: Some(state_dir.path()),
+            now_ms: 8_500,
+        },
+    )
+    .await;
+    assert_eq!(unnamed_sigterm_cancelled, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), resumed_waiter_2)
+            .await
+            .unwrap()
+            .unwrap()
+    );
 
     broker.cancel_all_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(2), sibling_waiter).await;
@@ -605,6 +671,7 @@ async fn inject_prompt_into_pty_writes_nothing_when_user_input_already_seen() {
         Arc::clone(&writer),
         Arc::clone(&user_input_seen),
         "/agentelegraph register".to_owned(),
+        PromptOrigin::AutoRegister,
     );
     assert!(handle.is_none());
     assert!(buf.0.lock().unwrap().is_empty());
@@ -615,6 +682,7 @@ async fn inject_prompt_into_pty_writes_nothing_when_user_input_already_seen() {
         writer,
         user_input_seen,
         "/agentelegraph register".to_owned(),
+        PromptOrigin::AutoRegister,
     )
     .unwrap();
     assert!(handle.await.unwrap());
@@ -622,4 +690,262 @@ async fn inject_prompt_into_pty_writes_nothing_when_user_input_already_seen() {
         buf.0.lock().unwrap().as_slice(),
         b"/agentelegraph register\r"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn inject_prompt_rechecks_user_input_before_cr_and_never_drops_explicit_user_prompt() {
+    struct FlipOnFirstWrite {
+        buf: Arc<Mutex<Vec<u8>>>,
+        flag: Arc<AtomicBool>,
+    }
+
+    impl Write for FlipOnFirstWrite {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.lock().unwrap().extend_from_slice(data);
+            self.flag.store(true, Ordering::Release);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. AutoRegister: user keypress arriving during the delayed CR window cancels the trailing CR.
+    let auto_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let auto_input_seen = Arc::new(AtomicBool::new(false));
+    let auto_writer: Arc<Mutex<Box<dyn Write + Send>>> =
+        Arc::new(Mutex::new(Box::new(FlipOnFirstWrite {
+            buf: Arc::clone(&auto_buf),
+            flag: Arc::clone(&auto_input_seen),
+        })));
+    let handle = inject_prompt_into_pty(
+        auto_writer,
+        auto_input_seen,
+        "/agentelegraph register".to_owned(),
+        PromptOrigin::AutoRegister,
+    )
+    .unwrap();
+    assert!(!handle.await.unwrap());
+    assert_eq!(
+        auto_buf.lock().unwrap().as_slice(),
+        b"/agentelegraph register"
+    );
+
+    // 2. ExplicitUser (`-i` / `--prompt-interactive`): early keypress BEFORE injection
+    //    AND during the CR delay must NEVER drop the prompt or trailing CR.
+    let explicit_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let explicit_input_seen = Arc::new(AtomicBool::new(true));
+    let explicit_writer: Arc<Mutex<Box<dyn Write + Send>>> =
+        Arc::new(Mutex::new(Box::new(FlipOnFirstWrite {
+            buf: Arc::clone(&explicit_buf),
+            flag: Arc::clone(&explicit_input_seen),
+        })));
+    let handle = inject_prompt_into_pty(
+        explicit_writer,
+        explicit_input_seen,
+        "fix failing tests".to_owned(),
+        PromptOrigin::ExplicitUser,
+    )
+    .expect("explicit user prompt must never be dropped by early keypresses");
+    assert!(handle.await.unwrap());
+    assert_eq!(
+        explicit_buf.lock().unwrap().as_slice(),
+        b"fix failing tests\r"
+    );
+}
+
+#[test]
+fn resolve_cancel_credentials_reads_state_store_by_conversation_id_or_session_name() {
+    let ws = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+    // Save via state_store directly (SessionCredentialRecord without AntigravityConversationState fields).
+    save_credential_in_dir(
+        state_dir.path(),
+        Harness::Antigravity,
+        "conv-store-1",
+        CredentialUpdate {
+            session_id: Some("peer-by-conv"),
+            session_secret: Some("sec-by-conv"),
+            ..CredentialUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    save_credential_in_dir(
+        state_dir.path(),
+        Harness::Antigravity,
+        "peer-by-name",
+        CredentialUpdate {
+            session_id: Some("peer-by-name"),
+            session_secret: Some("sec-by-name"),
+            ..CredentialUpdate::default()
+        },
+        2_000,
+    )
+    .unwrap();
+
+    let ctx_unnamed = PtyCancelContext {
+        broker_addr: addr,
+        workspace: ws.path().to_path_buf(),
+        session_name: None,
+    };
+    let (sid, secret) =
+        resolve_cancel_credentials(&ctx_unnamed, Some("conv-store-1"), Some(state_dir.path()))
+            .unwrap();
+    assert_eq!(sid.as_str(), "peer-by-conv");
+    assert_eq!(secret.as_deref(), Some("sec-by-conv"));
+
+    let ctx_named = PtyCancelContext {
+        broker_addr: addr,
+        workspace: ws.path().to_path_buf(),
+        session_name: Some("peer-by-name".to_owned()),
+    };
+    let (sid2, secret2) =
+        resolve_cancel_credentials(&ctx_named, None, Some(state_dir.path())).unwrap();
+    assert_eq!(sid2.as_str(), "peer-by-name");
+    assert_eq!(secret2.as_deref(), Some("sec-by-name"));
+}
+
+#[tokio::test]
+async fn run_pty_launch_flushes_authenticated_cancel_http_before_returning() {
+    let ws = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+
+    let (waiter, secret) =
+        register_and_park(&broker, "agy-flush-peer", "antigravity", ws.path()).await;
+    save_credential_in_dir(
+        state_dir.path(),
+        Harness::Antigravity,
+        "conv-flush-1",
+        CredentialUpdate {
+            session_id: Some("agy-flush-peer"),
+            session_secret: Some(&secret),
+            ..CredentialUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    while broker.active_waiter_count() < 1 {
+        tokio::task::yield_now().await;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Child emits the exit banner and exits immediately; run_pty_launch must flush
+    // the authenticated cancel HTTP request before returning.
+    let spec = LaunchSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "printf 'Resume with -c (or command below):\\nagy --conversation=conv-flush-1\\n'"
+                .to_owned(),
+        ],
+        env: Vec::new(),
+    };
+    let code = run_pty_launch_with_state_dir(
+        &spec,
+        PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: None,
+        },
+        None,
+        Some(state_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(broker.active_waiter_count(), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn run_pty_launch_awaits_slow_in_flight_cancel_http_handle_before_returning() {
+    let ws = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    save_credential_in_dir(
+        state_dir.path(),
+        Harness::Antigravity,
+        "conv-slow-cancel",
+        CredentialUpdate {
+            session_id: Some("agy-slow-peer"),
+            session_secret: Some("sec-slow-peer"),
+            ..CredentialUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
+
+    let cancel_completed = Arc::new(AtomicBool::new(false));
+    let cancel_completed_handler = Arc::clone(&cancel_completed);
+    let app = Router::new().route(
+        "/waiters/cancel",
+        post(move || {
+            let flag = Arc::clone(&cancel_completed_handler);
+            async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                flag.store(true, Ordering::Release);
+                axum::Json(serde_json::json!({ "cancelled": 1 }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Child prints the exit banner, sleeps briefly so the select loop spawns the
+    // cancel handle before child exit, then exits while the HTTP call is still in flight.
+    let spec = LaunchSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "printf 'Resume with -c (or command below):\\nagy --conversation=conv-slow-cancel\\n'; sleep 0.05"
+                .to_owned(),
+        ],
+        env: Vec::new(),
+    };
+    let code = run_pty_launch_with_state_dir(
+        &spec,
+        PtyCancelContext {
+            broker_addr: addr,
+            workspace: ws.path().to_path_buf(),
+            session_name: None,
+        },
+        None,
+        Some(state_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        cancel_completed.load(Ordering::Acquire),
+        "run_pty_launch must await the in-flight cancel HTTP task before returning"
+    );
+    server.abort();
 }

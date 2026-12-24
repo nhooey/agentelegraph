@@ -5,7 +5,7 @@ mod tests;
 
 use rustix::process::Signal;
 
-use super::PtyPromptInjection;
+use super::{PromptOrigin, PtyPromptInjection};
 
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
@@ -167,58 +167,84 @@ impl UserInputWatcher {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingPrompt {
+    pub(super) prompt: String,
+    pub(super) origin: PromptOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PromptPhase {
     Disabled,
-    WaitingBoth { prompt: String },
-    WaitingMcp { prompt: String },
-    WaitingTui { prompt: String },
+    WaitingBoth(PendingPrompt),
+    WaitingMcp(PendingPrompt),
+    WaitingTui(PendingPrompt),
     Done,
 }
 
 impl PromptPhase {
     pub(super) fn from_injection(prompt_injection: Option<&PtyPromptInjection>) -> Self {
         match prompt_injection {
-            Some(cfg) => Self::WaitingBoth {
+            Some(cfg) => Self::WaitingBoth(PendingPrompt {
                 prompt: cfg.prompt.clone(),
-            },
+                origin: cfg.origin,
+            }),
             None => Self::Disabled,
         }
     }
 
     pub(super) const fn wants_tui_ready(&self) -> bool {
-        matches!(self, Self::WaitingBoth { .. } | Self::WaitingTui { .. })
+        matches!(self, Self::WaitingBoth(_) | Self::WaitingTui(_))
     }
 
     pub(super) const fn wants_mcp_ready(&self) -> bool {
-        matches!(self, Self::WaitingBoth { .. } | Self::WaitingMcp { .. })
+        matches!(self, Self::WaitingBoth(_) | Self::WaitingMcp(_))
     }
 
-    pub(super) const fn is_waiting(&self) -> bool {
+    pub(super) const fn cancels_on_user_input(&self) -> bool {
         matches!(
             self,
-            Self::WaitingBoth { .. } | Self::WaitingMcp { .. } | Self::WaitingTui { .. }
+            Self::WaitingBoth(PendingPrompt {
+                origin: PromptOrigin::AutoRegister,
+                ..
+            }) | Self::WaitingMcp(PendingPrompt {
+                origin: PromptOrigin::AutoRegister,
+                ..
+            }) | Self::WaitingTui(PendingPrompt {
+                origin: PromptOrigin::AutoRegister,
+                ..
+            })
         )
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CancelPhase {
-    Armed,
-    Triggered { recorded_surface: bool },
+pub(super) struct CancelPhase {
+    pub(super) has_session_name: bool,
+    pub(super) signal_forwarded: bool,
+    pub(super) cancelled_session: bool,
+    pub(super) recorded_surface: bool,
 }
 
 impl CancelPhase {
-    pub(super) const fn is_armed(self) -> bool {
-        matches!(self, Self::Armed)
+    pub(super) const fn new(has_session_name: bool) -> Self {
+        Self {
+            has_session_name,
+            signal_forwarded: false,
+            cancelled_session: false,
+            recorded_surface: false,
+        }
+    }
+
+    pub(super) const fn is_exiting(self) -> bool {
+        self.signal_forwarded || self.cancelled_session
+    }
+
+    pub(super) const fn has_cancelled_session(self) -> bool {
+        self.cancelled_session
     }
 
     pub(super) const fn has_recorded_surface(self) -> bool {
-        matches!(
-            self,
-            Self::Triggered {
-                recorded_surface: true
-            }
-        )
+        self.recorded_surface
     }
 }
 
@@ -239,8 +265,13 @@ pub(super) enum PtyEffect {
     StartFallbackTimer,
     CancelFallbackTimer,
     AbortMcpPoller,
-    InjectPrompt(String),
-    TriggerCancel { conversation_id: Option<String> },
+    InjectPrompt {
+        prompt: String,
+        origin: PromptOrigin,
+    },
+    TriggerCancel {
+        conversation_id: Option<String>,
+    },
     ForwardSignal(Signal),
     ResizePty,
 }
@@ -249,36 +280,37 @@ fn cancel_prompt_phase(prompt: PromptPhase) -> (PromptPhase, Vec<PtyEffect>) {
     match prompt {
         PromptPhase::Disabled => (PromptPhase::Disabled, Vec::new()),
         PromptPhase::Done => (PromptPhase::Done, Vec::new()),
-        PromptPhase::WaitingBoth { prompt: _ } => {
-            (PromptPhase::Done, vec![PtyEffect::AbortMcpPoller])
-        }
-        PromptPhase::WaitingMcp { prompt: _ } => (
+        PromptPhase::WaitingBoth(_) => (PromptPhase::Done, vec![PtyEffect::AbortMcpPoller]),
+        PromptPhase::WaitingMcp(_) => (
             PromptPhase::Done,
             vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller],
         ),
-        PromptPhase::WaitingTui { prompt: _ } => (PromptPhase::Done, Vec::new()),
+        PromptPhase::WaitingTui(_) => (PromptPhase::Done, Vec::new()),
     }
 }
 
 fn step_cancel(
     prompt: PromptPhase,
-    cancel: CancelPhase,
+    mut cancel: CancelPhase,
     conversation_id: Option<String>,
     forwarded_signal: Option<Signal>,
 ) -> (PromptPhase, CancelPhase, Vec<PtyEffect>) {
     let (next_prompt, mut effects) = cancel_prompt_phase(prompt);
-    let next_cancel = match cancel {
-        CancelPhase::Armed => {
-            let recorded_surface = conversation_id.is_some();
-            effects.push(PtyEffect::TriggerCancel { conversation_id });
-            CancelPhase::Triggered { recorded_surface }
+    if forwarded_signal.is_some() {
+        cancel.signal_forwarded = true;
+    }
+    let has_resolved_target = conversation_id.is_some() || cancel.has_session_name;
+    if !cancel.cancelled_session && has_resolved_target {
+        cancel.cancelled_session = true;
+        if conversation_id.is_some() {
+            cancel.recorded_surface = true;
         }
-        CancelPhase::Triggered { recorded_surface } => CancelPhase::Triggered { recorded_surface },
-    };
+        effects.push(PtyEffect::TriggerCancel { conversation_id });
+    }
     if let Some(sig) = forwarded_signal {
         effects.push(PtyEffect::ForwardSignal(sig));
     }
-    (next_prompt, next_cancel, effects)
+    (next_prompt, cancel, effects)
 }
 
 pub(super) fn step_pty(
@@ -289,105 +321,110 @@ pub(super) fn step_pty(
     match ev {
         PtyEvent::SigWinch => (prompt, cancel, vec![PtyEffect::ResizePty]),
         PtyEvent::UserInput => {
-            let (next_prompt, effects) = cancel_prompt_phase(prompt);
-            (next_prompt, cancel, effects)
+            if prompt.cancels_on_user_input() {
+                let (next_prompt, effects) = cancel_prompt_phase(prompt);
+                (next_prompt, cancel, effects)
+            } else {
+                (prompt, cancel, Vec::new())
+            }
         }
         PtyEvent::ExitBanner { conversation_id } => {
             step_cancel(prompt, cancel, Some(conversation_id), None)
         }
         PtyEvent::SigTerm => step_cancel(prompt, cancel, None, Some(Signal::TERM)),
         PtyEvent::SigHup => step_cancel(prompt, cancel, None, Some(Signal::HUP)),
-        PtyEvent::TuiReady => match (prompt, cancel) {
-            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingMcp { prompt },
-                CancelPhase::Armed,
+        PtyEvent::TuiReady => match (prompt, cancel.is_exiting()) {
+            (PromptPhase::WaitingBoth(pending), false) => (
+                PromptPhase::WaitingMcp(pending),
+                cancel,
                 vec![PtyEffect::StartFallbackTimer],
             ),
-            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
+            (PromptPhase::WaitingTui(pending), false) => (
                 PromptPhase::Done,
-                CancelPhase::Armed,
-                vec![PtyEffect::InjectPrompt(prompt)],
+                cancel,
+                vec![PtyEffect::InjectPrompt {
+                    prompt: pending.prompt,
+                    origin: pending.origin,
+                }],
             ),
-            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingMcp { prompt },
-                CancelPhase::Armed,
-                Vec::new(),
-            ),
+            (PromptPhase::WaitingMcp(pending), false) => {
+                (PromptPhase::WaitingMcp(pending), cancel, Vec::new())
+            }
             (
-                active @ (PromptPhase::WaitingBoth { .. }
-                | PromptPhase::WaitingMcp { .. }
-                | PromptPhase::WaitingTui { .. }),
-                triggered @ CancelPhase::Triggered { .. },
+                active @ (PromptPhase::WaitingBoth(_)
+                | PromptPhase::WaitingMcp(_)
+                | PromptPhase::WaitingTui(_)),
+                true,
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, triggered, effects)
+                (next_prompt, cancel, effects)
             }
-            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
-            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+            (PromptPhase::Disabled, _) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, _) => (PromptPhase::Done, cancel, Vec::new()),
         },
-        PtyEvent::McpReady => match (prompt, cancel) {
-            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingTui { prompt },
-                CancelPhase::Armed,
+        PtyEvent::McpReady => match (prompt, cancel.is_exiting()) {
+            (PromptPhase::WaitingBoth(pending), false) => (
+                PromptPhase::WaitingTui(pending),
+                cancel,
                 vec![PtyEffect::AbortMcpPoller],
             ),
-            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
+            (PromptPhase::WaitingMcp(pending), false) => (
                 PromptPhase::Done,
-                CancelPhase::Armed,
+                cancel,
                 vec![
                     PtyEffect::CancelFallbackTimer,
                     PtyEffect::AbortMcpPoller,
-                    PtyEffect::InjectPrompt(prompt),
+                    PtyEffect::InjectPrompt {
+                        prompt: pending.prompt,
+                        origin: pending.origin,
+                    },
                 ],
             ),
-            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingTui { prompt },
-                CancelPhase::Armed,
-                Vec::new(),
-            ),
+            (PromptPhase::WaitingTui(pending), false) => {
+                (PromptPhase::WaitingTui(pending), cancel, Vec::new())
+            }
             (
-                active @ (PromptPhase::WaitingBoth { .. }
-                | PromptPhase::WaitingMcp { .. }
-                | PromptPhase::WaitingTui { .. }),
-                triggered @ CancelPhase::Triggered { .. },
+                active @ (PromptPhase::WaitingBoth(_)
+                | PromptPhase::WaitingMcp(_)
+                | PromptPhase::WaitingTui(_)),
+                true,
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, triggered, effects)
+                (next_prompt, cancel, effects)
             }
-            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
-            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+            (PromptPhase::Disabled, _) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, _) => (PromptPhase::Done, cancel, Vec::new()),
         },
-        PtyEvent::FallbackExpired => match (prompt, cancel) {
-            (PromptPhase::WaitingMcp { prompt }, CancelPhase::Armed) => (
+        PtyEvent::FallbackExpired => match (prompt, cancel.is_exiting()) {
+            (PromptPhase::WaitingMcp(pending), false) => (
                 PromptPhase::Done,
-                CancelPhase::Armed,
+                cancel,
                 vec![
                     PtyEffect::CancelFallbackTimer,
                     PtyEffect::AbortMcpPoller,
-                    PtyEffect::InjectPrompt(prompt),
+                    PtyEffect::InjectPrompt {
+                        prompt: pending.prompt,
+                        origin: pending.origin,
+                    },
                 ],
             ),
             (
-                active @ (PromptPhase::WaitingBoth { .. }
-                | PromptPhase::WaitingMcp { .. }
-                | PromptPhase::WaitingTui { .. }),
-                triggered @ CancelPhase::Triggered { .. },
+                active @ (PromptPhase::WaitingBoth(_)
+                | PromptPhase::WaitingMcp(_)
+                | PromptPhase::WaitingTui(_)),
+                true,
             ) => {
                 let (next_prompt, effects) = cancel_prompt_phase(active);
-                (next_prompt, triggered, effects)
+                (next_prompt, cancel, effects)
             }
-            (PromptPhase::WaitingBoth { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingBoth { prompt },
-                CancelPhase::Armed,
-                Vec::new(),
-            ),
-            (PromptPhase::WaitingTui { prompt }, CancelPhase::Armed) => (
-                PromptPhase::WaitingTui { prompt },
-                CancelPhase::Armed,
-                Vec::new(),
-            ),
-            (PromptPhase::Disabled, cancel) => (PromptPhase::Disabled, cancel, Vec::new()),
-            (PromptPhase::Done, cancel) => (PromptPhase::Done, cancel, Vec::new()),
+            (PromptPhase::WaitingBoth(pending), false) => {
+                (PromptPhase::WaitingBoth(pending), cancel, Vec::new())
+            }
+            (PromptPhase::WaitingTui(pending), false) => {
+                (PromptPhase::WaitingTui(pending), cancel, Vec::new())
+            }
+            (PromptPhase::Disabled, _) => (PromptPhase::Disabled, cancel, Vec::new()),
+            (PromptPhase::Done, _) => (PromptPhase::Done, cancel, Vec::new()),
         },
     }
 }
