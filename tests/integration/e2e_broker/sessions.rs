@@ -1275,3 +1275,335 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn e2e_superseded_mcp_session_cannot_hijack_reclaimed_or_taken_over_session() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("epoch-hijack-e2e.sqlite3");
+    let hank_secret = "hank-epoch-e2e-secret";
+    let config_yaml = r#"
+sessions:
+  ttl_seconds: 60
+  identities:
+    hank:
+      secret_env: HANK_EPOCH_SECRET
+      allow_takeover: true
+"#;
+    let effective = load_config(
+        Some((Path::new("identities.yaml"), config_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    let env_map = BTreeMap::from([("HANK_EPOCH_SECRET".to_owned(), hank_secret.to_owned())]);
+    let resolved_identities = resolve_static_identities_with(
+        &effective.config.sessions.identities,
+        None,
+        |var| env_map.get(var).cloned(),
+        |path| std::fs::read_to_string(path),
+    )
+    .unwrap();
+
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+    let broker_options = BrokerOptions::new(effective.config.sessions, effective.config.display)
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None)
+        .with_static_identities(resolved_identities);
+    let server = TestServer::start_with_broker_options(
+        &db_path,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        broker_options,
+    )
+    .await;
+
+    let mut bystander = McpHttpClient::connect(&server.base_url, "codex").await;
+    bystander
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "bystander",
+                "vendor": "codex",
+                "workspace": "/repo/bystander",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+
+    // --- Part A: Dynamic session expiration and reclamation ---
+    let mut old_owner = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let old_reg = old_owner
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "ephemeral-peer",
+                "vendor": "antigravity",
+                "workspace": "/repo/old",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(old_reg["session"]["session_epoch"], 1);
+    let old_owner_mcp_id = old_owner.session_id().to_owned();
+
+    // Advance past TTL and reclaim on a brand-new MCP connection.
+    clock.advance_ms(120_000);
+    let mut new_owner = McpHttpClient::connect(&server.base_url, "codex").await;
+    let new_reg = new_owner
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "ephemeral-peer",
+                "vendor": "codex",
+                "workspace": "/repo/new",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(new_reg["created"], true);
+    assert_eq!(new_reg["session"]["session_epoch"], 2);
+    assert_ne!(new_reg["session_secret"], old_reg["session_secret"]);
+
+    // Superseded mcp_sessions row must be deleted in SQLite; new row must have epoch 2.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![old_owner_mcp_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_count, 0,
+            "reclaim must atomically delete superseded mcp_sessions row"
+        );
+        let new_epoch: i64 = conn
+            .query_row(
+                "SELECT session_epoch FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![new_owner.session_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_epoch, 2);
+    }
+
+    // Bystander sends a private message to the reclaimed session.
+    bystander
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "ephemeral-peer",
+                "body": "SECRET_FOR_NEW_OWNER"
+            }),
+        )
+        .await;
+
+    // Prior Mcp-Session-Id must be rejected on wait, send, query, and register.
+    for (tool, args) in [
+        ("wait", json!({ "timeout_seconds": 0 })),
+        (
+            "send",
+            json!({ "to_session": "bystander", "body": "forged by old owner" }),
+        ),
+        ("query", json!({ "view": "messages", "include_body": true })),
+        ("query", json!({ "view": "sessions" })),
+        (
+            "register",
+            json!({
+                "session_id": "ephemeral-peer",
+                "vendor": "antigravity",
+                "workspace": "/repo/old",
+                "supports_claude_channel": false
+            }),
+        ),
+    ] {
+        let res = old_owner.call_tool_raw(tool, args).await;
+        assert_eq!(
+            res["isError"], true,
+            "superseded dynamic Mcp-Session-Id must fail closed on {tool}: {res:?}"
+        );
+    }
+
+    // Legitimate new owner still drains its private message intact.
+    let drained = new_owner
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(drained["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        drained["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("SECRET_FOR_NEW_OWNER"),
+        "new owner must receive its private message: {drained:?}"
+    );
+
+    // --- Part B: Static-identity takeover ---
+    let mut old_hank = McpHttpClient::connect(&server.base_url, "claude-code").await;
+    let hank_first = old_hank
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/hank-old",
+                "session_secret": hank_secret,
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(hank_first["session"]["session_epoch"], 1);
+    let old_hank_mcp_id = old_hank.session_id().to_owned();
+
+    let mut new_hank = McpHttpClient::connect(&server.base_url, "codex").await;
+    let hank_takeover = new_hank
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "codex",
+                "workspace": "/repo/hank-new",
+                "session_secret": hank_secret,
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(hank_takeover["session"]["session_epoch"], 2);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![old_hank_mcp_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_count, 0,
+            "static-identity takeover must atomically delete superseded mcp_sessions row"
+        );
+        let new_epoch: i64 = conn
+            .query_row(
+                "SELECT session_epoch FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![new_hank.session_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_epoch, 2);
+    }
+
+    bystander
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "hank",
+                "body": "SECRET_FOR_NEW_HANK"
+            }),
+        )
+        .await;
+
+    for (tool, args) in [
+        ("wait", json!({ "timeout_seconds": 0 })),
+        (
+            "send",
+            json!({ "to_session": "bystander", "body": "forged by old hank" }),
+        ),
+        ("query", json!({ "view": "messages", "include_body": true })),
+        (
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "claude-code",
+                "workspace": "/repo/hank-old",
+                "session_secret": hank_secret,
+                "supports_claude_channel": false
+            }),
+        ),
+    ] {
+        let res = old_hank.call_tool_raw(tool, args).await;
+        assert_eq!(
+            res["isError"], true,
+            "superseded static Mcp-Session-Id must fail closed on {tool}: {res:?}"
+        );
+    }
+
+    let hank_drained = new_hank
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert_eq!(hank_drained["messages"].as_array().unwrap().len(), 1);
+    assert!(
+        hank_drained["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("SECRET_FOR_NEW_HANK"),
+        "new hank must receive its private message: {hank_drained:?}"
+    );
+
+    // --- Part C: Static-identity expiration reclamation ---
+    let new_hank_mcp_id = new_hank.session_id().to_owned();
+    clock.advance_ms(120_000);
+    let mut reclaimed_hank = McpHttpClient::connect(&server.base_url, "opencode").await;
+    let hank_reclaimed = reclaimed_hank
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "opencode",
+                "workspace": "/repo/hank-reclaimed",
+                "session_secret": hank_secret,
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+    assert_eq!(hank_reclaimed["session"]["session_epoch"], 3);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let superseded_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![new_hank_mcp_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            superseded_count, 0,
+            "expired static-identity reclamation must atomically delete superseded mcp_sessions row"
+        );
+        let reclaimed_epoch: i64 = conn
+            .query_row(
+                "SELECT session_epoch FROM mcp_sessions WHERE mcp_session_id = ?1",
+                rusqlite::params![reclaimed_hank.session_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reclaimed_epoch, 3);
+    }
+
+    for (tool, args) in [
+        ("wait", json!({ "timeout_seconds": 0 })),
+        (
+            "send",
+            json!({ "to_session": "bystander", "body": "forged after static expiry" }),
+        ),
+        ("query", json!({ "view": "messages", "include_body": true })),
+        (
+            "register",
+            json!({
+                "session_id": "hank",
+                "vendor": "codex",
+                "workspace": "/repo/hank-new",
+                "session_secret": hank_secret,
+                "supports_claude_channel": false
+            }),
+        ),
+    ] {
+        let res = new_hank.call_tool_raw(tool, args).await;
+        assert_eq!(
+            res["isError"], true,
+            "superseded expired static Mcp-Session-Id must fail closed on {tool}: {res:?}"
+        );
+    }
+
+    server.stop().await;
+}

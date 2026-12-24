@@ -56,7 +56,7 @@ async fn spoofing_another_session_is_rejected() {
                 body: "forged".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
         )
         .await
         .unwrap_err();
@@ -72,7 +72,7 @@ async fn spoofing_another_session_is_rejected() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -92,7 +92,7 @@ async fn spoofing_another_session_is_rejected() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -113,7 +113,7 @@ async fn spoofing_another_session_is_rejected() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&codex.session.session_id),
+            Some(&codex.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -223,7 +223,7 @@ mod wait_auth_plan_proptests {
             workspace in opt_field_strategy(),
             session_secret in opt_field_strategy(),
         ) {
-            let bound = has_bound.then(|| SessionId::parse("bound-peer").unwrap());
+            let bound = has_bound.then(|| (SessionId::parse("bound-peer").unwrap(), 1));
             let params = WaitForMessageParams {
                 session_id: session_id.clone(),
                 vendor: vendor.clone(),
@@ -251,4 +251,95 @@ mod wait_auth_plan_proptests {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn wait_for_message_recovers_static_identity_after_db_reset_when_secret_matches() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, BrokerService, ManualClock, ResolvedStaticIdentity};
+    use crate::config::SessionsConfig;
+    use crate::core::SessionSecret;
+    use crate::storage::{InMemoryStore, StorageError};
+
+    use super::shipped_display_format;
+
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let hank_id = SessionId::parse("hank").unwrap();
+    let hank_secret = SessionSecret::parse("hank-static-recovery-secret").unwrap();
+    let static_identities = BTreeMap::from([(
+        hank_id.clone(),
+        ResolvedStaticIdentity {
+            secret: hank_secret.clone(),
+            secret_env: None,
+            allow_takeover: true,
+            description: Some("Static Hank".to_owned()),
+            roles: BTreeSet::new(),
+            wake: None,
+        },
+    )]);
+
+    let options = BrokerOptions::new(
+        SessionsConfig {
+            ttl_seconds: 60,
+            max_wait_seconds: 0,
+            identities: BTreeMap::new(),
+        },
+        shipped_display_format(),
+    )
+    .with_clock(Arc::new(clock))
+    .with_timing_dir(None)
+    .with_static_identities(static_identities);
+    let broker = BrokerService::with_options(Box::new(InMemoryStore::new()), options);
+
+    // 1. Wrong secret on missing static identity must fail closed with UnauthorizedSession.
+    let bad_err = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("hank".to_owned()),
+                vendor: Some("claude-code".to_owned()),
+                workspace: Some("/repo".to_owned()),
+                session_secret: Some("wrong-secret".to_owned()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_err,
+        BrokerError::Storage(StorageError::Domain(
+            DomainError::UnauthorizedSession { .. }
+        ))
+    ));
+
+    // 2. Matching static secret recovers cleanly after DB reset without re-calling register.
+    let (recovered_id, resp) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("hank".to_owned()),
+                vendor: Some("claude-code".to_owned()),
+                workspace: Some("/repo".to_owned()),
+                session_secret: Some(hank_secret.as_str().to_owned()),
+                mode: Some(RegisterMode::Listen),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered_id, hank_id);
+    assert!(resp.data.timed_out);
+    assert_eq!(
+        resp.data.session_secret.as_deref(),
+        Some(hank_secret.as_str())
+    );
+    assert_eq!(broker.session_epoch(&hank_id).await.unwrap(), Some(1));
 }

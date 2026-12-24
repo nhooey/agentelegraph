@@ -430,6 +430,7 @@ mod tests {
             registered_at: now,
             last_seen_at: now,
             exited_at: None,
+            session_epoch: 1,
         };
         let peer = PeerSummary {
             session_id: session.session_id.clone(),

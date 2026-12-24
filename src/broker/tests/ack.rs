@@ -96,7 +96,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
                 session_id: None,
                 session_secret: None,
             },
-            Some(&hank_id),
+            Some(&super::bound(&hank_id)),
         )
         .await
         .unwrap_err();
@@ -117,7 +117,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
                 session_id: None,
                 session_secret: None,
             },
-            Some(&agnes_id),
+            Some(&super::bound(&agnes_id)),
         )
         .await
         .unwrap()
@@ -164,7 +164,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
     assert_eq!(by_hank.message, finished.message);
 
     let by_agnes = broker
-        .get_message(None, None, sent.id.as_i64(), Some(&agnes_id))
+        .get_message(None, None, sent.id.as_i64(), Some(&super::bound(&agnes_id)))
         .await
         .unwrap();
     assert_eq!(by_agnes.message, finished.message);
@@ -222,7 +222,7 @@ async fn broker_ack_message_and_get_message_enforce_auth_clock_and_transitions()
                 session_id: None,
                 session_secret: None,
             },
-            Some(&agnes_id),
+            Some(&super::bound(&agnes_id)),
         )
         .await
         .unwrap_err();

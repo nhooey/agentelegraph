@@ -876,13 +876,7 @@ impl SqliteStore {
             }
         }
 
-        tx.execute(
-            "UPDATE sessions
-             SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
-                 exited_at_ms = NULL
-             WHERE session_id = ?2",
-            params![now.as_i64(), session_id.as_str()],
-        )?;
+        touch_session_activity_in_tx(&tx, session_id, now)?;
 
         tx.commit()?;
 
@@ -1008,13 +1002,7 @@ impl SqliteStore {
             )?;
         }
 
-        tx.execute(
-            "UPDATE sessions
-             SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
-                 exited_at_ms = NULL
-             WHERE session_id = ?2",
-            params![now.as_i64(), to_session.as_str()],
-        )?;
+        touch_session_activity_in_tx(&tx, to_session, now)?;
 
         tx.commit()?;
 
@@ -1088,6 +1076,7 @@ impl SqliteStore {
              WHERE id = ?2 AND delivery_state = 'pending'",
             params![now.as_i64(), message_id.as_i64()],
         )?;
+        touch_session_activity_in_tx(&tx, from_session, now)?;
         tx.commit()?;
 
         let mut revoked = row.into_record_with_status(row_from, revoked_status)?;
@@ -1254,6 +1243,7 @@ impl SqliteStore {
                 input.message_id.as_i64(),
             ],
         )?;
+        touch_session_activity_in_tx(&tx, &input.caller_session, input.now)?;
         tx.commit()?;
 
         Ok(MessageRecord {
@@ -1481,6 +1471,7 @@ fn insert_message_in_tx(
             input.require_ack,
             ack_timeout_seconds,
         ) {
+            touch_session_activity_in_tx(tx, &input.from_session, input.now)?;
             return Ok(StoredMessage {
                 message: existing,
                 deduplicated: true,
@@ -1538,6 +1529,7 @@ fn insert_message_in_tx(
     )?;
 
     let row_id = tx.last_insert_rowid();
+    touch_session_activity_in_tx(tx, &input.from_session, input.now)?;
 
     Ok(StoredMessage {
         message: MessageRecord {
@@ -1564,4 +1556,19 @@ fn insert_message_in_tx(
         },
         deduplicated: false,
     })
+}
+
+fn touch_session_activity_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    now: TimestampMs,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE sessions
+         SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
+             exited_at_ms = NULL
+         WHERE session_id = ?2",
+        params![now.as_i64(), session_id.as_str()],
+    )?;
+    Ok(())
 }

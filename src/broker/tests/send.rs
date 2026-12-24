@@ -92,7 +92,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
                 thread_id: Some("CI check".to_owned()),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -124,7 +124,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&receiver.session.session_id),
+            Some(&receiver.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -151,7 +151,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&receiver.session.session_id),
+            Some(&receiver.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -210,7 +210,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                 body: "cancel me".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -237,7 +237,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                 from_session: None,
                 session_secret: None,
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -260,7 +260,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&recv_id),
+                Some(&super::bound(&recv_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -276,7 +276,7 @@ async fn send_message_reports_listening_vs_idle_and_revoke_cancels_pending() {
                 body: "live ping".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -384,7 +384,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&w1_id),
+                Some(&super::bound(&w1_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -443,7 +443,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 body: "blocked".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap_err();
@@ -464,7 +464,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 body: "must not enqueue".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap_err();
@@ -489,7 +489,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&w2.session.session_id),
+            Some(&w2.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -515,7 +515,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 thread_id: Some("Sync".to_owned()),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap()
@@ -546,7 +546,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 body: "nobody home".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap_err();
@@ -571,7 +571,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 body: "optional broadcast".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap()
@@ -593,7 +593,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 thread_id: Some("Release sync".to_owned()),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap()
@@ -649,7 +649,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&w2.session.session_id),
+            Some(&w2.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -725,7 +725,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
                 body: large_body.clone(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -755,7 +755,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
                 body: large_body.clone(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -784,7 +784,7 @@ async fn send_message_payload_is_o_metadata_for_large_single_and_multi_recipient
                 body: large_body,
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -872,7 +872,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                     timeout_seconds: Some(5),
                     ..WaitForMessageParams::default()
                 },
-                Some(&responder_id),
+                Some(&super::bound(&responder_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -890,7 +890,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                     body: "42 is the answer".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&responder_id),
+                Some(&super::bound(&responder_id)),
             )
             .await
             .unwrap()
@@ -907,7 +907,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&agy.session.session_id),
+            Some(&agy.session.binding()),
         )
         .await
         .unwrap()
@@ -947,7 +947,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                     timeout_seconds: Some(5),
                     ..WaitForMessageParams::default()
                 },
-                Some(&responder_id),
+                Some(&super::bound(&responder_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -963,7 +963,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                     body: "Programmatic answer".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&responder_id),
+                Some(&super::bound(&responder_id)),
             )
             .await
             .unwrap();
@@ -979,7 +979,7 @@ async fn send_message_wait_reply_delivers_correlated_reply_for_echo_and_programm
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&claude.session.session_id),
+            Some(&claude.session.binding()),
         )
         .await
         .unwrap()
@@ -1075,7 +1075,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                     timeout_seconds: Some(5),
                     ..WaitForMessageParams::default()
                 },
-                Some(&sender_id),
+                Some(&super::bound(&sender_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -1097,7 +1097,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                     body: "unrelated thread".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&peer_a_id),
+                Some(&super::bound(&peer_a_id)),
             )
             .await
             .unwrap();
@@ -1110,7 +1110,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                     body: "correlated reply".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&peer_a_id),
+                Some(&super::bound(&peer_a_id)),
             )
             .await
             .unwrap();
@@ -1126,7 +1126,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -1167,7 +1167,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                     body: "from bystander".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&peer_b_id),
+                Some(&super::bound(&peer_b_id)),
             )
             .await
             .unwrap();
@@ -1179,7 +1179,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                     body: "from peer-a".to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&peer_a_id2),
+                Some(&super::bound(&peer_a_id2)),
             )
             .await
             .unwrap();
@@ -1193,7 +1193,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -1211,7 +1211,7 @@ async fn send_message_wait_reply_filters_by_thread_isolates_unrelated_and_coexis
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -1274,7 +1274,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap_err();
@@ -1292,7 +1292,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 wait_reply_seconds: Some(5),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap_err();
@@ -1308,7 +1308,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&receiver.session.session_id),
+            Some(&receiver.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -1325,7 +1325,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 wait_reply_seconds: Some(0),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -1345,7 +1345,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 wait_reply_seconds: Some(1),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap()
@@ -1370,7 +1370,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 wait_reply_seconds: Some(30),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
             cancel,
         ),
     )
@@ -1389,7 +1389,7 @@ async fn send_message_wait_reply_timeout_cancel_and_validation_errors() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&receiver.session.session_id),
+            Some(&receiver.session.binding()),
             None,
             CancellationToken::new(),
         )
@@ -1453,7 +1453,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 body: "nope".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap_err();
@@ -1472,7 +1472,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&recv_id),
+                Some(&super::bound(&recv_id)),
                 None,
                 CancellationToken::new(),
             )
@@ -1490,7 +1490,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 body: "deliver once".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -1519,7 +1519,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                     timeout_seconds: Some(1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&recv_id2),
+                Some(&super::bound(&recv_id2)),
                 None,
                 CancellationToken::new(),
             )
@@ -1537,7 +1537,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 body: "deliver once".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -1557,7 +1557,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 body: "handled once".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&receiver.session.session_id),
+            Some(&receiver.session.binding()),
         )
         .await
         .unwrap();
@@ -1573,7 +1573,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 wait_reply_seconds: Some(2),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap();
@@ -1602,7 +1602,7 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
                 body: "different payload".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&sender.session.session_id),
+            Some(&sender.session.binding()),
         )
         .await
         .unwrap_err();
@@ -1701,7 +1701,7 @@ async fn filtered_broadcast_rolls_back_atomically_and_skips_wakeups_on_mid_batch
                 body: "preview".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap()
@@ -1745,7 +1745,7 @@ async fn filtered_broadcast_rolls_back_atomically_and_skips_wakeups_on_mid_batch
                 body: "atomic broadcast".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&coord.session.session_id),
+            Some(&coord.session.binding()),
         )
         .await
         .unwrap_err();
@@ -1761,7 +1761,7 @@ async fn filtered_broadcast_rolls_back_atomically_and_skips_wakeups_on_mid_batch
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&w1.session.session_id),
+            Some(&w1.session.binding()),
             None,
             CancellationToken::new(),
         )

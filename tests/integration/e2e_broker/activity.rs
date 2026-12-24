@@ -243,9 +243,6 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
     .await
     .unwrap();
 
-    // Cleanly exit agnes so her live RecipientStatus is Stale.
-    assert_eq!(agnes.delete_session().await, reqwest::StatusCode::ACCEPTED);
-
     // 5. At t_final - 12_000 (12s):
     //    - agnes -> ops ("Incident", delivered and unreplied)
     //    - ops -> hank (unthreaded pending)
@@ -266,6 +263,10 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .message
         .unwrap();
+
+    // Cleanly exit agnes after her final send so her live RecipientStatus is Stale.
+    assert_eq!(agnes.delete_session().await, reqwest::StatusCode::ACCEPTED);
+
     let m_pending = http
         .send_message(&SendMessageParams {
             from_session: Some("ops".to_owned()),

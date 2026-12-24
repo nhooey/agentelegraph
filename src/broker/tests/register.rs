@@ -63,7 +63,7 @@ async fn register_reports_pending_unread_count_on_reconnect() {
                     body: body.to_owned(),
                     ..SendMessageParams::default()
                 },
-                Some(&sender.session.session_id),
+                Some(&sender.session.binding()),
             )
             .await
             .unwrap();
@@ -503,6 +503,7 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
             mcp_session_id: "mcp-worker-1".to_owned(),
             initialize_params_json: "{}".to_owned(),
             bound_session_id: Some(worker_id.clone()),
+            session_epoch: reclaimed.session.session_epoch,
             updated_at_ms: TimestampMs::new(1_000).unwrap(),
         })
         .await

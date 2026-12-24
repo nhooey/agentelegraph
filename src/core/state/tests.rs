@@ -377,7 +377,7 @@ fn prune_expired_keeps_active_sessions_and_their_unread_messages() {
             require_ack: false,
             ack_timeout_seconds: None,
             unread_alert_at: None,
-            now: ts(50_100),
+            now: ts(1_500),
         })
         .unwrap()
         .state;

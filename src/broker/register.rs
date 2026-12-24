@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
-    ClientVendor, CommandEnvelope, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
+    ClientVendor, CommandEnvelope, DomainError, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
     RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
     format_registration_with_style, normalize_optional_text, validate_conversation_id,
     validate_session_metadata,
@@ -20,7 +20,7 @@ impl BrokerService {
     pub async fn register(
         &self,
         params: RegisterParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
         peer: Option<Peer<RoleServer>>,
     ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
         let raw_id = params
@@ -39,7 +39,6 @@ impl BrokerService {
             .map(SessionSecret::parse)
             .transpose()?;
         let generated_secret = SessionSecret::parse(&Uuid::new_v4().to_string())?;
-        let caller_already_bound = bound_session.is_some_and(|bound| *bound == session_id);
 
         let resolved_identity = self.static_identities.get(&session_id);
         let static_identity = resolved_identity.map(ResolvedStaticIdentity::policy);
@@ -56,6 +55,19 @@ impl BrokerService {
         let now = self.clock.now_ms()?;
         let (stored, active_peers, recent_messages) = {
             let mut store = self.store.lock().await;
+            let caller_already_bound = match bound_session {
+                Some((bound_id, bound_epoch)) if *bound_id == session_id => {
+                    let active_epoch = store.get_session(&session_id)?.map(|s| s.session_epoch);
+                    if active_epoch == Some(*bound_epoch) {
+                        true
+                    } else {
+                        return Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                            session_id,
+                        }));
+                    }
+                }
+                _ => false,
+            };
             let has_active_listener = self.has_active_listener(&session_id);
             let stored = store.register(RegisterInput {
                 session_id: session_id.clone(),

@@ -255,8 +255,8 @@ fn sqlite_migrations_upgrade_fresh_and_legacy_databases_idempotently() {
     assert_eq!(drained[0].body, "survives upgrade");
     assert_eq!(drained[0].status, DeliveryStatus::Delivered { at: ts(900) });
 
-    // 3. Legacy v2, v3, v6, and v7 databases upgrade cleanly without re-running earlier DDL.
-    for stop_at in [2_usize, 3_usize, 6_usize, 7_usize] {
+    // 3. Legacy v2, v3, v6, v7, and v14 databases upgrade cleanly without re-running earlier DDL.
+    for stop_at in [2_usize, 3_usize, 6_usize, 7_usize, 14_usize] {
         let path = dir.path().join(format!("legacy_v{stop_at}.sqlite3"));
         {
             let conn = Connection::open(&path).unwrap();
@@ -291,29 +291,34 @@ fn mcp_sessions_round_trip_preserves_bound_session_and_deletes() {
             mcp_session_id: mcp_id.to_owned(),
             initialize_params_json: r#"{"protocolVersion":"2025-03-26"}"#.to_owned(),
             bound_session_id: None,
+            session_epoch: 1,
             updated_at_ms: t1,
         })
         .unwrap();
     let loaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(loaded.mcp_session_id, mcp_id);
     assert_eq!(loaded.bound_session_id, None);
+    assert_eq!(loaded.session_epoch, 1);
 
     let bound = SessionId::parse("agy-peer").unwrap();
-    store.bind_mcp_session(mcp_id, &bound, t2).unwrap();
+    store.bind_mcp_session(mcp_id, &bound, 3, t2).unwrap();
     let loaded_bound = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(loaded_bound.bound_session_id, Some(bound.clone()));
+    assert_eq!(loaded_bound.session_epoch, 3);
 
-    // Re-saving initialize params with bound_session_id=None must preserve the existing binding.
+    // Re-saving initialize params with bound_session_id=None must preserve the existing binding and epoch.
     store
         .save_mcp_session(&StoredMcpSession {
             mcp_session_id: mcp_id.to_owned(),
             initialize_params_json: r#"{"protocolVersion":"2025-06-18"}"#.to_owned(),
             bound_session_id: None,
+            session_epoch: 1,
             updated_at_ms: t3,
         })
         .unwrap();
     let reloaded = store.load_mcp_session(mcp_id).unwrap().unwrap();
     assert_eq!(reloaded.bound_session_id, Some(bound));
+    assert_eq!(reloaded.session_epoch, 3);
     assert_eq!(
         reloaded.initialize_params_json,
         r#"{"protocolVersion":"2025-06-18"}"#
@@ -1776,4 +1781,65 @@ fn sqlite_open_tightens_existing_parent_dir_and_holds_wal_shm_0600_across_checkp
             .unwrap();
         assert_modes("reopen after write");
     }
+}
+
+#[test]
+fn sqlite_migration_0014_to_0015_defaults_session_epoch_and_creates_binding_index() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("upgrade_14_to_15.sqlite3");
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in &MIGRATIONS[..14] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, session_secret, metadata_json)
+             VALUES ('legacy-14', 'codex', '/repo/14', NULL, 0, 'listen', 1000, 1000, 'sec-14', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mcp_sessions (mcp_session_id, initialize_params_json, bound_session_id, updated_at_ms)
+             VALUES ('mcp-legacy-14', '{}', 'legacy-14', 1000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let session = store
+        .get_session(&sid("legacy-14"))
+        .unwrap()
+        .expect("v14 session must survive migration 0015");
+    assert_eq!(session.session_epoch, 1);
+
+    let mcp_session = store
+        .load_mcp_session("mcp-legacy-14")
+        .unwrap()
+        .expect("v14 mcp_session must survive migration 0015");
+    assert_eq!(mcp_session.bound_session_id, Some(sid("legacy-14")));
+    assert_eq!(mcp_session.session_epoch, 1);
+
+    let index_exists: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_mcp_sessions_bound_session_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_exists, 1);
 }

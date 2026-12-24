@@ -32,6 +32,18 @@ impl ResolvedStaticIdentity {
         StaticIdentityPolicy {
             secret: self.secret.clone(),
             allow_takeover: self.allow_takeover,
+            dormant_seed: false,
+        }
+    }
+
+    /// Projects this resolved identity into a cold-start dormant-seed policy (epoch `0`) used
+    /// when a direct send wakes an unregistered identity configured with `wake_command`.
+    #[must_use]
+    pub fn dormant_seed_policy(&self) -> StaticIdentityPolicy {
+        StaticIdentityPolicy {
+            secret: self.secret.clone(),
+            allow_takeover: self.allow_takeover,
+            dormant_seed: true,
         }
     }
 }

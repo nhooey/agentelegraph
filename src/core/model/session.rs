@@ -179,6 +179,13 @@ pub fn is_session_reclaimable(
             == RecipientStatus::Stale
 }
 
+/// Initial ownership epoch assigned to a newly created session.
+pub const DEFAULT_SESSION_EPOCH: u64 = 1;
+
+const fn default_session_epoch() -> u64 {
+    DEFAULT_SESSION_EPOCH
+}
+
 /// Existing persisted session state consulted during `register`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExistingSession<'a> {
@@ -188,6 +195,7 @@ pub enum ExistingSession<'a> {
         last_seen_at: TimestampMs,
         exited_at: Option<TimestampMs>,
         secret: Option<&'a SessionSecret>,
+        session_epoch: u64,
     },
 }
 
@@ -198,6 +206,9 @@ pub struct StaticIdentityPolicy {
     pub secret: SessionSecret,
     /// When `true`, presenting `secret` immediately supersedes an active session or listener.
     pub allow_takeover: bool,
+    /// When `true`, cold-start seeding inserts a dormant row at epoch `0` so the identity's
+    /// first real registration advances cleanly to `DEFAULT_SESSION_EPOCH` (`1`).
+    pub dormant_seed: bool,
 }
 
 /// Pure decision produced when validating a `register` request against existing state.
@@ -221,6 +232,7 @@ pub struct RegistrationResolution {
     pub created: bool,
     pub registered_at: TimestampMs,
     pub session_secret: SessionSecret,
+    pub session_epoch: u64,
     pub superseded_existing: bool,
 }
 
@@ -259,8 +271,14 @@ fn decide_static_registration(
             last_seen_at,
             exited_at,
             secret: _,
+            session_epoch: _,
         } => {
-            if input.caller_already_bound
+            if input.caller_already_bound {
+                Ok(RegistrationDecision::RefreshExisting {
+                    registered_at,
+                    secret: policy.secret.clone(),
+                })
+            } else if policy.allow_takeover
                 || is_session_reclaimable(
                     input.has_active_listener,
                     last_seen_at,
@@ -269,11 +287,6 @@ fn decide_static_registration(
                     input.session_ttl_seconds,
                 )
             {
-                Ok(RegistrationDecision::RefreshExisting {
-                    registered_at,
-                    secret: policy.secret.clone(),
-                })
-            } else if policy.allow_takeover {
                 Ok(RegistrationDecision::TakeoverExisting {
                     registered_at,
                     secret: policy.secret.clone(),
@@ -298,6 +311,7 @@ fn decide_dynamic_registration(
             last_seen_at,
             exited_at,
             secret: Some(stored_secret),
+            session_epoch: _,
         } => {
             if authorize_registration(
                 input.caller_already_bound,
@@ -327,6 +341,7 @@ fn decide_dynamic_registration(
             last_seen_at,
             exited_at,
             secret: None,
+            session_epoch: _,
         } => {
             if is_session_reclaimable(
                 input.has_active_listener,
@@ -357,15 +372,33 @@ pub fn resolve_registration(
         || input.generated_secret.clone(),
         |policy| policy.secret.clone(),
     );
+    let prior_epoch = match existing {
+        ExistingSession::Absent => 0,
+        ExistingSession::Present { session_epoch, .. } => session_epoch,
+    };
+    let is_dormant_seed = input
+        .static_identity
+        .as_ref()
+        .is_some_and(|policy| policy.dormant_seed);
     match decide_registration(existing, input)? {
-        RegistrationDecision::CreateNew | RegistrationDecision::ReclaimExpired => {
-            Ok(RegistrationResolution {
-                created: true,
-                registered_at: input.now,
-                session_secret: initial_secret,
-                superseded_existing: false,
-            })
-        }
+        RegistrationDecision::CreateNew => Ok(RegistrationResolution {
+            created: true,
+            registered_at: input.now,
+            session_secret: initial_secret,
+            session_epoch: if is_dormant_seed {
+                0
+            } else {
+                DEFAULT_SESSION_EPOCH
+            },
+            superseded_existing: false,
+        }),
+        RegistrationDecision::ReclaimExpired => Ok(RegistrationResolution {
+            created: true,
+            registered_at: input.now,
+            session_secret: initial_secret,
+            session_epoch: prior_epoch.max(DEFAULT_SESSION_EPOCH).saturating_add(1),
+            superseded_existing: false,
+        }),
         RegistrationDecision::RefreshExisting {
             registered_at,
             secret,
@@ -373,6 +406,7 @@ pub fn resolve_registration(
             created: false,
             registered_at,
             session_secret: secret,
+            session_epoch: prior_epoch.max(DEFAULT_SESSION_EPOCH),
             superseded_existing: false,
         }),
         RegistrationDecision::TakeoverExisting {
@@ -382,7 +416,8 @@ pub fn resolve_registration(
             created: false,
             registered_at,
             session_secret: secret,
-            superseded_existing: true,
+            session_epoch: prior_epoch.saturating_add(1),
+            superseded_existing: prior_epoch > 0,
         }),
     }
 }
@@ -572,6 +607,16 @@ pub struct SessionRecord {
     pub last_seen_at: TimestampMs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited_at: Option<TimestampMs>,
+    #[serde(default = "default_session_epoch")]
+    pub session_epoch: u64,
+}
+
+impl SessionRecord {
+    /// Returns the `(SessionId, session_epoch)` ownership token for binding an MCP connection.
+    #[must_use]
+    pub fn binding(&self) -> (SessionId, u64) {
+        (self.session_id.clone(), self.session_epoch)
+    }
 }
 
 /// Summary row returned by `list_sessions`.

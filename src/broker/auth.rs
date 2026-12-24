@@ -22,7 +22,7 @@ pub enum WaitAuthPlan {
 
 impl WaitAuthPlan {
     /// Classifies how `wait_for_message` should authenticate or auto-register the caller.
-    pub fn plan(bound_session: Option<&SessionId>, params: &WaitForMessageParams) -> Self {
+    pub fn plan(bound_session: Option<&(SessionId, u64)>, params: &WaitForMessageParams) -> Self {
         if bound_session.is_some() {
             return Self::Bound;
         }
@@ -53,31 +53,56 @@ impl WaitAuthPlan {
 }
 
 impl BrokerService {
-    /// Resolves and authorizes the acting session for `send_message` or `wait_for_message`.
-    pub async fn resolve_authorized_session(
+    /// Resolves and authorizes the acting session and its active ownership epoch.
+    pub async fn resolve_authorized_session_with_epoch(
         &self,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
         requested: Option<&str>,
         provided_secret: Option<&str>,
-    ) -> Result<SessionId, BrokerError> {
+    ) -> Result<(SessionId, u64), BrokerError> {
         match bound_session {
-            Some(bound) => match requested.filter(|s| !s.trim().is_empty()) {
-                None => Ok(bound.clone()),
+            Some((bound_id, bound_epoch)) => match requested.filter(|s| !s.trim().is_empty()) {
+                None => {
+                    let active_epoch = {
+                        let store = self.store.lock().await;
+                        store.get_session(bound_id)?.map(|s| s.session_epoch)
+                    };
+                    if active_epoch == Some(*bound_epoch) {
+                        Ok((bound_id.clone(), *bound_epoch))
+                    } else {
+                        Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                            session_id: bound_id.clone(),
+                        }))
+                    }
+                }
                 Some(raw) => {
                     let parsed = SessionId::parse(raw)?;
-                    if parsed == *bound {
-                        return Ok(parsed);
+                    if parsed == *bound_id {
+                        let active_epoch = {
+                            let store = self.store.lock().await;
+                            store.get_session(bound_id)?.map(|s| s.session_epoch)
+                        };
+                        if active_epoch == Some(*bound_epoch) {
+                            return Ok((parsed, *bound_epoch));
+                        }
+                        return Err(BrokerError::Domain(DomainError::UnauthorizedSession {
+                            session_id: parsed,
+                        }));
                     }
                     // Allow switching a bound connection to a renamed/pre-registered target
                     // session only when the caller proves ownership with a valid session_secret.
                     if let Some(raw_secret) = provided_secret.filter(|s| !s.trim().is_empty()) {
                         let secret = SessionSecret::parse(raw_secret)?;
-                        let valid = {
+                        let verified_epoch = {
                             let store = self.store.lock().await;
-                            store.verify_session_secret(&parsed, &secret)?
+                            if store.verify_session_secret(&parsed, &secret)? {
+                                store.get_session(&parsed)?.map(|s| s.session_epoch)
+                            } else {
+                                None
+                            }
                         };
-                        if valid {
-                            return Ok(parsed);
+                        if let Some(epoch) = verified_epoch {
+                            return Ok((parsed, epoch));
                         }
                     }
                     Err(BrokerError::Domain(DomainError::UnauthorizedSession {
@@ -94,12 +119,16 @@ impl BrokerService {
                     return Err(BrokerError::Domain(DomainError::SessionNotBound));
                 };
                 let secret = SessionSecret::parse(raw_secret)?;
-                let valid = {
+                let verified_epoch = {
                     let store = self.store.lock().await;
-                    store.verify_session_secret(&parsed, &secret)?
+                    if store.verify_session_secret(&parsed, &secret)? {
+                        store.get_session(&parsed)?.map(|s| s.session_epoch)
+                    } else {
+                        None
+                    }
                 };
-                if valid {
-                    Ok(parsed)
+                if let Some(epoch) = verified_epoch {
+                    Ok((parsed, epoch))
                 } else {
                     Err(BrokerError::Domain(DomainError::UnauthorizedSession {
                         session_id: parsed,
@@ -107,5 +136,17 @@ impl BrokerService {
                 }
             }
         }
+    }
+
+    /// Resolves and authorizes the acting session for `send_message` or `wait_for_message`.
+    pub async fn resolve_authorized_session(
+        &self,
+        bound_session: Option<&(SessionId, u64)>,
+        requested: Option<&str>,
+        provided_secret: Option<&str>,
+    ) -> Result<SessionId, BrokerError> {
+        self.resolve_authorized_session_with_epoch(bound_session, requested, provided_secret)
+            .await
+            .map(|(session_id, _)| session_id)
     }
 }

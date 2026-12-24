@@ -21,6 +21,7 @@ pub struct StoredMcpSession {
     pub mcp_session_id: String,
     pub initialize_params_json: String,
     pub bound_session_id: Option<SessionId>,
+    pub session_epoch: u64,
     pub updated_at_ms: TimestampMs,
 }
 
@@ -324,6 +325,7 @@ pub trait BrokerStore: Send {
         &mut self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
         updated_at_ms: TimestampMs,
     ) -> Result<(), StorageError>;
 
@@ -425,6 +427,11 @@ impl BrokerStore for InMemoryStore {
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
         let outcome = self.state.register(input)?;
         self.state = outcome.state;
+        if outcome.created || outcome.superseded_existing {
+            self.mcp_sessions.retain(|_, stored| {
+                stored.bound_session_id.as_ref() != Some(&outcome.session.session_id)
+            });
+        }
         Ok(StoredRegistration {
             session: outcome.session,
             session_secret: outcome.session_secret,
@@ -561,17 +568,20 @@ impl BrokerStore for InMemoryStore {
     }
 
     fn save_mcp_session(&mut self, session: &StoredMcpSession) -> Result<(), StorageError> {
-        let preserved_bound = session.bound_session_id.clone().or_else(|| {
-            self.mcp_sessions
-                .get(&session.mcp_session_id)
-                .and_then(|existing| existing.bound_session_id.clone())
-        });
+        let (preserved_bound, preserved_epoch) = match &session.bound_session_id {
+            Some(bound_id) => (Some(bound_id.clone()), session.session_epoch),
+            None => match self.mcp_sessions.get(&session.mcp_session_id) {
+                Some(existing) => (existing.bound_session_id.clone(), existing.session_epoch),
+                None => (None, session.session_epoch),
+            },
+        };
         self.mcp_sessions.insert(
             session.mcp_session_id.clone(),
             StoredMcpSession {
                 mcp_session_id: session.mcp_session_id.clone(),
                 initialize_params_json: session.initialize_params_json.clone(),
                 bound_session_id: preserved_bound,
+                session_epoch: preserved_epoch,
                 updated_at_ms: session.updated_at_ms,
             },
         );
@@ -582,10 +592,12 @@ impl BrokerStore for InMemoryStore {
         &mut self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
         updated_at_ms: TimestampMs,
     ) -> Result<(), StorageError> {
         if let Some(existing) = self.mcp_sessions.get_mut(mcp_session_id) {
             existing.bound_session_id = Some(bound_session_id.clone());
+            existing.session_epoch = session_epoch;
             existing.updated_at_ms = updated_at_ms;
         }
         Ok(())

@@ -204,10 +204,15 @@ impl BrokerStore for InMemorySqliteStore {
         &mut self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
         updated_at_ms: TimestampMs,
     ) -> Result<(), StorageError> {
-        self.0
-            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+        self.0.bind_mcp_session(
+            mcp_session_id,
+            bound_session_id,
+            session_epoch,
+            updated_at_ms,
+        )
     }
 
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
@@ -416,10 +421,15 @@ impl BrokerStore for TempSqliteStore {
         &mut self,
         mcp_session_id: &str,
         bound_session_id: &SessionId,
+        session_epoch: u64,
         updated_at_ms: TimestampMs,
     ) -> Result<(), StorageError> {
-        self.inner_mut()
-            .bind_mcp_session(mcp_session_id, bound_session_id, updated_at_ms)
+        self.inner_mut().bind_mcp_session(
+            mcp_session_id,
+            bound_session_id,
+            session_epoch,
+            updated_at_ms,
+        )
     }
 
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
@@ -909,10 +919,16 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             payload_idx,
             bound_session_idx,
         } => {
+            let bound_session_id = bound_session_idx.map(|idx| parse_session_id(ALL_SESSIONS[idx]));
+            let session_epoch = bound_session_id
+                .as_ref()
+                .and_then(|id| reference.get_session(id).ok().flatten())
+                .map_or(1, |s| s.session_epoch);
             let session = StoredMcpSession {
                 mcp_session_id: MCP_SESSIONS[*mcp_idx].to_owned(),
                 initialize_params_json: MCP_INIT_PAYLOADS[*payload_idx].to_owned(),
-                bound_session_id: bound_session_idx.map(|idx| parse_session_id(ALL_SESSIONS[idx])),
+                bound_session_id,
+                session_epoch,
                 updated_at_ms: tracker.now(),
             };
             let ref_res = reference.save_mcp_session(&session);
@@ -925,9 +941,14 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
         } => {
             let mcp_id = MCP_SESSIONS[*mcp_idx];
             let bound = parse_session_id(ALL_SESSIONS[*session_idx]);
+            let session_epoch = reference
+                .get_session(&bound)
+                .ok()
+                .flatten()
+                .map_or(1, |s| s.session_epoch);
             let now = tracker.now();
-            let ref_res = reference.bind_mcp_session(mcp_id, &bound, now);
-            let cand_res = candidate.bind_mcp_session(mcp_id, &bound, now);
+            let ref_res = reference.bind_mcp_session(mcp_id, &bound, session_epoch, now);
+            let cand_res = candidate.bind_mcp_session(mcp_id, &bound, session_epoch, now);
             compare_results("bind_mcp_session", step, &ref_res, &cand_res)?;
         }
         StoreOp::DeleteMcpSession { mcp_idx } => {

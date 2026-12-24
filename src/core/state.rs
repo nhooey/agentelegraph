@@ -133,6 +133,7 @@ impl BrokerState {
                 last_seen_at: record.last_seen_at,
                 exited_at: record.exited_at,
                 secret: self.session_secrets.get(&input.session_id),
+                session_epoch: record.session_epoch,
             },
             None => ExistingSession::Absent,
         };
@@ -157,6 +158,7 @@ impl BrokerState {
             registered_at: resolution.registered_at,
             last_seen_at: input.now,
             exited_at: None,
+            session_epoch: resolution.session_epoch,
         };
 
         let sessions = self
@@ -276,8 +278,15 @@ impl BrokerState {
                 input.require_ack,
                 ack_timeout_seconds,
             ) {
+                let sessions =
+                    touch_session_activity(&self.sessions, &input.from_session, input.now);
                 return Ok(EnqueueOutcome {
-                    state: self.clone(),
+                    state: Self {
+                        sessions,
+                        session_secrets: self.session_secrets.clone(),
+                        messages: self.messages.clone(),
+                        next_message_id: self.next_message_id,
+                    },
                     message: existing.clone(),
                     deduplicated: true,
                 });
@@ -326,9 +335,11 @@ impl BrokerState {
             .chain(std::iter::once((id, message.clone())))
             .collect();
 
+        let sessions = touch_session_activity(&self.sessions, &message.from_session, input.now);
+
         Ok(EnqueueOutcome {
             state: Self {
-                sessions: self.sessions.clone(),
+                sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
                 next_message_id: id.as_i64().saturating_add(1),
@@ -402,22 +413,7 @@ impl BrokerState {
             })
             .collect();
 
-        let sessions = self
-            .sessions
-            .iter()
-            .map(|(id, session)| {
-                let updated = if id == session_id {
-                    SessionRecord {
-                        last_seen_at: now.max(session.last_seen_at),
-                        exited_at: None,
-                        ..session.clone()
-                    }
-                } else {
-                    session.clone()
-                };
-                (id.clone(), updated)
-            })
-            .collect();
+        let sessions = touch_session_activity(&self.sessions, session_id, now);
 
         DeliverOutcome {
             state: Self {
@@ -478,22 +474,7 @@ impl BrokerState {
             })
             .collect();
 
-        let sessions = self
-            .sessions
-            .iter()
-            .map(|(id, session)| {
-                let updated = if id == to_session {
-                    SessionRecord {
-                        last_seen_at: now.max(session.last_seen_at),
-                        exited_at: None,
-                        ..session.clone()
-                    }
-                } else {
-                    session.clone()
-                };
-                (id.clone(), updated)
-            })
-            .collect();
+        let sessions = touch_session_activity(&self.sessions, to_session, now);
 
         ClaimReplyOutcome {
             state: Self {
@@ -546,9 +527,11 @@ impl BrokerState {
             })
             .collect();
 
+        let sessions = touch_session_activity(&self.sessions, from_session, now);
+
         Ok(RevokeOutcome {
             state: Self {
-                sessions: self.sessions.clone(),
+                sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
                 next_message_id: self.next_message_id,
@@ -633,9 +616,11 @@ impl BrokerState {
             })
             .collect();
 
+        let sessions = touch_session_activity(&self.sessions, &input.caller_session, input.now);
+
         Ok(AckOutcome {
             state: Self {
-                sessions: self.sessions.clone(),
+                sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
                 next_message_id: self.next_message_id,
@@ -1141,4 +1126,26 @@ impl BrokerState {
             next_message_id: self.next_message_id,
         }
     }
+}
+
+fn touch_session_activity(
+    sessions: &BTreeMap<SessionId, SessionRecord>,
+    session_id: &SessionId,
+    now: TimestampMs,
+) -> BTreeMap<SessionId, SessionRecord> {
+    sessions
+        .iter()
+        .map(|(id, session)| {
+            let updated = if id == session_id {
+                SessionRecord {
+                    last_seen_at: now.max(session.last_seen_at),
+                    exited_at: None,
+                    ..session.clone()
+                }
+            } else {
+                session.clone()
+            };
+            (id.clone(), updated)
+        })
+        .collect()
 }

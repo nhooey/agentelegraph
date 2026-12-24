@@ -58,7 +58,9 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
                 body: "BROKER_UNIT_SECRET_1".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&crate::core::SessionId::parse("hank").unwrap()),
+            Some(&super::bound(
+                &crate::core::SessionId::parse("hank").unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -71,7 +73,7 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
                 timeout_seconds: Some(0),
                 ..WaitForMessageParams::default()
             },
-            Some(&ops_sid),
+            Some(&super::bound(&ops_sid)),
             None,
             CancellationToken::new(),
         )
@@ -89,7 +91,9 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
                 body: "BROKER_UNIT_SECRET_2".to_owned(),
                 ..SendMessageParams::default()
             },
-            Some(&crate::core::SessionId::parse("hank").unwrap()),
+            Some(&super::bound(
+                &crate::core::SessionId::parse("hank").unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -108,7 +112,7 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
                     timeout_seconds: Some(-1),
                     ..WaitForMessageParams::default()
                 },
-                Some(&waiter_sid),
+                Some(&super::bound(&waiter_sid)),
                 None,
                 waiter_cancel,
             )

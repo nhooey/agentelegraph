@@ -129,43 +129,44 @@ impl BrokerService {
     pub async fn wait_for_message(
         &self,
         params: WaitForMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError> {
-        self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_| {
+        self.wait_for_message_with_on_bind(params, bound_session, peer, cancel, |_, _| {
             std::future::ready(())
         })
         .await
     }
 
     /// Variant of [`Self::wait_for_message`] that awaits `on_bind` as soon as the acting
-    /// [`SessionId`] is registered or authorized — strictly before registering in `WakeupHub` —
-    /// so in-memory and durable SQLite MCP session bindings complete before any listener parks.
+    /// `(SessionId, session_epoch)` is registered or authorized — strictly before registering in
+    /// `WakeupHub` — so in-memory and durable SQLite MCP session bindings complete before any
+    /// listener parks.
     pub async fn wait_for_message_with_on_bind<F, Fut>(
         &self,
         params: WaitForMessageParams,
-        bound_session: Option<&SessionId>,
+        bound_session: Option<&(SessionId, u64)>,
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
         on_bind: F,
     ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError>
     where
-        F: FnOnce(SessionId) -> Fut,
+        F: FnOnce(SessionId, u64) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let (session_id, echo_rendered, auto_secret) =
+        let ((session_id, session_epoch), echo_rendered, auto_secret) =
             match WaitAuthPlan::plan(bound_session, &params) {
                 WaitAuthPlan::Bound => {
-                    let session_id = self
-                        .resolve_authorized_session(
+                    let (session_id, session_epoch) = self
+                        .resolve_authorized_session_with_epoch(
                             bound_session,
                             params.session_id.as_deref(),
                             params.session_secret.as_deref(),
                         )
                         .await?;
                     let echo_rendered = self.echo_rendered_for(&session_id).await?;
-                    (session_id, echo_rendered, None)
+                    ((session_id, session_epoch), echo_rendered, None)
                 }
                 WaitAuthPlan::AutoRegister => {
                     let vendor = params.vendor.unwrap_or_default();
@@ -189,7 +190,7 @@ impl BrokerService {
                         .await?
                         .data;
                     (
-                        reg.session.session_id,
+                        (reg.session.session_id, reg.session.session_epoch),
                         reg.echo_rendered,
                         Some(reg.session_secret),
                     )
@@ -197,16 +198,16 @@ impl BrokerService {
                 WaitAuthPlan::AuthenticateOrRecover {
                     can_recover_missing,
                 } => match self
-                    .resolve_authorized_session(
+                    .resolve_authorized_session_with_epoch(
                         None,
                         params.session_id.as_deref(),
                         params.session_secret.as_deref(),
                     )
                     .await
                 {
-                    Ok(session_id) => {
+                    Ok((session_id, session_epoch)) => {
                         let echo_rendered = self.echo_rendered_for(&session_id).await?;
-                        (session_id, echo_rendered, None)
+                        ((session_id, session_epoch), echo_rendered, None)
                     }
                     Err(BrokerError::Domain(DomainError::UnauthorizedSession {
                         session_id: missing,
@@ -230,7 +231,7 @@ impl BrokerService {
                                     workspace,
                                     description: params.description,
                                     supports_claude_channel: None,
-                                    session_secret: None,
+                                    session_secret: params.session_secret,
                                     mode: params.mode,
                                     include_recent_messages: None,
                                     ..RegisterParams::default()
@@ -241,7 +242,7 @@ impl BrokerService {
                             .await?
                             .data;
                         (
-                            reg.session.session_id,
+                            (reg.session.session_id, reg.session.session_epoch),
                             reg.echo_rendered,
                             Some(reg.session_secret),
                         )
@@ -250,7 +251,7 @@ impl BrokerService {
                 },
             };
 
-        on_bind(session_id.clone()).await;
+        on_bind(session_id.clone(), session_epoch).await;
 
         let effective_timeout = resolve_timeout(
             params.timeout_seconds,
