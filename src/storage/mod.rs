@@ -8,10 +8,10 @@ mod contract_tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, BrokerState, DomainError,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query, QueryResponse,
-    RecipientStatus, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord,
-    SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
+    BrokerState, DomainError, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query,
+    QueryResponse, RecipientStatus, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs,
 };
 
 /// Persisted Streamable HTTP MCP transport session state used to transparently
@@ -94,6 +94,19 @@ impl<'a> StorageQueryContext<'a> {
         self.active_listeners = active_listeners;
         self
     }
+}
+
+/// Evaluation context passed to [`BrokerStore::claim_and_enqueue_due_alerts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertSweepContext<'a> {
+    /// Wall-clock sweep timestamp in Unix milliseconds.
+    pub now: TimestampMs,
+    /// Maximum number of due rows to claim in this batch.
+    pub limit: usize,
+    /// Session liveness TTL in seconds used to classify sender eligibility and recipient status.
+    pub session_ttl_seconds: u64,
+    /// Live set of sessions currently holding an active in-process waiter or push channel.
+    pub active_listeners: &'a BTreeSet<SessionId>,
 }
 
 /// Ordering for bounded pending outbound rows returned by [`BrokerStore::caller_awareness`].
@@ -235,6 +248,15 @@ pub trait BrokerStore: Send {
 
     fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError>;
 
+    /// Atomically enqueues every message in `inputs` within a single transaction.
+    ///
+    /// If any message fails validation, target lookup, or persistence, the entire batch rolls back
+    /// with zero partial writes.
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError>;
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -277,6 +299,17 @@ pub trait BrokerStore: Send {
         now: TimestampMs,
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError>;
+
+    /// Atomically claims up to `ctx.limit` due alerts of `kind` and enqueues synthetic broker
+    /// notifications for all eligible senders within a single transaction.
+    ///
+    /// If any notification build or insert fails, both the claim stamps and any synthetic alerts
+    /// inserted in the batch roll back atomically.
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError>;
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError>;
 
@@ -419,6 +452,22 @@ impl BrokerStore for InMemoryStore {
         })
     }
 
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let outcome = self.state.send_messages_batch(inputs)?;
+        self.state = outcome.state;
+        Ok(outcome
+            .messages
+            .into_iter()
+            .map(|item| StoredMessage {
+                message: item.message,
+                deduplicated: item.deduplicated,
+            })
+            .collect())
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -480,6 +529,22 @@ impl BrokerStore for InMemoryStore {
         let outcome = self.state.claim_due_ack_expiry_alerts(now, limit);
         self.state = outcome.state;
         Ok(outcome.claimed)
+    }
+
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        let outcome = self.state.claim_and_enqueue_due_alerts(
+            kind,
+            ctx.now,
+            ctx.limit,
+            ctx.session_ttl_seconds,
+            ctx.active_listeners,
+        )?;
+        self.state = outcome.state;
+        Ok(outcome.sweep)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {

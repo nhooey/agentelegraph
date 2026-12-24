@@ -1,16 +1,20 @@
 ---
-state: proposed
+state: implemented
 touches:
+  - src/core/alerts.rs
+  - src/core/mod.rs
+  - src/core/state.rs
   - src/storage/mod.rs
   - src/storage/sqlite/mod.rs
   - src/storage/sqlite/messages.rs
-  - src/core/state.rs
+  - src/storage/sqlite/sessions.rs
   - src/broker/alerts.rs
   - src/broker/send.rs
   - src/storage/contract_tests.rs
   - src/storage/sqlite/tests.rs
   - src/broker/tests/alerts.rs
   - src/broker/tests/send.rs
+  - src/broker/tests/query.rs
 observed-commit: d0c971c
 ---
 

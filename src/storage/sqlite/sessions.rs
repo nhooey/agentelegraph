@@ -68,6 +68,33 @@ fn decode_session_record(raw: RawSessionRow) -> Result<SessionRecord, StorageErr
     })
 }
 
+pub(super) fn get_session_in_conn(
+    conn: &rusqlite::Connection,
+    session_id: &SessionId,
+) -> Result<Option<SessionRecord>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT
+                session_id,
+                vendor,
+                workspace,
+                description,
+                supports_claude_channel,
+                mode,
+                registered_at_ms,
+                last_seen_at_ms,
+                conversation_id,
+                metadata_json,
+                exited_at_ms
+             FROM sessions
+             WHERE session_id = ?1",
+            params![session_id.as_str()],
+            RawSessionRow::from_row,
+        )
+        .optional()?;
+    row.map(decode_session_record).transpose()
+}
+
 impl SqliteStore {
     pub(super) fn list_sessions_sql(
         &self,
@@ -129,28 +156,7 @@ impl SqliteStore {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<SessionRecord>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT
-                    session_id,
-                    vendor,
-                    workspace,
-                    description,
-                    supports_claude_channel,
-                    mode,
-                    registered_at_ms,
-                    last_seen_at_ms,
-                    conversation_id,
-                    metadata_json,
-                    exited_at_ms
-                 FROM sessions
-                 WHERE session_id = ?1",
-                params![session_id.as_str()],
-                RawSessionRow::from_row,
-            )
-            .optional()?;
-        row.map(decode_session_record).transpose()
+        get_session_in_conn(&self.conn, session_id)
     }
 
     pub(super) fn verify_session_secret_sql(

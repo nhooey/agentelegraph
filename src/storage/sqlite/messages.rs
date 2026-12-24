@@ -5,16 +5,19 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
-    AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow,
-    DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageBody, MessageHistoryQuery,
-    MessageId, MessageRecord, RedeliveryPolicy, SendMessageInput, SessionId, TimestampMs,
-    WaitingRequestRow, classify_stored_recipient_status, elapsed_ms_since, is_ack_lease_expired,
-    next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note, validate_ack_parts,
-    validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
+    AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, AlertDecision, AlertSweepKind,
+    AlertSweepOutcome, ConversationActivityRow, DeliveryState, DeliveryStatus, DomainError,
+    IdempotencyKey, MessageBody, MessageHistoryQuery, MessageId, MessageRecord, RedeliveryPolicy,
+    SendMessageInput, SessionId, SuppressedAlert, TimestampMs, WaitingRequestRow,
+    classify_live_session_status, classify_stored_recipient_status, decide_unread_alert,
+    elapsed_ms_since, is_ack_lease_expired, next_ack_deadline_on_ack, normalize_optional_text,
+    validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
+    validate_send_ack_lease,
 };
-use crate::storage::{StorageError, StoredMessage};
+use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
 
 use super::SqliteStore;
+use super::sessions::get_session_in_conn;
 
 pub(super) fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainError> {
     let parsed = raw
@@ -774,143 +777,30 @@ impl SqliteStore {
         &mut self,
         input: SendMessageInput,
     ) -> Result<StoredMessage, StorageError> {
-        let body = MessageBody::parse(&input.body)?;
-        let thread_id = normalize_optional_text(input.thread_id.as_deref());
-        let ack_timeout_seconds =
-            validate_send_ack_lease(input.require_ack, input.ack_timeout_seconds)?;
-        let ack_timeout_sql =
-            ack_timeout_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
-        let metadata_json = serde_json::to_string(&input.metadata)?;
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        if let Some(ref key) = input.idempotency_key
-            && let Some(existing_row) = tx
-                .query_row(
-                    "SELECT
-                        id,
-                        from_session,
-                        to_session,
-                        thread_id,
-                        idempotency_key,
-                        body,
-                        metadata_json,
-                        delivery_state,
-                        created_at_ms,
-                        delivered_at_ms,
-                        revoked_at_ms,
-                        ack_state,
-                        ack_updated_at_ms,
-                        ack_note,
-                        require_ack,
-                        ack_timeout_seconds,
-                        ack_deadline_at_ms,
-                        delivery_attempts,
-                        unread_alert_at_ms,
-                        unread_alert_sent_at_ms,
-                        ack_expiry_alert_sent_at_ms
-                     FROM messages
-                     WHERE from_session = ?1 AND idempotency_key = ?2
-                     LIMIT 1",
-                    params![input.from_session.as_str(), key.as_str()],
-                    RawFullMessageRow::from_row,
-                )
-                .optional()?
-        {
-            let existing = existing_row.into_record()?;
-            if existing.matches_idempotent_send(
-                &input.to_session,
-                &body,
-                thread_id.as_deref(),
-                input.require_ack,
-                ack_timeout_seconds,
-            ) {
-                return Ok(StoredMessage {
-                    message: existing,
-                    deduplicated: true,
-                });
-            }
-            return Err(StorageError::Domain(DomainError::IdempotencyConflict {
-                idempotency_key: key.clone(),
-                existing_message_id: existing.id,
-            }));
-        }
-
-        let target_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM sessions WHERE session_id = ?1",
-                params![input.to_session.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if target_exists.is_none() {
-            return Err(StorageError::Domain(DomainError::UnknownTargetSession {
-                target: input.to_session,
-            }));
-        }
-
-        tx.execute(
-            "INSERT INTO messages (
-                from_session,
-                to_session,
-                thread_id,
-                idempotency_key,
-                body,
-                metadata_json,
-                delivery_state,
-                created_at_ms,
-                delivered_at_ms,
-                require_ack,
-                ack_timeout_seconds,
-                ack_deadline_at_ms,
-                delivery_attempts,
-                unread_alert_at_ms,
-                unread_alert_sent_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, NULL, ?8, ?9, NULL, 0, ?10, NULL)",
-            params![
-                input.from_session.as_str(),
-                input.to_session.as_str(),
-                thread_id.as_deref(),
-                input.idempotency_key.as_ref().map(IdempotencyKey::as_str),
-                body.as_str(),
-                &metadata_json,
-                input.now.as_i64(),
-                i64::from(input.require_ack),
-                ack_timeout_sql,
-                input.unread_alert_at.map(TimestampMs::as_i64),
-            ],
-        )?;
-
-        let row_id = tx.last_insert_rowid();
+        let stored = insert_message_in_tx(&tx, input)?;
         tx.commit()?;
+        Ok(stored)
+    }
 
-        Ok(StoredMessage {
-            message: MessageRecord {
-                id: MessageId::new(row_id)?,
-                from_session: input.from_session,
-                to_session: input.to_session,
-                thread_id,
-                idempotency_key: input.idempotency_key,
-                body: body.into_inner(),
-                metadata: input.metadata,
-                status: DeliveryStatus::Pending,
-                created_at: input.now,
-                ack_state: AckState::Unacked,
-                ack_updated_at_ms: None,
-                ack_note: None,
-                require_ack: input.require_ack,
-                ack_timeout_seconds,
-                ack_deadline_at_ms: None,
-                delivery_attempts: 0,
-                ack_expired: false,
-                unread_alert_at: input.unread_alert_at,
-                unread_alert_sent_at: None,
-                ack_expiry_alert_sent_at: None,
-            },
-            deduplicated: false,
-        })
+    pub(super) fn send_messages_batch_sql(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stored = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            stored.push(insert_message_in_tx(&tx, input)?);
+        }
+        tx.commit()?;
+        Ok(stored)
     }
 
     pub(super) fn drain_unread_sql(
@@ -1387,45 +1277,10 @@ impl SqliteStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let due_rows: Vec<RawFullMessageRow> = {
-            let mut stmt = tx.prepare(SQL_SELECT_DUE_ACK_EXPIRY_ALERTS)?;
-            let mapped = stmt.query_map(
-                params![now.as_i64(), limit_i64],
-                RawFullMessageRow::from_row,
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let claimed: Vec<MessageRecord> = due_rows
-            .into_iter()
-            .map(|row| {
-                let mut record = row.into_record()?;
-                record.ack_expiry_alert_sent_at = Some(now);
-                Ok(record)
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-
-        if !claimed.is_empty() {
-            let mut update = tx.prepare(
-                "UPDATE messages
-                 SET ack_expiry_alert_sent_at_ms = ?1
-                 WHERE id = ?2
-                   AND delivery_state = 'delivered'
-                   AND require_ack = 1
-                   AND ack_state = 'started'
-                   AND ack_expiry_alert_sent_at_ms IS NULL",
-            )?;
-            for msg in &claimed {
-                update.execute(params![now.as_i64(), msg.id.as_i64()])?;
-            }
-        }
-
+        let claimed = claim_due_alerts_in_tx(&tx, AlertSweepKind::AckExpiry, now, limit)?;
         tx.commit()?;
         Ok(claimed)
     }
@@ -1438,44 +1293,275 @@ impl SqliteStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = claim_due_alerts_in_tx(&tx, AlertSweepKind::UnreadTimeout, now, limit)?;
+        tx.commit()?;
+        Ok(claimed)
+    }
 
+    pub(super) fn claim_and_enqueue_due_alerts_sql(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        if ctx.limit == 0 {
+            return Ok(AlertSweepOutcome::default());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let due_rows: Vec<RawFullMessageRow> = {
-            let mut stmt = tx.prepare(SQL_SELECT_DUE_UNREAD_ALERTS)?;
-            let mapped = stmt.query_map(
-                params![now.as_i64(), limit_i64],
-                RawFullMessageRow::from_row,
-            )?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
+        let claimed = claim_due_alerts_in_tx(&tx, kind, ctx.now, ctx.limit)?;
+        let claimed_count = claimed.len();
+        let mut enqueued = Vec::with_capacity(claimed_count);
+        let mut suppressed = Vec::new();
 
-        let claimed: Vec<MessageRecord> = due_rows
-            .into_iter()
-            .map(|row| {
-                let mut record = row.into_record()?;
-                record.unread_alert_sent_at = Some(now);
-                Ok(record)
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
+        for original in claimed {
+            kind.assert_claimed(&original, ctx.now);
 
-        if !claimed.is_empty() {
-            let mut update = tx.prepare(
+            let sender = get_session_in_conn(&tx, &original.from_session)?;
+            let sender_has_listener = ctx.active_listeners.contains(&original.from_session);
+            match decide_unread_alert(
+                &original,
+                sender.as_ref(),
+                sender_has_listener,
+                ctx.now,
+                ctx.session_ttl_seconds,
+            ) {
+                AlertDecision::Suppress(reason) => {
+                    suppressed.push(SuppressedAlert {
+                        original_message_id: original.id,
+                        from_session: original.from_session,
+                        to_session: original.to_session,
+                        reason,
+                    });
+                    continue;
+                }
+                AlertDecision::Enqueue => {}
+            }
+
+            let recipient = get_session_in_conn(&tx, &original.to_session)?;
+            let recipient_status = classify_live_session_status(
+                recipient.as_ref(),
+                ctx.active_listeners.contains(&original.to_session),
+                ctx.now,
+                ctx.session_ttl_seconds,
+            );
+            let alert_input = kind.build_input(&original, recipient_status, ctx.now)?;
+            let stored = insert_message_in_tx(&tx, alert_input)?;
+            kind.assert_stored(&stored.message);
+            debug_assert!(
+                !stored.deduplicated,
+                "synthetic broker alert must never collide on idempotency_key"
+            );
+            enqueued.push(stored.message);
+        }
+
+        tx.commit()?;
+        Ok(AlertSweepOutcome {
+            claimed_count,
+            enqueued,
+            suppressed,
+        })
+    }
+}
+
+fn claim_due_alerts_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: AlertSweepKind,
+    now: TimestampMs,
+    limit: usize,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let select_sql = match kind {
+        AlertSweepKind::UnreadTimeout => SQL_SELECT_DUE_UNREAD_ALERTS,
+        AlertSweepKind::AckExpiry => SQL_SELECT_DUE_ACK_EXPIRY_ALERTS,
+    };
+
+    let due_rows: Vec<RawFullMessageRow> = {
+        let mut stmt = tx.prepare(select_sql)?;
+        let mapped = stmt.query_map(
+            params![now.as_i64(), limit_i64],
+            RawFullMessageRow::from_row,
+        )?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let claimed: Vec<MessageRecord> = due_rows
+        .into_iter()
+        .map(|row| {
+            let mut record = row.into_record()?;
+            match kind {
+                AlertSweepKind::UnreadTimeout => record.unread_alert_sent_at = Some(now),
+                AlertSweepKind::AckExpiry => record.ack_expiry_alert_sent_at = Some(now),
+            }
+            Ok(record)
+        })
+        .collect::<Result<Vec<_>, StorageError>>()?;
+
+    if !claimed.is_empty() {
+        let update_sql = match kind {
+            AlertSweepKind::UnreadTimeout => {
                 "UPDATE messages
                  SET unread_alert_sent_at_ms = ?1
                  WHERE id = ?2
                    AND delivery_state = 'pending'
-                   AND unread_alert_sent_at_ms IS NULL",
-            )?;
-            for msg in &claimed {
-                update.execute(params![now.as_i64(), msg.id.as_i64()])?;
+                   AND unread_alert_sent_at_ms IS NULL"
             }
+            AlertSweepKind::AckExpiry => {
+                "UPDATE messages
+                 SET ack_expiry_alert_sent_at_ms = ?1
+                 WHERE id = ?2
+                   AND delivery_state = 'delivered'
+                   AND require_ack = 1
+                   AND ack_state = 'started'
+                   AND ack_expiry_alert_sent_at_ms IS NULL"
+            }
+        };
+        let mut update = tx.prepare(update_sql)?;
+        for msg in &claimed {
+            update.execute(params![now.as_i64(), msg.id.as_i64()])?;
         }
-
-        tx.commit()?;
-        Ok(claimed)
     }
+
+    Ok(claimed)
+}
+
+fn insert_message_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: SendMessageInput,
+) -> Result<StoredMessage, StorageError> {
+    let body = MessageBody::parse(&input.body)?;
+    let thread_id = normalize_optional_text(input.thread_id.as_deref());
+    let ack_timeout_seconds =
+        validate_send_ack_lease(input.require_ack, input.ack_timeout_seconds)?;
+    let ack_timeout_sql = ack_timeout_seconds.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX));
+    let metadata_json = serde_json::to_string(&input.metadata)?;
+
+    if let Some(ref key) = input.idempotency_key
+        && let Some(existing_row) = tx
+            .query_row(
+                "SELECT
+                    id,
+                    from_session,
+                    to_session,
+                    thread_id,
+                    idempotency_key,
+                    body,
+                    metadata_json,
+                    delivery_state,
+                    created_at_ms,
+                    delivered_at_ms,
+                    revoked_at_ms,
+                    ack_state,
+                    ack_updated_at_ms,
+                    ack_note,
+                    require_ack,
+                    ack_timeout_seconds,
+                    ack_deadline_at_ms,
+                    delivery_attempts,
+                    unread_alert_at_ms,
+                    unread_alert_sent_at_ms,
+                    ack_expiry_alert_sent_at_ms
+                 FROM messages
+                 WHERE from_session = ?1 AND idempotency_key = ?2
+                 LIMIT 1",
+                params![input.from_session.as_str(), key.as_str()],
+                RawFullMessageRow::from_row,
+            )
+            .optional()?
+    {
+        let existing = existing_row.into_record()?;
+        if existing.matches_idempotent_send(
+            &input.to_session,
+            &body,
+            thread_id.as_deref(),
+            input.require_ack,
+            ack_timeout_seconds,
+        ) {
+            return Ok(StoredMessage {
+                message: existing,
+                deduplicated: true,
+            });
+        }
+        return Err(StorageError::Domain(DomainError::IdempotencyConflict {
+            idempotency_key: key.clone(),
+            existing_message_id: existing.id,
+        }));
+    }
+
+    let target_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE session_id = ?1",
+            params![input.to_session.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if target_exists.is_none() {
+        return Err(StorageError::Domain(DomainError::UnknownTargetSession {
+            target: input.to_session,
+        }));
+    }
+
+    tx.execute(
+        "INSERT INTO messages (
+            from_session,
+            to_session,
+            thread_id,
+            idempotency_key,
+            body,
+            metadata_json,
+            delivery_state,
+            created_at_ms,
+            delivered_at_ms,
+            require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms,
+            delivery_attempts,
+            unread_alert_at_ms,
+            unread_alert_sent_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, NULL, ?8, ?9, NULL, 0, ?10, NULL)",
+        params![
+            input.from_session.as_str(),
+            input.to_session.as_str(),
+            thread_id.as_deref(),
+            input.idempotency_key.as_ref().map(IdempotencyKey::as_str),
+            body.as_str(),
+            &metadata_json,
+            input.now.as_i64(),
+            i64::from(input.require_ack),
+            ack_timeout_sql,
+            input.unread_alert_at.map(TimestampMs::as_i64),
+        ],
+    )?;
+
+    let row_id = tx.last_insert_rowid();
+
+    Ok(StoredMessage {
+        message: MessageRecord {
+            id: MessageId::new(row_id)?,
+            from_session: input.from_session,
+            to_session: input.to_session,
+            thread_id,
+            idempotency_key: input.idempotency_key,
+            body: body.into_inner(),
+            metadata: input.metadata,
+            status: DeliveryStatus::Pending,
+            created_at: input.now,
+            ack_state: AckState::Unacked,
+            ack_updated_at_ms: None,
+            ack_note: None,
+            require_ack: input.require_ack,
+            ack_timeout_seconds,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 0,
+            ack_expired: false,
+            unread_alert_at: input.unread_alert_at,
+            unread_alert_sent_at: None,
+            ack_expiry_alert_sent_at: None,
+        },
+        deduplicated: false,
+    })
 }
