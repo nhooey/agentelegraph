@@ -64,14 +64,15 @@ pub fn build_send_params(
         || !args.exclude_sessions.is_empty()
         || args.include_self;
 
+    let has_explicit_body = args.stdin || args.body_flag.is_some();
     let (to_session, positional_body) = if has_filter_facets {
-        if args.body_positional.is_some() && args.to_session.is_some() {
+        if args.to_session.is_some() && (args.body_positional.is_some() || has_explicit_body) {
             return Err(
                 "cannot combine positional <to_session> with --to-filter / --filter-* flags"
                     .to_owned(),
             );
         }
-        // When filtering, a single positional argument is interpreted as the message body.
+        // When filtering without `--body` or `--stdin`, a single positional argument is interpreted as the message body.
         (
             None,
             args.body_positional
@@ -157,6 +158,7 @@ fn apply_filter_facet_overrides(
 pub fn format_send_response(
     resp: &SendMessageResponse,
     body: &str,
+    thread_id: Option<&str>,
     display: &DisplayFormat,
     target: RenderTarget,
     now: Option<TimestampMs>,
@@ -164,6 +166,12 @@ pub fn format_send_response(
     let mut sections: Vec<String> = Vec::new();
 
     if let Some(ref msg) = resp.message {
+        if let Some(ref reply) = resp.reply
+            && reply.body.is_none()
+            && let Some(rendered) = resp.rendered.as_deref()
+        {
+            return rendered.to_owned();
+        }
         let mut confirmation = format_outbound_confirmation_with_style(
             &display.outbound_prefix,
             msg.to_session.as_str(),
@@ -204,6 +212,29 @@ pub fn format_send_response(
         } else if resp.reply_timed_out {
             sections.push("Timed out waiting for a reply.".to_owned());
         }
+    } else if resp.dry_run {
+        let matched = resp.matched_sessions.as_deref().unwrap_or(&[]);
+        let items: Vec<MultiRecipientItem<'_>> = matched
+            .iter()
+            .map(|id| MultiRecipientItem {
+                session_id: id.as_str(),
+                message_id: None,
+            })
+            .collect();
+        sections.push(format_multi_message_card(
+            &MultiMessageCard {
+                prefix: &display.outbound_prefix,
+                recipients: &items,
+                thread_id,
+                body,
+                dry_run: true,
+            },
+            &CardRenderContext {
+                fmt: display,
+                target,
+                terminal_width: None,
+            },
+        ));
     } else if let Some(ref deliveries) = resp.deliveries {
         let items: Vec<MultiRecipientItem<'_>> = deliveries
             .iter()
@@ -214,7 +245,8 @@ pub fn format_send_response(
             .collect();
         let thread = deliveries
             .first()
-            .and_then(|d| d.message.thread_id.as_deref());
+            .and_then(|d| d.message.thread_id.as_deref())
+            .or(thread_id);
         sections.push(format_multi_message_card(
             &MultiMessageCard {
                 prefix: &display.outbound_prefix,
@@ -234,29 +266,6 @@ pub fn format_send_response(
                 sections.push(warning.clone());
             }
         }
-    } else if resp.dry_run {
-        let matched = resp.matched_sessions.as_deref().unwrap_or(&[]);
-        let items: Vec<MultiRecipientItem<'_>> = matched
-            .iter()
-            .map(|id| MultiRecipientItem {
-                session_id: id.as_str(),
-                message_id: None,
-            })
-            .collect();
-        sections.push(format_multi_message_card(
-            &MultiMessageCard {
-                prefix: &display.outbound_prefix,
-                recipients: &items,
-                thread_id: None,
-                body,
-                dry_run: true,
-            },
-            &CardRenderContext {
-                fmt: display,
-                target,
-                terminal_width: None,
-            },
-        ));
     } else if let Some(rendered) = resp.rendered.as_deref() {
         sections.push(rendered.to_owned());
     }
@@ -325,6 +334,7 @@ pub async fn run(
                 format_send_response(
                     payload,
                     &params.body,
+                    params.thread_id.as_deref(),
                     &effective.config.display,
                     target,
                     now
@@ -463,9 +473,180 @@ mod tests {
             echo_rendered: false,
             rendered: None,
         };
-        let rendered =
-            format_send_response(&resp, "ping", &display, RenderTarget::Plain, Some(now));
+        let rendered = format_send_response(
+            &resp,
+            "ping",
+            Some("Ping"),
+            &display,
+            RenderTarget::Plain,
+            Some(now),
+        );
         assert!(rendered.contains("peer"));
         assert!(rendered.contains("pong!"));
+    }
+
+    #[test]
+    fn build_send_params_rejects_to_session_combined_with_filters_across_all_body_modes() {
+        let positional = SendCliArgs {
+            to_session: Some("peer-1".to_owned()),
+            body_positional: Some("hello".to_owned()),
+            filter_vendor: vec!["codex".to_owned()],
+            ..SendCliArgs::default()
+        };
+        assert!(
+            build_send_params(&positional, None, None, None)
+                .unwrap_err()
+                .contains("cannot combine positional <to_session>")
+        );
+
+        let body_flag = SendCliArgs {
+            to_session: Some("peer-1".to_owned()),
+            body_flag: Some("hello".to_owned()),
+            filter_vendor: vec!["codex".to_owned()],
+            ..SendCliArgs::default()
+        };
+        assert!(
+            build_send_params(&body_flag, None, None, None)
+                .unwrap_err()
+                .contains("cannot combine positional <to_session>")
+        );
+
+        let stdin_mode = SendCliArgs {
+            to_session: Some("peer-1".to_owned()),
+            stdin: true,
+            filter_vendor: vec!["codex".to_owned()],
+            ..SendCliArgs::default()
+        };
+        assert!(
+            build_send_params(&stdin_mode, Some("hello".to_owned()), None, None)
+                .unwrap_err()
+                .contains("cannot combine positional <to_session>")
+        );
+
+        let valid_body_flag = SendCliArgs {
+            body_flag: Some("broadcast via flag".to_owned()),
+            filter_vendor: vec!["codex".to_owned()],
+            ..SendCliArgs::default()
+        };
+        let params = build_send_params(&valid_body_flag, None, None, None).unwrap();
+        assert!(params.to_session.is_none());
+        assert_eq!(params.body, "broadcast via flag");
+
+        let valid_stdin = SendCliArgs {
+            stdin: true,
+            filter_vendor: vec!["codex".to_owned()],
+            ..SendCliArgs::default()
+        };
+        let params = build_send_params(
+            &valid_stdin,
+            Some("broadcast via stdin".to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(params.to_session.is_none());
+        assert_eq!(params.body, "broadcast via stdin");
+    }
+
+    #[test]
+    fn format_send_response_renders_dry_run_ahead_of_deliveries_and_preserves_thread() {
+        let display = agentelegraph::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let resp = SendMessageResponse {
+            message: None,
+            pushed_via_claude_channel: None,
+            recipient_status: None,
+            recipient_last_seen_at: None,
+            recipient_warning: None,
+            deliveries: Some(Vec::new()),
+            matched_sessions: Some(vec![
+                SessionId::parse("peer-a").unwrap(),
+                SessionId::parse("peer-b").unwrap(),
+            ]),
+            recipients_count: Some(2),
+            dry_run: true,
+            deduplicated: false,
+            reply: None,
+            reply_timed_out: false,
+            echo_rendered: false,
+            rendered: None,
+        };
+        let rendered = format_send_response(
+            &resp,
+            "preview text",
+            Some("DryThread"),
+            &display,
+            RenderTarget::Plain,
+            None,
+        );
+        assert!(rendered.contains("[dry-run]"), "got: {rendered}");
+        assert!(rendered.contains("DryThread"), "got: {rendered}");
+        assert!(rendered.contains("Matched:"), "got: {rendered}");
+        assert!(rendered.contains("peer-a"), "got: {rendered}");
+        assert!(rendered.contains("peer-b"), "got: {rendered}");
+        assert!(rendered.contains("preview text"), "got: {rendered}");
+    }
+
+    #[test]
+    fn format_send_response_falls_back_to_rendered_for_metadata_only_reply() {
+        let display = agentelegraph::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let now = TimestampMs::new(1_700_000_005_000).unwrap();
+        let sent = SentMessageSummary {
+            id: MessageId::new(10).unwrap(),
+            from_session: SessionId::parse("codex-me").unwrap(),
+            to_session: SessionId::parse("peer").unwrap(),
+            thread_id: Some("Ping".to_owned()),
+            idempotency_key: None,
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Pending,
+            created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+        };
+        let metadata_only_reply = WaitMessageItem {
+            id: MessageId::new(11).unwrap(),
+            from_session: SessionId::parse("peer").unwrap(),
+            to_session: SessionId::parse("codex-me").unwrap(),
+            thread_id: Some("Ping".to_owned()),
+            body: None,
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::Delivered { at: now },
+            created_at: TimestampMs::new(1_700_000_002_000).unwrap(),
+            require_ack: false,
+            ack_deadline_at_ms: None,
+            delivery_attempts: 1,
+        };
+        let expected_rendered = "📤 ❯❯❯ 🤖·`peer`  🧵·\"Ping\"  🔖·`10`\n\n📩 ❮❮❮ 🤖·`peer`  🧵·\"Ping\"  🔖·`11`\n> pong from metadata_only";
+        let resp = SendMessageResponse {
+            message: Some(sent),
+            pushed_via_claude_channel: Some(false),
+            recipient_status: Some(RecipientStatus::Listening),
+            recipient_last_seen_at: Some(now),
+            recipient_warning: None,
+            deliveries: None,
+            matched_sessions: None,
+            recipients_count: None,
+            dry_run: false,
+            deduplicated: false,
+            reply: Some(metadata_only_reply),
+            reply_timed_out: false,
+            echo_rendered: true,
+            rendered: Some(expected_rendered.to_owned()),
+        };
+        let rendered = format_send_response(
+            &resp,
+            "ping",
+            Some("Ping"),
+            &display,
+            RenderTarget::Plain,
+            Some(now),
+        );
+        assert_eq!(rendered, expected_rendered);
     }
 }

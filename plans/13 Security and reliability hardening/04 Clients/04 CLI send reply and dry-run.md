@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - atomic-batch-and-wal-hardening
 touches:

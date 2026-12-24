@@ -419,8 +419,13 @@ pub struct SendCommandArgs {
         value_name = "STATUS"
     )]
     pub(super) filter_status: Vec<RecipientStatusArg>,
-    /// Session ID to exclude from filtered sends (repeatable).
-    #[arg(long = "exclude-session", value_name = "SESSION_ID")]
+    /// Session ID to exclude from filtered sends (repeatable or comma-delimited).
+    #[arg(
+        long = "exclude-session",
+        alias = "exclude-sessions",
+        value_delimiter = ',',
+        value_name = "SESSION_ID"
+    )]
     pub(super) exclude_sessions: Vec<String>,
     /// Include the caller's own session in filtered sends (`exclude_self: false`).
     #[arg(long = "include-self")]

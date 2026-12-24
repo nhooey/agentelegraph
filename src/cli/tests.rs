@@ -198,6 +198,22 @@ fn cli_scopes_server_overrides_per_subcommand() {
         ])
         .is_ok()
     );
+    for flag in ["--exclude-session", "--exclude-sessions"] {
+        let parsed = Cli::try_parse_from([
+            "agentelegraph",
+            "send",
+            "hello",
+            flag,
+            "a,b",
+            "--max-recipients",
+            "2",
+        ])
+        .unwrap();
+        let Some(Command::Send(send_cmd)) = parsed.command else {
+            panic!("expected send command");
+        };
+        assert_eq!(send_cmd.exclude_sessions, vec!["a", "b"]);
+    }
     assert!(
         Cli::try_parse_from([
             "agentelegraph",
