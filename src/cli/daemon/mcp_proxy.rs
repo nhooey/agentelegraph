@@ -1,8 +1,9 @@
 use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment};
+use agentelegraph::hooks::antigravity::detect_agy_version;
 use agentelegraph::proxy::state::ProxyRetryPolicy;
-use agentelegraph::proxy::{ProxyEndpoint, run_stdio_proxy};
+use agentelegraph::proxy::{ProxyEndpoint, ProxyRuntimeConfig, run_stdio_proxy};
 
 use crate::cli::BrokerUrlArgs;
 
@@ -27,8 +28,10 @@ pub async fn run(broker: &BrokerUrlArgs, reconnect_timeout_seconds: Option<u64>)
 
     let endpoint = ProxyEndpoint::from_socket_addr(bind_addr, &effective.config.server.mcp_path);
     let retry_policy = ProxyRetryPolicy::from_config(&effective.config.proxy);
+    let runtime_config =
+        ProxyRuntimeConfig::from_startup(effective.config.display.clone(), detect_agy_version());
 
-    match run_stdio_proxy(endpoint, retry_policy).await {
+    match run_stdio_proxy(endpoint, retry_policy, runtime_config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("mcp-proxy error: {err}");

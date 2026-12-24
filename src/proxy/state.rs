@@ -8,6 +8,13 @@ use serde_json::{Map, Value, json};
 use crate::client::mcp::unwrap_tool_call_result;
 use crate::config::ProxyConfig;
 use crate::core::IdempotencyKey;
+use crate::hooks::patch::{
+    McpToolKind, PreToolUsePatchContext, apply_tool_input_patch, compute_tool_input_patch,
+};
+use crate::hooks::state_store::SessionCredentialRecord;
+
+/// Maximum number of reconnect/retry attempts for a single proxy request or SSE recovery episode.
+pub const MAX_RECONNECT_ATTEMPTS: u32 = 8;
 
 /// Reconnect timeout and exponential backoff bounds for broker recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +154,7 @@ impl UpstreamFailure {
                 self,
                 Self::PreConnect { .. }
                     | Self::MidFlightDisconnect { .. }
+                    | Self::Timeout { .. }
                     | Self::HttpStatus {
                         status_code: 404 | 502 | 503,
                         ..
@@ -168,6 +176,19 @@ impl UpstreamFailure {
                     status_code: 404 | 502 | 503,
                     ..
                 }
+        )
+    }
+
+    /// Returns `true` when this failure is a permanent HTTP 4xx client error
+    /// (anything in `400..500` other than session-not-found `404`, timeout `408`, or rate-limit `429`).
+    #[must_use]
+    pub const fn is_permanent_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus { status_code, .. }
+                if *status_code >= 400
+                    && *status_code < 500
+                    && !matches!(*status_code, 404 | 408 | 429)
         )
     }
 
@@ -413,6 +434,157 @@ impl SessionIdentity {
         }
     }
 
+    /// Merges a [`SessionCredentialRecord`] from `state_store` without overwriting
+    /// live fields already observed on the connection.
+    pub fn merge_credential_record(&mut self, record: &SessionCredentialRecord) {
+        self.merge_cached_credentials(
+            record.session_id.as_deref(),
+            record.session_secret.as_deref(),
+        );
+        if self.vendor.is_none()
+            && let Some(vendor) = non_empty(record.vendor.as_deref())
+        {
+            self.vendor = Some(vendor.to_owned());
+        }
+        if self.workspace.is_none()
+            && let Some(workspace) = non_empty(record.workspace.as_deref())
+        {
+            self.workspace = Some(workspace.to_owned());
+        }
+        if self.mode.is_none()
+            && let Some(mode) = non_empty(record.mode.as_deref())
+        {
+            self.mode = Some(mode.to_owned());
+        }
+    }
+
+    /// Captures session metadata (`vendor`, `workspace`, `description`, `mode`,
+    /// `supports_claude_channel`) for `self.session_id` from a `query { view: "sessions" }`
+    /// response so HTTP-pre-registered sessions can re-register cleanly after restart.
+    pub fn observe_query_session_response(&mut self, tool_result: &Value) {
+        let Some(target_sid) = self.session_id.as_deref() else {
+            return;
+        };
+        let Ok(payload) = unwrap_tool_call_result(tool_result) else {
+            return;
+        };
+        let Some(items) = payload.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        let Some(entry) = items
+            .iter()
+            .find(|item| item.get("session_id").and_then(Value::as_str) == Some(target_sid))
+        else {
+            return;
+        };
+        if self.vendor.is_none() {
+            update_opt_string(&mut self.vendor, entry.get("vendor"));
+        }
+        if self.workspace.is_none() {
+            update_opt_string(&mut self.workspace, entry.get("workspace"));
+        }
+        if self.description.is_none() {
+            update_opt_string(&mut self.description, entry.get("description"));
+        }
+        if self.mode.is_none() {
+            update_opt_string(&mut self.mode, entry.get("mode"));
+        }
+        if self.supports_claude_channel.is_none()
+            && let Some(flag) = entry
+                .get("supports_claude_channel")
+                .and_then(Value::as_bool)
+        {
+            self.supports_claude_channel = Some(flag);
+        }
+    }
+
+    /// Injects cached caller identity and `session_secret` across all six MCP tools
+    /// (`register`, `wait`, `send`, `revoke`, `ack`, `query`), strictly guarded by exact
+    /// `session_id` ownership, and deducts `elapsed_for_wait` from finite `wait` timeouts.
+    #[must_use]
+    pub fn apply_tool_credentials(
+        &self,
+        tool_name: &str,
+        original_args: &Value,
+        fallback_record: Option<&SessionCredentialRecord>,
+        elapsed_for_wait: Option<Duration>,
+    ) -> Value {
+        let mut map = original_args.as_object().cloned().unwrap_or_default();
+        let Some(tool) = McpToolKind::from_tool_name(tool_name) else {
+            return Value::Object(map);
+        };
+
+        if tool == McpToolKind::Wait
+            && let Some(elapsed) = elapsed_for_wait
+        {
+            let orig_timeout = map.get("timeout_seconds").and_then(Value::as_i64);
+            if let Some(adjusted) = remaining_wait_timeout_seconds(orig_timeout, elapsed) {
+                map.insert("timeout_seconds".to_owned(), json!(adjusted));
+            }
+        }
+
+        let explicit_target = extract_explicit_tool_session(tool_name, original_args);
+
+        let matching_fallback = fallback_record.filter(|rec| {
+            let Some(rec_sid) = non_empty(rec.session_id.as_deref()) else {
+                return false;
+            };
+            match (&self.session_id, explicit_target) {
+                (Some(bound_sid), _) => bound_sid == rec_sid,
+                (None, Some(target)) => target == rec_sid,
+                (None, None) => true,
+            }
+        });
+
+        let effective_session_id = self
+            .session_id
+            .as_deref()
+            .or_else(|| matching_fallback.and_then(|r| r.session_id.as_deref()));
+
+        // Exact session_id ownership guard: never inject credentials or registration defaults
+        // when the tool call explicitly targets a different session.
+        if let (Some(target), Some(owner)) = (explicit_target, non_empty(effective_session_id))
+            && target != owner
+        {
+            return Value::Object(map);
+        }
+
+        let effective_secret = self
+            .session_secret
+            .as_deref()
+            .or_else(|| matching_fallback.and_then(|r| r.session_secret.as_deref()));
+        let effective_vendor = self
+            .vendor
+            .as_deref()
+            .or_else(|| matching_fallback.and_then(|r| r.vendor.as_deref()));
+        let effective_workspace = self
+            .workspace
+            .as_deref()
+            .or_else(|| matching_fallback.and_then(|r| r.workspace.as_deref()));
+        let effective_mode = self
+            .mode
+            .as_deref()
+            .or_else(|| matching_fallback.and_then(|r| r.mode.as_deref()));
+
+        let ctx = PreToolUsePatchContext {
+            session_id: effective_session_id,
+            session_secret: effective_secret,
+            vendor: effective_vendor,
+            workspace: effective_workspace,
+            mode: effective_mode,
+            ..PreToolUsePatchContext::default()
+        };
+
+        let patch = compute_tool_input_patch(tool, &map, &ctx);
+        let mut patched = apply_tool_input_patch(&map, patch).unwrap_or(map);
+
+        if tool == McpToolKind::Wait && elapsed_for_wait.is_some() {
+            insert_if_missing(&mut patched, "description", self.description.as_deref());
+        }
+
+        Value::Object(patched)
+    }
+
     /// Builds `register` tool arguments for re-binding or re-registering after a broker restart.
     ///
     /// Returns `None` when `vendor` and `workspace` have not been observed yet (for example,
@@ -441,25 +613,6 @@ impl SessionIdentity {
         }
         Some(Value::Object(map))
     }
-
-    /// Rewrites `wait` arguments for a post-restart resume:
-    /// adjusts finite `timeout_seconds` by `elapsed` and fills missing identity fields
-    /// so the resumed call authenticates and re-binds cleanly on a fresh `Mcp-Session-Id`.
-    #[must_use]
-    pub fn rewrite_wait_arguments(&self, original_args: &Value, elapsed: Duration) -> Value {
-        let mut map = original_args.as_object().cloned().unwrap_or_default();
-        let orig_timeout = map.get("timeout_seconds").and_then(Value::as_i64);
-        if let Some(adjusted) = remaining_wait_timeout_seconds(orig_timeout, elapsed) {
-            map.insert("timeout_seconds".to_owned(), json!(adjusted));
-        }
-        insert_if_missing(&mut map, "session_id", self.session_id.as_deref());
-        insert_if_missing(&mut map, "session_secret", self.session_secret.as_deref());
-        insert_if_missing(&mut map, "vendor", self.vendor.as_deref());
-        insert_if_missing(&mut map, "workspace", self.workspace.as_deref());
-        insert_if_missing(&mut map, "description", self.description.as_deref());
-        insert_if_missing(&mut map, "mode", self.mode.as_deref());
-        Value::Object(map)
-    }
 }
 
 /// Active downstream JSON-RPC request tracked for `notifications/cancelled` forwarding
@@ -478,7 +631,37 @@ pub struct ProxyState {
     pub init: Option<DownstreamInitState>,
     pub upstream_mcp_session_id: Option<String>,
     pub identity: SessionIdentity,
-    pub in_flight: BTreeMap<String, InFlightRequest>,
+    pub in_flight: BTreeMap<(String, u64), InFlightRequest>,
+}
+
+/// Extracts the explicit caller target session named in `args` for `tool_name`, if any.
+#[must_use]
+pub fn extract_explicit_tool_session<'a>(tool_name: &str, args: &'a Value) -> Option<&'a str> {
+    let map = args.as_object()?;
+    let tool = McpToolKind::from_tool_name(tool_name)?;
+    match tool {
+        McpToolKind::Register | McpToolKind::Wait | McpToolKind::Ack => {
+            non_empty(map.get("session_id").and_then(Value::as_str))
+        }
+        McpToolKind::Send | McpToolKind::Revoke => {
+            non_empty(map.get("from_session").and_then(Value::as_str))
+        }
+        McpToolKind::Query => {
+            non_empty(map.get("caller_session").and_then(Value::as_str)).or_else(|| {
+                non_empty(map.get("session_id").and_then(Value::as_str))
+                    .filter(|raw| !raw.contains('*') && !raw.contains('?'))
+            })
+        }
+    }
+}
+
+/// Returns `true` when `args` already carries a non-empty `session_secret`.
+#[must_use]
+pub fn tool_args_have_session_secret(args: &Value) -> bool {
+    args.as_object()
+        .and_then(|map| map.get("session_secret"))
+        .and_then(Value::as_str)
+        .is_some_and(|raw| !raw.trim().is_empty())
 }
 
 impl ProxyState {
@@ -530,15 +713,15 @@ impl ProxyState {
         }
     }
 
-    /// Registers an in-flight request mapped from `downstream_id` to `upstream_id`.
+    /// Registers an in-flight request mapped from `(downstream_key, instance_id)` to `upstream_id`.
     pub fn track_in_flight(
         &mut self,
         downstream_id: Value,
         upstream_id: u64,
         method: String,
         tool_name: Option<String>,
-    ) -> String {
-        let key = Self::canonical_request_key(&downstream_id);
+    ) -> (String, u64) {
+        let key = (Self::canonical_request_key(&downstream_id), upstream_id);
         self.in_flight.insert(
             key.clone(),
             InFlightRequest {
@@ -552,22 +735,25 @@ impl ProxyState {
     }
 
     /// Updates the upstream JSON-RPC ID for a tracked request when retried after reconnect.
-    pub fn update_upstream_id(&mut self, key: &str, upstream_id: u64) {
+    pub fn update_upstream_id(&mut self, key: &(String, u64), upstream_id: u64) {
         if let Some(entry) = self.in_flight.get_mut(key) {
             entry.upstream_id = upstream_id;
         }
     }
 
-    /// Removes and returns a tracked in-flight request by canonical key.
-    pub fn remove_in_flight(&mut self, key: &str) -> Option<InFlightRequest> {
+    /// Removes and returns a tracked in-flight request by its unique `(downstream_key, instance_id)`.
+    pub fn remove_in_flight(&mut self, key: &(String, u64)) -> Option<InFlightRequest> {
         self.in_flight.remove(key)
     }
 
-    /// Looks up a tracked in-flight request by its downstream JSON-RPC `id`.
+    /// Returns all tracked upstream JSON-RPC IDs matching `downstream_id`.
     #[must_use]
-    pub fn lookup_in_flight(&self, downstream_id: &Value) -> Option<&InFlightRequest> {
-        let key = Self::canonical_request_key(downstream_id);
-        self.in_flight.get(&key)
+    pub fn lookup_in_flight_upstream_ids(&self, downstream_id: &Value) -> Vec<u64> {
+        let target_key = Self::canonical_request_key(downstream_id);
+        self.in_flight
+            .iter()
+            .filter_map(|((key, _), req)| (*key == target_key).then_some(req.upstream_id))
+            .collect()
     }
 
     /// Returns all currently tracked upstream JSON-RPC request IDs.
@@ -737,25 +923,30 @@ mod tests {
             status_code: 403,
             body_preview: "forbidden".to_owned(),
         };
+        let timeout = UpstreamFailure::Timeout {
+            message: "idle read timeout".to_owned(),
+        };
 
-        // send / ack: retry ONLY on PreConnect, never mid-flight or HTTP status.
+        // send / ack: retry ONLY on PreConnect, never mid-flight, timeout, or HTTP status.
         for pre_send_tool in ["send", "ack"] {
             let policy = classify_tool_retry_policy(pre_send_tool);
             assert_eq!(policy, ToolRetryPolicy::PreSendOnly);
             assert!(pre_connect.is_retryable(policy));
             assert!(!mid_flight.is_retryable(policy));
+            assert!(!timeout.is_retryable(policy));
             assert!(!http_404.is_retryable(policy));
             assert!(!http_503.is_retryable(policy));
             assert!(!http_403.is_retryable(policy));
         }
 
-        // Idempotent / read-only tools: retry on PreConnect, MidFlightDisconnect, 404/502/503,
-        // but never on permanent 403.
+        // Idempotent / read-only tools: retry on PreConnect, MidFlightDisconnect, Timeout,
+        // and 404/502/503, but never on permanent 403.
         for safe_tool in ["wait", "register", "query", "revoke"] {
             let policy = classify_tool_retry_policy(safe_tool);
             assert_eq!(policy, ToolRetryPolicy::AlwaysRetry);
             assert!(pre_connect.is_retryable(policy));
             assert!(mid_flight.is_retryable(policy));
+            assert!(timeout.is_retryable(policy));
             assert!(http_404.is_retryable(policy));
             assert!(http_503.is_retryable(policy));
             assert!(!http_403.is_retryable(policy));
@@ -766,6 +957,7 @@ mod tests {
             assert_eq!(classify_tool_retry_policy(unknown), ToolRetryPolicy::Never);
         }
         assert!(!pre_connect.is_retryable(ToolRetryPolicy::Never));
+        assert!(!timeout.is_retryable(ToolRetryPolicy::Never));
     }
 
     #[test]
@@ -903,11 +1095,135 @@ mod tests {
         assert_eq!(rebind["session_secret"], "sec-abc-123");
         assert_eq!(rebind["supports_claude_channel"], true);
 
-        let rewritten = state
-            .identity
-            .rewrite_wait_arguments(&json!({ "timeout_seconds": 60 }), Duration::from_secs(12));
+        let rewritten = state.identity.apply_tool_credentials(
+            "wait",
+            &json!({ "timeout_seconds": 60 }),
+            None,
+            Some(Duration::from_secs(12)),
+        );
         assert_eq!(rewritten["timeout_seconds"], 48);
         assert_eq!(rewritten["session_id"], "claude-main");
         assert_eq!(rewritten["session_secret"], "sec-abc-123");
+    }
+
+    #[test]
+    fn permanent_client_error_distinguishes_non_retryable_4xx_from_404_408_429_and_5xx() {
+        for permanent in [400, 401, 403, 405, 406, 409, 422] {
+            let err = UpstreamFailure::HttpStatus {
+                status_code: permanent,
+                body_preview: String::new(),
+            };
+            assert!(
+                err.is_permanent_client_error(),
+                "expected {permanent} to be permanent"
+            );
+        }
+        for transient in [404, 408, 429, 500, 502, 503] {
+            let err = UpstreamFailure::HttpStatus {
+                status_code: transient,
+                body_preview: String::new(),
+            };
+            assert!(
+                !err.is_permanent_client_error(),
+                "expected {transient} NOT to be permanent"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_tool_credentials_injects_across_all_six_tools_with_exact_session_id_guard() {
+        let cached = SessionCredentialRecord {
+            session_id: Some("codex-1".to_owned()),
+            session_secret: Some("sec-codex-1".to_owned()),
+            vendor: Some("codex".to_owned()),
+            workspace: Some("/repo".to_owned()),
+            mode: Some("on-demand".to_owned()),
+            ..SessionCredentialRecord::default()
+        };
+        let unbound = SessionIdentity::default();
+
+        // Unbound attempt == 0 with matching explicit target across all six tools.
+        let cases = [
+            ("register", json!({"session_id": "codex-1"}), "session_id"),
+            (
+                "wait",
+                json!({"session_id": "codex-1", "timeout_seconds": 10}),
+                "session_id",
+            ),
+            (
+                "send",
+                json!({"from_session": "codex-1", "to_session": "peer", "body": "hi"}),
+                "from_session",
+            ),
+            (
+                "revoke",
+                json!({"from_session": "codex-1", "message_id": 1}),
+                "from_session",
+            ),
+            (
+                "ack",
+                json!({"session_id": "codex-1", "message_id": 1, "state": "acked"}),
+                "session_id",
+            ),
+            (
+                "query",
+                json!({"caller_session": "codex-1", "view": "sessions"}),
+                "caller_session",
+            ),
+        ];
+        for (tool, args, id_key) in cases {
+            let patched = unbound.apply_tool_credentials(tool, &args, Some(&cached), None);
+            assert_eq!(patched[id_key], "codex-1", "tool={tool}");
+            assert_eq!(patched["session_secret"], "sec-codex-1", "tool={tool}");
+        }
+
+        // Exact session_id guard: mismatched target must NEVER receive cached secret.
+        let bound = SessionIdentity {
+            session_id: Some("codex-1".to_owned()),
+            session_secret: Some("sec-codex-1".to_owned()),
+            vendor: Some("codex".to_owned()),
+            workspace: Some("/repo".to_owned()),
+            ..SessionIdentity::default()
+        };
+        let mismatched = bound.apply_tool_credentials(
+            "send",
+            &json!({"from_session": "victim", "to_session": "peer", "body": "spoof"}),
+            Some(&cached),
+            None,
+        );
+        assert!(mismatched.get("session_secret").is_none());
+        assert_eq!(mismatched["from_session"], "victim");
+
+        // Omitted target on bound proxy injects both id_field and session_secret.
+        let omitted =
+            bound.apply_tool_credentials("query", &json!({"view": "sessions"}), None, None);
+        assert_eq!(omitted["caller_session"], "codex-1");
+        assert_eq!(omitted["session_secret"], "sec-codex-1");
+    }
+
+    #[test]
+    fn in_flight_tracking_prevents_duplicate_downstream_id_collisions() {
+        let mut state = ProxyState::default();
+        let k1 = state.track_in_flight(
+            json!(42),
+            100,
+            "tools/call".to_owned(),
+            Some("wait".to_owned()),
+        );
+        let k2 = state.track_in_flight(
+            json!(42),
+            101,
+            "tools/call".to_owned(),
+            Some("query".to_owned()),
+        );
+        assert_ne!(k1, k2);
+        assert_eq!(
+            state.lookup_in_flight_upstream_ids(&json!(42)),
+            vec![100, 101]
+        );
+
+        let removed = state.remove_in_flight(&k1).unwrap();
+        assert_eq!(removed.upstream_id, 100);
+        assert_eq!(state.lookup_in_flight_upstream_ids(&json!(42)), vec![101]);
     }
 }
