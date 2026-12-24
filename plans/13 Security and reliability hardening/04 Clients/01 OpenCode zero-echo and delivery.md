@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - plugins/opencode/agentelegraph.ts
   - plugins/opencode/agentelegraph.test.ts
