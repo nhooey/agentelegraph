@@ -44,10 +44,20 @@ pub struct PtyCancelContext {
     pub session_name: Option<String>,
 }
 
+/// Distinguishes auto-injected `/agentelegraph register` prompts from explicit
+/// user-supplied `-i` / `--prompt-interactive` prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptOrigin {
+    #[default]
+    AutoRegister,
+    ExplicitUser,
+}
+
 /// Configuration for deterministic post-`tools/list` prompt injection into `agy`'s PTY.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtyPromptInjection {
     pub prompt: String,
+    pub origin: PromptOrigin,
     pub baseline_tools_listed: u64,
     pub fallback_timeout: Duration,
 }

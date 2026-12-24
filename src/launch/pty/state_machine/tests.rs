@@ -16,7 +16,7 @@ fn format_pty_prompt_payload_wraps_multiline_prompts_in_bracketed_paste() {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObservableEffects {
-    injected_prompts: Vec<String>,
+    injected_prompts: Vec<(String, PromptOrigin)>,
     cancel_conversation_ids: Vec<Option<String>>,
     forwarded_signals: Vec<Signal>,
     resize_count: usize,
@@ -24,30 +24,34 @@ struct ObservableEffects {
     fallback_active: bool,
 }
 
-/// Reference model replicating the prior nine-variable `tokio::select!` loop semantics.
-struct LegacyPtyModel {
-    cancel_fired: bool,
+/// Reference model for the PTY lifecycle and prompt-origin state machine.
+struct ReferencePtyModel {
+    has_session_name: bool,
+    signal_forwarded: bool,
+    cancelled_session: bool,
     banner_pending: bool,
-    pending_prompt: Option<String>,
+    pending_prompt: Option<(String, PromptOrigin)>,
     mcp_poll_active: bool,
     prompt_ready_pending: bool,
     mcp_ready_pending: bool,
     tui_ready: bool,
     mcp_ready: bool,
     fallback_active: bool,
-    injected_prompts: Vec<String>,
+    injected_prompts: Vec<(String, PromptOrigin)>,
     cancel_conversation_ids: Vec<Option<String>>,
     forwarded_signals: Vec<Signal>,
     resize_count: usize,
 }
 
-impl LegacyPtyModel {
-    fn new(prompt: Option<&str>) -> Self {
+impl ReferencePtyModel {
+    fn new(prompt: Option<(&str, PromptOrigin)>, has_session_name: bool) -> Self {
         let has_prompt = prompt.is_some();
         Self {
-            cancel_fired: false,
+            has_session_name,
+            signal_forwarded: false,
+            cancelled_session: false,
             banner_pending: true,
-            pending_prompt: prompt.map(str::to_owned),
+            pending_prompt: prompt.map(|(p, o)| (p.to_owned(), o)),
             mcp_poll_active: has_prompt,
             prompt_ready_pending: has_prompt,
             mcp_ready_pending: has_prompt,
@@ -61,9 +65,14 @@ impl LegacyPtyModel {
         }
     }
 
+    fn is_exiting(&self) -> bool {
+        self.signal_forwarded || self.cancelled_session
+    }
+
     fn trigger_cancel_once(&mut self, conversation_id: Option<String>) {
-        if !self.cancel_fired {
-            self.cancel_fired = true;
+        let has_target = conversation_id.is_some() || self.has_session_name;
+        if !self.cancelled_session && has_target {
+            self.cancelled_session = true;
             self.cancel_conversation_ids.push(conversation_id);
         }
     }
@@ -78,13 +87,13 @@ impl LegacyPtyModel {
                 self.tui_ready = true;
                 if self.mcp_ready {
                     self.fallback_active = false;
-                    if !self.cancel_fired
+                    if !self.is_exiting()
                         && let Some(prompt) = self.pending_prompt.take()
                     {
                         self.mcp_poll_active = false;
                         self.injected_prompts.push(prompt);
                     }
-                } else if self.pending_prompt.is_some() {
+                } else if self.pending_prompt.is_some() && !self.is_exiting() {
                     self.fallback_active = true;
                 }
             }
@@ -97,7 +106,7 @@ impl LegacyPtyModel {
                 self.mcp_poll_active = false;
                 if self.tui_ready {
                     self.fallback_active = false;
-                    if !self.cancel_fired
+                    if !self.is_exiting()
                         && let Some(prompt) = self.pending_prompt.take()
                     {
                         self.injected_prompts.push(prompt);
@@ -111,14 +120,18 @@ impl LegacyPtyModel {
                 self.fallback_active = false;
                 self.mcp_ready_pending = false;
                 self.mcp_poll_active = false;
-                if !self.cancel_fired
+                if !self.is_exiting()
                     && let Some(prompt) = self.pending_prompt.take()
                 {
                     self.injected_prompts.push(prompt);
                 }
             }
             PtyEvent::UserInput => {
-                if self.pending_prompt.is_none() {
+                let cancels = self
+                    .pending_prompt
+                    .as_ref()
+                    .is_some_and(|(_, origin)| *origin == PromptOrigin::AutoRegister);
+                if !cancels {
                     return;
                 }
                 self.pending_prompt = None;
@@ -128,7 +141,7 @@ impl LegacyPtyModel {
                 self.mcp_poll_active = false;
             }
             PtyEvent::ExitBanner { conversation_id } => {
-                if !self.banner_pending {
+                if !self.banner_pending || self.cancelled_session {
                     return;
                 }
                 self.banner_pending = false;
@@ -141,6 +154,7 @@ impl LegacyPtyModel {
                 self.resize_count += 1;
             }
             PtyEvent::SigTerm => {
+                self.signal_forwarded = true;
                 self.pending_prompt = None;
                 self.fallback_active = false;
                 self.mcp_poll_active = false;
@@ -148,6 +162,7 @@ impl LegacyPtyModel {
                 self.forwarded_signals.push(Signal::TERM);
             }
             PtyEvent::SigHup => {
+                self.signal_forwarded = true;
                 self.pending_prompt = None;
                 self.fallback_active = false;
                 self.mcp_poll_active = false;
@@ -172,25 +187,28 @@ impl LegacyPtyModel {
 struct StateMachineHarness {
     prompt_phase: PromptPhase,
     cancel_phase: CancelPhase,
+    banner_open: bool,
     poller_active: bool,
     fallback_active: bool,
-    injected_prompts: Vec<String>,
+    injected_prompts: Vec<(String, PromptOrigin)>,
     cancel_conversation_ids: Vec<Option<String>>,
     forwarded_signals: Vec<Signal>,
     resize_count: usize,
 }
 
 impl StateMachineHarness {
-    fn new(prompt: Option<&str>) -> Self {
+    fn new(prompt: Option<(&str, PromptOrigin)>, has_session_name: bool) -> Self {
         let prompt_phase = match prompt {
-            Some(p) => PromptPhase::WaitingBoth {
+            Some((p, origin)) => PromptPhase::WaitingBoth(PendingPrompt {
                 prompt: p.to_owned(),
-            },
+                origin,
+            }),
             None => PromptPhase::Disabled,
         };
         Self {
             prompt_phase,
-            cancel_phase: CancelPhase::Armed,
+            cancel_phase: CancelPhase::new(has_session_name),
+            banner_open: true,
             poller_active: prompt.is_some(),
             fallback_active: false,
             injected_prompts: Vec::new(),
@@ -216,8 +234,8 @@ impl StateMachineHarness {
                 PtyEffect::AbortMcpPoller => {
                     self.poller_active = false;
                 }
-                PtyEffect::InjectPrompt(prompt) => {
-                    self.injected_prompts.push(prompt);
+                PtyEffect::InjectPrompt { prompt, origin } => {
+                    self.injected_prompts.push((prompt, origin));
                 }
                 PtyEffect::TriggerCancel { conversation_id } => {
                     self.cancel_conversation_ids.push(conversation_id);
@@ -237,8 +255,14 @@ impl StateMachineHarness {
             PtyEvent::TuiReady => self.prompt_phase.wants_tui_ready(),
             PtyEvent::McpReady => self.prompt_phase.wants_mcp_ready(),
             PtyEvent::FallbackExpired => self.fallback_active,
-            PtyEvent::UserInput => self.prompt_phase.is_waiting(),
-            PtyEvent::ExitBanner { .. } => self.cancel_phase.is_armed(),
+            PtyEvent::UserInput => self.prompt_phase.cancels_on_user_input(),
+            PtyEvent::ExitBanner { .. } => {
+                let open = self.banner_open && !self.cancel_phase.has_cancelled_session();
+                if open {
+                    self.banner_open = false;
+                }
+                open
+            }
             PtyEvent::SigTerm | PtyEvent::SigHup | PtyEvent::SigWinch => true,
         };
         if !enabled {
@@ -267,6 +291,13 @@ impl StateMachineHarness {
     }
 }
 
+fn arb_prompt_origin() -> impl proptest::strategy::Strategy<Value = PromptOrigin> {
+    proptest::prop_oneof![
+        proptest::strategy::Just(PromptOrigin::AutoRegister),
+        proptest::strategy::Just(PromptOrigin::ExplicitUser),
+    ]
+}
+
 fn arb_pty_event() -> impl proptest::strategy::Strategy<Value = PtyEvent> {
     proptest::prop_oneof![
         proptest::strategy::Just(PtyEvent::TuiReady),
@@ -284,34 +315,39 @@ fn arb_pty_event() -> impl proptest::strategy::Strategy<Value = PtyEvent> {
 
 proptest::proptest! {
     #[test]
-    fn step_pty_matches_legacy_select_model_across_arbitrary_sequences(
+    fn step_pty_matches_reference_model_across_arbitrary_sequences(
         has_prompt in proptest::bool::ANY,
+        origin in arb_prompt_origin(),
+        has_session_name in proptest::bool::ANY,
         events in proptest::collection::vec(arb_pty_event(), 0..64),
     ) {
-        let prompt = has_prompt.then_some("/agentelegraph register as \"peer\"");
-        let mut legacy = LegacyPtyModel::new(prompt);
-        let mut sm = StateMachineHarness::new(prompt);
+        let prompt = has_prompt.then_some(("/agentelegraph register as \"peer\"", origin));
+        let mut reference = ReferencePtyModel::new(prompt, has_session_name);
+        let mut sm = StateMachineHarness::new(prompt, has_session_name);
 
         for ev in events {
-            legacy.step(ev.clone());
+            reference.step(ev.clone());
             sm.step_guarded(ev);
-            proptest::prop_assert_eq!(sm.observable(), legacy.observable());
+            proptest::prop_assert_eq!(sm.observable(), reference.observable());
         }
     }
 
     #[test]
     fn step_pty_preserves_invariants_under_unguarded_arbitrary_sequences(
         has_prompt in proptest::bool::ANY,
+        origin in arb_prompt_origin(),
+        has_session_name in proptest::bool::ANY,
         events in proptest::collection::vec(arb_pty_event(), 0..64),
     ) {
-        let prompt = has_prompt.then_some("/agentelegraph register as \"peer\"");
-        let mut sm = StateMachineHarness::new(prompt);
+        let prompt = has_prompt.then_some(("/agentelegraph register as \"peer\"", origin));
+        let mut sm = StateMachineHarness::new(prompt, has_session_name);
 
         for ev in events {
             let prev_prompt = sm.prompt_phase.clone();
             let prev_cancel = sm.cancel_phase;
             let prev_injections = sm.injected_prompts.len();
             let is_winch = ev == PtyEvent::SigWinch;
+            let is_user_input = ev == PtyEvent::UserInput;
 
             sm.step_unguarded(ev);
 
@@ -323,11 +359,16 @@ proptest::proptest! {
                 proptest::prop_assert_eq!(&sm.prompt_phase, &PromptPhase::Disabled);
             }
 
+            // Explicit user prompts are never cancelled by UserInput.
+            if is_user_input && origin == PromptOrigin::ExplicitUser {
+                proptest::prop_assert_eq!(&sm.prompt_phase, &prev_prompt);
+            }
+
             // Single-cancellation invariant.
             proptest::prop_assert!(sm.cancel_conversation_ids.len() <= 1);
             proptest::prop_assert_eq!(
                 sm.cancel_conversation_ids.len() == 1,
-                matches!(sm.cancel_phase, CancelPhase::Triggered { .. })
+                sm.cancel_phase.has_cancelled_session()
             );
             proptest::prop_assert_eq!(
                 sm.cancel_phase.has_recorded_surface(),
@@ -335,11 +376,26 @@ proptest::proptest! {
                     .first()
                     .is_some_and(Option::is_some)
             );
+            if !has_session_name {
+                proptest::prop_assert!(
+                    sm.cancel_conversation_ids.iter().all(Option::is_some),
+                    "unnamed session must never trigger an unresolved cancel"
+                );
+            }
 
-            // Never inject after cancel has fired.
-            if matches!(prev_cancel, CancelPhase::Triggered { .. }) {
+            // Never inject after exiting (signal forwarded or session cancelled).
+            if prev_cancel.is_exiting() {
                 proptest::prop_assert_eq!(sm.injected_prompts.len(), prev_injections);
-                proptest::prop_assert_eq!(sm.cancel_phase, prev_cancel);
+            }
+            if prev_cancel.has_cancelled_session() {
+                proptest::prop_assert_eq!(
+                    sm.cancel_phase.has_cancelled_session(),
+                    prev_cancel.has_cancelled_session()
+                );
+                proptest::prop_assert_eq!(
+                    sm.cancel_phase.has_recorded_surface(),
+                    prev_cancel.has_recorded_surface()
+                );
             }
 
             // Done is absorbing.
@@ -350,13 +406,13 @@ proptest::proptest! {
             // Timer and poller ownership match PromptPhase exactly.
             proptest::prop_assert_eq!(
                 sm.fallback_active,
-                matches!(sm.prompt_phase, PromptPhase::WaitingMcp { .. })
+                matches!(sm.prompt_phase, PromptPhase::WaitingMcp(_))
             );
             proptest::prop_assert_eq!(
                 sm.poller_active,
                 matches!(
                     sm.prompt_phase,
-                    PromptPhase::WaitingBoth { .. } | PromptPhase::WaitingMcp { .. }
+                    PromptPhase::WaitingBoth(_) | PromptPhase::WaitingMcp(_)
                 )
             );
 
@@ -369,95 +425,101 @@ proptest::proptest! {
     }
 }
 
+fn auto_prompt(text: &str) -> PendingPrompt {
+    PendingPrompt {
+        prompt: text.to_owned(),
+        origin: PromptOrigin::AutoRegister,
+    }
+}
+
+fn explicit_prompt(text: &str) -> PendingPrompt {
+    PendingPrompt {
+        prompt: text.to_owned(),
+        origin: PromptOrigin::ExplicitUser,
+    }
+}
+
 #[test]
 fn step_pty_differential_duplicate_and_out_of_order_events() {
+    let armed = CancelPhase::new(true);
+
     // Duplicate TuiReady in WaitingMcp must not restart fallback timer or inject.
     let (p, c, fx) = step_pty(
-        PromptPhase::WaitingMcp {
-            prompt: "p".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingMcp(auto_prompt("p")),
+        armed,
         PtyEvent::TuiReady,
     );
-    assert_eq!(
-        p,
-        PromptPhase::WaitingMcp {
-            prompt: "p".to_owned()
-        }
-    );
-    assert_eq!(c, CancelPhase::Armed);
+    assert_eq!(p, PromptPhase::WaitingMcp(auto_prompt("p")));
+    assert_eq!(c, armed);
     assert!(fx.is_empty());
 
     // Duplicate McpReady in WaitingTui must not double-abort or inject.
     let (p, c, fx) = step_pty(
-        PromptPhase::WaitingTui {
-            prompt: "p".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingTui(auto_prompt("p")),
+        armed,
         PtyEvent::McpReady,
     );
-    assert_eq!(
-        p,
-        PromptPhase::WaitingTui {
-            prompt: "p".to_owned()
-        }
-    );
-    assert_eq!(c, CancelPhase::Armed);
+    assert_eq!(p, PromptPhase::WaitingTui(auto_prompt("p")));
+    assert_eq!(c, armed);
     assert!(fx.is_empty());
 
-    // Spurious FallbackExpired outside WaitingMcp is a no-op when Armed.
+    // Spurious FallbackExpired outside WaitingMcp is a no-op when not exiting.
     for phase in [
         PromptPhase::Disabled,
-        PromptPhase::WaitingBoth {
-            prompt: "p".to_owned(),
-        },
-        PromptPhase::WaitingTui {
-            prompt: "p".to_owned(),
-        },
+        PromptPhase::WaitingBoth(auto_prompt("p")),
+        PromptPhase::WaitingTui(auto_prompt("p")),
         PromptPhase::Done,
     ] {
-        let (p, c, fx) = step_pty(phase.clone(), CancelPhase::Armed, PtyEvent::FallbackExpired);
+        let (p, c, fx) = step_pty(phase.clone(), armed, PtyEvent::FallbackExpired);
         assert_eq!(p, phase);
-        assert_eq!(c, CancelPhase::Armed);
+        assert_eq!(c, armed);
         assert!(fx.is_empty());
     }
 }
 
 #[test]
-fn step_pty_differential_active_prompt_with_cancel_already_fired_never_injects() {
-    // Defensive arms: even if constructed directly with CancelPhase::Triggered,
-    // prompt events never emit InjectPrompt and always clean up into Done.
+fn step_pty_differential_active_prompt_with_exiting_cancel_phase_never_injects() {
     let cases = [
         (
-            PromptPhase::WaitingBoth {
-                prompt: "p".to_owned(),
-            },
+            PromptPhase::WaitingBoth(auto_prompt("p")),
             vec![PtyEffect::AbortMcpPoller],
         ),
         (
-            PromptPhase::WaitingMcp {
-                prompt: "p".to_owned(),
-            },
+            PromptPhase::WaitingMcp(auto_prompt("p")),
             vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller],
         ),
-        (
-            PromptPhase::WaitingTui {
-                prompt: "p".to_owned(),
-            },
-            vec![],
-        ),
+        (PromptPhase::WaitingTui(auto_prompt("p")), vec![]),
     ];
-    for recorded_surface in [false, true] {
-        let triggered = CancelPhase::Triggered { recorded_surface };
+    let exiting_states = [
+        CancelPhase {
+            has_session_name: false,
+            signal_forwarded: true,
+            cancelled_session: false,
+            recorded_surface: false,
+        },
+        CancelPhase {
+            has_session_name: true,
+            signal_forwarded: true,
+            cancelled_session: true,
+            recorded_surface: false,
+        },
+        CancelPhase {
+            has_session_name: false,
+            signal_forwarded: false,
+            cancelled_session: true,
+            recorded_surface: true,
+        },
+    ];
+    for exiting in exiting_states {
         for (phase, expected_fx) in &cases {
             for ev in [
                 PtyEvent::TuiReady,
                 PtyEvent::McpReady,
                 PtyEvent::FallbackExpired,
             ] {
-                let (p, c, fx) = step_pty(phase.clone(), triggered, ev);
+                let (p, c, fx) = step_pty(phase.clone(), exiting, ev);
                 assert_eq!(p, PromptPhase::Done);
-                assert_eq!(c, triggered);
+                assert_eq!(c, exiting);
                 assert_eq!(&fx, expected_fx);
             }
         }
@@ -465,19 +527,20 @@ fn step_pty_differential_active_prompt_with_cancel_already_fired_never_injects()
 }
 
 #[test]
-fn step_pty_differential_repeated_cancel_signals_forward_each_signal_but_cancel_once() {
+fn step_pty_differential_repeated_cancel_signals_forward_each_signal_but_cancel_once_when_named() {
     let (p, c, fx) = step_pty(
-        PromptPhase::WaitingMcp {
-            prompt: "p".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingMcp(auto_prompt("p")),
+        CancelPhase::new(true),
         PtyEvent::SigTerm,
     );
     assert_eq!(p, PromptPhase::Done);
     assert_eq!(
         c,
-        CancelPhase::Triggered {
-            recorded_surface: false
+        CancelPhase {
+            has_session_name: true,
+            signal_forwarded: true,
+            cancelled_session: true,
+            recorded_surface: false,
         }
     );
     assert_eq!(
@@ -494,12 +557,7 @@ fn step_pty_differential_repeated_cancel_signals_forward_each_signal_but_cancel_
 
     let (p, c, fx) = step_pty(p, c, PtyEvent::SigHup);
     assert_eq!(p, PromptPhase::Done);
-    assert_eq!(
-        c,
-        CancelPhase::Triggered {
-            recorded_surface: false
-        }
-    );
+    assert!(c.has_cancelled_session());
     assert_eq!(fx, vec![PtyEffect::ForwardSignal(Signal::HUP)]);
 
     let (p, c, fx) = step_pty(
@@ -510,20 +568,75 @@ fn step_pty_differential_repeated_cancel_signals_forward_each_signal_but_cancel_
         },
     );
     assert_eq!(p, PromptPhase::Done);
-    assert_eq!(
-        c,
-        CancelPhase::Triggered {
-            recorded_surface: false
-        }
-    );
+    assert!(c.has_cancelled_session());
+    assert!(!c.has_recorded_surface());
     assert!(fx.is_empty());
+}
+
+#[test]
+fn step_pty_unnamed_sigterm_and_sighup_followed_by_exit_banner_cancels_resumed_session() {
+    for (first_sig_ev, expected_sig) in [
+        (PtyEvent::SigTerm, Signal::TERM),
+        (PtyEvent::SigHup, Signal::HUP),
+    ] {
+        // Resumed `--continue` session: no session_name known at launch.
+        let (p, c, fx) = step_pty(
+            PromptPhase::WaitingMcp(auto_prompt("p")),
+            CancelPhase::new(false),
+            first_sig_ev,
+        );
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(
+            c,
+            CancelPhase {
+                has_session_name: false,
+                signal_forwarded: true,
+                cancelled_session: false,
+                recorded_surface: false,
+            }
+        );
+        // Signal is forwarded and prompt cleaned up, but no unresolved TriggerCancel is emitted.
+        assert_eq!(
+            fx,
+            vec![
+                PtyEffect::CancelFallbackTimer,
+                PtyEffect::AbortMcpPoller,
+                PtyEffect::ForwardSignal(expected_sig),
+            ]
+        );
+
+        // Later, `agy` prints its exit banner with the resumed conversation_id.
+        let (p, c, fx) = step_pty(
+            p,
+            c,
+            PtyEvent::ExitBanner {
+                conversation_id: "conv-resumed-sig".to_owned(),
+            },
+        );
+        assert_eq!(p, PromptPhase::Done);
+        assert_eq!(
+            c,
+            CancelPhase {
+                has_session_name: false,
+                signal_forwarded: true,
+                cancelled_session: true,
+                recorded_surface: true,
+            }
+        );
+        assert_eq!(
+            fx,
+            vec![PtyEffect::TriggerCancel {
+                conversation_id: Some("conv-resumed-sig".to_owned()),
+            }]
+        );
+    }
 }
 
 #[test]
 fn step_pty_exit_banner_propagates_conversation_id_into_trigger_cancel() {
     let (p, c, fx) = step_pty(
         PromptPhase::Done,
-        CancelPhase::Armed,
+        CancelPhase::new(false),
         PtyEvent::ExitBanner {
             conversation_id: "conv-xyz-99".to_owned(),
         },
@@ -531,8 +644,11 @@ fn step_pty_exit_banner_propagates_conversation_id_into_trigger_cancel() {
     assert_eq!(p, PromptPhase::Done);
     assert_eq!(
         c,
-        CancelPhase::Triggered {
-            recorded_surface: true
+        CancelPhase {
+            has_session_name: false,
+            signal_forwarded: false,
+            cancelled_session: true,
+            recorded_surface: true,
         }
     );
     assert_eq!(
@@ -590,40 +706,48 @@ fn user_input_watcher_detects_typing_control_keys_and_kitty_key_events() {
 }
 
 #[test]
-fn step_pty_user_input_cancels_pending_injection_without_firing_cancel() {
+fn step_pty_user_input_cancels_auto_register_but_preserves_explicit_user_prompt() {
+    let armed = CancelPhase::new(true);
+
     let (p, c, fx) = step_pty(
-        PromptPhase::WaitingMcp {
-            prompt: "/agentelegraph register".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingMcp(auto_prompt("/agentelegraph register")),
+        armed,
         PtyEvent::UserInput,
     );
     assert_eq!(p, PromptPhase::Done);
-    assert_eq!(c, CancelPhase::Armed);
+    assert_eq!(c, armed);
     assert_eq!(
         fx,
         vec![PtyEffect::CancelFallbackTimer, PtyEffect::AbortMcpPoller]
     );
 
     let (p2, c2, fx2) = step_pty(
-        PromptPhase::WaitingBoth {
-            prompt: "/agentelegraph register".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingBoth(auto_prompt("/agentelegraph register")),
+        armed,
         PtyEvent::UserInput,
     );
     assert_eq!(p2, PromptPhase::Done);
-    assert_eq!(c2, CancelPhase::Armed);
+    assert_eq!(c2, armed);
     assert_eq!(fx2, vec![PtyEffect::AbortMcpPoller]);
 
     let (p3, c3, fx3) = step_pty(
-        PromptPhase::WaitingTui {
-            prompt: "/agentelegraph register".to_owned(),
-        },
-        CancelPhase::Armed,
+        PromptPhase::WaitingTui(auto_prompt("/agentelegraph register")),
+        armed,
         PtyEvent::UserInput,
     );
     assert_eq!(p3, PromptPhase::Done);
-    assert_eq!(c3, CancelPhase::Armed);
+    assert_eq!(c3, armed);
     assert!(fx3.is_empty());
+
+    // Explicit `-i` / `--prompt-interactive` prompts are never cancelled by UserInput.
+    for phase in [
+        PromptPhase::WaitingBoth(explicit_prompt("fix failing tests")),
+        PromptPhase::WaitingMcp(explicit_prompt("fix failing tests")),
+        PromptPhase::WaitingTui(explicit_prompt("fix failing tests")),
+    ] {
+        let (next_p, next_c, fx) = step_pty(phase.clone(), armed, PtyEvent::UserInput);
+        assert_eq!(next_p, phase);
+        assert_eq!(next_c, armed);
+        assert!(fx.is_empty());
+    }
 }

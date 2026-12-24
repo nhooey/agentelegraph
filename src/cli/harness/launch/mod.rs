@@ -33,8 +33,9 @@ use agentelegraph::launch::{
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
-    PtyCancelContext, PtyPromptInjection, resolve_mcp_ready_fallback_timeout, run_pty_launch,
-    should_use_pty_proxy, snapshot_mcp_tools_listed_count,
+    PromptOrigin, PtyCancelContext, PtyPromptInjection, has_existing_prompt_arg,
+    resolve_mcp_ready_fallback_timeout, run_pty_launch, should_use_pty_proxy,
+    snapshot_mcp_tools_listed_count,
 };
 use agentelegraph::protocol::http::RegisterParams;
 use agentelegraph::util::xdg::non_empty_trimmed;
@@ -283,6 +284,12 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
     };
 
     let is_resuming_agy = inputs.harness == Harness::Antigravity && inputs.is_resuming;
+    #[cfg(unix)]
+    let prompt_origin = if has_existing_prompt_arg(inputs.harness, &inputs.filtered_extra_args) {
+        PromptOrigin::ExplicitUser
+    } else {
+        PromptOrigin::AutoRegister
+    };
     let mut spec = build_launch_spec_from_inputs_with_options(
         inputs,
         final_name,
@@ -346,6 +353,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
                     stripped,
                     Some(PtyPromptInjection {
                         prompt,
+                        origin: prompt_origin,
                         baseline_tools_listed: baseline,
                         fallback_timeout: resolve_mcp_ready_fallback_timeout(),
                     }),
