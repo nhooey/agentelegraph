@@ -12,24 +12,30 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::BrokerClient;
 use crate::client::mcp::{parse_mcp_response_body, unwrap_tool_call_result};
-use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{
-    DisplayCapability, DisplayFormat, ProgrammaticRenderPolicy, RenderTarget, SessionId,
+    DisplayCapability, DisplayFormat, Harness, ProgrammaticRenderPolicy, RenderTarget, SessionId,
     display_capability, format_tool_result_card,
 };
-use crate::hooks::antigravity::{
-    default_state_dir as default_antigravity_state_dir, detect_agy_version_from_env,
-    enqueue_display_card, is_user_markdown_safe,
+use crate::hooks::antigravity::{enqueue_display_card, is_user_markdown_safe};
+use crate::hooks::patch::McpToolKind;
+use crate::hooks::state_store::{
+    SessionCredentialRecord, find_credential_by_session_id, vendor_lookup_order,
 };
-use crate::hooks::claude::default_secrets_dir as default_claude_secrets_dir;
-use crate::util::now_unix_ms;
 use crate::util::sse::{decode_sse_json, sse_stream_from_response};
-use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
+use crate::util::xdg::{app_state_dir, non_empty_trimmed};
 
 use super::state::{ProxyRetryPolicy, UpstreamFailure};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Default TCP connect timeout for upstream broker HTTP requests.
+pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default TCP keep-alive interval for upstream broker HTTP/SSE sockets.
+pub const UPSTREAM_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+/// Default idle read timeout for upstream HTTP/SSE sockets (strictly above the broker's
+/// 15 s `DEFAULT_SSE_KEEP_ALIVE` so healthy SSE streams stay open while half-open drops fail).
+pub const UPSTREAM_SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Result of an upstream Streamable HTTP JSON-RPC `POST /mcp` call.
 #[derive(Debug, Clone)]
@@ -49,14 +55,38 @@ pub struct UpstreamTransport {
 }
 
 impl UpstreamTransport {
-    /// Builds a new `.no_proxy()` transport targeting `base_url` and `mcp_url`.
+    /// Builds a new `.no_proxy()` transport targeting `base_url` and `mcp_url` with
+    /// default connect, TCP keep-alive, and SSE idle read timeouts.
     pub fn new(
         base_url: impl Into<String>,
         mcp_url: impl Into<String>,
         retry_policy: ProxyRetryPolicy,
     ) -> Result<Self, String> {
+        Self::new_with_timeouts(
+            base_url,
+            mcp_url,
+            retry_policy,
+            UPSTREAM_CONNECT_TIMEOUT,
+            UPSTREAM_TCP_KEEPALIVE,
+            UPSTREAM_SSE_READ_TIMEOUT,
+        )
+    }
+
+    /// Builds a new `.no_proxy()` transport with explicit connect, TCP keep-alive, and
+    /// idle read timeouts.
+    pub fn new_with_timeouts(
+        base_url: impl Into<String>,
+        mcp_url: impl Into<String>,
+        retry_policy: ProxyRetryPolicy,
+        connect_timeout: Duration,
+        tcp_keepalive: Duration,
+        read_timeout: Duration,
+    ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(connect_timeout)
+            .tcp_keepalive(Some(tcp_keepalive))
+            .read_timeout(read_timeout)
             .build()
             .map_err(|err| format!("failed to build HTTP client: {err}"))?;
         let broker_client = BrokerClient::from_base_url(base_url, HEALTHZ_PROBE_TIMEOUT)
@@ -302,14 +332,7 @@ impl UpstreamTransport {
         session_id: &SessionId,
         session_secret: Option<&str>,
     ) {
-        let cached_secret;
-        let effective_secret = match session_secret.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(secret) => Some(secret),
-            None => {
-                cached_secret = lookup_cached_session_secret(session_id.as_str());
-                cached_secret.as_deref()
-            }
-        };
+        let effective_secret = session_secret.map(str::trim).filter(|s| !s.is_empty());
         let _ = tokio::time::timeout(
             CLEANUP_TIMEOUT,
             self.broker_client
@@ -407,64 +430,39 @@ async fn read_sse_response_cancellable(
     }
 }
 
-/// Best-effort lookup of a cached `session_secret` for `session_id` from local XDG state
-/// directories (`antigravity/*.json` and `secrets/*.json`).
+/// Resolves a cached [`SessionCredentialRecord`] for `session_id` under `state_root`
+/// via [`crate::hooks::state_store::find_credential_by_session_id`], prioritizing `vendor`
+/// when known.
 #[must_use]
-pub fn lookup_cached_session_secret(session_id: &str) -> Option<String> {
-    let target = session_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    if let Some(dir) = default_antigravity_state_dir()
-        && let Some(secret) = scan_dir_for_session_secret(&dir, target)
-    {
-        return Some(secret);
-    }
-    if let Some(dir) = default_claude_secrets_dir()
-        && let Some(secret) = scan_dir_for_session_secret(&dir, target)
-    {
-        return Some(secret);
-    }
-    None
+pub fn lookup_cached_credential_in_root(
+    state_root: &Path,
+    session_id: &str,
+    vendor: Option<&str>,
+) -> Option<SessionCredentialRecord> {
+    let target = non_empty_trimmed(Some(session_id))?;
+    let preferred = vendor.and_then(Harness::parse);
+    let priority = vendor_lookup_order(preferred);
+    find_credential_by_session_id(state_root, target, &priority)
 }
 
-fn scan_dir_for_session_secret(dir: &Path, target_session_id: &str) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(i64, String)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
-            continue;
-        };
-        let Some(sid) = parsed.get("session_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if sid != target_session_id {
-            continue;
-        }
-        let Some(secret) = parsed
-            .get("session_secret")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let updated_at = parsed
-            .get("updated_at_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if best.as_ref().is_none_or(|(ts, _)| updated_at >= *ts) {
-            best = Some((updated_at, secret.to_owned()));
-        }
-    }
-    best.map(|(_, secret)| secret)
+/// Resolves a cached `session_secret` for `session_id` under `state_root` ordered by `vendor`.
+#[must_use]
+pub fn lookup_cached_session_secret_in_root(
+    state_root: Option<&Path>,
+    session_id: &str,
+    vendor: Option<&str>,
+) -> Option<String> {
+    let root = state_root?;
+    lookup_cached_credential_in_root(root, session_id, vendor)
+        .and_then(|record| record.session_secret)
+}
+
+/// Best-effort lookup of a cached `session_secret` for `session_id` from the process
+/// XDG state root via [`crate::hooks::state_store`] ordered by `vendor`.
+#[must_use]
+pub fn lookup_cached_session_secret(session_id: &str, vendor: Option<&str>) -> Option<String> {
+    let root = app_state_dir()?;
+    lookup_cached_session_secret_in_root(Some(&root), session_id, vendor)
 }
 
 /// Resolves the Antigravity `conversation_id` for a proxy session, preferring
@@ -525,9 +523,31 @@ pub struct AntigravityDisplayQueueContext<'a> {
     pub now_ms: i64,
 }
 
+/// Returns `true` when `envelope` for `tool_name` is eligible for programmatic
+/// Antigravity card rendering.
+///
+/// `query` and `ack` broker DTOs omit `echo_rendered` on the wire, so they are eligible
+/// whenever `display.programmatic_render != ProgrammaticRenderPolicy::Never` (unless
+/// `echo_rendered: true` is explicitly set). Other tools require `echo_rendered: false`.
+#[must_use]
+pub fn is_antigravity_tool_card_eligible(
+    tool_name: &str,
+    envelope: &Value,
+    display: &DisplayFormat,
+) -> bool {
+    let echo_rendered = envelope.get("echo_rendered").and_then(Value::as_bool);
+    match McpToolKind::from_tool_name(tool_name) {
+        Some(McpToolKind::Query | McpToolKind::Ack) => {
+            display.programmatic_render != ProgrammaticRenderPolicy::Never
+                && echo_rendered != Some(true)
+        }
+        _ => echo_rendered == Some(false),
+    }
+}
+
 /// Enqueues a formatted Markdown card into Antigravity's per-conversation pending-display
-/// queue when a completed MCP `tools/call` response has `echo_rendered: false` for an
-/// Antigravity session.
+/// queue when a completed MCP `tools/call` response is eligible for programmatic display
+/// for an Antigravity session.
 ///
 /// Returns `true` if a card was written. Best-effort: I/O or parse errors never break
 /// proxy forwarding.
@@ -550,7 +570,7 @@ pub fn enqueue_antigravity_display_card_with_context(
     let Ok(envelope) = unwrap_tool_call_result(tool_result) else {
         return false;
     };
-    if envelope.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+    if !is_antigravity_tool_card_eligible(tool_name, &envelope, ctx.display) {
         return false;
     }
 
@@ -613,10 +633,10 @@ pub fn rewrite_antigravity_fallback_echo(
     let Ok(Value::Object(mut envelope_obj)) = unwrap_tool_call_result(tool_result) else {
         return false;
     };
-    if envelope_obj.get("echo_rendered").and_then(Value::as_bool) != Some(false) {
+    let envelope_value = Value::Object(envelope_obj.clone());
+    if !is_antigravity_tool_card_eligible(tool_name, &envelope_value, display) {
         return false;
     }
-    let envelope_value = Value::Object(envelope_obj.clone());
     let Some(card) = format_tool_result_card(
         tool_name,
         &envelope_value,
@@ -687,62 +707,11 @@ pub fn handle_antigravity_display_with_context(
     }
 }
 
-/// Process-environment wrapper around [`handle_antigravity_display_with_context`]
-/// used by `agentelegraph mcp-proxy`.
-pub fn maybe_handle_antigravity_display_card(
-    tool_name: &str,
-    tool_result: &mut Value,
-    vendor: Option<&str>,
-    session_id: Option<&str>,
-) -> AntigravityDisplayAction {
-    let state_dir = default_antigravity_state_dir();
-    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    let agy_version = detect_agy_version_from_env();
-    let Ok(effective) =
-        load_from_environment(None, &FlagOverrides::default()).or_else(|_| load_shipped_defaults())
-    else {
-        return AntigravityDisplayAction::None;
-    };
-    let ctx = AntigravityDisplayQueueContext {
-        vendor,
-        session_id,
-        state_dir: state_dir.as_deref(),
-        env_conv_id: env_conv_id.as_deref(),
-        display: &effective.config.display,
-        now_ms: now_unix_ms(),
-    };
-    handle_antigravity_display_with_context(tool_name, tool_result, &ctx, agy_version.as_deref())
-}
-
-/// Process-environment wrapper around [`enqueue_antigravity_display_card_with_context`]
-/// retained for direct queue-only callers.
-pub fn maybe_enqueue_antigravity_display_card(
-    tool_name: &str,
-    tool_result: &Value,
-    vendor: Option<&str>,
-    session_id: Option<&str>,
-) {
-    let state_dir = default_antigravity_state_dir();
-    let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    let Ok(effective) =
-        load_from_environment(None, &FlagOverrides::default()).or_else(|_| load_shipped_defaults())
-    else {
-        return;
-    };
-    let ctx = AntigravityDisplayQueueContext {
-        vendor,
-        session_id,
-        state_dir: state_dir.as_deref(),
-        env_conv_id: env_conv_id.as_deref(),
-        display: &effective.config.display,
-        now_ms: now_unix_ms(),
-    };
-    let _ = enqueue_antigravity_display_card_with_context(tool_name, tool_result, &ctx);
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::config::load_shipped_defaults;
+
     use super::*;
 
     #[tokio::test]
@@ -870,33 +839,151 @@ mod tests {
     }
 
     #[test]
-    fn scan_dir_for_session_secret_picks_latest_matching_entry() {
+    fn lookup_cached_credential_in_root_respects_vendor_priority_and_latest_timestamp() {
+        use crate::hooks::state_store::{CredentialUpdate, save_credential};
+
         let dir = tempfile::tempdir().unwrap();
-        crate::util::fs::write_atomic(
-            &dir.path().join("old.json"),
-            br#"{"session_id":"agy-1","session_secret":"sec-old","updated_at_ms":100}"#,
+        save_credential(
+            dir.path(),
+            Harness::Antigravity,
+            "old",
+            CredentialUpdate {
+                session_id: Some("shared-1"),
+                session_secret: Some("sec-agy-old"),
+                ..CredentialUpdate::default()
+            },
+            100,
         )
         .unwrap();
-        crate::util::fs::write_atomic(
-            &dir.path().join("new.json"),
-            br#"{"session_id":"agy-1","session_secret":"sec-new","updated_at_ms":200}"#,
+        save_credential(
+            dir.path(),
+            Harness::Antigravity,
+            "new",
+            CredentialUpdate {
+                session_id: Some("shared-1"),
+                session_secret: Some("sec-agy-new"),
+                ..CredentialUpdate::default()
+            },
+            200,
         )
         .unwrap();
-        crate::util::fs::write_atomic(
-            &dir.path().join("other.json"),
-            br#"{"session_id":"agy-2","session_secret":"sec-other","updated_at_ms":300}"#,
+        save_credential(
+            dir.path(),
+            Harness::Codex,
+            "codex-rec",
+            CredentialUpdate {
+                session_id: Some("shared-1"),
+                session_secret: Some("sec-codex"),
+                ..CredentialUpdate::default()
+            },
+            300,
         )
         .unwrap();
 
         assert_eq!(
-            scan_dir_for_session_secret(dir.path(), "agy-1").as_deref(),
-            Some("sec-new")
+            lookup_cached_credential_in_root(dir.path(), "shared-1", Some("antigravity"))
+                .and_then(|r| r.session_secret)
+                .as_deref(),
+            Some("sec-agy-new")
         );
         assert_eq!(
-            scan_dir_for_session_secret(dir.path(), "agy-2").as_deref(),
-            Some("sec-other")
+            lookup_cached_credential_in_root(dir.path(), "shared-1", Some("codex"))
+                .and_then(|r| r.session_secret)
+                .as_deref(),
+            Some("sec-codex")
         );
-        assert_eq!(scan_dir_for_session_secret(dir.path(), "missing"), None);
+        assert_eq!(
+            lookup_cached_credential_in_root(dir.path(), "missing", None),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_query_and_ack_cards_render_without_echo_rendered_unless_policy_is_never() {
+        use crate::config::load_shipped_defaults;
+        use crate::hooks::antigravity::drain_display_cards;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("antigravity");
+        let display = load_shipped_defaults().unwrap().config.display;
+        let ctx = AntigravityDisplayQueueContext {
+            vendor: Some("antigravity"),
+            session_id: Some("agy-1"),
+            state_dir: Some(&state_dir),
+            env_conv_id: Some("conv-qa"),
+            display: &display,
+            now_ms: 2_000,
+        };
+
+        let mut query_result = json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "view": "sessions",
+                    "items": [{
+                        "session_id": "peer-1",
+                        "vendor": "codex",
+                        "workspace": "/repo",
+                        "unread_count": 0
+                    }]
+                }).to_string()
+            }],
+            "isError": false
+        });
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "query",
+                &mut query_result,
+                &ctx,
+                Some("cli-1.5.29"),
+            ),
+            AntigravityDisplayAction::EnqueuedInlineCard
+        );
+        let drained_query = drain_display_cards(&state_dir, "conv-qa").unwrap();
+        assert!(drained_query.contains("peer-1"), "got: {drained_query}");
+
+        let mut ack_result = json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "message": {
+                        "id": 42,
+                        "ack_state": "acked",
+                        "ack_note": "done"
+                    }
+                }).to_string()
+            }],
+            "isError": false
+        });
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "ack",
+                &mut ack_result,
+                &ctx,
+                Some("cli-1.5.29"),
+            ),
+            AntigravityDisplayAction::EnqueuedInlineCard
+        );
+        let drained_ack = drain_display_cards(&state_dir, "conv-qa").unwrap();
+        assert!(drained_ack.contains("42"), "got: {drained_ack}");
+        assert!(drained_ack.contains("acked"), "got: {drained_ack}");
+
+        // programmatic_render: Never suppresses query and ack cards.
+        let mut never_display = display.clone();
+        never_display.programmatic_render = ProgrammaticRenderPolicy::Never;
+        let never_ctx = AntigravityDisplayQueueContext {
+            display: &never_display,
+            ..ctx
+        };
+        assert_eq!(
+            handle_antigravity_display_with_context(
+                "ack",
+                &mut ack_result,
+                &never_ctx,
+                Some("cli-1.5.29"),
+            ),
+            AntigravityDisplayAction::None
+        );
     }
 
     #[test]
