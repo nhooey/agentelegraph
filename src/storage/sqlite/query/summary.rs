@@ -58,7 +58,7 @@ pub(super) fn build_summary_select(
             stmt.order_by(QueryAlias::Count, Order::Asc)
                 .order_by(QueryAlias::Key, Order::Asc);
         }
-        QuerySort::SessionIdAsc => {
+        QuerySort::SessionIdAsc | QuerySort::IdAsc => {
             stmt.order_by(QueryAlias::Key, Order::Asc);
         }
     }

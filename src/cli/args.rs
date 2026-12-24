@@ -906,6 +906,8 @@ impl From<SummaryGroupByArg> for SummaryGroupBy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum QuerySortArg {
+    #[value(name = "id-asc", alias = "id_asc")]
+    IdAsc,
     #[value(name = "created-asc", alias = "created_asc")]
     CreatedAsc,
     #[value(name = "created-desc", alias = "created_desc")]
@@ -921,6 +923,7 @@ pub enum QuerySortArg {
 impl From<QuerySortArg> for QuerySort {
     fn from(value: QuerySortArg) -> Self {
         match value {
+            QuerySortArg::IdAsc => Self::IdAsc,
             QuerySortArg::CreatedAsc => Self::CreatedAsc,
             QuerySortArg::CreatedDesc => Self::CreatedDesc,
             QuerySortArg::AgeDesc => Self::AgeDesc,

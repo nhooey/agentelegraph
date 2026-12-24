@@ -10,11 +10,11 @@ use std::process::ExitCode;
 
 use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
-    AckState, CardRenderContext, DeliveryState, DisplayFormat, MessageCard, MessageFilter,
-    MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus,
-    RenderTarget, TimestampMs, append_awareness_footer, build_broker_alert_card_parts,
-    format_message_card, format_relative_age, is_broker_alert_metadata, normalize_optional_text,
-    render_card,
+    AckState, BROKER_SYSTEM_SESSION_ID, CardRenderContext, DeliveryState, DisplayFormat,
+    MessageCard, MessageFilter, MessageId, MessageQueryRow, Query, QueryResponse, QuerySort,
+    QueryView, RecipientStatus, RenderTarget, TimestampMs, append_awareness_footer,
+    build_broker_alert_card_parts, format_message_card, format_relative_age,
+    is_broker_alert_metadata, normalize_optional_text, render_card,
 };
 use agentelegraph::util::now_unix_ms;
 
@@ -128,7 +128,7 @@ impl MessagesCliArgs {
         };
         let messages = (filter != MessageFilter::default()).then_some(filter);
         let sort = if since_id.is_some() {
-            Some(QuerySort::CreatedAsc)
+            Some(QuerySort::IdAsc)
         } else {
             Some(QuerySort::CreatedDesc)
         };
@@ -167,7 +167,9 @@ pub fn format_message_rows(
                 target,
                 terminal_width: None,
             };
-            if is_broker_alert_metadata(&msg.metadata) {
+            if msg.from_session.as_str() == BROKER_SYSTEM_SESSION_ID
+                && is_broker_alert_metadata(&msg.metadata)
+            {
                 let card = build_broker_alert_card_parts(
                     msg.id.as_i64(),
                     msg.thread_id.as_deref(),

@@ -62,7 +62,7 @@ pub fn normalize_safe_metadata_value(raw: Option<&str>) -> Option<String> {
 /// Validates session `metadata` bounds before persistence.
 ///
 /// Rejects maps with more than [`MAX_SESSION_METADATA_ENTRIES`] entries, blank keys, keys with
-/// leading or trailing whitespace, keys containing control characters, keys exceeding
+/// leading or trailing whitespace, keys or values containing control characters, keys exceeding
 /// [`MAX_SESSION_METADATA_KEY_BYTES`] UTF-8 bytes, or values exceeding
 /// [`MAX_SESSION_METADATA_VALUE_BYTES`] UTF-8 bytes.
 pub fn validate_session_metadata(
@@ -106,6 +106,13 @@ pub fn validate_session_metadata(
             return Err(DomainError::InvalidSessionMetadata {
                 reason: format!(
                     "session metadata value for key \"{key}\" exceeds {MAX_SESSION_METADATA_VALUE_BYTES} bytes"
+                ),
+            });
+        }
+        if value.chars().any(char::is_control) {
+            return Err(DomainError::InvalidSessionMetadata {
+                reason: format!(
+                    "session metadata value for key \"{key}\" must not contain control characters"
                 ),
             });
         }

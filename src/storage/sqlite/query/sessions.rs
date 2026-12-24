@@ -173,7 +173,7 @@ pub(super) fn build_sessions_select(
     apply_session_selector(&mut stmt, selector, ctx, TableAlias::Sessions);
 
     match query.effective_sort() {
-        QuerySort::SessionIdAsc => {
+        QuerySort::SessionIdAsc | QuerySort::IdAsc => {
             stmt.order_by((TableAlias::Sessions, Sessions::SessionId), Order::Asc);
         }
         QuerySort::LastSeenDesc => {

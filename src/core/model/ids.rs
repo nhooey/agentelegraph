@@ -12,8 +12,16 @@ use super::DomainError;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(transparent)]
+#[serde(try_from = "i64")]
 pub struct TimestampMs(i64);
+
+impl TryFrom<i64> for TimestampMs {
+    type Error = DomainError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
 
 impl TimestampMs {
     /// Creates a validated non-negative timestamp.
@@ -44,8 +52,16 @@ impl TimestampMs {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct SessionId(String);
+
+impl TryFrom<String> for SessionId {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
 
 impl SessionId {
     pub const MAX_LEN: usize = 128;
@@ -84,8 +100,16 @@ impl fmt::Display for SessionId {
 /// Per-session capability secret returned on `register` and used to prove
 /// session ownership across reconnects or secondary HTTP connections.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct SessionSecret(String);
+
+impl TryFrom<String> for SessionSecret {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
 
 impl SessionSecret {
     pub const MAX_LEN: usize = 256;
@@ -138,8 +162,16 @@ impl fmt::Debug for SessionSecret {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(transparent)]
+#[serde(try_from = "i64")]
 pub struct MessageId(i64);
+
+impl TryFrom<i64> for MessageId {
+    type Error = DomainError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
 
 impl MessageId {
     pub fn new(id: i64) -> Result<Self, DomainError> {
@@ -165,8 +197,16 @@ impl fmt::Display for MessageId {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
+
+impl TryFrom<String> for IdempotencyKey {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
 
 impl IdempotencyKey {
     pub const MAX_LEN: usize = 128;
@@ -284,6 +324,41 @@ pub const MAX_MESSAGE_METADATA_VALUE_BYTES: usize = 1024;
 
 /// Maximum combined UTF-8 byte length across all message `metadata` keys and values (16 KiB).
 pub const MAX_MESSAGE_METADATA_TOTAL_BYTES: usize = 16 * 1024;
+
+/// Reserved metadata key prefix used exclusively by broker-originated synthetic notifications.
+pub const RESERVED_MESSAGE_METADATA_PREFIX: &str = "agentelegraph.";
+
+/// Reserved envelope metadata keys populated by the broker on push channel notifications.
+pub const RESERVED_MESSAGE_METADATA_KEYS: &[&str] = &[
+    "from_session",
+    "to_session",
+    "message_id",
+    "thread_id",
+    "created_at_ms",
+];
+
+/// Validates user-supplied message `metadata`, enforcing size/character bounds and rejecting
+/// broker-reserved prefixes (`agentelegraph.*`) and trusted envelope keys.
+pub fn validate_user_message_metadata(raw: &BTreeMap<String, String>) -> Result<(), DomainError> {
+    validate_message_metadata(raw)?;
+    for key in raw.keys() {
+        if key.starts_with(RESERVED_MESSAGE_METADATA_PREFIX) {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata key \"{key}\" uses reserved prefix \"{RESERVED_MESSAGE_METADATA_PREFIX}\""
+                ),
+            });
+        }
+        if RESERVED_MESSAGE_METADATA_KEYS.contains(&key.as_str()) {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata key \"{key}\" is reserved for message envelope fields"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Validates message `metadata` entry count, key/value byte sizes, and total byte size.
 pub fn validate_message_metadata(raw: &BTreeMap<String, String>) -> Result<(), DomainError> {

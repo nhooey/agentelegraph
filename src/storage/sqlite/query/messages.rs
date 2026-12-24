@@ -9,7 +9,7 @@ use sea_query::{
 use sea_query_rusqlite::RusqliteBinder;
 
 use crate::core::{
-    AckState, DeliveryState, DeliveryStatus, IdempotencyKey, MessageFilter, MessageId,
+    AckState, DeliveryState, DeliveryStatus, DomainError, IdempotencyKey, MessageFilter, MessageId,
     MessageQueryRow, Query, QuerySort, SessionId, TimestampMs, elapsed_ms_since,
     is_ack_lease_expired, validate_ack_parts,
 };
@@ -199,17 +199,23 @@ pub(super) fn apply_message_filter(
 }
 
 /// Builds the parameterized `SELECT` statement for [`crate::core::QueryView::Messages`].
-#[must_use]
+///
+/// Fails closed with [`DomainError::SessionNotBound`] when `include_body` is requested without
+/// an authenticated `caller_session`, and redacts `body`, `idempotency_key`, `metadata`, and
+/// `ack_note` whenever `!include_body`.
 pub(super) fn build_messages_select(
     query: &Query,
     ctx: &StorageQueryContext<'_>,
-) -> SelectStatement {
+) -> Result<SelectStatement, StorageError> {
     let default_filter = MessageFilter::default();
     let filter = query.messages.as_ref().unwrap_or(&default_filter);
     let ttl_seconds = effective_message_ttl_seconds(query, ctx);
     let stale_cutoff_ms = ctx.now.saturating_sub_secs(ttl_seconds).as_i64();
     let active = listener_ids(ctx.active_listeners);
     let include_body = query.effective_include_body();
+    if include_body && ctx.caller_session.is_none() {
+        return Err(StorageError::Domain(DomainError::SessionNotBound));
+    }
 
     let sender_status_expr = session_status_expr(
         Expr::col((TableAlias::Messages, Messages::FromSession)),
@@ -232,22 +238,32 @@ pub(super) fn build_messages_select(
         (TableAlias::Messages, Messages::FromSession),
         (TableAlias::Messages, Messages::ToSession),
         (TableAlias::Messages, Messages::ThreadId),
-        (TableAlias::Messages, Messages::IdempotencyKey),
     ]);
     if include_body {
-        stmt.column((TableAlias::Messages, Messages::Body));
+        stmt.columns([
+            (TableAlias::Messages, Messages::IdempotencyKey),
+            (TableAlias::Messages, Messages::Body),
+            (TableAlias::Messages, Messages::MetadataJson),
+        ]);
     } else {
-        stmt.expr(Expr::val(Option::<String>::None));
+        stmt.expr(Expr::val(Option::<String>::None))
+            .expr(Expr::val(Option::<String>::None))
+            .expr(Expr::val("{}"));
     }
     stmt.columns([
-        (TableAlias::Messages, Messages::MetadataJson),
         (TableAlias::Messages, Messages::DeliveryState),
         (TableAlias::Messages, Messages::CreatedAtMs),
         (TableAlias::Messages, Messages::DeliveredAtMs),
         (TableAlias::Messages, Messages::RevokedAtMs),
         (TableAlias::Messages, Messages::AckState),
         (TableAlias::Messages, Messages::AckUpdatedAtMs),
-        (TableAlias::Messages, Messages::AckNote),
+    ]);
+    if include_body {
+        stmt.column((TableAlias::Messages, Messages::AckNote));
+    } else {
+        stmt.expr(Expr::val(Option::<String>::None));
+    }
+    stmt.columns([
         (TableAlias::Messages, Messages::RequireAck),
         (TableAlias::Messages, Messages::AckTimeoutSeconds),
         (TableAlias::Messages, Messages::AckDeadlineAtMs),
@@ -272,6 +288,9 @@ pub(super) fn build_messages_select(
     }
 
     match query.effective_sort() {
+        QuerySort::IdAsc => {
+            stmt.order_by((TableAlias::Messages, Messages::Id), Order::Asc);
+        }
         QuerySort::CreatedDesc => {
             stmt.order_by((TableAlias::Messages, Messages::CreatedAtMs), Order::Desc)
                 .order_by((TableAlias::Messages, Messages::Id), Order::Desc);
@@ -293,7 +312,7 @@ pub(super) fn build_messages_select(
     }
 
     stmt.limit(limit_to_u64(query.effective_limit()));
-    stmt
+    Ok(stmt)
 }
 
 struct RawMessageQueryRow {
@@ -425,7 +444,7 @@ impl SqliteStore {
         query: &Query,
         ctx: &StorageQueryContext<'_>,
     ) -> Result<Vec<MessageQueryRow>, StorageError> {
-        let stmt = build_messages_select(query, ctx);
+        let stmt = build_messages_select(query, ctx)?;
         let (sql, values) = stmt.build_rusqlite(SqliteQueryBuilder);
         let mut prepared = self.conn.prepare(&sql)?;
         let mapped = prepared.query_map(&*values.as_params(), RawMessageQueryRow::from_row)?;

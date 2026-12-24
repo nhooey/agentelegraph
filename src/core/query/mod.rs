@@ -426,6 +426,7 @@ impl fmt::Display for SummaryGroupBy {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum QuerySort {
+    IdAsc,
     CreatedAsc,
     CreatedDesc,
     AgeDesc,
@@ -436,6 +437,7 @@ pub enum QuerySort {
 impl QuerySort {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::IdAsc => "id_asc",
             Self::CreatedAsc => "created_asc",
             Self::CreatedDesc => "created_desc",
             Self::AgeDesc => "age_desc",
@@ -448,6 +450,7 @@ impl QuerySort {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
+            "id_asc" => Some(Self::IdAsc),
             "created_asc" => Some(Self::CreatedAsc),
             "created_desc" => Some(Self::CreatedDesc),
             "age_desc" => Some(Self::AgeDesc),
@@ -560,6 +563,16 @@ impl Query {
         }
         if let Some(filter) = self.messages.as_ref() {
             filter.validate()?;
+            if filter.since_id.is_some()
+                && self.view == QueryView::Messages
+                && let Some(sort) = self.sort
+                && sort != QuerySort::IdAsc
+            {
+                return Err(DomainError::InvalidQuerySort {
+                    sort: sort.as_str(),
+                    reason: "`since_id` pagination only supports `id_asc` sort order",
+                });
+            }
         }
         Ok(())
     }
@@ -581,7 +594,17 @@ impl Query {
     pub fn effective_sort(&self) -> QuerySort {
         self.sort.unwrap_or(match self.view {
             QueryView::Sessions => QuerySort::SessionIdAsc,
-            QueryView::Messages => QuerySort::CreatedDesc,
+            QueryView::Messages => {
+                if self
+                    .messages
+                    .as_ref()
+                    .is_some_and(|filter| filter.since_id.is_some())
+                {
+                    QuerySort::IdAsc
+                } else {
+                    QuerySort::CreatedDesc
+                }
+            }
             QueryView::Threads => QuerySort::LastSeenDesc,
             QueryView::Summary => QuerySort::CreatedDesc,
         })
@@ -698,9 +721,13 @@ impl MessageQueryRow {
             from_session: msg.from_session.clone(),
             to_session: msg.to_session.clone(),
             thread_id: msg.thread_id.clone(),
-            idempotency_key: msg.idempotency_key.clone(),
+            idempotency_key: include_body.then(|| msg.idempotency_key.clone()).flatten(),
             body: include_body.then(|| msg.body.clone()),
-            metadata: msg.metadata.clone(),
+            metadata: if include_body {
+                msg.metadata.clone()
+            } else {
+                BTreeMap::new()
+            },
             state,
             created_at: msg.created_at,
             delivered_at,
@@ -710,7 +737,7 @@ impl MessageQueryRow {
             recipient_status,
             ack_state: msg.ack_state,
             ack_updated_at_ms: msg.ack_updated_at_ms,
-            ack_note: msg.ack_note.clone(),
+            ack_note: include_body.then(|| msg.ack_note.clone()).flatten(),
             require_ack: msg.require_ack,
             ack_timeout_seconds: msg.ack_timeout_seconds,
             ack_deadline_at_ms: msg.ack_deadline_at_ms,

@@ -138,14 +138,20 @@ pub fn extract_session_title_from_extra_args(
 }
 
 /// Derives a fallback session name from the workspace directory basename.
+///
+/// Avoids colliding with the reserved broker system session ID (`"agentelegraph"`).
 pub fn default_session_name(workspace: &Path) -> String {
-    workspace
+    let base = workspace
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("session")
-        .to_owned()
+        .unwrap_or("session");
+    if base == crate::core::BROKER_SYSTEM_SESSION_ID {
+        format!("{base}-dev")
+    } else {
+        base.to_owned()
+    }
 }
 
 /// Returns true when `extra_args` includes a resume/continue flag
@@ -317,8 +323,12 @@ mod tests {
     #[test]
     fn default_session_name_uses_workspace_basename_without_harness_suffix() {
         assert_eq!(
+            default_session_name(Path::new("/repos/my-project")),
+            "my-project"
+        );
+        assert_eq!(
             default_session_name(Path::new("/repos/agentelegraph")),
-            "agentelegraph"
+            "agentelegraph-dev"
         );
         assert_eq!(default_session_name(Path::new("/")), "session");
     }

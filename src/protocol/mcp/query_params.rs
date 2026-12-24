@@ -20,7 +20,7 @@ pub enum QueryParamsError {
     )]
     InvalidGroupBy { value: String },
     #[error(
-        "invalid query sort: \"{value}\" (expected created_asc, created_desc, age_desc, session_id_asc, or last_seen_desc)"
+        "invalid query sort: \"{value}\" (expected id_asc, created_asc, created_desc, age_desc, session_id_asc, or last_seen_desc)"
     )]
     InvalidSort { value: String },
     #[error(transparent)]

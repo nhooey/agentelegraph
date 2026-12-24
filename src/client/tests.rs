@@ -890,12 +890,11 @@ async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
         vec![m1.id, m2.id]
     );
 
-    // 5. since_id pagination returns only m2.
-    let mut since_query = Query::messages(MessageFilter {
+    // 5. since_id pagination defaults to IdAsc and returns only m2.
+    let since_query = Query::messages(MessageFilter {
         since_id: Some(m1.id),
         ..MessageFilter::default()
     });
-    since_query.sort = Some(QuerySort::CreatedAsc);
     let since_resp = client
         .query_with_auth(&since_query, Some("hank"), Some(&hank.session_secret))
         .await

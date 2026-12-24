@@ -35,7 +35,8 @@ pub use delivery::{
 pub use ids::{
     IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
     MAX_MESSAGE_METADATA_TOTAL_BYTES, MAX_MESSAGE_METADATA_VALUE_BYTES, MessageBody, MessageId,
-    SessionId, SessionSecret, TimestampMs, Workspace, validate_message_metadata,
+    RESERVED_MESSAGE_METADATA_KEYS, RESERVED_MESSAGE_METADATA_PREFIX, SessionId, SessionSecret,
+    TimestampMs, Workspace, validate_message_metadata, validate_user_message_metadata,
 };
 pub use message::{
     AckMessageInput, DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES,
@@ -184,6 +185,10 @@ pub enum DomainError {
     },
     InvalidQueryGroupBy {
         view: &'static str,
+    },
+    InvalidQuerySort {
+        sort: &'static str,
+        reason: &'static str,
     },
 }
 
@@ -377,6 +382,9 @@ impl fmt::Display for DomainError {
                 f,
                 "`group_by` is only valid when `view` is \"summary\" (got \"{view}\")",
             ),
+            Self::InvalidQuerySort { sort, reason } => {
+                write!(f, "invalid query sort \"{sort}\": {reason}")
+            }
         }
     }
 }

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - session-epoch-and-activity-refresh
 touches:

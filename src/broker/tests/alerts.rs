@@ -956,12 +956,12 @@ async fn defense_in_depth_suppresses_manually_tagged_alert_message() {
     let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
     let _bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
 
-    // Manually insert a pending row carrying `agentelegraph.kind = "unread_timeout_alert"` AND a due deadline.
+    // Manually insert a pending broker-system row carrying `agentelegraph.kind = "unread_timeout_alert"` AND a due deadline.
     let tagged_id = {
         let mut store = broker.store.lock().await;
         store
             .send_message(SendMessageInput {
-                from_session: sid("alice"),
+                from_session: sid(BROKER_SYSTEM_SESSION_ID),
                 to_session: sid("bob"),
                 thread_id: None,
                 idempotency_key: None,
@@ -986,7 +986,7 @@ async fn defense_in_depth_suppresses_manually_tagged_alert_message() {
         0
     );
     let rec = broker
-        .get_message(Some("alice"), Some(&alice_secret), tagged_id.as_i64(), None)
+        .get_message(Some("bob"), Some(&_bob_secret), tagged_id.as_i64(), None)
         .await
         .unwrap()
         .message;
@@ -1858,7 +1858,7 @@ async fn ack_timeout_alert_covers_wait_render_suppression_anti_loop_and_multi_ba
             .id;
         let synthetic = store
             .send_message(SendMessageInput {
-                from_session: sid("alice"),
+                from_session: sid(BROKER_SYSTEM_SESSION_ID),
                 to_session: sid("bob"),
                 thread_id: None,
                 idempotency_key: None,

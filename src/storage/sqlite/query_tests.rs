@@ -101,9 +101,10 @@ fn assert_no_messages_table_scan(label: &str, plan: &[String]) {
     assert!(
         plan.iter().any(|line| {
             let upper = line.to_ascii_uppercase();
-            upper.contains("USING") && upper.contains("INDEX")
+            upper.contains("USING")
+                && (upper.contains("INDEX") || upper.contains("INTEGER PRIMARY KEY"))
         }),
-        "{label} did not use an index: {joined}"
+        "{label} did not use an index or primary key seek: {joined}"
     );
 }
 
@@ -195,11 +196,14 @@ fn explain_query_plan_proves_indexed_access_with_zero_messages_scan() {
     let ctx = StorageQueryContext::new(now, 300);
 
     // 1. Sender pending query -> idx_messages_state_from_created (no temp B-tree sort)
-    let sender_pending = Query::messages(MessageFilter {
-        from_session: Some("coord".to_owned()),
-        state: vec![DeliveryState::Pending],
-        ..MessageFilter::default()
-    });
+    let sender_pending = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            from_session: Some("coord".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ..MessageFilter::default()
+        })
+    };
     let sender_plan = store.explain_query(&sender_pending, &ctx).unwrap();
     assert_no_messages_table_scan("sender_pending", &sender_plan);
     assert_no_temp_sort("sender_pending", &sender_plan);
@@ -211,11 +215,14 @@ fn explain_query_plan_proves_indexed_access_with_zero_messages_scan() {
     );
 
     // 2. Recipient pending query -> idx_messages_state_to_created (no temp B-tree sort)
-    let recipient_pending = Query::messages(MessageFilter {
-        to_session: Some("worker-1".to_owned()),
-        state: vec![DeliveryState::Pending],
-        ..MessageFilter::default()
-    });
+    let recipient_pending = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            to_session: Some("worker-1".to_owned()),
+            state: vec![DeliveryState::Pending],
+            ..MessageFilter::default()
+        })
+    };
     let recipient_plan = store.explain_query(&recipient_pending, &ctx).unwrap();
     assert_no_messages_table_scan("recipient_pending", &recipient_plan);
     assert_no_temp_sort("recipient_pending", &recipient_plan);
@@ -227,11 +234,14 @@ fn explain_query_plan_proves_indexed_access_with_zero_messages_scan() {
     );
 
     // 3. Time-bounded message query -> idx_messages_created_at (no temp B-tree sort)
-    let time_bounded = Query::messages(MessageFilter {
-        created_after_ms: Some(ts(920_000)),
-        created_before_ms: Some(ts(940_000)),
-        ..MessageFilter::default()
-    });
+    let time_bounded = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            created_after_ms: Some(ts(920_000)),
+            created_before_ms: Some(ts(940_000)),
+            ..MessageFilter::default()
+        })
+    };
     let time_plan = store.explain_query(&time_bounded, &ctx).unwrap();
     assert_no_messages_table_scan("time_bounded", &time_plan);
     assert_no_temp_sort("time_bounded", &time_plan);
@@ -571,7 +581,9 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
     assert_eq!(redacted[1].ack_state, AckState::Started);
     assert_eq!(redacted[2].recipient_status, Some(RecipientStatus::Stale));
 
-    // 2. include_body = true returns bodies; thread_id glob excludes unthreaded m3.
+    // 2. include_body = true with authenticated caller returns bodies; thread_id glob excludes unthreaded m3.
+    let coord_id = sid("coord");
+    let coord_ctx = ctx.clone().with_caller(Some(&coord_id));
     let glob_thread_q = Query {
         view: QueryView::Messages,
         messages: Some(MessageFilter {
@@ -582,7 +594,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
         include_body: true,
         ..Query::default()
     };
-    let QueryResponse::Messages(threaded) = store.query(&glob_thread_q, &ctx).unwrap() else {
+    let QueryResponse::Messages(threaded) = store.query(&glob_thread_q, &coord_ctx).unwrap() else {
         panic!("expected Messages");
     };
     assert_eq!(threaded.len(), 2);
@@ -592,30 +604,39 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
     assert_eq!(threaded[1].body.as_deref(), Some("secret-2"));
 
     // 3. ack_expired = true returns only m1; ack_expired = false returns m2, m3, m4.
-    let expired_q = Query::messages(MessageFilter {
-        ack_expired: Some(true),
-        ..MessageFilter::default()
-    });
+    let expired_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            ack_expired: Some(true),
+            ..MessageFilter::default()
+        })
+    };
     let QueryResponse::Messages(expired) = store.query(&expired_q, &ctx).unwrap() else {
         panic!("expected Messages");
     };
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].id, m1);
 
-    let not_expired_q = Query::messages(MessageFilter {
-        ack_expired: Some(false),
-        ..MessageFilter::default()
-    });
+    let not_expired_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            ack_expired: Some(false),
+            ..MessageFilter::default()
+        })
+    };
     let QueryResponse::Messages(not_expired) = store.query(&not_expired_q, &ctx).unwrap() else {
         panic!("expected Messages");
     };
     assert_eq!(not_expired.len(), 3);
 
     // 4. sender_status = [Stale] finds unregistered ghost-sender (m4).
-    let stale_sender_q = Query::messages(MessageFilter {
-        sender_status: vec![RecipientStatus::Stale],
-        ..MessageFilter::default()
-    });
+    let stale_sender_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            sender_status: vec![RecipientStatus::Stale],
+            ..MessageFilter::default()
+        })
+    };
     let QueryResponse::Messages(stale_sender) = store.query(&stale_sender_q, &ctx).unwrap() else {
         panic!("expected Messages");
     };
@@ -624,10 +645,13 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
     assert_eq!(stale_sender[0].sender_status, Some(RecipientStatus::Stale));
 
     // 5. recipient_status = [Stale] finds pending message m3.
-    let stale_recipient_q = Query::messages(MessageFilter {
-        recipient_status: vec![RecipientStatus::Stale],
-        ..MessageFilter::default()
-    });
+    let stale_recipient_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            recipient_status: vec![RecipientStatus::Stale],
+            ..MessageFilter::default()
+        })
+    };
     let QueryResponse::Messages(stale_recipient) = store.query(&stale_recipient_q, &ctx).unwrap()
     else {
         panic!("expected Messages");
@@ -636,11 +660,14 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
     assert_eq!(stale_recipient[0].id, m3);
 
     // 6. delivered_after_ms excludes pending/revoked and honors inclusive bounds.
-    let delivered_q = Query::messages(MessageFilter {
-        delivered_after_ms: Some(ts(160_000)),
-        delivered_before_ms: Some(ts(170_000)),
-        ..MessageFilter::default()
-    });
+    let delivered_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            delivered_after_ms: Some(ts(160_000)),
+            delivered_before_ms: Some(ts(170_000)),
+            ..MessageFilter::default()
+        })
+    };
     let QueryResponse::Messages(delivered) = store.query(&delivered_q, &ctx).unwrap() else {
         panic!("expected Messages");
     };
@@ -656,6 +683,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
             ..MessageFilter::default()
         }),
         sort: Some(QuerySort::CreatedDesc),
+        include_body: false,
         ..Query::default()
     };
     let QueryResponse::Messages(aged) = store.query(&age_q, &ctx).unwrap() else {
@@ -669,6 +697,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
         view: QueryView::Messages,
         sort: Some(QuerySort::SessionIdAsc),
         limit: Some(2),
+        include_body: false,
         ..Query::default()
     };
     let QueryResponse::Messages(by_sid) = store.query(&by_sid_q, &ctx).unwrap() else {
@@ -680,6 +709,7 @@ fn messages_view_covers_filters_body_redaction_status_ack_sorts_and_non_destruct
     let by_activity_q = Query {
         view: QueryView::Messages,
         sort: Some(QuerySort::LastSeenDesc),
+        include_body: false,
         ..Query::default()
     };
     let QueryResponse::Messages(by_activity) = store.query(&by_activity_q, &ctx).unwrap() else {
@@ -1804,6 +1834,7 @@ fn query_messages_and_threads_reflect_expired_accepted_started_and_ack_expiry_al
                     ..MessageFilter::default()
                 }),
                 sort: Some(QuerySort::CreatedAsc),
+                include_body: false,
                 ..Query::default()
             },
             &ctx,
@@ -1826,6 +1857,7 @@ fn query_messages_and_threads_reflect_expired_accepted_started_and_ack_expiry_al
                     ..MessageFilter::default()
                 }),
                 sort: Some(QuerySort::CreatedAsc),
+                include_body: false,
                 ..Query::default()
             },
             &ctx,
@@ -1851,4 +1883,192 @@ fn query_messages_and_threads_reflect_expired_accepted_started_and_ack_expiry_al
     };
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].ack_expired_count, 2);
+}
+
+#[test]
+fn messages_query_redacts_sensitive_fields_and_fails_closed_without_caller() {
+    use crate::core::IdempotencyKey;
+
+    let mut store = open_in_memory_store();
+    register_session(
+        &mut store,
+        "alice",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+    register_session(
+        &mut store,
+        "bob",
+        ClientVendor::Known(Harness::Codex),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+
+    let msg_id = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("secret-thread".to_owned()),
+            idempotency_key: Some(IdempotencyKey::parse("idem-secret-1").unwrap()),
+            body: "top secret body".to_owned(),
+            metadata: BTreeMap::from([("secret_tag".to_owned(), "classified".to_owned())]),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(1_000),
+        })
+        .unwrap()
+        .message
+        .id;
+
+    store
+        .drain_unread(&sid("bob"), ts(2_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("bob"),
+            message_id: msg_id,
+            status: AckStatus::Accepted,
+            note: Some("confidential ack note".to_owned()),
+            now: ts(3_000),
+        })
+        .unwrap();
+
+    let anon_ctx = StorageQueryContext::new(ts(4_000), 300);
+
+    // 1. include_body: true without caller fails closed with SessionNotBound.
+    let err = store
+        .query(&Query::messages(MessageFilter::default()), &anon_ctx)
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Domain(DomainError::SessionNotBound)),
+        "expected SessionNotBound, got: {err:?}"
+    );
+
+    // 2. include_body: false redacts body, ack_note, idempotency_key, and metadata.
+    let QueryResponse::Messages(redacted) = store
+        .query(
+            &Query {
+                include_body: false,
+                ..Query::messages(MessageFilter::default())
+            },
+            &anon_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(redacted.len(), 1);
+    assert_eq!(redacted[0].body, None);
+    assert_eq!(redacted[0].ack_note, None);
+    assert_eq!(redacted[0].idempotency_key, None);
+    assert!(redacted[0].metadata.is_empty());
+    assert_eq!(redacted[0].ack_state, AckState::Accepted);
+
+    // 3. include_body: true with authenticated participant returns full fields.
+    let alice = sid("alice");
+    let alice_ctx = anon_ctx.with_caller(Some(&alice));
+    let QueryResponse::Messages(full) = store
+        .query(&Query::messages(MessageFilter::default()), &alice_ctx)
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].body.as_deref(), Some("top secret body"));
+    assert_eq!(full[0].ack_note.as_deref(), Some("confidential ack note"));
+    assert_eq!(
+        full[0].idempotency_key.as_ref().map(IdempotencyKey::as_str),
+        Some("idem-secret-1")
+    );
+    assert_eq!(
+        full[0].metadata.get("secret_tag").map(String::as_str),
+        Some("classified")
+    );
+}
+
+#[test]
+fn since_id_pagination_uses_primary_key_seek_and_handles_backward_timestamps() {
+    let mut store = open_in_memory_store();
+    register_session(
+        &mut store,
+        "alice",
+        ClientVendor::Known(Harness::ClaudeCode),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+    register_session(
+        &mut store,
+        "bob",
+        ClientVendor::Known(Harness::Codex),
+        "/repo",
+        RegisterMode::Listen,
+        1_000,
+    );
+
+    // Insert 5 messages with strictly decreasing created_at_ms (clock skew / NTP step backward).
+    let mut ids = Vec::new();
+    for (idx, created_ms) in [50_000_i64, 40_000, 30_000, 20_000, 10_000]
+        .into_iter()
+        .enumerate()
+    {
+        let id = send_msg(
+            &mut store,
+            "alice",
+            "bob",
+            Some("skew"),
+            &format!("msg-{idx}"),
+            created_ms,
+            None,
+        );
+        ids.push(id);
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    let alice = sid("alice");
+    let ctx = StorageQueryContext::new(ts(60_000), 300).with_caller(Some(&alice));
+
+    // EXPLAIN QUERY PLAN confirms O(log N) primary-key seek without table scan or temp B-tree sort.
+    let first_page_q = Query {
+        limit: Some(2),
+        ..Query::messages(MessageFilter {
+            since_id: Some(ids[0]),
+            ..MessageFilter::default()
+        })
+    };
+    assert_eq!(first_page_q.effective_sort(), QuerySort::IdAsc);
+    let plan = store.explain_query(&first_page_q, &ctx).unwrap();
+    assert_no_messages_table_scan("since_id_pagination", &plan);
+    assert_no_temp_sort("since_id_pagination", &plan);
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("SEARCH m USING INTEGER PRIMARY KEY (rowid>?)")),
+        "expected INTEGER PRIMARY KEY seek for since_id, got: {plan:?}"
+    );
+
+    // Walk all remaining pages using `since_id` cursor; every row after ids[0] is returned in id ASC order.
+    let mut cursor = ids[0];
+    let mut collected = Vec::new();
+    loop {
+        let page_q = Query {
+            limit: Some(2),
+            ..Query::messages(MessageFilter {
+                since_id: Some(cursor),
+                ..MessageFilter::default()
+            })
+        };
+        let QueryResponse::Messages(rows) = store.query(&page_q, &ctx).unwrap() else {
+            panic!("expected Messages response");
+        };
+        if rows.is_empty() {
+            break;
+        }
+        cursor = rows.last().unwrap().id;
+        collected.extend(rows.into_iter().map(|r| r.id));
+    }
+    assert_eq!(collected, ids[1..].to_vec());
 }

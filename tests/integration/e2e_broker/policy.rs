@@ -568,5 +568,29 @@ policy:
         .await;
     assert_eq!(ephemeral_drain["messages"].as_array().unwrap().len(), 1);
 
+    // 5. UnknownTargetSession under enforced policy never discloses unauthorized active peers.
+    let missing_resp = http
+        .post(format!("{}/messages/send", server.base_url))
+        .json(&json!({
+            "from_session": "hank",
+            "session_secret": "hank-secret-value",
+            "to_session": "ephemeral-9",
+            "body": "granted glob but unregistered target"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let missing_body: Value = missing_resp.json().await.unwrap();
+    let missing_err = missing_body["error"].as_str().unwrap();
+    assert!(
+        !missing_err.contains("team-vault"),
+        "UnknownTargetSession must not disclose unauthorized peer team-vault: {missing_err}"
+    );
+    assert!(
+        !missing_err.contains("audit-bot"),
+        "UnknownTargetSession must not disclose unauthorized peer audit-bot: {missing_err}"
+    );
+
     server.stop().await;
 }

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
-    CardRenderContext, DisplayFormat, MessageCard, RenderTarget, TimestampMs,
-    build_broker_alert_card_parts, format_message_card, format_relative_age,
+    BROKER_SYSTEM_SESSION_ID, CardRenderContext, DisplayFormat, MessageCard, RenderTarget,
+    TimestampMs, build_broker_alert_card_parts, format_message_card, format_relative_age,
     is_broker_alert_metadata, render_card,
 };
 use agentelegraph::protocol::http::{WaitForMessageParams, WaitForMessageResponse};
@@ -35,7 +35,9 @@ pub fn format_wait_response(
                         target,
                         terminal_width: None,
                     };
-                    if is_broker_alert_metadata(&msg.metadata) {
+                    if msg.from_session.as_str() == BROKER_SYSTEM_SESSION_ID
+                        && is_broker_alert_metadata(&msg.metadata)
+                    {
                         let card = build_broker_alert_card_parts(
                             msg.id.as_i64(),
                             msg.thread_id.as_deref(),
