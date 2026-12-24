@@ -467,6 +467,29 @@ $defs:
     description: Streamable HTTP MCP server listener configuration.
     type: object
     properties:
+      admin_token_env:
+        description: 'Optional environment variable name holding the operator admin token required for `POST /waiters/cancel` with `all: true` (mutually exclusive with `admin_token_file`; unset disables `all: true`).'
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      admin_token_file:
+        description: 'Optional filesystem path to a file containing the operator admin token required for `POST /waiters/cancel` with `all: true` (mutually exclusive with `admin_token_env`; unset disables `all: true`).'
+        type:
+        - string
+        - 'null'
+      allowed_hosts:
+        description: Additional allowed HTTP `Host` header values (hostname or `host:port`, e.g. Tailscale MagicDNS hostnames or private VPN IPs) beyond loopback hosts and `server.host`.
+        type: array
+        default: []
+        items:
+          type: string
+      allowed_origins:
+        description: Allowed HTTP `Origin` header values for browser requests; empty by default so any request carrying a non-empty `Origin` header is rejected (fail-closed).
+        type: array
+        default: []
+        items:
+          type: string
       host:
         description: Loopback or private VPN interface address to bind the Streamable HTTP MCP server (valid IPv4 or IPv6 address, e.g. "127.0.0.1", "::1", or a Tailscale/WireGuard IP).
         type: string

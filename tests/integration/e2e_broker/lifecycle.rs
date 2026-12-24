@@ -380,9 +380,40 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
         )
         .await;
 
-    let cancel_exit = http
+    // Unauthenticated clean_exit must be rejected (401) and wrong secret must be rejected (403).
+    let unauth_cancel_exit = http
         .post(format!("{}/waiters/cancel", server.base_url))
         .json(&json!({ "session_id": "worker-reclaim", "clean_exit": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_cancel_exit.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let wrong_secret_cancel_exit = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({
+            "session_id": "worker-reclaim",
+            "session_secret": "wrong-secret",
+            "clean_exit": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_secret_cancel_exit.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    let cancel_exit = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({
+            "session_id": "worker-reclaim",
+            "session_secret": secret_v2,
+            "clean_exit": true
+        }))
         .send()
         .await
         .unwrap();
@@ -415,4 +446,235 @@ async fn e2e_clean_exit_via_delete_mcp_and_pty_cancel_reclaims_immediately_and_p
     );
 
     server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_http_security_middleware_enforces_content_type_origin_host_body_limit_and_payload_bounds()
+ {
+    let server = TestServer::start_in_memory().await;
+    let http = localhost_http_client();
+
+    // 1. text/plain POST to JSON management endpoints fails closed (415 Unsupported Media Type).
+    let text_plain = http
+        .post(format!("{}/query", server.base_url))
+        .header("content-type", "text/plain")
+        .body(r#"{"view":"sessions"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        text_plain.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // 2. Any non-empty Origin fails closed (403) even when server.allowed_origins is empty.
+    let bad_origin_mgmt = http
+        .post(format!("{}/query", server.base_url))
+        .header("origin", "https://evil.example")
+        .json(&json!({ "view": "sessions" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_mgmt.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let mcp_init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "sec-test", "version": "0.1.0" }
+        }
+    });
+    let bad_origin_mcp = http
+        .post(format!("{}/mcp", server.base_url))
+        .header("origin", "https://evil.example")
+        .header("accept", "application/json, text/event-stream")
+        .json(&mcp_init)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_mcp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Disallowed Host header fails closed (403) on both management routes and /mcp.
+    let bad_host_health = http
+        .get(format!("{}/healthz", server.base_url))
+        .header("host", "evil.example:7337")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_health.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_host_mcp = http
+        .post(format!("{}/mcp", server.base_url))
+        .header("host", "evil.example:7337")
+        .header("accept", "application/json, text/event-stream")
+        .json(&mcp_init)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_mcp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Oversized /mcp body (> MAX_HTTP_BODY_BYTES) returns 413 Payload Too Large.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let addr = server.base_url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let oversized_len = agentelegraph::server::MAX_HTTP_BODY_BYTES + 1024;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0_u8; 512];
+        let n = stream.read(&mut buf).await.unwrap();
+        let response_head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response_head.starts_with("HTTP/1.1 413"),
+            "expected HTTP/1.1 413 Payload Too Large, got: {response_head:?}"
+        );
+    }
+
+    // 5. Oversized metadata and oversized message body return 400 Bad Request.
+    let sender_reg: Value = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "bounds-sender",
+            "vendor": "codex",
+            "workspace": "/workspace/agentelegraph"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sender_secret = sender_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let _receiver_reg = http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "bounds-receiver",
+            "vendor": "codex",
+            "workspace": "/workspace/agentelegraph"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut too_many_meta = serde_json::Map::new();
+    for idx in 0..=agentelegraph::protocol::http::MAX_MESSAGE_METADATA_ENTRIES {
+        too_many_meta.insert(format!("k{idx}"), Value::String("v".to_owned()));
+    }
+    let oversized_meta_resp = http
+        .post(format!("{}/messages/send", server.base_url))
+        .json(&json!({
+            "from_session": "bounds-sender",
+            "session_secret": sender_secret,
+            "to_session": "bounds-receiver",
+            "body": "hello",
+            "metadata": Value::Object(too_many_meta),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized_meta_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    let oversized_body_resp = http
+        .post(format!("{}/messages/send", server.base_url))
+        .json(&json!({
+            "from_session": "bounds-sender",
+            "session_secret": sender_secret,
+            "to_session": "bounds-receiver",
+            "body": "a".repeat(agentelegraph::core::MessageBody::MAX_BYTES + 1),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized_body_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    server.stop().await;
+
+    // 6. Non-loopback Tailscale/VPN Host matching server.host or server.allowed_hosts succeeds on /mcp.
+    let mut ts_config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    ts_config.server.host = "100.64.0.42".to_owned();
+    ts_config.server.allowed_hosts = vec!["devbox.tailnet.ts.net".to_owned()];
+    ts_config.server.allowed_origins = vec!["https://console.tailnet.ts.net".to_owned()];
+
+    let ts_server = TestServer::start_in_memory_with_config(
+        ts_config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        TestServer::default_broker_options(),
+    )
+    .await;
+
+    for allowed_host in ["100.64.0.42:7337", "devbox.tailnet.ts.net:7337"] {
+        let resp = http
+            .post(format!("{}/mcp", ts_server.base_url))
+            .header("host", allowed_host)
+            .header("origin", "https://console.tailnet.ts.net")
+            .header("accept", "application/json, text/event-stream")
+            .json(&mcp_init)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "Tailscale Host {allowed_host} with allowed Origin must succeed on /mcp"
+        );
+    }
+
+    let disallowed_origin = http
+        .post(format!("{}/mcp", ts_server.base_url))
+        .header("host", "devbox.tailnet.ts.net:7337")
+        .header("origin", "https://unlisted.example")
+        .header("accept", "application/json, text/event-stream")
+        .json(&mcp_init)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disallowed_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Duplicate Origin headers where the first is allowed and the second is disallowed must fail closed.
+    let duplicate_origin = http
+        .post(format!("{}/query", ts_server.base_url))
+        .header("host", "devbox.tailnet.ts.net:7337")
+        .header("origin", "https://console.tailnet.ts.net")
+        .header("origin", "https://evil.example")
+        .json(&json!({ "view": "sessions" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Duplicate Host headers must fail closed (400 from hyper or 403 from middleware).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let addr = ts_server.base_url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:7337\r\nHost: evil.example:7337\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0_u8; 512];
+        let n = stream.read(&mut buf).await.unwrap();
+        let response_head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response_head.starts_with("HTTP/1.1 400") || response_head.starts_with("HTTP/1.1 403"),
+            "expected 400 or 403 for duplicate Host headers, got: {response_head:?}"
+        );
+    }
+
+    ts_server.stop().await;
 }

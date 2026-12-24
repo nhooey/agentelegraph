@@ -759,12 +759,13 @@ impl ProxyRuntime {
 
     async fn clean_shutdown(&self) {
         self.shutdown.cancel();
-        let (mcp_sid, upstream_ids, session_id) = {
+        let (mcp_sid, upstream_ids, session_id, session_secret) = {
             let guard = self.state.lock().await;
             (
                 guard.upstream_mcp_session_id.clone(),
                 guard.in_flight_upstream_ids(),
                 guard.identity.session_id.clone(),
+                guard.identity.session_secret.clone(),
             )
         };
 
@@ -779,7 +780,9 @@ impl ProxyRuntime {
         if let Some(raw_session_id) = session_id
             && let Ok(parsed) = SessionId::parse(&raw_session_id)
         {
-            self.transport.cancel_waiters_on_exit(&parsed).await;
+            self.transport
+                .cancel_waiters_on_exit(&parsed, session_secret.as_deref())
+                .await;
         }
     }
 }

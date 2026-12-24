@@ -24,7 +24,7 @@ async fn broker_client_round_trips_healthz_query_and_cancel_waiters() {
         config.sessions.clone(),
         config.display.clone(),
     );
-    broker
+    let reg = broker
         .register(
             RegisterParams {
                 session_id: Some("agy-client".to_owned()),
@@ -42,6 +42,7 @@ async fn broker_client_round_trips_healthz_query_and_cancel_waiters() {
         )
         .await
         .unwrap();
+    let agy_secret = reg.data.session_secret;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -84,18 +85,27 @@ async fn broker_client_round_trips_healthz_query_and_cancel_waiters() {
         );
     }
 
-    let cancel_one = client
+    let unauth_cancel_one = client
         .cancel_waiters(&CancelTarget::Session(
             SessionId::parse("agy-client").unwrap(),
         ))
+        .await
+        .unwrap();
+    assert_eq!(unauth_cancel_one.status_code, 401);
+
+    let cancel_one = client
+        .cancel_waiters_with_auth(
+            &CancelTarget::Session(SessionId::parse("agy-client").unwrap()),
+            Some(&agy_secret),
+            None,
+        )
         .await
         .unwrap();
     assert!(cancel_one.is_success());
     assert_eq!(cancel_one.body.unwrap().cancelled, 0);
 
     let cancel_all = client.cancel_waiters(&CancelTarget::All).await.unwrap();
-    assert!(cancel_all.is_success());
-    assert_eq!(cancel_all.body.unwrap().cancelled, 0);
+    assert_eq!(cancel_all.status_code, 403);
 
     server.abort();
 }

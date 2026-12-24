@@ -583,9 +583,15 @@ pub enum Command {
         /// Session ID whose parked `wait_for_message` listener should be cancelled.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         session_id: Option<String>,
-        /// Cancel all parked `wait_for_message` listeners across all sessions.
+        /// Cancel all parked `wait_for_message` listeners across all sessions (requires configured admin token).
         #[arg(long, conflicts_with = "session_id")]
         all: bool,
+        /// Caller `session_secret` for scoped cancellation (defaults to env or local state cache).
+        #[arg(long, value_name = "SECRET", conflicts_with = "all")]
+        secret: Option<String>,
+        /// Operator admin token for `--all` (defaults to `AGENTELEGRAPH_ADMIN_TOKEN` or configured `server.admin_token_*`).
+        #[arg(long, value_name = "TOKEN", conflicts_with = "session_id")]
+        admin_token: Option<String>,
         /// Output raw JSON from the broker's /waiters/cancel endpoint.
         #[arg(long)]
         json: bool,

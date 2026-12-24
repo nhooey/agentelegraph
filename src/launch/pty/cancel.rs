@@ -8,7 +8,8 @@ use tokio::sync::oneshot;
 use crate::client::BrokerClient;
 use crate::core::SessionId;
 use crate::hooks::antigravity::{
-    SurfaceKey, default_state_dir, load_conversation_state, record_surface_conversation_state,
+    SurfaceKey, default_state_dir, find_conversation_state_by_session_id, load_conversation_state,
+    record_surface_conversation_state,
 };
 
 use super::PtyCancelContext;
@@ -17,30 +18,50 @@ use super::state_machine::CancelPhase;
 const CANCEL_HTTP_TIMEOUT: Duration = Duration::from_millis(750);
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
 pub(super) fn resolve_cancel_session_id(
     ctx: &PtyCancelContext,
     conversation_id: Option<&str>,
     state_dir: Option<&Path>,
 ) -> Option<SessionId> {
+    resolve_cancel_credentials(ctx, conversation_id, state_dir).map(|(sid, _)| sid)
+}
+
+fn resolve_cancel_credentials(
+    ctx: &PtyCancelContext,
+    conversation_id: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Option<(SessionId, Option<String>)> {
     if let Some(conv_id) = conversation_id
         && let Some(dir) = state_dir
         && let Some(state) = load_conversation_state(dir, conv_id)
     {
-        if let Some(session_id) = state.session_id {
-            return Some(session_id);
-        }
-        if let Some(session_id) = state
-            .title
-            .as_deref()
-            .and_then(|raw| SessionId::parse(raw).ok())
-        {
-            return Some(session_id);
+        let resolved_id = state.session_id.or_else(|| {
+            state
+                .title
+                .as_deref()
+                .and_then(|raw| SessionId::parse(raw).ok())
+        });
+        if let Some(session_id) = resolved_id {
+            let secret = state
+                .session_secret
+                .map(|sec| sec.as_str().to_owned())
+                .or_else(|| {
+                    find_conversation_state_by_session_id(dir, session_id.as_str())
+                        .and_then(|s| s.session_secret.map(|sec| sec.as_str().to_owned()))
+                });
+            return Some((session_id, secret));
         }
     }
 
-    ctx.session_name
+    let session_id = ctx
+        .session_name
         .as_deref()
-        .and_then(|raw_name| SessionId::parse(raw_name).ok())
+        .and_then(|raw_name| SessionId::parse(raw_name).ok())?;
+    let secret = state_dir
+        .and_then(|dir| find_conversation_state_by_session_id(dir, session_id.as_str()))
+        .and_then(|state| state.session_secret.map(|sec| sec.as_str().to_owned()));
+    Some((session_id, secret))
 }
 
 /// Cancels the parked `wait` listener belonging to the launched `agy` session
@@ -70,13 +91,18 @@ pub async fn cancel_agy_session_waiters_with_state_dir(
     conversation_id: Option<&str>,
     state_dir: Option<&Path>,
 ) -> usize {
-    let Some(session_id) = resolve_cancel_session_id(ctx, conversation_id, state_dir) else {
+    let Some((session_id, session_secret)) =
+        resolve_cancel_credentials(ctx, conversation_id, state_dir)
+    else {
         return 0;
     };
     let Ok(client) = BrokerClient::from_socket_addr(ctx.broker_addr, CANCEL_HTTP_TIMEOUT) else {
         return 0;
     };
-    let Ok(resp) = client.cancel_waiters_on_exit(&session_id).await else {
+    let Ok(resp) = client
+        .cancel_waiters_on_exit_with_secret(&session_id, session_secret.as_deref())
+        .await
+    else {
         return 0;
     };
     resp.body.map_or(0, |payload| payload.cancelled)

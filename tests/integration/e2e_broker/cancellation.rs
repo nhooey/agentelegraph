@@ -338,9 +338,26 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     peer.wait_for_session_status("agy-exit", "listening", true)
         .await;
 
-    let cancel_one: Value = http
+    // Unauthenticated scoped cancel returns 401; wrong secret returns 403.
+    let unauth_cancel = http
         .post(format!("{}/waiters/cancel", server.base_url))
         .json(&json!({ "session_id": "agy-exit" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_cancel.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong_secret_cancel = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "session_id": "agy-exit", "session_secret": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_secret_cancel.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let cancel_one: Value = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "session_id": "agy-exit", "session_secret": agy_secret }))
         .send()
         .await
         .unwrap()
@@ -374,7 +391,111 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
     assert_eq!(drained["echo_rendered"], false);
     assert_eq!(drained["messages"][0]["body"], "intact after http cancel");
 
-    // Park two waiters and cancel all with an empty POST body.
+    // Unconfigured admin token rejects all: true with 403 Forbidden.
+    let cancel_all_disabled = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_all_disabled.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Scoped cancel also accepts X-Agentelegraph-Session-* headers.
+    let mut waiter_hdr = McpHttpClient::connect(&server.base_url, "codex-bg-hdr").await;
+    let secret_for_hdr = peer_secret.clone();
+    let task_hdr = tokio::spawn(async move {
+        waiter_hdr
+            .call_tool(
+                "wait",
+                json!({
+                    "session_id": "codex-peer",
+                    "session_secret": secret_for_hdr,
+                    "timeout_seconds": -1
+                }),
+            )
+            .await
+    });
+    peer.wait_for_session_status("codex-peer", "listening", true)
+        .await;
+
+    let cancel_via_headers: Value = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .header(
+            agentelegraph::protocol::http::HEADER_SESSION_ID,
+            "codex-peer",
+        )
+        .header(
+            agentelegraph::protocol::http::HEADER_SESSION_SECRET,
+            &peer_secret,
+        )
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_via_headers["cancelled"], 1);
+
+    let res_hdr = tokio::time::timeout(Duration::from_secs(3), task_hdr)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_hdr["cancelled"], true);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_http_cancel_all_waiters_requires_configured_admin_token() {
+    let dir = tempdir().unwrap();
+    let token_path = dir.path().join("admin.token");
+    agentelegraph::util::fs::write_owner_only_atomic(&token_path, b"operator-secret-token\n")
+        .unwrap();
+
+    let mut config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    config.server.admin_token_file = Some(token_path);
+
+    let server = TestServer::start_in_memory_with_config(
+        config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        TestServer::default_broker_options(),
+    )
+    .await;
+    let http = localhost_http_client();
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "antigravity").await;
+    let mut peer = McpHttpClient::connect(&server.base_url, "codex").await;
+
+    let agy_secret = agy
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "agy-admin",
+                "vendor": "antigravity",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await["session_secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let peer_secret = peer
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "codex-admin",
+                "vendor": "codex",
+                "workspace": "/workspace/agentelegraph"
+            }),
+        )
+        .await["session_secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let mut waiter_a = McpHttpClient::connect(&server.base_url, "agy-bg-a").await;
     let mut waiter_b = McpHttpClient::connect(&server.base_url, "codex-bg-b").await;
     let task_a = tokio::spawn(async move {
@@ -382,7 +503,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
             .call_tool(
                 "wait",
                 json!({
-                    "session_id": "agy-exit",
+                    "session_id": "agy-admin",
                     "session_secret": agy_secret,
                     "timeout_seconds": -1
                 }),
@@ -394,7 +515,7 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
             .call_tool(
                 "wait",
                 json!({
-                    "session_id": "codex-peer",
+                    "session_id": "codex-admin",
                     "session_secret": peer_secret,
                     "timeout_seconds": -1
                 }),
@@ -402,13 +523,41 @@ async fn e2e_http_cancel_waiters_unblocks_parked_listener_and_preserves_messages
             .await
     });
 
-    peer.wait_for_session_status("agy-exit", "listening", true)
+    peer.wait_for_session_status("agy-admin", "listening", true)
         .await;
-    peer.wait_for_session_status("codex-peer", "listening", true)
+    peer.wait_for_session_status("codex-admin", "listening", true)
         .await;
 
+    // Missing admin token -> 401 Unauthorized.
+    let missing_token = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Wrong admin token -> 403 Forbidden.
+    let wrong_token = http
+        .post(format!("{}/waiters/cancel", server.base_url))
+        .header(
+            agentelegraph::protocol::http::HEADER_ADMIN_TOKEN,
+            "wrong-token",
+        )
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_token.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Valid admin token -> 200 OK and cancels both parked waiters.
     let cancel_all: Value = http
         .post(format!("{}/waiters/cancel", server.base_url))
+        .header(
+            agentelegraph::protocol::http::HEADER_ADMIN_TOKEN,
+            "operator-secret-token",
+        )
+        .json(&json!({ "all": true }))
         .send()
         .await
         .unwrap()

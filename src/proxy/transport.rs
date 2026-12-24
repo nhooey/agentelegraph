@@ -297,10 +297,23 @@ impl UpstreamTransport {
     }
 
     /// Best-effort scoped `POST /waiters/cancel` (`clean_exit: true`) with a short timeout.
-    pub async fn cancel_waiters_on_exit(&self, session_id: &SessionId) {
+    pub async fn cancel_waiters_on_exit(
+        &self,
+        session_id: &SessionId,
+        session_secret: Option<&str>,
+    ) {
+        let cached_secret;
+        let effective_secret = match session_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(secret) => Some(secret),
+            None => {
+                cached_secret = lookup_cached_session_secret(session_id.as_str());
+                cached_secret.as_deref()
+            }
+        };
         let _ = tokio::time::timeout(
             CLEANUP_TIMEOUT,
-            self.broker_client.cancel_waiters_on_exit(session_id),
+            self.broker_client
+                .cancel_waiters_on_exit_with_secret(session_id, effective_secret),
         )
         .await;
     }

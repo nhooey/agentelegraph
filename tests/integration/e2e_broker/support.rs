@@ -67,6 +67,14 @@ impl TestServer {
             ..FlagOverrides::default()
         };
         let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
+        Self::start_in_memory_with_config(config, sse_keep_alive, broker_options).await
+    }
+
+    pub(crate) async fn start_in_memory_with_config(
+        config: agentelegraph::config::AppConfig,
+        sse_keep_alive: Option<Duration>,
+        broker_options: BrokerOptions,
+    ) -> Self {
         let store = SqliteStore::open_in_memory().unwrap();
         Self::start_with_store(store, config, sse_keep_alive, broker_options).await
     }

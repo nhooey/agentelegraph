@@ -305,20 +305,6 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     // Pre-create release_idle so the idle named session exits immediately after printing its footer.
     agentelegraph::util::fs::write_atomic(&release_idle, b"already-idle").unwrap();
 
-    // Persist cached conversation_id -> session_id mapping for the `--continue` session.
-    update_conversation_state(
-        &agy_state_dir,
-        "mock-conv-resumed",
-        ConversationStateUpdate {
-            title: Some("agy-resumed-renamed"),
-            session_id: Some("agy-resumed-renamed"),
-            session_secret: Some("sec-resumed"),
-            ..ConversationStateUpdate::default()
-        },
-        1_000,
-    )
-    .unwrap();
-
     let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
         .unwrap()
         .config;
@@ -333,7 +319,7 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
         workspace: &std::path::Path,
         session_id: &'static str,
         release_path: PathBuf,
-    ) -> tokio::task::JoinHandle<bool> {
+    ) -> (tokio::task::JoinHandle<bool>, String) {
         let reg = broker
             .register(
                 RegisterParams {
@@ -354,12 +340,14 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             .unwrap()
             .data;
         let broker_clone = broker.clone();
-        tokio::spawn(async move {
+        let secret = reg.session_secret;
+        let secret_for_wait = secret.clone();
+        let handle = tokio::spawn(async move {
             let (_, resp) = broker_clone
                 .wait_for_message(
                     WaitForMessageParams {
                         session_id: Some(session_id.to_owned()),
-                        session_secret: Some(reg.session_secret),
+                        session_secret: Some(secret_for_wait),
                         timeout_seconds: Some(-1),
                         vendor: None,
                         workspace: None,
@@ -376,25 +364,52 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
                 agentelegraph::util::fs::write_atomic(&release_path, b"released").unwrap();
             }
             resp.data.cancelled
-        })
+        });
+        (handle, secret)
     }
 
-    let named_waiter =
+    let (named_waiter, named_secret) =
         spawn_parked(&broker, ws.path(), "agy-pty-named", release_named.clone()).await;
-    let resumed_waiter = spawn_parked(
+    let (resumed_waiter, resumed_secret) = spawn_parked(
         &broker,
         ws.path(),
         "agy-resumed-renamed",
         release_resumed.clone(),
     )
     .await;
-    let sibling_waiter = spawn_parked(
+    let (sibling_waiter, _) = spawn_parked(
         &broker,
         ws.path(),
         "agy-sibling-untouched",
         release_sibling.clone(),
     )
     .await;
+
+    // Persist cached conversation_id -> session_id/secret mappings for named and `--continue` sessions.
+    update_conversation_state(
+        &agy_state_dir,
+        "mock-conv-named",
+        ConversationStateUpdate {
+            title: Some("agy-pty-named"),
+            session_id: Some("agy-pty-named"),
+            session_secret: Some(&named_secret),
+            ..ConversationStateUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
+    update_conversation_state(
+        &agy_state_dir,
+        "mock-conv-resumed",
+        ConversationStateUpdate {
+            title: Some("agy-resumed-renamed"),
+            session_id: Some("agy-resumed-renamed"),
+            session_secret: Some(&resumed_secret),
+            ..ConversationStateUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
 
     let park_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -1394,6 +1409,18 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
         .await
         .unwrap()
         .data;
+    let agy_state_dir = state_root.path().join("agentelegraph").join("antigravity");
+    agentelegraph::hooks::antigravity::update_conversation_state(
+        &agy_state_dir,
+        "conv-from-pty-exit",
+        agentelegraph::hooks::antigravity::ConversationStateUpdate {
+            session_id: Some("pty-surface-peer"),
+            session_secret: Some(&reg.session_secret),
+            ..agentelegraph::hooks::antigravity::ConversationStateUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
     let broker_for_wait = broker.clone();
     let release_for_wait = release_file.clone();
     let waiter = tokio::spawn(async move {
