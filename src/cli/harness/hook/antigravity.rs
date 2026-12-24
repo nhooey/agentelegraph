@@ -5,16 +5,21 @@ use std::process::ExitCode;
 
 use agentelegraph::client::BrokerClient;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
-use agentelegraph::hooks::antigravity;
+use agentelegraph::hooks::{HookDecision, antigravity};
 use agentelegraph::launch::{
     ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env, sync_mux_title_from_env,
 };
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
 
+use super::is_hooks_disabled_from_env;
 use super::stdin::{read_process_stdin_async, read_stdin_or_report};
 
 pub(super) async fn run_session_start() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -28,6 +33,10 @@ pub(super) async fn run_session_start() -> ExitCode {
 }
 
 pub(super) async fn run_pre_register() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        println!("{}", HookDecision::Allow.to_antigravity_pre_tool_use_json());
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -73,6 +82,10 @@ pub(super) async fn run_pre_register() -> ExitCode {
 }
 
 pub(super) async fn run_prompt_submit() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -90,6 +103,10 @@ pub(super) fn run_post_register(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        let _ = writeln!(stdout, "{{}}");
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_stdin_or_report(reader, stderr) else {
         return ExitCode::FAILURE;
     };
@@ -114,6 +131,10 @@ pub(super) fn run_post_register(
 }
 
 pub(super) async fn run_stop() -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_process_stdin_async().await else {
         return ExitCode::FAILURE;
     };
@@ -158,12 +179,17 @@ pub(super) fn run_post_invocation(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
+    if is_hooks_disabled_from_env() {
+        let _ = writeln!(stdout, "{{}}");
+        return ExitCode::SUCCESS;
+    }
     let Some(input) = read_stdin_or_report(reader, stderr) else {
         return ExitCode::FAILURE;
     };
     let state_dir = antigravity::default_state_dir();
     let env_conv_id = read_non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    let agy_version = antigravity::detect_agy_version_from_env();
+    let agy_version =
+        antigravity::detect_agy_version_from_env().or_else(antigravity::detect_agy_version);
     let output = antigravity::handle_post_invocation_with_version(
         &input,
         state_dir.as_deref(),

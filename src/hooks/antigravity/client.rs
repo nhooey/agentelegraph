@@ -38,20 +38,17 @@ impl ConversationServiceEnv {
     }
 
     /// Resolves `ConversationServiceEnv` using an injectable environment lookup,
-    /// preferring `ANTIGRAVITY_CONVERSATION_ID` from the environment and falling back
-    /// to `fallback_conversation_id` when the environment variable is absent or blank.
-    pub fn from_env_with_lookup<F>(
-        fallback_conversation_id: Option<&str>,
-        lookup: F,
-    ) -> Option<Self>
+    /// preferring `stdin_conversation_id` (hook payload `conversationId`) over
+    /// `ANTIGRAVITY_CONVERSATION_ID` from the environment.
+    pub fn from_env_with_lookup<F>(stdin_conversation_id: Option<&str>, lookup: F) -> Option<Self>
     where
         F: Fn(&str) -> Option<String>,
     {
         let ls_address = lookup("ANTIGRAVITY_LS_ADDRESS");
         let csrf_token = lookup("ANTIGRAVITY_CSRF_TOKEN");
         let env_conversation_id = lookup("ANTIGRAVITY_CONVERSATION_ID");
-        let conversation_id =
-            non_empty_trimmed(env_conversation_id.as_deref()).or(fallback_conversation_id);
+        let conversation_id = non_empty_trimmed(stdin_conversation_id)
+            .or_else(|| non_empty_trimmed(env_conversation_id.as_deref()));
         Self::from_parts(
             ls_address.as_deref(),
             csrf_token.as_deref(),
@@ -60,13 +57,13 @@ impl ConversationServiceEnv {
     }
 
     /// Reads `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
-    /// `ANTIGRAVITY_CONVERSATION_ID` from the process environment, falling back to
-    /// `fallback_conversation_id` (such as hook stdin `conversationId`) when
-    /// `ANTIGRAVITY_CONVERSATION_ID` is absent or blank.
+    /// `ANTIGRAVITY_CONVERSATION_ID` from the process environment, preferring
+    /// `stdin_conversation_id` (hook stdin `conversationId`) and falling back to
+    /// `ANTIGRAVITY_CONVERSATION_ID` when absent or blank.
     pub fn from_env_with_fallback_conversation_id(
-        fallback_conversation_id: Option<&str>,
+        stdin_conversation_id: Option<&str>,
     ) -> Option<Self> {
-        Self::from_env_with_lookup(fallback_conversation_id, |key| std::env::var(key).ok())
+        Self::from_env_with_lookup(stdin_conversation_id, |key| std::env::var(key).ok())
     }
 
     /// Reads `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
@@ -246,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_service_env_prefers_env_conversation_id_and_uses_fallback() {
+    fn conversation_service_env_prefers_stdin_conversation_id_and_falls_back_to_env() {
         let env_with_id = std::collections::BTreeMap::from([
             (
                 "ANTIGRAVITY_LS_ADDRESS".to_owned(),
@@ -258,7 +255,22 @@ mod tests {
                 "env-conv".to_owned(),
             ),
         ]);
-        let resolved_env = ConversationServiceEnv::from_env_with_lookup(Some("stdin-conv"), |k| {
+        // Non-empty stdin conversationId wins over ANTIGRAVITY_CONVERSATION_ID.
+        let resolved_stdin =
+            ConversationServiceEnv::from_env_with_lookup(Some("stdin-conv"), |k| {
+                env_with_id.get(k).cloned()
+            });
+        assert_eq!(
+            resolved_stdin,
+            Some(ConversationServiceEnv {
+                ls_address: "127.0.0.1:4321".to_owned(),
+                csrf_token: "tok-1".to_owned(),
+                conversation_id: "stdin-conv".to_owned(),
+            })
+        );
+
+        // Blank or absent stdin conversationId falls back to ANTIGRAVITY_CONVERSATION_ID.
+        let resolved_env = ConversationServiceEnv::from_env_with_lookup(Some("   "), |k| {
             env_with_id.get(k).cloned()
         });
         assert_eq!(

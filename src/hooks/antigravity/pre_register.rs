@@ -1,4 +1,4 @@
-//! Antigravity `PreToolUse` register and `wait` hook handler.
+//! Antigravity `PreToolUse` hook handler for all six compact `agentelegraph` MCP tools.
 
 #[cfg(test)]
 mod tests;
@@ -9,11 +9,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::core::{Harness, RegisterMode, SessionId, SessionSecret};
-use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, merge_missing_metadata,
-    normalize_injectable_conversation_id, validate_session_name_parity,
+use crate::core::{Harness, SessionId, SessionSecret};
+use crate::hooks::patch::{
+    McpToolKind, PreToolUsePatchContext, apply_tool_input_patch, compute_tool_input_patch,
 };
+use crate::hooks::{HookDecision, HookError, validate_session_name_parity};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
@@ -24,12 +24,15 @@ use super::client::{
 use super::state_cache::{
     AntigravityConversationState, load_conversation_state, record_conversation_title,
 };
-use super::{AntigravityToolCall, is_broker_server_name};
+use super::{AntigravityToolCall, ExtractedAntigravityToolCall, extract_broker_tool_call};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ToolInputShape {
+enum ToolInputShape<'a> {
     Direct(Map<String, Value>),
-    CallMcpTool(Map<String, Value>),
+    CallMcpTool {
+        outer: Map<String, Value>,
+        arguments_key: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,12 +40,16 @@ enum BrokerPreToolInput<'a> {
     NotBrokerTool,
     Register {
         session_id: Option<&'a str>,
-        shape: ToolInputShape,
+        shape: ToolInputShape<'a>,
     },
     WaitForMessage {
         session_id: Option<&'a str>,
         has_registration_metadata: bool,
-        shape: ToolInputShape,
+        shape: ToolInputShape<'a>,
+    },
+    AuthenticatedTool {
+        tool: McpToolKind,
+        shape: ToolInputShape<'a>,
     },
 }
 
@@ -54,11 +61,11 @@ struct AntigravityPreToolUsePayload {
     cwd: Option<String>,
     #[serde(default, rename = "workspacePaths", alias = "workspace_paths")]
     workspace_paths: Vec<String>,
-    #[serde(default, rename = "toolCall")]
+    #[serde(default, rename = "toolCall", alias = "tool_call")]
     tool_call: Option<AntigravityToolCall>,
-    #[serde(default)]
+    #[serde(default, alias = "toolName")]
     tool_name: String,
-    #[serde(default)]
+    #[serde(default, rename = "toolInput", alias = "tool_input")]
     tool_input: Value,
     #[serde(default)]
     arguments: Value,
@@ -70,8 +77,8 @@ struct AntigravityPreToolUsePayload {
 pub struct AntigravityPreRegisterContext<'a> {
     pub workspace: Option<&'a str>,
     pub launch_mode: Option<&'a str>,
-    /// Optional conversation ID resolved from `ANTIGRAVITY_CONVERSATION_ID` /
-    /// `ConversationServiceEnv` (falls back to hook payload `conversationId`).
+    /// Optional fallback conversation ID from `ANTIGRAVITY_CONVERSATION_ID` /
+    /// `ConversationServiceEnv` (used only when hook payload `conversationId` is absent).
     pub conversation_id: Option<&'a str>,
     /// Optional safe local metadata keys (for example `cmux_pane`, `cmux_workspace`,
     /// `tmux_pane`) merged into `register` `metadata` without overwriting explicit keys.
@@ -104,7 +111,7 @@ pub fn decide_title_sync_action(
     }
 }
 
-/// Outcome of evaluating an Antigravity `PreToolUse` payload for `register` or `wait`.
+/// Outcome of evaluating an Antigravity `PreToolUse` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRegisterOutcome {
     pub decision: HookDecision,
@@ -152,7 +159,7 @@ fn needs_live_title_lookup(
     cached: Option<&AntigravityConversationState>,
 ) -> bool {
     match tool {
-        BrokerPreToolInput::NotBrokerTool => false,
+        BrokerPreToolInput::NotBrokerTool | BrokerPreToolInput::AuthenticatedTool { .. } => false,
         BrokerPreToolInput::Register { .. } => true,
         BrokerPreToolInput::WaitForMessage {
             has_registration_metadata,
@@ -245,16 +252,38 @@ fn decide_parsed_pre_register<'a>(
     resolved_conversation_id: Option<&'a str>,
     metadata: &'a BTreeMap<String, String>,
 ) -> PreRegisterDecision {
-    let is_register = matches!(tool, BrokerPreToolInput::Register { .. });
-    let (shape, effective_session_id, resolved_title, title_effect) = match tool {
-        BrokerPreToolInput::NotBrokerTool => {
-            return PreRegisterDecision {
+    let effective_mode = non_empty_trimmed(launch_mode)
+        .or_else(|| cached.and_then(|state| non_empty_trimmed(state.mode.as_deref())));
+
+    match tool {
+        BrokerPreToolInput::NotBrokerTool => PreRegisterDecision {
+            outcome: PreRegisterOutcome {
+                decision: HookDecision::Allow,
+                resolved_title: None,
+            },
+            title_effect: PreRegisterTitleEffect::None,
+        },
+        BrokerPreToolInput::AuthenticatedTool { tool, shape } => {
+            let cached_sid = cached.and_then(|state| {
+                state
+                    .session_id
+                    .as_ref()
+                    .map(SessionId::as_str)
+                    .or_else(|| non_empty_trimmed(state.title.as_deref()))
+            });
+            let patch_ctx = PreToolUsePatchContext {
+                session_id: cached_sid,
+                session_secret: matching_cached_secret(cached_sid, cached),
+                ..PreToolUsePatchContext::default()
+            };
+            let decision = apply_patch_for_shape(tool, shape, &patch_ctx);
+            PreRegisterDecision {
                 outcome: PreRegisterOutcome {
-                    decision: HookDecision::Allow,
+                    decision,
                     resolved_title: None,
                 },
                 title_effect: PreRegisterTitleEffect::None,
-            };
+            }
         }
         BrokerPreToolInput::WaitForMessage {
             session_id: requested,
@@ -279,54 +308,98 @@ fn decide_parsed_pre_register<'a>(
                 };
             }
             let effective_sid = non_empty_trimmed(requested).or(cached_sid);
-            (shape, effective_sid, None, PreRegisterTitleEffect::None)
+            let patch_ctx = PreToolUsePatchContext {
+                session_id: effective_sid,
+                session_secret: matching_cached_secret(effective_sid, cached),
+                vendor: Some(Harness::Antigravity.adapter().canonical_vendor_label()),
+                workspace: resolved_workspace,
+                mode: effective_mode,
+                ..PreToolUsePatchContext::default()
+            };
+            let decision = apply_patch_for_shape(McpToolKind::Wait, shape, &patch_ctx);
+            PreRegisterDecision {
+                outcome: PreRegisterOutcome {
+                    decision,
+                    resolved_title: None,
+                },
+                title_effect: PreRegisterTitleEffect::None,
+            }
         }
         BrokerPreToolInput::Register {
             session_id: requested,
             shape,
-        }
-        | BrokerPreToolInput::WaitForMessage {
-            session_id: requested,
-            shape,
-            ..
         } => match evaluate_parity(requested, live_title, cached) {
-            ParityEvaluation::Deny(decision) => {
-                return PreRegisterDecision {
-                    outcome: PreRegisterOutcome {
-                        decision,
-                        resolved_title: None,
-                    },
-                    title_effect: PreRegisterTitleEffect::None,
-                };
-            }
+            ParityEvaluation::Deny(decision) => PreRegisterDecision {
+                outcome: PreRegisterOutcome {
+                    decision,
+                    resolved_title: None,
+                },
+                title_effect: PreRegisterTitleEffect::None,
+            },
             ParityEvaluation::Allow {
                 effective_session_id,
                 resolved_title,
                 title_effect,
-            } => (shape, effective_session_id, resolved_title, title_effect),
+            } => {
+                let patch_ctx = PreToolUsePatchContext {
+                    session_id: effective_session_id,
+                    session_secret: matching_cached_secret(effective_session_id, cached),
+                    vendor: Some(Harness::Antigravity.adapter().canonical_vendor_label()),
+                    workspace: resolved_workspace,
+                    mode: effective_mode,
+                    conversation_id: resolved_conversation_id,
+                    transcript_path: None,
+                    metadata: metadata.clone(),
+                };
+                let decision = apply_patch_for_shape(McpToolKind::Register, shape, &patch_ctx);
+                PreRegisterDecision {
+                    outcome: PreRegisterOutcome {
+                        decision,
+                        resolved_title,
+                    },
+                    title_effect,
+                }
+            }
         },
-    };
-
-    let fields = AntigravityPatchFields {
-        session_id: effective_session_id,
-        vendor: Some(Harness::Antigravity.adapter().canonical_vendor_label()),
-        workspace: resolved_workspace,
-        mode: launch_mode,
-        session_secret: matching_cached_secret(effective_session_id, cached),
-        conversation_id: is_register.then_some(resolved_conversation_id).flatten(),
-        metadata: is_register.then_some(metadata),
-    };
-    let decision = apply_missing_fields_patch(shape, &fields);
-    PreRegisterDecision {
-        outcome: PreRegisterOutcome {
-            decision,
-            resolved_title,
+        BrokerPreToolInput::WaitForMessage {
+            session_id: requested,
+            shape,
+            ..
+        } => match evaluate_parity(requested, live_title, cached) {
+            ParityEvaluation::Deny(decision) => PreRegisterDecision {
+                outcome: PreRegisterOutcome {
+                    decision,
+                    resolved_title: None,
+                },
+                title_effect: PreRegisterTitleEffect::None,
+            },
+            ParityEvaluation::Allow {
+                effective_session_id,
+                resolved_title,
+                title_effect,
+            } => {
+                let patch_ctx = PreToolUsePatchContext {
+                    session_id: effective_session_id,
+                    session_secret: matching_cached_secret(effective_session_id, cached),
+                    vendor: Some(Harness::Antigravity.adapter().canonical_vendor_label()),
+                    workspace: resolved_workspace,
+                    mode: effective_mode,
+                    ..PreToolUsePatchContext::default()
+                };
+                let decision = apply_patch_for_shape(McpToolKind::Wait, shape, &patch_ctx);
+                PreRegisterDecision {
+                    outcome: PreRegisterOutcome {
+                        decision,
+                        resolved_title,
+                    },
+                    title_effect,
+                }
+            }
         },
-        title_effect,
     }
 }
 
-/// Pure decision core for Antigravity `PreToolUse` `register` and `wait` hooks.
+/// Pure decision core for Antigravity `PreToolUse` hooks across all six compact MCP tools.
 ///
 /// Performs zero I/O: callers supply the parsed or fetched [`LiveTitleLookup`] and optional
 /// cached [`AntigravityConversationState`], then execute the returned [`PreRegisterTitleEffect`].
@@ -338,8 +411,8 @@ pub fn decide_pre_register(
 ) -> Result<PreRegisterDecision, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
     let resolved_workspace = resolve_workspace(&payload, context.workspace);
-    let resolved_conversation_id = non_empty_trimmed(context.conversation_id)
-        .or_else(|| non_empty_trimmed(payload.conversation_id.as_deref()));
+    let resolved_conversation_id = non_empty_trimmed(payload.conversation_id.as_deref())
+        .or_else(|| non_empty_trimmed(context.conversation_id));
     let tool = extract_broker_pre_tool_input(&payload);
     Ok(decide_parsed_pre_register(
         tool,
@@ -365,24 +438,6 @@ pub fn extract_payload_conversation_id(raw_json: &str) -> Option<String> {
 
 /// Evaluates an Antigravity `PreToolUse` payload against live `ConversationService` and the
 /// local per-conversation state cache.
-///
-/// - For `register`:
-///   - When `env` is `Some`, live `ConversationService` takes precedence (auto-setting an unset
-///     title or validating parity, and persisting the confirmed title into `state_dir`).
-///   - When `env` is `None`, falls back to validating parity against any cached `title` for
-///     `conversationId` (blocking drifted/guessed `session_id`s after compaction), while still
-///     allowing brand-new conversations with no cached title yet.
-///   - When allowed, injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching
-///     cached `session_secret` via Antigravity `"overwrite"` while preserving explicit non-empty
-///     values.
-/// - For `wait`:
-///   - Enforces title parity (and sets an unset conversation title via `ConversationService`
-///     when available) whenever the call carries registration metadata (`vendor` or `workspace`)
-///     or the conversation has cached title state.
-///   - Injects missing `session_id`, `vendor`, `workspace`, `mode`, and matching cached
-///     `session_secret` via Antigravity `"overwrite"` without clobbering explicit values,
-///     unless an untitled conversation explicitly targets a different `session_id` than its
-///     cached session.
 pub async fn evaluate_pre_register_with_state(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
@@ -402,7 +457,8 @@ pub async fn evaluate_pre_register_with_state(
 }
 
 /// Thin async effect shell around [`decide_pre_register`] that loads local state cache,
-/// queries/updates `ConversationService` when configured, and persists confirmed titles.
+/// queries/updates `ConversationService` when configured (degrading cleanly to cached
+/// fallback on RPC errors), and persists confirmed titles.
 pub async fn evaluate_pre_register_with_context(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
@@ -413,13 +469,9 @@ pub async fn evaluate_pre_register_with_context(
 ) -> Result<PreRegisterOutcome, HookError> {
     let payload: AntigravityPreToolUsePayload = serde_json::from_str(raw_json)?;
     let conv_id = non_empty_trimmed(payload.conversation_id.as_deref())
-        .or_else(|| env.map(|e| e.conversation_id.as_str()))
-        .or_else(|| non_empty_trimmed(fallback_conversation_id))
-        .or_else(|| non_empty_trimmed(context.conversation_id));
-    let injection_conv_id = non_empty_trimmed(context.conversation_id)
         .or_else(|| env.and_then(|e| non_empty_trimmed(Some(e.conversation_id.as_str()))))
         .or_else(|| non_empty_trimmed(fallback_conversation_id))
-        .or_else(|| non_empty_trimmed(payload.conversation_id.as_deref()));
+        .or_else(|| non_empty_trimmed(context.conversation_id));
     let cached = state_dir
         .zip(conv_id)
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
@@ -429,9 +481,25 @@ pub async fn evaluate_pre_register_with_context(
     let (client, live_title_owned) = if let Some(conv_env) = env
         && needs_live_title_lookup(&tool, cached.as_ref())
     {
-        let client = conversation_service_client()?;
-        let current_title = get_conversation_title(&client, conv_env).await?;
-        (Some(client), Some(current_title))
+        match conversation_service_client() {
+            Ok(client) => match get_conversation_title(&client, conv_env).await {
+                Ok(current_title) => (Some(client), Some(current_title)),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "ConversationService GetConversation failed in PreToolUse; degrading to cached fallback"
+                    );
+                    (None, None)
+                }
+            },
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "failed to build ConversationService client in PreToolUse; degrading to cached fallback"
+                );
+                (None, None)
+            }
+        }
     } else {
         (None, None)
     };
@@ -447,7 +515,7 @@ pub async fn evaluate_pre_register_with_context(
         cached.as_ref(),
         resolved_workspace,
         context.launch_mode,
-        injection_conv_id,
+        conv_id,
         &context.metadata,
     );
 
@@ -455,16 +523,26 @@ pub async fn evaluate_pre_register_with_context(
         PreRegisterTitleEffect::None => {}
         PreRegisterTitleEffect::UpdateLiveAndCache(ref title) => {
             if let (Some(client), Some(conv_env)) = (client.as_ref(), env) {
-                update_conversation_title(client, conv_env, title).await?;
-                if let Some(dir) = state_dir {
-                    let _ =
-                        record_conversation_title(dir, &conv_env.conversation_id, title, now_ms);
+                match update_conversation_title(client, conv_env, title).await {
+                    Ok(()) => {
+                        if let Some(dir) = state_dir {
+                            let target_conv_id = conv_id.unwrap_or(&conv_env.conversation_id);
+                            let _ = record_conversation_title(dir, target_conv_id, title, now_ms);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "ConversationService UpdateConversation failed in PreToolUse; continuing fail-open"
+                        );
+                    }
                 }
             }
         }
         PreRegisterTitleEffect::CacheOnly(ref title) => {
             if let (Some(dir), Some(conv_env)) = (state_dir, env) {
-                let _ = record_conversation_title(dir, &conv_env.conversation_id, title, now_ms);
+                let target_conv_id = conv_id.unwrap_or(&conv_env.conversation_id);
+                let _ = record_conversation_title(dir, target_conv_id, title, now_ms);
             }
         }
     }
@@ -482,26 +560,11 @@ pub async fn evaluate_pre_register(
 }
 
 /// Evaluates an Antigravity `PreToolUse` payload against `ConversationService`.
-///
-/// When `env` is `None` (because `ANTIGRAVITY_*` variables are not injected into
-/// the hook subprocess), allows the tool call so `register` is not blocked.
-/// When `env` is `Some`, enforces conversation-title parity and sets an unset
-/// conversation title via `UpdateConversation` so both names match identically.
 pub async fn evaluate_payload(
     raw_json: &str,
     env: Option<&ConversationServiceEnv>,
 ) -> Result<HookDecision, HookError> {
     Ok(evaluate_pre_register(raw_json, env).await?.decision)
-}
-
-struct AntigravityPatchFields<'a> {
-    session_id: Option<&'a str>,
-    vendor: Option<&'a str>,
-    workspace: Option<&'a str>,
-    mode: Option<&'a str>,
-    session_secret: Option<&'a str>,
-    conversation_id: Option<&'a str>,
-    metadata: Option<&'a BTreeMap<String, String>>,
 }
 
 fn resolve_workspace<'a>(
@@ -530,87 +593,42 @@ fn matching_cached_secret<'a>(
     state.session_secret.as_ref().map(SessionSecret::as_str)
 }
 
-fn compute_missing_fields_patch(
-    existing_args: &Map<String, Value>,
-    fields: &AntigravityPatchFields<'_>,
-) -> BTreeMap<&'static str, Value> {
-    let conversation_id = normalize_injectable_conversation_id(fields.conversation_id);
-    let candidates: [(&'static str, Option<&str>); 6] = [
-        ("session_id", non_empty_trimmed(fields.session_id)),
-        ("vendor", non_empty_trimmed(fields.vendor)),
-        ("workspace", non_empty_trimmed(fields.workspace)),
-        (
-            "mode",
-            fields
-                .mode
-                .and_then(|raw| RegisterMode::parse(raw).ok().map(RegisterMode::as_str)),
-        ),
-        ("session_secret", non_empty_trimmed(fields.session_secret)),
-        ("conversation_id", conversation_id.as_deref()),
-    ];
-
-    let mut patch: BTreeMap<&'static str, Value> = candidates
-        .into_iter()
-        .filter(|(key, _)| is_missing_string_field(existing_args, key))
-        .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
-        .collect();
-
-    if let Some(meta_candidates) = fields.metadata
-        && let Some(merged_metadata) = merge_missing_metadata(existing_args, meta_candidates)
-    {
-        patch.insert("metadata", merged_metadata);
-    }
-
-    patch
-}
-
-fn apply_missing_fields_patch(
-    shape: ToolInputShape,
-    fields: &AntigravityPatchFields<'_>,
+fn apply_patch_for_shape(
+    tool: McpToolKind,
+    shape: ToolInputShape<'_>,
+    ctx: &PreToolUsePatchContext<'_>,
 ) -> HookDecision {
     match shape {
         ToolInputShape::Direct(base) => {
-            let patch = compute_missing_fields_patch(&base, fields);
-            if patch.is_empty() {
-                return HookDecision::Allow;
+            let patch = compute_tool_input_patch(tool, &base, ctx);
+            match apply_tool_input_patch(&base, patch) {
+                Some(updated) => HookDecision::AllowWithUpdatedInput(Value::Object(updated)),
+                None => HookDecision::Allow,
             }
-            let updated: Map<String, Value> = base
-                .into_iter()
-                .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
-                .collect();
-            HookDecision::AllowWithUpdatedInput(Value::Object(updated))
         }
-        ToolInputShape::CallMcpTool(base) => {
-            let existing_inner = base
-                .get("Arguments")
+        ToolInputShape::CallMcpTool {
+            outer,
+            arguments_key,
+        } => {
+            let existing_inner = outer
+                .get(arguments_key)
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let patch = compute_missing_fields_patch(&existing_inner, fields);
-            if patch.is_empty() {
+            let patch = compute_tool_input_patch(tool, &existing_inner, ctx);
+            let Some(inner_args) = apply_tool_input_patch(&existing_inner, patch) else {
                 return HookDecision::Allow;
-            }
-            let inner_args: Map<String, Value> = existing_inner
-                .into_iter()
-                .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
-                .collect();
-            let updated: Map<String, Value> = base
+            };
+            let updated: Map<String, Value> = outer
                 .into_iter()
                 .chain(std::iter::once((
-                    "Arguments".to_owned(),
+                    arguments_key.to_owned(),
                     Value::Object(inner_args),
                 )))
                 .collect();
             HookDecision::AllowWithUpdatedInput(Value::Object(updated))
         }
     }
-}
-
-fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_none_or(str::is_empty)
 }
 
 fn has_registration_metadata(args: &Value) -> bool {
@@ -622,75 +640,62 @@ fn has_registration_metadata(args: &Value) -> bool {
     })
 }
 
-/// Extracts `register` or `wait` arguments if the hook payload targets `agentelegraph`.
+/// Extracts arguments for any of the six compact `agentelegraph` MCP tools.
 fn extract_broker_pre_tool_input(payload: &AntigravityPreToolUsePayload) -> BrokerPreToolInput<'_> {
-    let (name, args) = match &payload.tool_call {
-        Some(tc) => (tc.name.as_str(), &tc.args),
-        None => {
-            let input = if !payload.tool_input.is_null() {
-                &payload.tool_input
-            } else {
-                &payload.arguments
+    let Some(extracted) = extract_broker_tool_call(
+        payload.tool_call.as_ref(),
+        &payload.tool_name,
+        &payload.tool_input,
+        &payload.arguments,
+    ) else {
+        return BrokerPreToolInput::NotBrokerTool;
+    };
+
+    let (tool, shape, session_id, has_reg_meta) = match extracted {
+        ExtractedAntigravityToolCall::CallMcpTool {
+            tool,
+            outer_args,
+            arguments_key,
+            inner_args,
+        } => {
+            let session_id = inner_args
+                .and_then(|a| a.get("session_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| non_empty_trimmed(Some(s)));
+            let has_reg_meta = inner_args.is_some_and(has_registration_metadata);
+            let shape = ToolInputShape::CallMcpTool {
+                outer: outer_args.clone(),
+                arguments_key,
             };
-            (payload.tool_name.as_str(), input)
+            (tool, shape, session_id, has_reg_meta)
+        }
+        ExtractedAntigravityToolCall::Direct { tool, args } => {
+            let session_id = args
+                .get("session_id")
+                .or_else(|| payload.arguments.get("session_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| non_empty_trimmed(Some(s)));
+            let has_reg_meta =
+                has_registration_metadata(args) || has_registration_metadata(&payload.arguments);
+            let base_map = args
+                .as_object()
+                .or_else(|| payload.arguments.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let shape = ToolInputShape::Direct(base_map);
+            (tool, shape, session_id, has_reg_meta)
         }
     };
 
-    if name == "call_mcp_tool" {
-        let Some(server) = args.get("ServerName").and_then(Value::as_str) else {
-            return BrokerPreToolInput::NotBrokerTool;
-        };
-        let Some(tool) = args.get("ToolName").and_then(Value::as_str) else {
-            return BrokerPreToolInput::NotBrokerTool;
-        };
-        if !is_broker_server_name(server) {
-            return BrokerPreToolInput::NotBrokerTool;
-        }
-        let inner = args.get("Arguments");
-        let session_id = inner
-            .and_then(|a| a.get("session_id"))
-            .and_then(Value::as_str)
-            .and_then(|s| non_empty_trimmed(Some(s)));
-        let has_reg_meta = inner.is_some_and(has_registration_metadata);
-        let shape = ToolInputShape::CallMcpTool(args.as_object().cloned().unwrap_or_default());
-        return match tool {
-            "register" => BrokerPreToolInput::Register { session_id, shape },
-            "wait" => BrokerPreToolInput::WaitForMessage {
-                session_id,
-                has_registration_metadata: has_reg_meta,
-                shape,
-            },
-            _ => BrokerPreToolInput::NotBrokerTool,
-        };
-    }
-
-    let is_register = is_register_tool_name(name);
-    let is_wait = is_wait_tool_name(name);
-    if !is_register && !is_wait {
-        return BrokerPreToolInput::NotBrokerTool;
-    }
-
-    let session_id = args
-        .get("session_id")
-        .or_else(|| payload.arguments.get("session_id"))
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)));
-    let has_reg_meta =
-        has_registration_metadata(args) || has_registration_metadata(&payload.arguments);
-    let base_map = args
-        .as_object()
-        .or_else(|| payload.arguments.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let shape = ToolInputShape::Direct(base_map);
-
-    if is_register {
-        BrokerPreToolInput::Register { session_id, shape }
-    } else {
-        BrokerPreToolInput::WaitForMessage {
+    match tool {
+        McpToolKind::Register => BrokerPreToolInput::Register { session_id, shape },
+        McpToolKind::Wait => BrokerPreToolInput::WaitForMessage {
             session_id,
             has_registration_metadata: has_reg_meta,
             shape,
+        },
+        McpToolKind::Send | McpToolKind::Revoke | McpToolKind::Ack | McpToolKind::Query => {
+            BrokerPreToolInput::AuthenticatedTool { tool, shape }
         }
     }
 }

@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment};
+use crate::core::env::ENV_CMUX_WORKSPACE_ID;
 use crate::core::{RegisterMode, SessionId};
+use crate::hooks::resolve_broker_base_url_from_config;
 use crate::hooks::timing::{
     RegisterPromptMatch, RegisterTimingRecord, default_register_timing_dir, parse_register_prompt,
     record_prompt_submit_timing, record_register_timing,
@@ -26,18 +28,16 @@ use super::post_invocation::{
     format_user_markdown_inject_steps, format_user_markdown_step,
 };
 use super::session_start::{
-    attempt_http_pre_register, default_broker_base_url,
-    format_pre_registered_inject_steps_with_options, format_session_start_system_message,
-    resolve_registration_markdown,
+    attempt_http_pre_register, format_pre_registered_inject_steps_with_options,
+    format_session_start_system_message, resolve_registration_markdown,
 };
 use super::state_cache::{
-    AntigravityHostRuntime, ENV_ANTIGRAVITY_APP_DATA_DIR, SurfaceKey, default_state_dir,
-    detect_antigravity_host_runtime, detect_antigravity_host_runtime_with, drain_display_cards,
-    inspect_transcript_tail, is_duplicate_pre_invocation_with_step_and_record, is_non_user_wakeup,
-    load_conversation_state, record_conversation_title,
-    record_registration_credentials_clearing_stale_title_with_provenance,
-    record_registration_credentials_with_provenance, record_resume_token_handled,
-    record_surface_conversation_state, resolve_surface_key_with,
+    AntigravityHostRuntime, ConversationStateUpdate, ENV_ANTIGRAVITY_APP_DATA_DIR, SurfaceKey,
+    default_state_dir, detect_antigravity_host_runtime, detect_antigravity_host_runtime_with,
+    drain_display_cards, inspect_transcript_tail, is_duplicate_pre_invocation_with_step_and_record,
+    is_non_user_wakeup, load_conversation_state, record_conversation_title,
+    record_registration_credentials_clearing_stale_title_with_mode, record_resume_token_handled,
+    record_surface_conversation_state, resolve_surface_key_with, update_conversation_state,
 };
 pub use super::version::{
     MIN_SAFE_TERMINATE_AGY_VERSION, detect_agy_version, detect_agy_version_with,
@@ -76,6 +76,7 @@ pub struct AntigravityPromptSubmitEnv {
     pub state_dir: Option<PathBuf>,
     pub timing_dir: Option<PathBuf>,
     pub surface_key: Option<SurfaceKey>,
+    pub cmux_workspace: Option<String>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub allow_terminate: bool,
@@ -97,6 +98,7 @@ impl AntigravityPromptSubmitEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
+        let cmux_workspace = clean(ENV_CMUX_WORKSPACE_ID);
         let agy_version = detect_agy_version_with(&lookup);
         let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
         let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
@@ -109,6 +111,7 @@ impl AntigravityPromptSubmitEnv {
             state_dir: None,
             timing_dir: None,
             surface_key,
+            cmux_workspace,
             cwd: None,
             broker_base_url: None,
             allow_terminate: false,
@@ -130,7 +133,7 @@ impl AntigravityPromptSubmitEnv {
             .as_ref()
             .and_then(|e| e.config.bind_addr().ok())
             .map(|addr| format!("http://{addr}"))
-            .or_else(default_broker_base_url);
+            .or_else(resolve_broker_base_url_from_config);
         let agy_version = base.agy_version.clone().or_else(detect_agy_version);
         Self {
             state_dir: default_state_dir(),
@@ -517,6 +520,8 @@ pub async fn handle_prompt_submit_at(
         cached_state.as_ref(),
         conv_id,
         env.surface_key.as_ref(),
+        env.cmux_workspace.as_deref(),
+        payload.transcript_path.as_deref(),
     )
     .await
     {
@@ -537,23 +542,28 @@ pub async fn handle_prompt_submit_at(
         }
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), conv_id) {
             let _ = if matched.session_id.is_some() && !title_synced {
-                record_registration_credentials_clearing_stale_title_with_provenance(
+                record_registration_credentials_clearing_stale_title_with_mode(
                     dir,
                     cid,
                     &confirmed_sid,
                     &reg_resp.session_secret,
+                    Some(reg_resp.mode.as_str()),
                     effective_host_runtime,
                     env.app_data_dir.as_deref(),
                     now_ms,
                 )
             } else {
-                record_registration_credentials_with_provenance(
+                update_conversation_state(
                     dir,
                     cid,
-                    &confirmed_sid,
-                    &reg_resp.session_secret,
-                    effective_host_runtime,
-                    env.app_data_dir.as_deref(),
+                    ConversationStateUpdate {
+                        title: None,
+                        session_id: Some(&confirmed_sid),
+                        session_secret: Some(&reg_resp.session_secret),
+                        mode: Some(reg_resp.mode.as_str()),
+                        host_runtime: effective_host_runtime,
+                        app_data_dir: env.app_data_dir.as_deref(),
+                    },
                     now_ms,
                 )
             };

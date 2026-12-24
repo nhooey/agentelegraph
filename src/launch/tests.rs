@@ -884,7 +884,7 @@ fn take_agy_interactive_prompt_strips_all_forms_and_positions_before_double_dash
 }
 
 #[test]
-fn build_direct_launch_spec_strips_bypass_and_session_title_without_injecting_prompt_or_env() {
+fn build_direct_launch_spec_strips_bypass_and_session_title_and_sets_disable_env() {
     let agy = build_direct_launch_spec(
         Harness::Antigravity,
         &[
@@ -898,7 +898,7 @@ fn build_direct_launch_spec_strips_bypass_and_session_title_without_injecting_pr
     );
     assert_eq!(agy.program, "/opt/wrappers/agy-env");
     assert_eq!(agy.args, ["--model", "fast"]);
-    assert!(agy.env.is_empty());
+    assert_eq!(agy.env, vec![(ENV_DISABLE.to_owned(), "1".to_owned())]);
 
     // Claude's native `--name` is preserved when bypassing agentelegraph.
     let claude = build_direct_launch_spec(
@@ -913,7 +913,7 @@ fn build_direct_launch_spec_strips_bypass_and_session_title_without_injecting_pr
     );
     assert_eq!(claude.program, "claude");
     assert_eq!(claude.args, ["--name", "native-claude", "--verbose"]);
-    assert!(claude.env.is_empty());
+    assert_eq!(claude.env, vec![(ENV_DISABLE.to_owned(), "1".to_owned())]);
 }
 
 #[test]

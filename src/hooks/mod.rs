@@ -11,6 +11,7 @@ mod unwrap;
 
 use serde_json::{Value, json};
 
+use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{Harness, PreToolUseHookSchema};
 
 pub use metadata::{
@@ -19,6 +20,17 @@ pub use metadata::{
 };
 pub use timing::record_prompt_submit_timing;
 pub use unwrap::{MAX_TOOL_RESPONSE_UNWRAP_DEPTH, unwrap_tool_response_json_matching};
+
+/// Resolves the broker HTTP base URL from the effective environment configuration,
+/// falling back to shipped defaults when user config cannot be loaded.
+#[must_use]
+pub fn resolve_broker_base_url_from_config() -> Option<String> {
+    let effective = load_from_environment(None, &FlagOverrides::default())
+        .or_else(|_| load_shipped_defaults())
+        .ok()?;
+    let addr = effective.config.bind_addr().ok()?;
+    Some(format!("http://{addr}"))
+}
 
 /// Outcome of a `PreToolUse` session-name parity check.
 #[derive(Debug, Clone, PartialEq, Eq)]

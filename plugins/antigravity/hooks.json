@@ -23,7 +23,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)",
+        "matcher": "(.*(agentelegraph|broker).*[_:/](register|wait|send|revoke|ack|query)$|call_mcp_tool)",
         "hooks": [
           {
             "type": "command",

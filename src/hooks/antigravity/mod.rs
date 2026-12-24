@@ -11,7 +11,10 @@ mod stop;
 mod version;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use crate::hooks::patch::McpToolKind;
+use crate::util::xdg::non_empty_trimmed;
 
 pub use client::{
     CONVERSATION_SERVICE_CONNECT_TIMEOUT, CONVERSATION_SERVICE_REQUEST_TIMEOUT,
@@ -83,6 +86,100 @@ pub(super) struct AntigravityToolCall {
     pub(super) args: Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExtractedAntigravityToolCall<'a> {
+    Direct {
+        tool: McpToolKind,
+        args: &'a Value,
+    },
+    CallMcpTool {
+        tool: McpToolKind,
+        outer_args: &'a Map<String, Value>,
+        arguments_key: &'a str,
+        inner_args: Option<&'a Value>,
+    },
+}
+
+impl<'a> ExtractedAntigravityToolCall<'a> {
+    pub(super) const fn tool(&self) -> McpToolKind {
+        match self {
+            Self::Direct { tool, .. } | Self::CallMcpTool { tool, .. } => *tool,
+        }
+    }
+
+    pub(super) fn inner_args(&self) -> Option<&'a Value> {
+        match self {
+            Self::Direct { args, .. } => Some(args),
+            Self::CallMcpTool { inner_args, .. } => *inner_args,
+        }
+    }
+}
+
 pub(super) fn is_broker_server_name(server: &str) -> bool {
-    server.contains("agentelegraph") || server == "broker" || server.ends_with("_broker")
+    let lower = server.trim().to_ascii_lowercase();
+    lower.contains("agentelegraph") || lower == "broker" || lower.ends_with("_broker")
+}
+
+fn find_key_ci<'a>(
+    map: &'a Map<String, Value>,
+    candidates: &[&str],
+) -> Option<(&'a str, &'a Value)> {
+    for &candidate in candidates {
+        if let Some((k, v)) = map.get_key_value(candidate) {
+            return Some((k.as_str(), v));
+        }
+    }
+    map.iter().find_map(|(k, v)| {
+        candidates
+            .iter()
+            .any(|candidate| k.eq_ignore_ascii_case(candidate))
+            .then_some((k.as_str(), v))
+    })
+}
+
+/// Shared case-insensitive extractor classifying an Antigravity hook tool call
+/// (`toolCall`, `tool_name` + `tool_input`, or `call_mcp_tool` wrapper) into one of the
+/// six compact `agentelegraph` MCP tools.
+pub(super) fn extract_broker_tool_call<'a>(
+    tool_call: Option<&'a AntigravityToolCall>,
+    tool_name: &'a str,
+    tool_input: &'a Value,
+    arguments: &'a Value,
+) -> Option<ExtractedAntigravityToolCall<'a>> {
+    let (name, args) = match tool_call {
+        Some(tc) => (tc.name.as_str(), &tc.args),
+        None => {
+            let input = if !tool_input.is_null() {
+                tool_input
+            } else {
+                arguments
+            };
+            (tool_name, input)
+        }
+    };
+
+    if name.trim().eq_ignore_ascii_case("call_mcp_tool") {
+        let outer = args.as_object()?;
+        let (_, server_val) = find_key_ci(outer, &["ServerName", "serverName", "server_name"])?;
+        let server = non_empty_trimmed(server_val.as_str())?;
+        if !is_broker_server_name(server) {
+            return None;
+        }
+        let (_, tool_val) = find_key_ci(outer, &["ToolName", "toolName", "tool_name"])?;
+        let raw_tool = non_empty_trimmed(tool_val.as_str())?;
+        let tool = McpToolKind::from_tool_name(raw_tool)?;
+        let (arguments_key, inner_args) = match find_key_ci(outer, &["Arguments", "arguments"]) {
+            Some((key, val)) => (key, Some(val)),
+            None => ("Arguments", None),
+        };
+        return Some(ExtractedAntigravityToolCall::CallMcpTool {
+            tool,
+            outer_args: outer,
+            arguments_key,
+            inner_args,
+        });
+    }
+
+    let tool = McpToolKind::from_tool_name(name.trim())?;
+    Some(ExtractedAntigravityToolCall::Direct { tool, args })
 }

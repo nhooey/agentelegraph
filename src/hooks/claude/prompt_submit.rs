@@ -10,6 +10,7 @@ use crate::hooks::timing::{parse_register_prompt, record_prompt_submit_timing};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::pre_register::read_transcript_title;
+use super::secrets::load_cached_secret;
 use super::{ClaudeHookEnv, build_pre_registered_hook_output, pre_register_claude_session};
 
 #[derive(Debug, Deserialize)]
@@ -127,12 +128,44 @@ pub async fn handle_prompt_submit_with_env(
         .filter(|s| !s.is_empty())
         .and_then(|path| read_transcript_title(Path::new(path)).ok().flatten());
 
+    if let (Some(requested), Some(native_title)) =
+        (matched.session_id.as_deref(), transcript_title.as_deref())
+        && requested != native_title
+    {
+        return ClaudePromptSubmitOutcome {
+            timing_recorded,
+            mux_title: None,
+            pre_registered: false,
+            hook_output: None,
+        };
+    }
+
     let session_id = matched
         .session_id
         .or(transcript_title)
         .or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
 
-    let mode = extract_prompt_mode(prompt).or_else(|| env.parsed_launch_mode());
+    let cached_mode = env
+        .secrets_dir
+        .as_deref()
+        .zip(
+            payload
+                .session_id
+                .as_deref()
+                .and_then(|s| non_empty_trimmed(Some(s))),
+        )
+        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid))
+        .and_then(|cached| {
+            cached
+                .mode
+                .as_deref()
+                .and_then(|raw| RegisterMode::parse(raw).ok())
+        });
+
+    let mode = matched
+        .mode
+        .or(cached_mode)
+        .or_else(|| env.parsed_launch_mode());
 
     if let Some(sid) = session_id.as_deref()
         && let Some(reg) = pre_register_claude_session(
@@ -161,18 +194,6 @@ pub async fn handle_prompt_submit_with_env(
         pre_registered: false,
         hook_output: None,
     }
-}
-
-fn extract_prompt_mode(prompt: &str) -> Option<RegisterMode> {
-    // Check only the first line (before any blockquote hint) for explicit mode tokens.
-    let first_line = prompt.lines().next().unwrap_or(prompt);
-    for token in first_line.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '.' | ':'));
-        if let Ok(mode) = RegisterMode::parse(cleaned) {
-            return Some(mode);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -324,5 +345,122 @@ mod tests {
         assert!(offline.timing_recorded);
         assert!(!offline.pre_registered);
         assert_eq!(offline.hook_output, None);
+    }
+
+    #[tokio::test]
+    async fn prompt_submit_skips_mismatched_transcript_title_and_prefers_cached_mode_over_env() {
+        use std::collections::BTreeMap;
+
+        use tempfile::NamedTempFile;
+        use tokio::net::TcpListener;
+
+        use crate::broker::BrokerService;
+        use crate::config::{FlagOverrides, load_config};
+        use crate::hooks::claude::secrets::{CachedSessionState, save_cached_secret};
+        use crate::server::build_router;
+        use crate::storage::InMemoryStore;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker.clone(), &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let timing_dir = tempdir().unwrap();
+        let secrets_dir = tempdir().unwrap();
+        let mut transcript = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut transcript,
+            b"{\"type\":\"custom-title\",\"customTitle\":\"renamed-claude\"}\n",
+        )
+        .unwrap();
+
+        // Seed cached state with mode = send-only while env.launch_mode = listen.
+        save_cached_secret(
+            secrets_dir.path(),
+            "claude-uuid-mode",
+            &CachedSessionState {
+                session_id: "renamed-claude".to_owned(),
+                session_secret: "sec-mode-1".to_owned(),
+                mode: Some("send-only".to_owned()),
+            },
+        )
+        .unwrap();
+
+        let env = ClaudeHookEnv {
+            launch_mode: Some("listen".to_owned()),
+            launch_name: Some("stale-launch-name".to_owned()),
+            secrets_dir: Some(secrets_dir.path().to_path_buf()),
+            broker_base_url: Some(format!("http://{addr}")),
+            ..ClaudeHookEnv::default()
+        };
+
+        // 1. Transcript title mismatch skips pre-registration cleanly.
+        let mismatched = serde_json::json!({
+            "session_id": "claude-uuid-mode",
+            "cwd": "/work/agentelegraph",
+            "transcript_path": transcript.path().display().to_string(),
+            "prompt": "/agentelegraph register as \"different-name\""
+        })
+        .to_string();
+        let skipped =
+            handle_prompt_submit_with_env(&mismatched, Some(timing_dir.path()), &env, 30_000).await;
+        assert!(skipped.timing_recorded);
+        assert!(!skipped.pre_registered);
+        assert_eq!(skipped.mux_title, None);
+        assert_eq!(skipped.hook_output, None);
+
+        // 2. Prompt without explicit mode uses transcript title and prefers cached_state.mode
+        //    ("send-only") over env.launch_mode ("listen").
+        let resume_register = serde_json::json!({
+            "session_id": "claude-uuid-mode",
+            "cwd": "/work/agentelegraph",
+            "transcript_path": transcript.path().display().to_string(),
+            "prompt": "/agentelegraph register"
+        })
+        .to_string();
+        let cached_mode_out =
+            handle_prompt_submit_with_env(&resume_register, Some(timing_dir.path()), &env, 31_000)
+                .await;
+        assert!(cached_mode_out.pre_registered);
+        assert_eq!(cached_mode_out.mux_title.as_deref(), Some("renamed-claude"));
+        let ctx = cached_mode_out.hook_output.unwrap()["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(ctx.contains("\"mode\":\"send-only\""), "got: {ctx}");
+
+        // 3. Explicit mode in prompt (matched.mode) overrides cached_state.mode.
+        let explicit_mode = serde_json::json!({
+            "session_id": "claude-uuid-mode",
+            "cwd": "/work/agentelegraph",
+            "transcript_path": transcript.path().display().to_string(),
+            "prompt": "/agentelegraph register on-demand"
+        })
+        .to_string();
+        let explicit_out =
+            handle_prompt_submit_with_env(&explicit_mode, Some(timing_dir.path()), &env, 32_000)
+                .await;
+        assert!(explicit_out.pre_registered);
+        let explicit_ctx =
+            explicit_out.hook_output.unwrap()["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(
+            explicit_ctx.contains("\"mode\":\"on-demand\""),
+            "got: {explicit_ctx}"
+        );
+
+        server.abort();
     }
 }

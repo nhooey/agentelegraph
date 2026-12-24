@@ -27,9 +27,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
-use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::{Harness, RegisterMode};
-use crate::hooks::{normalize_injectable_conversation_id, sanitize_safe_metadata};
+use crate::hooks::{
+    normalize_injectable_conversation_id, resolve_broker_base_url_from_config,
+    sanitize_safe_metadata,
+};
 use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
@@ -95,14 +97,6 @@ impl ClaudeHookEnv {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
-}
-
-fn resolve_broker_base_url_from_config() -> Option<String> {
-    let effective = load_from_environment(None, &FlagOverrides::default())
-        .or_else(|_| load_shipped_defaults())
-        .ok()?;
-    let addr = effective.config.bind_addr().ok()?;
-    Some(format!("http://{addr}"))
 }
 
 /// Outcome of handling a Claude Code `SessionStart` hook invocation asynchronously.

@@ -1704,7 +1704,7 @@ async fn launch_no_agentelegraph_and_env_disable_bypass_broker_prompt_and_strip_
     );
     assert_eq!(
         String::from_utf8_lossy(&before_dash.stdout).trim(),
-        format!("{target_str} --model fast")
+        format!("AGENTELEGRAPH_DISABLE=1 {target_str} --model fast")
     );
 
     // 2. `--no-agentelegraph` and `--no-register` after `--` (wrapper passthrough):
@@ -2193,4 +2193,544 @@ fn launch_continue_surface_rewrite_applies_only_to_agy_and_execs_cleanly() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_disable_and_no_agentelegraph_continue_skip_pre_registration_and_short_circuit_hooks()
+ {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::launch::ENV_LAUNCH_RESUME_TOKEN;
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::InMemoryStore;
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws = tempfile::tempdir().unwrap();
+    let xdg_state = tempfile::tempdir().unwrap();
+
+    // 1. `--no-agentelegraph -- --continue` emits AGENTELEGRAPH_DISABLE=1, scrubs
+    //    AGENTELEGRAPH_LAUNCH_* (including ENV_LAUNCH_RESUME_TOKEN), and does not pre-register.
+    let env_out = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env(ENV_LAUNCH_NAME, "stale-name")
+        .env(ENV_LAUNCH_MODE, "listen")
+        .env(ENV_LAUNCH_RESUME_TOKEN, "stale-resume-token")
+        .args([
+            "launch",
+            "codex",
+            "--no-agentelegraph",
+            "--port",
+            &addr.port().to_string(),
+            "--bin",
+            "/usr/bin/env",
+            "--",
+            "--continue",
+        ])
+        .output()
+        .unwrap();
+    // `/usr/bin/env --continue` exits non-zero on unknown flag, so use dry-run + direct exec of `/usr/bin/env`.
+    let _ = env_out;
+    let direct_env_out = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env(ENV_LAUNCH_NAME, "stale-name")
+        .env(ENV_LAUNCH_MODE, "listen")
+        .env(ENV_LAUNCH_RESUME_TOKEN, "stale-resume-token")
+        .args([
+            "launch",
+            "codex",
+            "--no-agentelegraph",
+            "--port",
+            &addr.port().to_string(),
+            "--bin",
+            "/usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        direct_env_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&direct_env_out.stderr)
+    );
+    let env_stdout = String::from_utf8_lossy(&direct_env_out.stdout);
+    assert!(
+        env_stdout
+            .lines()
+            .any(|line| line == "AGENTELEGRAPH_DISABLE=1"),
+        "expected AGENTELEGRAPH_DISABLE=1 in child env: {env_stdout}"
+    );
+    assert!(
+        !env_stdout.contains(ENV_LAUNCH_NAME)
+            && !env_stdout.contains(ENV_LAUNCH_MODE)
+            && !env_stdout.contains(ENV_LAUNCH_RESUME_TOKEN),
+        "expected AGENTELEGRAPH_LAUNCH_* env vars scrubbed: {env_stdout}"
+    );
+
+    let dry_continue = agentelegraph_cmd()
+        .current_dir(ws.path())
+        .args([
+            "launch",
+            "agy",
+            "--no-agentelegraph",
+            "--dry-run",
+            "--",
+            "--continue",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_continue.status.success());
+    let dry_stdout = String::from_utf8_lossy(&dry_continue.stdout);
+    assert!(
+        dry_stdout.contains("AGENTELEGRAPH_DISABLE=1") && dry_stdout.contains("--continue"),
+        "unexpected dry-run stdout: {dry_stdout:?}"
+    );
+
+    // 2. All Claude and Antigravity hook entrypoints short-circuit cleanly under AGENTELEGRAPH_DISABLE=1.
+    let claude_hooks = [
+        "claude-session-start",
+        "claude-prompt-submit",
+        "claude-pre-register",
+        "claude-post-register",
+        "claude-post-wait-for-message",
+    ];
+    for hook in claude_hooks {
+        let mut child = agentelegraph_cmd()
+            .current_dir(ws.path())
+            .env("XDG_STATE_HOME", xdg_state.path())
+            .env("AGENTELEGRAPH__SERVER__PORT", addr.port().to_string())
+            .env(ENV_DISABLE, "1")
+            .env(ENV_LAUNCH_NAME, "disabled-claude")
+            .args(["hook", hook])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(
+            serde_json::json!({
+                "session_id": "claude-disabled",
+                "cwd": ws.path().to_string_lossy(),
+                "prompt": "/agentelegraph register as \"disabled-claude\"",
+                "tool_name": "mcp__agentelegraph__register",
+                "tool_input": {}
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "disabled {hook} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "disabled {hook} should emit empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let agy_hooks = [
+        ("antigravity-session-start", "{}"),
+        ("antigravity-pre-register", "{\"decision\":\"allow\"}"),
+        ("antigravity-prompt-submit", "{}"),
+        ("antigravity-post-register", "{}"),
+        ("antigravity-stop", "{}"),
+        ("antigravity-post-invocation", "{}"),
+    ];
+    for (hook, expected_stdout) in agy_hooks {
+        let mut child = agentelegraph_cmd()
+            .current_dir(ws.path())
+            .env("XDG_STATE_HOME", xdg_state.path())
+            .env("AGENTELEGRAPH__SERVER__PORT", addr.port().to_string())
+            .env(ENV_DISABLE, "1")
+            .env(ENV_LAUNCH_NAME, "disabled-agy")
+            .args(["hook", hook])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(
+            serde_json::json!({
+                "conversationId": "conv-disabled",
+                "cwd": ws.path().to_string_lossy(),
+                "lastUserInput": "/agentelegraph register as \"disabled-agy\"",
+                "tool_name": "mcp_agentelegraph_broker_register",
+                "tool_input": {}
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "disabled {hook} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected_stdout,
+            "unexpected stdout for disabled {hook}"
+        );
+    }
+
+    // Broker must have zero registered sessions because everything was disabled.
+    let listed = broker
+        .list_sessions(
+            agentelegraph::protocol::mcp::ListSessionsParams::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        listed.sessions.is_empty(),
+        "expected zero sessions registered under AGENTELEGRAPH_DISABLE=1, got: {:?}",
+        listed.sessions
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cross_harness_pre_registered_on_demand_and_send_only_sessions_succeed_without_session_not_bound()
+ {
+    use std::collections::BTreeMap;
+
+    use agentelegraph::broker::BrokerService;
+    use agentelegraph::config::{FlagOverrides, load_config};
+    use agentelegraph::core::{Query, RegisterMode};
+    use agentelegraph::hooks::HookDecision;
+    use agentelegraph::hooks::antigravity::{
+        AntigravitySessionStartEnv, evaluate_pre_register_with_state, handle_session_start_at,
+    };
+    use agentelegraph::hooks::claude::{
+        ClaudeHookEnv, evaluate_pre_register_with_env, handle_session_start_with_env,
+    };
+    use agentelegraph::protocol::mcp::{AckMessageParams, RevokeMessageParams, SendMessageParams};
+    use agentelegraph::server::build_router;
+    use agentelegraph::storage::sqlite::SqliteStore;
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws = tempfile::tempdir().unwrap();
+    let xdg_state = tempfile::tempdir().unwrap();
+    let ws_str = ws.path().to_string_lossy().into_owned();
+    let broker_url = format!("http://{addr}");
+
+    // 1. Codex pre-registered in on-demand mode via `agentelegraph launch codex`.
+    let codex_target = copy_executable_fixture(ws.path(), "codex-ok", "launch/launch_target_ok.sh");
+    let ws_path_1 = ws.path().to_path_buf();
+    let xdg_1 = xdg_state.path().to_path_buf();
+    let port_str = addr.port().to_string();
+    let codex_launch = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .current_dir(ws_path_1)
+            .env("XDG_STATE_HOME", xdg_1)
+            .args([
+                "launch",
+                "codex",
+                "--bin",
+                codex_target.to_str().unwrap(),
+                "--name",
+                "codex-od",
+                "--mode",
+                "on-demand",
+                "--port",
+                &port_str,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        codex_launch.status.success(),
+        "codex launch failed: {}",
+        String::from_utf8_lossy(&codex_launch.stderr)
+    );
+
+    // 2. Claude pre-registered in on-demand mode via SessionStart hook.
+    let claude_secrets_dir = xdg_state.path().join("agentelegraph").join("secrets");
+    let claude_env = ClaudeHookEnv {
+        launch_mode: Some("on-demand".to_owned()),
+        launch_name: Some("claude-od".to_owned()),
+        secrets_dir: Some(claude_secrets_dir.clone()),
+        broker_base_url: Some(broker_url.clone()),
+        ..ClaudeHookEnv::default()
+    };
+    let claude_start = handle_session_start_with_env(
+        &serde_json::json!({
+            "session_id": "claude-uuid-od",
+            "cwd": ws_str,
+        })
+        .to_string(),
+        &claude_env,
+    )
+    .await;
+    assert!(claude_start.pre_registered);
+
+    // 3. Antigravity pre-registered in send-only mode via SessionStart hook.
+    let agy_state_dir = xdg_state.path().join("agentelegraph").join("antigravity");
+    let agy_env = AntigravitySessionStartEnv {
+        launch_name: Some("agy-so".to_owned()),
+        launch_mode: Some(RegisterMode::SendOnly),
+        state_dir: Some(agy_state_dir.clone()),
+        cwd: Some(ws.path().to_path_buf()),
+        broker_base_url: Some(broker_url.clone()),
+        ..AntigravitySessionStartEnv::default()
+    };
+    let agy_start = handle_session_start_at(
+        &serde_json::json!({
+            "conversationId": "conv-agy-so",
+            "cwd": ws_str,
+        })
+        .to_string(),
+        &agy_env,
+        1_000,
+    )
+    .await;
+    assert_eq!(agy_start.mux_title.as_deref(), Some("agy-so"));
+
+    // 4. Codex CLI fast-paths (`send`, `revoke`, `query messages`) resolve credentials from
+    //    `codex/` via state_store without explicit `--secret`.
+    let ws_path_2 = ws.path().to_path_buf();
+    let xdg_2 = xdg_state.path().to_path_buf();
+    let port_str_2 = addr.port().to_string();
+    let codex_send = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .current_dir(ws_path_2)
+            .env("XDG_STATE_HOME", xdg_2)
+            .args([
+                "send",
+                "--port",
+                &port_str_2,
+                "--from",
+                "codex-od",
+                "--require-ack",
+                "claude-od",
+                "hello from codex",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        codex_send.status.success(),
+        "codex CLI send failed: {}",
+        String::from_utf8_lossy(&codex_send.stderr)
+    );
+
+    let ws_path_3 = ws.path().to_path_buf();
+    let xdg_3 = xdg_state.path().to_path_buf();
+    let port_str_3 = addr.port().to_string();
+    let codex_query = tokio::task::spawn_blocking(move || {
+        agentelegraph_cmd()
+            .current_dir(ws_path_3)
+            .env("XDG_STATE_HOME", xdg_3)
+            .args([
+                "query",
+                "messages",
+                "--port",
+                &port_str_3,
+                "--session-id",
+                "codex-od",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        codex_query.status.success(),
+        "codex CLI query failed: {}",
+        String::from_utf8_lossy(&codex_query.stderr)
+    );
+
+    // 5. Claude PreToolUse patches `send`, `revoke`, `ack`, and `query(view: "messages")` so
+    //    direct broker calls with `bound_session: None` (--direct-http parity) succeed cleanly.
+    let claude_query_decision = evaluate_pre_register_with_env(
+        &serde_json::json!({
+            "session_id": "claude-uuid-od",
+            "tool_name": "mcp__agentelegraph__query",
+            "tool_input": { "view": "messages", "include_body": true }
+        })
+        .to_string(),
+        &claude_env,
+    )
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(claude_query_input) = claude_query_decision else {
+        panic!("expected updatedInput for claude query");
+    };
+    let claude_query: Query = serde_json::from_value(claude_query_input.clone()).unwrap();
+    let claude_caller = claude_query_input["caller_session"].as_str().unwrap();
+    let claude_secret = claude_query_input["session_secret"].as_str().unwrap();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let claude_query_resp = http_client
+        .post(format!("{broker_url}/query"))
+        .header("X-Agentelegraph-Session-Id", claude_caller)
+        .header("X-Agentelegraph-Session-Secret", claude_secret)
+        .json(&claude_query)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        claude_query_resp.status().is_success(),
+        "claude direct-http query must succeed without SessionNotBound: {}",
+        claude_query_resp.status()
+    );
+    let claude_query_body: serde_json::Value = claude_query_resp.json().await.unwrap();
+    let codex_msg_id = claude_query_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["from_session"] == "codex-od")
+        .expect("expected message from codex-od")["id"]
+        .as_i64()
+        .unwrap();
+
+    // Claude acks codex's message using PreToolUse-patched arguments.
+    let claude_ack_decision = evaluate_pre_register_with_env(
+        &serde_json::json!({
+            "session_id": "claude-uuid-od",
+            "tool_name": "mcp__agentelegraph__ack",
+            "tool_input": { "message_id": codex_msg_id, "status": "accepted" }
+        })
+        .to_string(),
+        &claude_env,
+    )
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(claude_ack_input) = claude_ack_decision else {
+        panic!("expected updatedInput for claude ack");
+    };
+    let ack_params: AckMessageParams = serde_json::from_value(claude_ack_input).unwrap();
+    let ack_resp = broker
+        .ack_message(ack_params, None)
+        .await
+        .expect("claude direct-http ack must succeed without SessionNotBound");
+    assert_eq!(
+        ack_resp.data.message.ack_state,
+        agentelegraph::core::AckState::Accepted
+    );
+
+    // 6. Antigravity send-only session uses PreToolUse-patched `send`, `revoke`, and `query`
+    //    with `bound_session: None` (--direct-http parity).
+    let agy_send_outcome = evaluate_pre_register_with_state(
+        &serde_json::json!({
+            "conversationId": "conv-agy-so",
+            "tool_name": "mcp_agentelegraph_broker_send",
+            "tool_input": { "to_session": "codex-od", "body": "ephemeral note" }
+        })
+        .to_string(),
+        None,
+        Some(&agy_state_dir),
+        None,
+        2_000,
+    )
+    .await
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(agy_send_input) = agy_send_outcome.decision else {
+        panic!("expected updatedInput for antigravity send");
+    };
+    let send_params: SendMessageParams = serde_json::from_value(agy_send_input).unwrap();
+    let sent = broker
+        .send_message(send_params, None)
+        .await
+        .expect("antigravity direct-http send must succeed without SessionNotBound");
+    let sent_msg_id = sent.data.message.as_ref().unwrap().id;
+
+    let agy_revoke_outcome = evaluate_pre_register_with_state(
+        &serde_json::json!({
+            "conversationId": "conv-agy-so",
+            "tool_name": "mcp_agentelegraph_broker_revoke",
+            "tool_input": { "message_id": sent_msg_id.as_i64() }
+        })
+        .to_string(),
+        None,
+        Some(&agy_state_dir),
+        None,
+        2_500,
+    )
+    .await
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(agy_revoke_input) = agy_revoke_outcome.decision else {
+        panic!("expected updatedInput for antigravity revoke");
+    };
+    let revoke_params: RevokeMessageParams = serde_json::from_value(agy_revoke_input).unwrap();
+    let revoked = broker
+        .revoke_message(revoke_params, None)
+        .await
+        .expect("antigravity direct-http revoke must succeed without SessionNotBound");
+    assert_eq!(revoked.data.message.id, sent_msg_id);
+
+    let agy_query_outcome = evaluate_pre_register_with_state(
+        &serde_json::json!({
+            "conversationId": "conv-agy-so",
+            "tool_name": "mcp_agentelegraph_broker_query",
+            "tool_input": { "view": "messages", "include_body": true }
+        })
+        .to_string(),
+        None,
+        Some(&agy_state_dir),
+        None,
+        3_000,
+    )
+    .await
+    .unwrap();
+    let HookDecision::AllowWithUpdatedInput(agy_query_input) = agy_query_outcome.decision else {
+        panic!("expected updatedInput for antigravity query");
+    };
+    let agy_query: Query = serde_json::from_value(agy_query_input.clone()).unwrap();
+    let agy_caller = agy_query_input["caller_session"].as_str().unwrap();
+    let agy_secret = agy_query_input["session_secret"].as_str().unwrap();
+    let agy_query_resp = http_client
+        .post(format!("{broker_url}/query"))
+        .header("X-Agentelegraph-Session-Id", agy_caller)
+        .header("X-Agentelegraph-Session-Secret", agy_secret)
+        .json(&agy_query)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        agy_query_resp.status().is_success(),
+        "antigravity direct-http query must succeed without SessionNotBound: {}",
+        agy_query_resp.status()
+    );
+
+    server.abort();
 }

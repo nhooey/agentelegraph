@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -12,14 +13,17 @@ use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::env::{
     ENV_ANTIGRAVITY_CONVERSATION_ID, ENV_ANTIGRAVITY_CSRF_TOKEN, ENV_ANTIGRAVITY_LS_ADDRESS,
-    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME,
+    ENV_CMUX_WORKSPACE_ID, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME,
 };
 use crate::core::{
     Harness, ProgrammaticRenderPolicy, RegisterMode, RenderTarget, SessionId,
     format_registration_with_style,
 };
 use crate::hooks::timing::parse_register_prompt;
-use crate::hooks::{normalize_injectable_conversation_id, sanitize_safe_metadata};
+use crate::hooks::{
+    normalize_injectable_conversation_id, resolve_broker_base_url_from_config,
+    sanitize_safe_metadata,
+};
 use crate::protocol::http::{RegisterParams, RegisterResponse};
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
@@ -33,9 +37,8 @@ use super::state_cache::{
     ENV_ANTIGRAVITY_APP_DATA_DIR, SurfaceKey, default_state_dir, detect_antigravity_host_runtime,
     detect_antigravity_host_runtime_with, inspect_transcript_tail,
     is_duplicate_pre_invocation_with_step_and_record, load_conversation_state,
-    merge_conversation_state, record_conversation_title,
-    record_registration_credentials_with_provenance, record_surface_conversation_state,
-    resolve_surface_key_with,
+    merge_conversation_state, record_conversation_title, record_surface_conversation_state,
+    resolve_surface_key_with, update_conversation_state,
 };
 use super::version::{detect_agy_version, detect_agy_version_with, is_user_markdown_safe};
 
@@ -64,6 +67,7 @@ pub struct AntigravitySessionStartEnv {
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub surface_key: Option<SurfaceKey>,
+    pub cmux_workspace: Option<String>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub agy_version: Option<String>,
@@ -84,6 +88,7 @@ impl AntigravitySessionStartEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
+        let cmux_workspace = clean(ENV_CMUX_WORKSPACE_ID);
         let agy_version = detect_agy_version_with(&lookup);
         let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
         let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
@@ -95,6 +100,7 @@ impl AntigravitySessionStartEnv {
             conversation_id: clean(ENV_ANTIGRAVITY_CONVERSATION_ID),
             state_dir: None,
             surface_key,
+            cmux_workspace,
             cwd: None,
             broker_base_url: None,
             agy_version,
@@ -112,7 +118,7 @@ impl AntigravitySessionStartEnv {
         Self {
             state_dir: default_state_dir(),
             cwd: std::env::current_dir().ok(),
-            broker_base_url: default_broker_base_url(),
+            broker_base_url: resolve_broker_base_url_from_config(),
             agy_version,
             ..base
         }
@@ -293,12 +299,7 @@ pub fn format_pre_registered_inject_steps(resp: &RegisterResponse, title_synced:
     format_pre_registered_inject_steps_with_options(resp, title_synced, true)
 }
 
-pub(super) fn default_broker_base_url() -> Option<String> {
-    let effective = load_from_environment(None, &FlagOverrides::default()).ok()?;
-    let bind_addr = effective.config.bind_addr().ok()?;
-    Some(format!("http://{bind_addr}"))
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn attempt_http_pre_register(
     broker_base_url: &str,
     session_id: &str,
@@ -307,6 +308,8 @@ pub(super) async fn attempt_http_pre_register(
     cached_state: Option<&AntigravityConversationState>,
     conversation_id: Option<&str>,
     surface_key: Option<&SurfaceKey>,
+    cmux_workspace: Option<&str>,
+    transcript_path: Option<&str>,
 ) -> Option<RegisterResponse> {
     let matching_secret = cached_state.and_then(|state| {
         if state.session_id.as_ref().map(SessionId::as_str) == Some(session_id) {
@@ -318,9 +321,20 @@ pub(super) async fn attempt_http_pre_register(
             None
         }
     });
-    let metadata = surface_key
-        .map(|key| sanitize_safe_metadata(&key.to_metadata()))
-        .unwrap_or_default();
+    let effective_mode = mode.or_else(|| {
+        cached_state
+            .and_then(|state| state.mode.as_deref())
+            .and_then(|raw| RegisterMode::parse(raw).ok())
+    });
+    let mut raw_metadata: BTreeMap<String, String> =
+        surface_key.map(SurfaceKey::to_metadata).unwrap_or_default();
+    if let Some(ws_id) = non_empty_trimmed(cmux_workspace) {
+        raw_metadata.insert("cmux_workspace".to_owned(), ws_id.to_owned());
+    }
+    if let Some(path) = non_empty_trimmed(transcript_path) {
+        raw_metadata.insert("transcript_path".to_owned(), path.to_owned());
+    }
+    let metadata = sanitize_safe_metadata(&raw_metadata);
     let params = RegisterParams {
         session_id: Some(session_id.to_owned()),
         vendor: Harness::Antigravity
@@ -333,7 +347,7 @@ pub(super) async fn attempt_http_pre_register(
         metadata,
         supports_claude_channel: Some(false),
         session_secret: matching_secret,
-        mode,
+        mode: effective_mode,
         include_recent_messages: None,
     };
     let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
@@ -752,19 +766,25 @@ pub async fn handle_session_start_at(
         state.as_ref(),
         plan_conv_id,
         env.surface_key.as_ref(),
+        env.cmux_workspace.as_deref(),
+        payload.transcript_path.as_deref(),
     )
     .await
     {
         let confirmed_sid = reg_resp.session.session_id.as_str();
         let effective_host_runtime = resolve_session_start_host_runtime(env, &payload);
         if let (Some(dir), Some(cid)) = (env.state_dir.as_deref(), plan_conv_id) {
-            let _ = record_registration_credentials_with_provenance(
+            let _ = update_conversation_state(
                 dir,
                 cid,
-                confirmed_sid,
-                &reg_resp.session_secret,
-                effective_host_runtime,
-                env.app_data_dir.as_deref(),
+                ConversationStateUpdate {
+                    title: None,
+                    session_id: Some(confirmed_sid),
+                    session_secret: Some(&reg_resp.session_secret),
+                    mode: Some(reg_resp.mode.as_str()),
+                    host_runtime: effective_host_runtime,
+                    app_data_dir: env.app_data_dir.as_deref(),
+                },
                 now_ms,
             );
         }

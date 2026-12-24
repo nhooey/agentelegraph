@@ -24,7 +24,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^mcp__.*agentelegraph.*__(register|wait)$",
+        "matcher": "^mcp__.*agentelegraph.*__(register|wait|send|revoke|ack|query)$",
         "hooks": [
           {
             "type": "command",

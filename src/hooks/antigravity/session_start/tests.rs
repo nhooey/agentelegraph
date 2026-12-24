@@ -462,6 +462,7 @@ async fn session_start_resumed_backfills_missing_title_preserving_credentials_an
         title: None,
         session_id: Some(SessionId::parse("agy-sid-only").unwrap()),
         session_secret: None,
+        mode: None,
         last_resume_token: None,
         host_runtime: None,
         app_data_dir: None,
@@ -779,6 +780,7 @@ fn plan_session_start_classifies_modes_and_title_plans_purely() {
         title: Some("agy-resumed".to_owned()),
         session_id: Some(SessionId::parse("agy-resumed").unwrap()),
         session_secret: None,
+        mode: None,
         last_resume_token: None,
         host_runtime: None,
         app_data_dir: None,
@@ -803,4 +805,98 @@ fn plan_session_start_classifies_modes_and_title_plans_purely() {
         uncached_plan.title_plan,
         SessionStartTitlePlan::FetchLiveTitle(_)
     ));
+}
+
+#[tokio::test]
+async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_and_mode() {
+    use crate::broker::BrokerService;
+    use crate::config::load_config;
+    use crate::server::build_router;
+    use crate::storage::InMemoryStore;
+
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let broker = BrokerService::new(
+        Box::new(InMemoryStore::new()),
+        config.sessions.clone(),
+        config.display.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker.clone(), &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let env = AntigravitySessionStartEnv {
+        launch_name: Some("agy-meta-peer".to_owned()),
+        launch_mode: Some(RegisterMode::OnDemand),
+        state_dir: Some(state_dir.path().to_path_buf()),
+        surface_key: Some(SurfaceKey::Cmux("surface:7".to_owned())),
+        cmux_workspace: Some("ws-alpha".to_owned()),
+        cwd: Some(ws.path().to_path_buf()),
+        broker_base_url: Some(format!("http://{addr}")),
+        ..AntigravitySessionStartEnv::default()
+    };
+    let payload = json!({
+        "conversationId": "conv-meta-1",
+        "cwd": ws.path().to_string_lossy(),
+        "transcriptPath": "/tmp/agy/conv-meta-1.jsonl",
+    })
+    .to_string();
+
+    let outcome = handle_session_start_at(&payload, &env, 10_000).await;
+    assert_eq!(outcome.mux_title.as_deref(), Some("agy-meta-peer"));
+
+    let sessions = broker
+        .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+        .await
+        .unwrap()
+        .sessions;
+    let peer = sessions
+        .iter()
+        .find(|s| s.session_id.as_str() == "agy-meta-peer")
+        .unwrap();
+    assert_eq!(peer.mode, RegisterMode::OnDemand);
+    assert_eq!(
+        peer.metadata.get("cmux_pane").map(String::as_str),
+        Some("surface:7")
+    );
+    assert_eq!(
+        peer.metadata.get("cmux_workspace").map(String::as_str),
+        Some("ws-alpha")
+    );
+    assert_eq!(
+        peer.metadata.get("transcript_path").map(String::as_str),
+        Some("/tmp/agy/conv-meta-1.jsonl")
+    );
+
+    // Persisted conversation state records mode so resumed SessionStart preserves it.
+    let cached = load_conversation_state(state_dir.path(), "conv-meta-1").unwrap();
+    assert_eq!(cached.mode.as_deref(), Some("on-demand"));
+
+    let resumed_env = AntigravitySessionStartEnv {
+        launch_name: None,
+        launch_mode: None,
+        state_dir: Some(state_dir.path().to_path_buf()),
+        cwd: Some(ws.path().to_path_buf()),
+        broker_base_url: Some(format!("http://{addr}")),
+        ..AntigravitySessionStartEnv::default()
+    };
+    let _ = handle_session_start_at(&payload, &resumed_env, 11_000).await;
+    let sessions_after = broker
+        .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+        .await
+        .unwrap()
+        .sessions;
+    let peer_after = sessions_after
+        .iter()
+        .find(|s| s.session_id.as_str() == "agy-meta-peer")
+        .unwrap();
+    assert_eq!(peer_after.mode, RegisterMode::OnDemand);
+
+    server.abort();
 }

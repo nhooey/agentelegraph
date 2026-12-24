@@ -6,11 +6,11 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::core::{Harness, RegisterMode};
-use crate::hooks::{
-    HookDecision, HookError, is_register_tool_name, is_wait_tool_name, merge_missing_metadata,
-    normalize_injectable_conversation_id, validate_session_name_parity,
+use crate::core::Harness;
+use crate::hooks::patch::{
+    McpToolKind, PreToolUsePatchContext, apply_tool_input_patch, compute_tool_input_patch,
 };
+use crate::hooks::{HookDecision, HookError, validate_session_name_parity};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::ClaudeHookEnv;
@@ -36,18 +36,61 @@ pub fn evaluate_payload(raw_json: &str) -> Result<HookDecision, HookError> {
     evaluate_pre_register_with_env(raw_json, &ClaudeHookEnv::default())
 }
 
-/// Evaluates a Claude Code `PreToolUse` JSON payload for `register` or `wait`,
-/// enforcing `custom-title` parity while auto-populating missing `session_id`, `vendor`,
-/// `workspace`, `mode`, and cached `session_secret` via `updatedInput`.
+/// Evaluates a Claude Code `PreToolUse` JSON payload for all six compact `agentelegraph`
+/// MCP tools (`register`, `wait`, `send`, `revoke`, `ack`, `query`), enforcing `custom-title`
+/// parity on `register`/`wait` and auto-populating missing caller identity, registration
+/// defaults, and matching cached `session_secret` via `updatedInput`.
 pub fn evaluate_pre_register_with_env(
     raw_json: &str,
     env: &ClaudeHookEnv,
 ) -> Result<HookDecision, HookError> {
     let payload: ClaudePreToolUsePayload = serde_json::from_str(raw_json)?;
-    let is_register = is_register_tool_name(&payload.tool_name);
-    let is_wait = is_wait_tool_name(&payload.tool_name);
-    if !is_register && !is_wait {
+    let Some(tool) = McpToolKind::from_tool_name(&payload.tool_name) else {
         return Ok(HookDecision::Allow);
+    };
+
+    let base_input = payload
+        .tool_input
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+    let cached_state = env
+        .secrets_dir
+        .as_deref()
+        .zip(payload.session_id.as_deref())
+        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid));
+
+    let claude = Harness::ClaudeCode.adapter();
+    let is_register = tool == McpToolKind::Register;
+
+    if !matches!(tool, McpToolKind::Register | McpToolKind::Wait) {
+        let effective_sid = cached_state
+            .as_ref()
+            .and_then(|cached| non_empty_trimmed(Some(cached.session_id.as_str())))
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                payload
+                    .transcript_path
+                    .as_deref()
+                    .and_then(|path| non_empty_trimmed(Some(path)))
+                    .and_then(|path| read_transcript_title(Path::new(path)).ok().flatten())
+            })
+            .or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
+        let cached_secret = cached_state
+            .as_ref()
+            .filter(|cached| effective_sid.as_deref() == Some(cached.session_id.as_str()))
+            .and_then(|cached| non_empty_trimmed(Some(cached.session_secret.as_str())));
+        let patch_ctx = PreToolUsePatchContext {
+            session_id: effective_sid.as_deref(),
+            session_secret: cached_secret,
+            ..PreToolUsePatchContext::default()
+        };
+        let patch = compute_tool_input_patch(tool, &base_input, &patch_ctx);
+        return Ok(match apply_tool_input_patch(&base_input, patch) {
+            Some(updated) => HookDecision::AllowWithUpdatedInput(Value::Object(updated)),
+            None => HookDecision::Allow,
+        });
     }
 
     let requested = payload
@@ -69,19 +112,6 @@ pub fn evaluate_pre_register_with_env(
         _ => None,
     };
 
-    let base_input = payload
-        .tool_input
-        .as_object()
-        .cloned()
-        .unwrap_or_else(Map::new);
-
-    let cached_state = env
-        .secrets_dir
-        .as_deref()
-        .zip(payload.session_id.as_deref())
-        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid));
-
-    let claude = Harness::ClaudeCode.adapter();
     let effective_title: String = if let Some(title) = native_title
         .as_deref()
         .map(str::trim)
@@ -118,14 +148,10 @@ pub fn evaluate_pre_register_with_env(
         cached_sid.to_owned()
     };
 
-    let cached_secret = if is_missing_string_field(&base_input, "session_secret") {
-        cached_state
-            .as_ref()
-            .filter(|cached| cached.session_id == effective_title)
-            .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)))
-    } else {
-        None
-    };
+    let cached_secret = cached_state
+        .as_ref()
+        .filter(|cached| cached.session_id == effective_title)
+        .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)));
 
     let launch_mode = env.launch_mode.as_deref().or_else(|| {
         cached_state
@@ -134,33 +160,25 @@ pub fn evaluate_pre_register_with_env(
             .and_then(|cached| cached.mode.as_deref())
     });
 
-    let context = RegisterPatchContext {
-        title: effective_title.as_str(),
-        cwd: payload.cwd.as_deref(),
-        launch_mode,
-        cached_secret,
-        conversation_id: is_register
-            .then_some(payload.session_id.as_deref())
-            .flatten(),
-        transcript_path: is_register
-            .then_some(payload.transcript_path.as_deref())
-            .flatten(),
+    let patch_ctx = PreToolUsePatchContext {
+        session_id: Some(effective_title.as_str()),
+        session_secret: cached_secret,
+        vendor: Some(claude.canonical_vendor_label()),
+        workspace: payload.cwd.as_deref(),
+        mode: launch_mode,
+        conversation_id: payload.session_id.as_deref(),
+        transcript_path: payload.transcript_path.as_deref(),
         metadata: if is_register {
             env.mux_metadata.clone()
         } else {
             BTreeMap::new()
         },
     };
-    let patch = compute_register_patch(&base_input, &context);
-    if patch.is_empty() {
-        return Ok(HookDecision::Allow);
-    }
-
-    let updated: Map<String, Value> = base_input
-        .into_iter()
-        .chain(patch.into_iter().map(|(k, v)| (k.to_owned(), v)))
-        .collect();
-    Ok(HookDecision::AllowWithUpdatedInput(Value::Object(updated)))
+    let patch = compute_tool_input_patch(tool, &base_input, &patch_ctx);
+    Ok(match apply_tool_input_patch(&base_input, patch) {
+        Some(updated) => HookDecision::AllowWithUpdatedInput(Value::Object(updated)),
+        None => HookDecision::Allow,
+    })
 }
 
 fn has_registration_metadata(map: &Map<String, Value>) -> bool {
@@ -191,42 +209,17 @@ pub fn compute_register_patch(
     tool_input: &Map<String, Value>,
     context: &RegisterPatchContext<'_>,
 ) -> BTreeMap<&'static str, Value> {
-    let conversation_id = normalize_injectable_conversation_id(context.conversation_id);
-    let candidates: [(&'static str, Option<&str>); 6] = [
-        ("session_id", non_empty_trimmed(Some(context.title))),
-        (
-            "vendor",
-            Some(Harness::ClaudeCode.adapter().canonical_vendor_label()),
-        ),
-        ("workspace", non_empty_trimmed(context.cwd)),
-        (
-            "mode",
-            context
-                .launch_mode
-                .and_then(|raw| RegisterMode::parse(raw).ok())
-                .map(RegisterMode::as_str),
-        ),
-        ("session_secret", non_empty_trimmed(context.cached_secret)),
-        ("conversation_id", conversation_id.as_deref()),
-    ];
-
-    let mut patch: BTreeMap<&'static str, Value> = candidates
-        .into_iter()
-        .filter(|(key, _)| is_missing_string_field(tool_input, key))
-        .filter_map(|(key, value)| value.map(|v| (key, Value::String(v.to_owned()))))
-        .collect();
-
-    let mut metadata_candidates = context.metadata.clone();
-    if let Some(clean_path) = non_empty_trimmed(context.transcript_path) {
-        metadata_candidates
-            .entry("transcript_path".to_owned())
-            .or_insert_with(|| clean_path.to_owned());
-    }
-    if let Some(merged_metadata) = merge_missing_metadata(tool_input, &metadata_candidates) {
-        patch.insert("metadata", merged_metadata);
-    }
-
-    patch
+    let patch_ctx = PreToolUsePatchContext {
+        session_id: Some(context.title),
+        session_secret: context.cached_secret,
+        vendor: Some(Harness::ClaudeCode.adapter().canonical_vendor_label()),
+        workspace: context.cwd,
+        mode: context.launch_mode,
+        conversation_id: context.conversation_id,
+        transcript_path: context.transcript_path,
+        metadata: context.metadata.clone(),
+    };
+    compute_tool_input_patch(McpToolKind::Register, tool_input, &patch_ctx)
 }
 
 fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
@@ -726,5 +719,113 @@ mod tests {
         .unwrap()
         .clone();
         assert!(compute_register_patch(&minimal_input, &blank_context).is_empty());
+    }
+
+    #[test]
+    fn pre_register_patches_send_revoke_ack_and_query_without_leaking_secret_to_other_sessions() {
+        let state_dir = tempdir().unwrap();
+        super::super::secrets::save_cached_secret(
+            state_dir.path(),
+            "claude-uuid-6tool",
+            &super::super::secrets::CachedSessionState {
+                session_id: "claude-on-demand".to_owned(),
+                session_secret: "sec-6tool-secret".to_owned(),
+                mode: Some("on-demand".to_owned()),
+            },
+        )
+        .unwrap();
+        let env = ClaudeHookEnv {
+            secrets_dir: Some(state_dir.path().to_path_buf()),
+            ..ClaudeHookEnv::default()
+        };
+
+        // 1. send, revoke, ack, and query inject identity + secret when omitted.
+        let cases = [
+            (
+                "mcp__agentelegraph__send",
+                serde_json::json!({ "to_session": "bob", "body": "ping" }),
+                serde_json::json!({
+                    "to_session": "bob",
+                    "body": "ping",
+                    "from_session": "claude-on-demand",
+                    "session_secret": "sec-6tool-secret",
+                }),
+            ),
+            (
+                "mcp__agentelegraph__revoke",
+                serde_json::json!({ "message_id": 12 }),
+                serde_json::json!({
+                    "message_id": 12,
+                    "from_session": "claude-on-demand",
+                    "session_secret": "sec-6tool-secret",
+                }),
+            ),
+            (
+                "mcp__agentelegraph__ack",
+                serde_json::json!({ "message_id": 12, "status": "accepted" }),
+                serde_json::json!({
+                    "message_id": 12,
+                    "status": "accepted",
+                    "session_id": "claude-on-demand",
+                    "session_secret": "sec-6tool-secret",
+                }),
+            ),
+            (
+                "mcp__agentelegraph__query",
+                serde_json::json!({ "view": "messages", "include_body": true }),
+                serde_json::json!({
+                    "view": "messages",
+                    "include_body": true,
+                    "caller_session": "claude-on-demand",
+                    "session_secret": "sec-6tool-secret",
+                }),
+            ),
+        ];
+
+        for (tool_name, tool_input, expected) in cases {
+            let payload = serde_json::json!({
+                "session_id": "claude-uuid-6tool",
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_pre_register_with_env(&payload, &env).unwrap(),
+                HookDecision::AllowWithUpdatedInput(expected),
+                "failed for {tool_name}"
+            );
+        }
+
+        // 2. Targeting a different session withholds session_secret across all four tools.
+        for (tool_name, tool_input) in [
+            (
+                "mcp__agentelegraph__send",
+                serde_json::json!({ "from_session": "other", "to_session": "bob", "body": "hi" }),
+            ),
+            (
+                "mcp__agentelegraph__revoke",
+                serde_json::json!({ "from_session": "other", "message_id": 12 }),
+            ),
+            (
+                "mcp__agentelegraph__ack",
+                serde_json::json!({ "session_id": "other", "message_id": 12, "status": "accepted" }),
+            ),
+            (
+                "mcp__agentelegraph__query",
+                serde_json::json!({ "view": "messages", "caller_session": "other" }),
+            ),
+        ] {
+            let payload = serde_json::json!({
+                "session_id": "claude-uuid-6tool",
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_pre_register_with_env(&payload, &env).unwrap(),
+                HookDecision::Allow,
+                "must not leak secret on mismatched {tool_name}"
+            );
+        }
     }
 }

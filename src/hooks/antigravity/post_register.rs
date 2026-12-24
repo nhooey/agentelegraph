@@ -6,16 +6,17 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::core::SessionId;
-use crate::hooks::{is_register_tool_name, is_wait_tool_name, unwrap_tool_response_json_matching};
+use crate::hooks::patch::McpToolKind;
+use crate::hooks::unwrap_tool_response_json_matching;
 use crate::util::now_unix_ms;
 use crate::util::xdg::non_empty_trimmed;
 
 use super::state_cache::{
-    SurfaceKey, antigravity_app_data_dir_from_env, detect_antigravity_host_runtime_from_env,
-    load_conversation_state, record_registration_credentials_with_provenance,
-    record_surface_conversation_state,
+    ConversationStateUpdate, SurfaceKey, antigravity_app_data_dir_from_env,
+    detect_antigravity_host_runtime_from_env, load_conversation_state,
+    record_surface_conversation_state, update_conversation_state,
 };
-use super::{AntigravityToolCall, is_broker_server_name};
+use super::{AntigravityToolCall, extract_broker_tool_call};
 
 #[derive(Debug, Deserialize)]
 struct AntigravityPostToolUsePayload {
@@ -94,16 +95,26 @@ pub fn evaluate_post_register_with_surface(
         .and_then(|(dir, cid)| load_conversation_state(dir, cid));
     let registered_id = resolve_registered_session_id(&envelope, &payload, cached_state.as_ref())?;
 
+    let mode = envelope
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+        .or_else(|| extract_payload_tool_field(&payload, "mode"));
+
     let host_runtime = detect_antigravity_host_runtime_from_env(payload.transcript_path.as_deref());
     let app_data_dir = antigravity_app_data_dir_from_env();
     let cached = match (state_dir, conv_id) {
-        (Some(dir), Some(cid)) => record_registration_credentials_with_provenance(
+        (Some(dir), Some(cid)) => update_conversation_state(
             dir,
             cid,
-            &registered_id,
-            session_secret,
-            host_runtime,
-            app_data_dir.as_deref(),
+            ConversationStateUpdate {
+                title: None,
+                session_id: Some(&registered_id),
+                session_secret: Some(session_secret),
+                mode,
+                host_runtime,
+                app_data_dir: app_data_dir.as_deref(),
+            },
             now_ms,
         )
         .ok()
@@ -165,29 +176,16 @@ pub fn evaluate_post_register(
 }
 
 fn is_post_register_or_wait_tool(payload: &AntigravityPostToolUsePayload) -> bool {
-    if let Some(tc) = &payload.tool_call {
-        if tc.name == "call_mcp_tool" {
-            let server = tc
-                .args
-                .get("ServerName")
-                .or_else(|| tc.args.get("serverName"))
-                .or_else(|| tc.args.get("server_name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let tool = tc
-                .args
-                .get("ToolName")
-                .or_else(|| tc.args.get("toolName"))
-                .or_else(|| tc.args.get("tool_name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            return is_broker_server_name(server) && matches!(tool, "register" | "wait");
-        }
-        return is_register_tool_name(&tc.name) || is_wait_tool_name(&tc.name);
+    if payload.tool_call.is_none() && payload.tool_name.trim().is_empty() {
+        return true;
     }
-    payload.tool_name.is_empty()
-        || is_register_tool_name(&payload.tool_name)
-        || is_wait_tool_name(&payload.tool_name)
+    extract_broker_tool_call(
+        payload.tool_call.as_ref(),
+        &payload.tool_name,
+        &payload.tool_input,
+        &payload.arguments,
+    )
+    .is_some_and(|extracted| matches!(extracted.tool(), McpToolKind::Register | McpToolKind::Wait))
 }
 
 fn extract_registered_session_id(value: &Value) -> Option<&str> {
@@ -199,29 +197,33 @@ fn extract_registered_session_id(value: &Value) -> Option<&str> {
         .and_then(|s| non_empty_trimmed(Some(s)))
 }
 
-fn extract_payload_tool_session_id(payload: &AntigravityPostToolUsePayload) -> Option<&str> {
-    if let Some(tc) = &payload.tool_call {
-        let from_call = if tc.name == "call_mcp_tool" {
-            tc.args
-                .get("Arguments")
-                .or_else(|| tc.args.get("arguments"))
-                .and_then(|a| a.get("session_id"))
-        } else {
-            tc.args.get("session_id")
-        };
-        if let Some(sid) = from_call
-            .and_then(Value::as_str)
-            .and_then(|s| non_empty_trimmed(Some(s)))
-        {
-            return Some(sid);
-        }
+fn extract_payload_tool_field<'a>(
+    payload: &'a AntigravityPostToolUsePayload,
+    field: &str,
+) -> Option<&'a str> {
+    if let Some(extracted) = extract_broker_tool_call(
+        payload.tool_call.as_ref(),
+        &payload.tool_name,
+        &payload.tool_input,
+        &payload.arguments,
+    ) && let Some(val) = extracted
+        .inner_args()
+        .and_then(|a| a.get(field))
+        .and_then(Value::as_str)
+        .and_then(|s| non_empty_trimmed(Some(s)))
+    {
+        return Some(val);
     }
     payload
         .tool_input
-        .get("session_id")
-        .or_else(|| payload.arguments.get("session_id"))
+        .get(field)
+        .or_else(|| payload.arguments.get(field))
         .and_then(Value::as_str)
         .and_then(|s| non_empty_trimmed(Some(s)))
+}
+
+fn extract_payload_tool_session_id(payload: &AntigravityPostToolUsePayload) -> Option<&str> {
+    extract_payload_tool_field(payload, "session_id")
 }
 
 fn extract_first_message_to_session(envelope: &Value) -> Option<&str> {
