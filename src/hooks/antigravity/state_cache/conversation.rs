@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{SessionId, SessionSecret};
-use crate::util::xdg::{non_empty_trimmed, sanitize_filename_component};
+use crate::hooks::state_store;
+use crate::util::xdg::non_empty_trimmed;
 
 use super::{
     AntigravityHostRuntime, deserialize_optional_session_id, deserialize_optional_session_secret,
-    write_owner_only_json,
 };
 
 /// Validated non-empty Antigravity conversation identifier.
@@ -112,7 +112,7 @@ pub struct ConversationStateUpdate<'a> {
 
 /// Resolves the sanitized per-conversation state file path under `state_dir`.
 pub fn conversation_state_path(state_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
-    sanitize_filename_component(conversation_id).map(|stem| state_dir.join(format!("{stem}.json")))
+    state_store::entry_path(state_dir, conversation_id)
 }
 
 /// Pure read-modify-write merge of a partial [`ConversationStateUpdate`] into an
@@ -161,9 +161,7 @@ pub fn load_conversation_state(
     state_dir: &Path,
     conversation_id: &str,
 ) -> Option<AntigravityConversationState> {
-    let path = conversation_state_path(state_dir, conversation_id)?;
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<AntigravityConversationState>(&contents).ok()
+    state_store::read_locked_json(state_dir, conversation_id)
 }
 
 /// Scans `state_dir` for the most recently updated [`AntigravityConversationState`] matching
@@ -173,19 +171,10 @@ pub fn find_conversation_state_by_session_id(
     session_id: &str,
 ) -> Option<AntigravityConversationState> {
     let target = non_empty_trimmed(Some(session_id))?;
-    let entries = std::fs::read_dir(state_dir).ok()?;
     let mut best: Option<AntigravityConversationState> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(state) = serde_json::from_str::<AntigravityConversationState>(&contents) else {
-            continue;
-        };
+    for (_path, _mtime, state) in
+        state_store::scan_locked_json_dir::<AntigravityConversationState>(state_dir)
+    {
         let matches_id = state.session_id.as_ref().map(SessionId::as_str) == Some(target);
         let has_secret = state.session_secret.is_some();
         if !matches_id || !has_secret {
@@ -202,22 +191,16 @@ pub fn find_conversation_state_by_session_id(
 }
 
 /// Atomically merges `update` into `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json`
-/// with owner-only (`0o600`) file permissions inside a `0o700` directory.
+/// under an exclusive advisory file lock with owner-only (`0o600`) file permissions inside a `0o700` directory.
 pub fn update_conversation_state(
     state_dir: &Path,
     conversation_id: &str,
     update: ConversationStateUpdate<'_>,
     now_ms: i64,
 ) -> Result<Option<AntigravityConversationState>, std::io::Error> {
-    let Some(path) = conversation_state_path(state_dir, conversation_id) else {
-        return Ok(None);
-    };
-    let existing = load_conversation_state(state_dir, conversation_id);
-    let Some(merged) = merge_conversation_state(existing, conversation_id, update, now_ms) else {
-        return Ok(None);
-    };
-    write_owner_only_json(&[state_dir], &path, &merged)?;
-    Ok(Some(merged))
+    state_store::update_locked_json(state_dir, conversation_id, |existing| {
+        merge_conversation_state(existing, conversation_id, update, now_ms)
+    })
 }
 
 /// Persists a resolved conversation `title` into the per-conversation state cache while
@@ -331,31 +314,29 @@ pub fn record_registration_credentials_clearing_stale_title_with_provenance(
     ) else {
         return Ok(None);
     };
-    let Some(path) = conversation_state_path(state_dir, conversation_id) else {
-        return Ok(None);
-    };
-    let mut existing = load_conversation_state(state_dir, conversation_id);
-    if let Some(ref mut prev) = existing
-        && non_empty_trimmed(prev.title.as_deref()) != Some(clean_sid)
-    {
-        prev.title = None;
-    }
-    let Some(merged) = merge_conversation_state(
-        existing,
+    state_store::update_locked_json(
+        state_dir,
         conversation_id,
-        ConversationStateUpdate {
-            title: None,
-            session_id: Some(clean_sid),
-            session_secret: Some(clean_secret),
-            host_runtime,
-            app_data_dir,
+        |mut existing: Option<AntigravityConversationState>| {
+            if let Some(ref mut prev) = existing
+                && non_empty_trimmed(prev.title.as_deref()) != Some(clean_sid)
+            {
+                prev.title = None;
+            }
+            merge_conversation_state(
+                existing,
+                conversation_id,
+                ConversationStateUpdate {
+                    title: None,
+                    session_id: Some(clean_sid),
+                    session_secret: Some(clean_secret),
+                    host_runtime,
+                    app_data_dir,
+                },
+                now_ms,
+            )
         },
-        now_ms,
-    ) else {
-        return Ok(None);
-    };
-    write_owner_only_json(&[state_dir], &path, &merged)?;
-    Ok(Some(merged))
+    )
 }
 
 /// Records `resume_token` on the per-conversation state so a resumed launch only
@@ -372,19 +353,14 @@ pub fn record_resume_token_handled(
     ) else {
         return Ok(None);
     };
-    let Some(path) = conversation_state_path(state_dir, clean_conv_id) else {
-        return Ok(None);
-    };
-    let mut merged = merge_conversation_state(
-        load_conversation_state(state_dir, clean_conv_id),
-        clean_conv_id,
-        ConversationStateUpdate::default(),
-        now_ms,
-    )
-    .ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty conversation id")
-    })?;
-    merged.last_resume_token = Some(clean_token.to_owned());
-    write_owner_only_json(&[state_dir], &path, &merged)?;
-    Ok(Some(merged))
+    state_store::update_locked_json(state_dir, clean_conv_id, |existing| {
+        let mut merged = merge_conversation_state(
+            existing,
+            clean_conv_id,
+            ConversationStateUpdate::default(),
+            now_ms,
+        )?;
+        merged.last_resume_token = Some(clean_token.to_owned());
+        Some(merged)
+    })
 }

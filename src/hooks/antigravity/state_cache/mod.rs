@@ -15,9 +15,10 @@ use crate::core::env::{
     ENV_AGY_WRAPPED, ENV_ANTIGRAVITY_APP_DATA_DIR as CORE_ENV_ANTIGRAVITY_APP_DATA_DIR,
     ENV_ANTIGRAVITY_LS_VERSION, ENV_LAUNCH_MODE,
 };
-use crate::core::{SessionId, SessionSecret};
+use crate::core::{Harness, SessionId, SessionSecret};
+use crate::hooks::state_store::default_harness_state_dir;
 use crate::util::fs::{ensure_owner_only_dir, write_owner_only_atomic};
-use crate::util::xdg::{app_state_dir, non_empty_trimmed};
+use crate::util::xdg::non_empty_trimmed;
 
 pub use self::conversation::{
     AntigravityConversationState, ConversationId, ConversationStateUpdate, conversation_state_path,
@@ -143,7 +144,7 @@ pub fn antigravity_app_data_dir_from_env() -> Option<String> {
 /// Resolves `$XDG_STATE_HOME/agentelegraph/antigravity`
 /// (falling back to `$HOME/.local/state/agentelegraph/antigravity`).
 pub fn default_state_dir() -> Option<PathBuf> {
-    app_state_dir().map(|dir| dir.join("antigravity"))
+    default_harness_state_dir(Harness::Antigravity)
 }
 
 pub(super) fn deserialize_optional_session_id<'de, D>(

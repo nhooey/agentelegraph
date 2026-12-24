@@ -4,6 +4,8 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod metadata;
+pub mod patch;
+pub mod state_store;
 pub mod timing;
 mod unwrap;
 
