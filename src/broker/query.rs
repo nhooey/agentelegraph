@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::core::{
-    CallerAwareness, CommandEnvelope, PendingOutboundSummary, Query, QueryResponse,
+    CallerAwareness, CommandEnvelope, DomainError, PendingOutboundSummary, Query, QueryResponse,
     RecipientStatus, SessionId, TimestampMs, append_awareness_footer,
     compute_unread_alert_in_seconds,
 };
@@ -148,6 +148,9 @@ impl BrokerService {
         caller_session: Option<&SessionId>,
     ) -> Result<CommandEnvelope<QueryResponse>, BrokerError> {
         query.validate()?;
+        if query.effective_include_body() && caller_session.is_none() {
+            return Err(BrokerError::Domain(DomainError::SessionNotBound));
+        }
         let now = self.clock.now_ms()?;
         let active_listeners = self.active_listeners();
         let ctx = StorageQueryContext::new(now, self.sessions_config.ttl_seconds)

@@ -14,12 +14,11 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::PushChannelRegistry;
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
-    ALERT_META_KIND_KEY, ActivityQuery, ActivitySnapshot, BROKER_SYSTEM_SESSION_ID, ClientVendor,
-    DEFAULT_HISTORY_LIMIT, DeliveryState, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT,
-    MAX_QUERY_LIMIT, MessageFilter, MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy,
-    Query, QueryResponse, QueryView, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings,
-    SessionFilter, SessionId, SessionRow, SummaryGroupBy, format_sessions_with_style,
-    normalize_optional_text,
+    ActivityQuery, ActivitySnapshot, BROKER_SYSTEM_SESSION_ID, ClientVendor, DEFAULT_HISTORY_LIMIT,
+    DeliveryState, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT,
+    MessageFilter, MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, Query, QueryResponse,
+    QueryView, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings, SessionFilter,
+    SessionId, SessionRow, SummaryGroupBy, format_sessions_with_style, normalize_optional_text,
 };
 use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
 use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
@@ -154,7 +153,6 @@ impl WakeReadinessProbe for BrokerWakeProbe {
                 Ok(QueryResponse::Messages(rows)) => rows.iter().any(|row| {
                     row.to_session == session_id
                         && row.from_session.as_str() != BROKER_SYSTEM_SESSION_ID
-                        && !row.metadata.contains_key(ALERT_META_KIND_KEY)
                 }),
                 Ok(
                     QueryResponse::Sessions(_)
@@ -670,5 +668,104 @@ impl BrokerService {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::broker::ManualClock;
+    use crate::core::{
+        ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, RegisterInput, SendMessageInput,
+        SessionSecret, TimestampMs,
+    };
+    use crate::storage::sqlite::SqliteStore;
+
+    #[tokio::test]
+    async fn broker_wake_probe_excludes_synthetic_alerts_even_with_redacted_metadata() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = TimestampMs::new(10_000).unwrap();
+        let worker = SessionId::parse("worker").unwrap();
+        let coord = SessionId::parse("coord").unwrap();
+        let secret = SessionSecret::parse("sec-1").unwrap();
+
+        for id in [&worker, &coord] {
+            store
+                .register(RegisterInput {
+                    session_id: id.clone(),
+                    vendor: ClientVendor::Known(Harness::Codex),
+                    workspace: "/repo".to_owned(),
+                    description: None,
+                    conversation_id: None,
+                    metadata: BTreeMap::new(),
+                    supports_claude_channel: false,
+                    mode: crate::core::RegisterMode::Listen,
+                    caller_already_bound: false,
+                    provided_secret: None,
+                    generated_secret: secret.clone(),
+                    has_active_listener: false,
+                    session_ttl_seconds: 300,
+                    static_identity: None,
+                    now,
+                })
+                .unwrap();
+        }
+
+        // Enqueue a synthetic broker alert from BROKER_SYSTEM_SESSION_ID to worker.
+        store
+            .send_message(SendMessageInput {
+                from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID).unwrap(),
+                to_session: worker.clone(),
+                thread_id: None,
+                idempotency_key: None,
+                body: "Unread after 5m".to_owned(),
+                metadata: BTreeMap::from([(
+                    ALERT_META_KIND_KEY.to_owned(),
+                    ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
+                )]),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now,
+            })
+            .unwrap();
+
+        let store_arc: Arc<Mutex<Box<dyn BrokerStore>>> = Arc::new(Mutex::new(Box::new(store)));
+        let probe = BrokerWakeProbe {
+            store: Arc::clone(&store_arc),
+            hub: WakeupHub::new(),
+            channels: PushChannelRegistry::with_display_format(
+                crate::config::load_shipped_defaults()
+                    .unwrap()
+                    .config
+                    .display,
+            ),
+            clock: Arc::new(ManualClock::new(now)),
+            ttl_seconds: 300,
+        };
+
+        // Synthetic broker alert must NOT count as a pending message even with redacted metadata.
+        assert!(!probe.has_pending_messages(worker.clone()).await);
+
+        // A real peer message DOES report pending messages.
+        {
+            let mut guard = store_arc.lock().await;
+            guard
+                .send_message(SendMessageInput {
+                    from_session: coord,
+                    to_session: worker.clone(),
+                    thread_id: None,
+                    idempotency_key: None,
+                    body: "real work".to_owned(),
+                    metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
+                    unread_alert_at: None,
+                    now,
+                })
+                .unwrap();
+        }
+        assert!(probe.has_pending_messages(worker).await);
     }
 }

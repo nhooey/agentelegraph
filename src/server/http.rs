@@ -811,7 +811,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidQueryTimeBounds { .. }
         | DomainError::InvalidQueryAgeBounds { .. }
         | DomainError::InvalidQueryLimit { .. }
-        | DomainError::InvalidQueryGroupBy { .. } => StatusCode::BAD_REQUEST,
+        | DomainError::InvalidQueryGroupBy { .. }
+        | DomainError::InvalidQuerySort { .. } => StatusCode::BAD_REQUEST,
     }
 }
 

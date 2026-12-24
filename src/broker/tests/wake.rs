@@ -967,12 +967,21 @@ async fn anti_loop_suppresses_synthetic_metadata_messages_sent_through_broker() 
         ALERT_META_KIND_KEY.to_owned(),
         "unread_timeout_alert".to_owned(),
     );
-    broker.send_message(params, None).await.unwrap();
+    let err = broker.send_message(params, None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::broker::BrokerError::Domain(
+                crate::core::DomainError::InvalidMessageMetadata { .. }
+            )
+        ),
+        "expected InvalidMessageMetadata for reserved agentelegraph.kind key, got: {err:?}"
+    );
     broker.drain_wake_tasks().await;
 
     assert!(
         executor.recorded_calls().await.is_empty(),
-        "messages with agentelegraph.kind metadata must never trigger wake_command"
+        "rejected messages with agentelegraph.kind metadata must never trigger wake_command"
     );
 }
 

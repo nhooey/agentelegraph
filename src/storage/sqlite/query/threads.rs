@@ -316,6 +316,9 @@ pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) 
         .join(JoinType::InnerJoin, ThreadCte::Ranked, join_cond);
 
     match query.effective_sort() {
+        QuerySort::IdAsc => {
+            final_select.order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Asc);
+        }
         QuerySort::LastSeenDesc => {
             final_select
                 .order_by((ThreadCte::Grouped, ThreadCol::LastActivityAt), Order::Desc)

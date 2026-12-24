@@ -472,3 +472,143 @@ fn session_selector_conversation_id_exact_and_glob_matching_excludes_none() {
     assert_eq!(with_json["conversation_id"], "conv-alpha-[1]");
     assert_eq!(with_json["metadata"]["cmux_pane"], "surface:1");
 }
+
+#[test]
+fn validating_serde_newtypes_and_metadata_validators_reject_invalid_inputs() {
+    use crate::core::model::{
+        SessionSecret, validate_session_metadata, validate_user_message_metadata,
+    };
+
+    // Validating serde deserialization rejects negative timestamps, non-positive IDs, and control chars.
+    assert!(serde_json::from_str::<TimestampMs>("-1").is_err());
+    assert_eq!(serde_json::from_str::<TimestampMs>("0").unwrap(), ts(0));
+
+    assert!(serde_json::from_str::<MessageId>("0").is_err());
+    assert!(serde_json::from_str::<MessageId>("-7").is_err());
+    assert_eq!(
+        serde_json::from_str::<MessageId>("42").unwrap(),
+        MessageId::new(42).unwrap()
+    );
+
+    assert!(serde_json::from_str::<SessionId>("\"\"").is_err());
+    assert!(serde_json::from_str::<SessionId>("\"bad\\nid\"").is_err());
+    assert_eq!(
+        serde_json::from_str::<SessionId>("\"alice\"").unwrap(),
+        sid("alice")
+    );
+
+    assert!(serde_json::from_str::<SessionSecret>("\"\"").is_err());
+    assert!(serde_json::from_str::<SessionSecret>("\"sec\\u0000ret\"").is_err());
+
+    assert!(serde_json::from_str::<IdempotencyKey>("\"\"").is_err());
+    assert!(serde_json::from_str::<IdempotencyKey>("\"key\\r\\nbad\"").is_err());
+
+    // validate_session_metadata rejects control characters in values.
+    for bad_val in ["line1\nline2", "esc\x1b[31m", "nul\0byte"] {
+        let meta = BTreeMap::from([("pane".to_owned(), bad_val.to_owned())]);
+        assert!(
+            matches!(
+                validate_session_metadata(&meta),
+                Err(DomainError::InvalidSessionMetadata { .. })
+            ),
+            "expected control-char metadata value {bad_val:?} to fail"
+        );
+    }
+
+    // validate_user_message_metadata rejects reserved prefixes and envelope keys.
+    for reserved in [
+        "agentelegraph.kind",
+        "agentelegraph.custom",
+        "from_session",
+        "to_session",
+        "message_id",
+        "thread_id",
+        "created_at_ms",
+    ] {
+        let meta = BTreeMap::from([(reserved.to_owned(), "spoof".to_owned())]);
+        assert!(
+            matches!(
+                validate_user_message_metadata(&meta),
+                Err(DomainError::InvalidMessageMetadata { .. })
+            ),
+            "expected reserved metadata key {reserved:?} to fail"
+        );
+    }
+    let ok_meta = BTreeMap::from([("repo".to_owned(), "agentelegraph".to_owned())]);
+    assert!(validate_user_message_metadata(&ok_meta).is_ok());
+}
+
+#[test]
+fn since_id_defaults_to_id_asc_rejects_incompatible_sorts_and_redacts_row_fields() {
+    let m1 = MessageId::new(10).unwrap();
+    let default_since = Query::messages(MessageFilter {
+        since_id: Some(m1),
+        ..MessageFilter::default()
+    });
+    assert_eq!(default_since.effective_sort(), QuerySort::IdAsc);
+    assert!(default_since.validate().is_ok());
+
+    let explicit_id_asc = Query {
+        sort: Some(QuerySort::IdAsc),
+        ..default_since.clone()
+    };
+    assert!(explicit_id_asc.validate().is_ok());
+
+    for bad_sort in [
+        QuerySort::CreatedDesc,
+        QuerySort::CreatedAsc,
+        QuerySort::AgeDesc,
+        QuerySort::SessionIdAsc,
+        QuerySort::LastSeenDesc,
+    ] {
+        let q = Query {
+            sort: Some(bad_sort),
+            ..default_since.clone()
+        };
+        assert!(
+            matches!(q.validate(), Err(DomainError::InvalidQuerySort { .. })),
+            "expected since_id + {bad_sort:?} to fail validation"
+        );
+    }
+
+    // MessageQueryRow::from_record redacts body, ack_note, idempotency_key, and metadata when !include_body.
+    let record = MessageRecord {
+        id: m1,
+        from_session: sid("alice"),
+        to_session: sid("bob"),
+        thread_id: Some("t".to_owned()),
+        idempotency_key: Some(IdempotencyKey::parse("secret-idem").unwrap()),
+        body: "secret body".to_owned(),
+        metadata: BTreeMap::from([("tag".to_owned(), "private".to_owned())]),
+        status: DeliveryStatus::Delivered { at: ts(2_000) },
+        created_at: ts(1_000),
+        ack_state: AckState::Accepted,
+        ack_updated_at_ms: Some(ts(2_500)),
+        ack_note: Some("private ack note".to_owned()),
+        require_ack: false,
+        ack_timeout_seconds: None,
+        ack_deadline_at_ms: None,
+        delivery_attempts: 1,
+        ack_expired: false,
+        unread_alert_at: None,
+        unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
+    };
+    let redacted = MessageQueryRow::from_record(&record, ts(3_000), None, None, false);
+    assert_eq!(redacted.body, None);
+    assert_eq!(redacted.ack_note, None);
+    assert_eq!(redacted.idempotency_key, None);
+    assert!(redacted.metadata.is_empty());
+
+    let full = MessageQueryRow::from_record(&record, ts(3_000), None, None, true);
+    assert_eq!(full.body.as_deref(), Some("secret body"));
+    assert_eq!(full.ack_note.as_deref(), Some("private ack note"));
+    assert_eq!(
+        full.idempotency_key.as_ref().map(IdempotencyKey::as_str),
+        Some("secret-idem")
+    );
+    assert_eq!(
+        full.metadata.get("tag").map(String::as_str),
+        Some("private")
+    );
+}

@@ -661,10 +661,11 @@ pub fn is_unread_timeout_alert_metadata(metadata: &BTreeMap<String, String>) -> 
     metadata.get(ALERT_META_KIND_KEY).map(String::as_str) == Some(ALERT_KIND_UNREAD_TIMEOUT)
 }
 
-/// Returns `true` when `msg` is tagged as a synthetic unread-timeout alert.
+/// Returns `true` when `msg` is a broker-originated synthetic unread-timeout alert.
 #[must_use]
 pub fn is_unread_timeout_alert(msg: &MessageRecord) -> bool {
-    is_unread_timeout_alert_metadata(&msg.metadata)
+    msg.from_session.as_str() == BROKER_SYSTEM_SESSION_ID
+        && is_unread_timeout_alert_metadata(&msg.metadata)
 }
 
 /// Structured metadata carried by broker-originated synthetic ack-timeout alert records.
@@ -746,10 +747,11 @@ pub fn is_ack_timeout_alert_metadata(metadata: &BTreeMap<String, String>) -> boo
     metadata.get(ALERT_META_KIND_KEY).map(String::as_str) == Some(ALERT_KIND_ACK_TIMEOUT)
 }
 
-/// Returns `true` when `msg` is tagged as a synthetic ack-timeout alert.
+/// Returns `true` when `msg` is a broker-originated synthetic ack-timeout alert.
 #[must_use]
 pub fn is_ack_timeout_alert(msg: &MessageRecord) -> bool {
-    is_ack_timeout_alert_metadata(&msg.metadata)
+    msg.from_session.as_str() == BROKER_SYSTEM_SESSION_ID
+        && is_ack_timeout_alert_metadata(&msg.metadata)
 }
 
 /// Returns `true` when `metadata` is tagged as any broker-originated synthetic alert
@@ -759,8 +761,8 @@ pub fn is_broker_alert_metadata(metadata: &BTreeMap<String, String>) -> bool {
     is_unread_timeout_alert_metadata(metadata) || is_ack_timeout_alert_metadata(metadata)
 }
 
-/// Returns `true` when `msg` is tagged as any broker-originated synthetic alert.
+/// Returns `true` when `msg` is a broker-originated synthetic alert.
 #[must_use]
 pub fn is_broker_alert(msg: &MessageRecord) -> bool {
-    is_broker_alert_metadata(&msg.metadata)
+    msg.from_session.as_str() == BROKER_SYSTEM_SESSION_ID && is_broker_alert_metadata(&msg.metadata)
 }

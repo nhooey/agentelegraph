@@ -28,9 +28,9 @@ use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    CardRenderContext, DisplayFormat, Query, QueryResponse, RecipientStatus, RegisterMode,
-    RenderTarget, SessionId, SessionQueryRow, SessionSelector, build_broker_alert_card_parts,
-    is_broker_alert_metadata, render_card,
+    BROKER_SYSTEM_SESSION_ID, CardRenderContext, DisplayFormat, Query, QueryResponse,
+    RecipientStatus, RegisterMode, RenderTarget, SessionId, SessionQueryRow, SessionSelector,
+    build_broker_alert_card_parts, is_broker_alert_metadata, render_card,
 };
 use agentelegraph::hooks::antigravity::{
     AntigravityConversationState, AntigravityHostRuntime, antigravity_app_data_dir_from_env,
@@ -669,7 +669,12 @@ pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Op
             .filter(|s| !s.is_empty());
         let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
 
-        if is_broker_alert_metadata(&metadata) {
+        let from = item
+            .get("from_session")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+
+        if from == BROKER_SYSTEM_SESSION_ID && is_broker_alert_metadata(&metadata) {
             let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
             let card = build_broker_alert_card_parts(id, thread, body, &metadata, display);
             let rendered = render_card(
@@ -684,10 +689,6 @@ pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Op
             continue;
         }
 
-        let from = item
-            .get("from_session")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
         let id = item
             .get("id")
             .and_then(Value::as_i64)

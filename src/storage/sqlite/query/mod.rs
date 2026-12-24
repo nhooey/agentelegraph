@@ -69,7 +69,7 @@ impl SqliteStore {
                 sessions::build_sessions_select(query, ctx).build_rusqlite(SqliteQueryBuilder)
             }
             QueryView::Messages => {
-                messages::build_messages_select(query, ctx).build_rusqlite(SqliteQueryBuilder)
+                messages::build_messages_select(query, ctx)?.build_rusqlite(SqliteQueryBuilder)
             }
             QueryView::Threads => {
                 threads::build_threads_query(query, ctx).build_rusqlite(SqliteQueryBuilder)

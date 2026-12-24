@@ -165,7 +165,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
     let hook_payload = json!({
         "conversationId": "conv-e2e-1",
         "cwd": "/work/agentelegraph",
-        "lastUserInput": "/agentelegraph register as \"agentelegraph\"",
+        "lastUserInput": "/agentelegraph register as \"agentelegraph-dev\"",
         "hookEventName": "PreInvocation",
         "invocationNum": 1
     })
@@ -182,7 +182,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
         .call_tool(
             "register",
             json!({
-                "session_id": "agentelegraph",
+                "session_id": "agentelegraph-dev",
                 "vendor": "codex",
                 "workspace": "/work/agentelegraph"
             }),
@@ -198,7 +198,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
     );
     assert_eq!(
         reg["rendered"].as_str(),
-        Some("📡 ❯ 🤖·`agentelegraph` listening for inbound messages")
+        Some("📡 ❯ 🤖·`agentelegraph-dev` listening for inbound messages")
     );
 
     // 2. Subsequent register without a new prompt-submit timestamp omits duration_ms (consume-once).
@@ -206,7 +206,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
         .call_tool(
             "register",
             json!({
-                "session_id": "agentelegraph",
+                "session_id": "agentelegraph-dev",
                 "vendor": "codex",
                 "workspace": "/work/agentelegraph"
             }),
@@ -218,7 +218,7 @@ async fn e2e_register_reports_humantime_duration_from_prompt_submit_hook() {
     );
     assert_eq!(
         reg_again["rendered"].as_str(),
-        Some("📡 ❯ 🤖·`agentelegraph` listening for inbound messages")
+        Some("📡 ❯ 🤖·`agentelegraph-dev` listening for inbound messages")
     );
 
     // 3. Single-call `wait_for_message` auto-register also consumes the timing record.

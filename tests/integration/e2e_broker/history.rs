@@ -295,14 +295,13 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
         vec![m5.id, m6.id]
     );
 
-    // Cursor pagination (since_id: Some(m1), limit: 2, sort: CreatedAsc) returns earliest 2 after m1.
+    // Cursor pagination (since_id: Some(m1), limit: 2) defaults to IdAsc and returns earliest 2 after m1.
     let mut paged_query = Query::messages(MessageFilter {
         peer: Some("agnes".to_owned()),
         thread_id: Some("Deploy".to_owned()),
         since_id: Some(m1.id),
         ..MessageFilter::default()
     });
-    paged_query.sort = Some(QuerySort::CreatedAsc);
     paged_query.limit = Some(2);
     let QueryResponse::Messages(paged) = http
         .query_with_auth(&paged_query, Some("hank"), Some(hank_secret.as_str()))
@@ -485,4 +484,217 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
     );
 
     server2.stop().await;
+}
+
+#[tokio::test]
+async fn security_hardening_blocks_spoofing_redacts_query_metadata_and_validates_since_id_sort() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("spoofing-privacy-pagination.sqlite3");
+    let server = TestServer::start(&db_path).await;
+    let raw_http = super::support::localhost_http_client();
+
+    // 1. Registering the reserved BROKER_SYSTEM_SESSION_ID ("agentelegraph") is rejected with 400.
+    let reserved_reg = raw_http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "agentelegraph",
+            "vendor": "codex",
+            "workspace": "/repo"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved_reg.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Session metadata containing control characters in values is rejected with 400.
+    let bad_meta_reg = raw_http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "alice",
+            "vendor": "codex",
+            "workspace": "/repo",
+            "metadata": { "pane": "bad\nvalue" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_meta_reg.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Register valid alice and bob sessions.
+    let alice_reg: serde_json::Value = raw_http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "alice",
+            "vendor": "codex",
+            "workspace": "/repo"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_secret = alice_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let bob_reg: serde_json::Value = raw_http
+        .post(format!("{}/sessions/register", server.base_url))
+        .json(&json!({
+            "session_id": "bob",
+            "vendor": "codex",
+            "workspace": "/repo"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_secret = bob_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // 3. Forged agentelegraph.* and trusted envelope metadata keys are rejected with 400.
+    for key in [
+        "agentelegraph.kind",
+        "from_session",
+        "to_session",
+        "message_id",
+    ] {
+        let spoof_resp = raw_http
+            .post(format!("{}/messages/send", server.base_url))
+            .json(&json!({
+                "from_session": "alice",
+                "session_secret": alice_secret,
+                "to_session": "bob",
+                "body": "spoof attempt",
+                "metadata": { key: "forged" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            spoof_resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for reserved metadata key {key}"
+        );
+    }
+
+    // Send a legitimate message with idempotency_key + metadata, drain, and ack with a note.
+    let sent: serde_json::Value = raw_http
+        .post(format!("{}/messages/send", server.base_url))
+        .json(&json!({
+            "from_session": "alice",
+            "session_secret": alice_secret,
+            "to_session": "bob",
+            "body": "classified payload",
+            "idempotency_key": "idem-private-1",
+            "metadata": { "ticket": "SEC-1" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_id = sent["message"]["id"].as_i64().unwrap();
+
+    let _ = raw_http
+        .post(format!("{}/messages/wait", server.base_url))
+        .json(&json!({
+            "session_id": "bob",
+            "session_secret": bob_secret,
+            "timeout_seconds": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let ack_resp = raw_http
+        .post(format!("{}/messages/{msg_id}/status", server.base_url))
+        .header(HEADER_SESSION_ID, "bob")
+        .header(HEADER_SESSION_SECRET, bob_secret.as_str())
+        .json(&json!({
+            "status": "accepted",
+            "note": "private ack note"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status(), reqwest::StatusCode::OK);
+
+    // 4. Negative TimestampMs in POST /query fails deserialization with 400 Bad Request.
+    let neg_ts = raw_http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "messages",
+            "include_body": false,
+            "messages": { "created_after_ms": -1 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neg_ts.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. include_body: false redacts body, ack_note, idempotency_key, and metadata.
+    let redacted_resp = raw_http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "messages",
+            "include_body": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redacted_resp.status(), reqwest::StatusCode::OK);
+    let redacted_json: serde_json::Value = redacted_resp.json().await.unwrap();
+    let row = &redacted_json["items"][0];
+    assert!(row.get("body").is_none());
+    assert!(row.get("ack_note").is_none());
+    assert!(row.get("idempotency_key").is_none());
+    assert!(row.get("metadata").is_none());
+
+    // 6. include_body: true without auth headers fails closed with 401 Unauthorized.
+    let unauth_body = raw_http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "messages",
+            "include_body": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_body.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 7. since_id combined with incompatible sort fails with 400; id_asc / omitted sort succeeds.
+    for bad_sort in ["created_desc", "created_asc", "age_desc"] {
+        let bad_sort_resp = raw_http
+            .post(format!("{}/query", server.base_url))
+            .json(&json!({
+                "view": "messages",
+                "include_body": false,
+                "messages": { "since_id": msg_id },
+                "sort": bad_sort
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_sort_resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for since_id + sort={bad_sort}"
+        );
+    }
+
+    let ok_since = raw_http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({
+            "view": "messages",
+            "include_body": false,
+            "messages": { "since_id": msg_id },
+            "sort": "id_asc"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_since.status(), reqwest::StatusCode::OK);
+
+    server.stop().await;
 }
