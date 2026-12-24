@@ -1,10 +1,13 @@
 use std::future::Future;
+use std::net::IpAddr;
+use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRef, FromRequest, Path, RawQuery, Request, State};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -18,17 +21,19 @@ use rmcp::transport::streamable_http_server::session::store::{
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
+use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::broker::{BrokerError, BrokerService};
-use crate::config::AppConfig;
-use crate::core::{DomainError, SessionId, TimestampMs, glob_match};
+use crate::config::{AppConfig, ServerConfig};
+use crate::core::{DomainError, SessionId, SessionSecret, TimestampMs, glob_match};
 use crate::protocol::http::{
     AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
-    HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse, Query as BrokerQuery,
-    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, UpdateMessageStatusRequest,
-    WaitForMessageRequest,
+    HEADER_ADMIN_TOKEN, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
+    Query as BrokerQuery, RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest,
+    UpdateMessageStatusRequest, WaitForMessageRequest,
 };
 use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
 use crate::storage::{StorageError, StoredMcpSession};
@@ -37,6 +42,9 @@ use crate::util::now_unix_ms;
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
 /// and long-running `POST /mcp` (`wait`) streams.
 pub const DEFAULT_SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// Maximum allowed HTTP request body size across all routes, including `/mcp` (512 KiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 
 /// Builds the `rmcp` local session manager configured for long-lived parked listeners.
 ///
@@ -147,9 +155,339 @@ impl SessionStore for BrokerMcpSessionStore {
     }
 }
 
-/// Builds the `rmcp` Streamable HTTP server configuration with explicit SSE keep-alive.
-pub fn build_mcp_server_config(sse_keep_alive: Option<Duration>) -> StreamableHttpServerConfig {
-    StreamableHttpServerConfig::default().with_sse_keep_alive(sse_keep_alive)
+/// Typed error returned when resolving `server.admin_token_env` or `server.admin_token_file`.
+///
+/// Error messages never include raw token values.
+#[derive(Debug, thiserror::Error)]
+pub enum AdminTokenError {
+    #[error("server must specify at most one of `admin_token_env` or `admin_token_file`")]
+    ConflictingSources,
+    #[error("server.admin_token_env references missing environment variable {env_var:?}")]
+    MissingEnvVar { env_var: String },
+    #[error("server.admin_token_file failed to read {path}: {source}")]
+    FileIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("server admin token resolved from {source_desc} is invalid: {source}")]
+    InvalidToken {
+        source_desc: String,
+        #[source]
+        source: DomainError,
+    },
+}
+
+/// Resolves the optional operator admin token configured on `server` using injectable
+/// environment and file readers.
+pub fn resolve_admin_token_with<EnvFn, FileFn>(
+    server: &ServerConfig,
+    home_dir: Option<&FsPath>,
+    read_env: EnvFn,
+    read_file: FileFn,
+) -> Result<Option<SessionSecret>, AdminTokenError>
+where
+    EnvFn: Fn(&str) -> Option<String>,
+    FileFn: Fn(&FsPath) -> Result<String, std::io::Error>,
+{
+    match (&server.admin_token_env, &server.admin_token_file) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(AdminTokenError::ConflictingSources),
+        (Some(env_var), None) => {
+            let raw = read_env(env_var).ok_or_else(|| AdminTokenError::MissingEnvVar {
+                env_var: env_var.clone(),
+            })?;
+            SessionSecret::parse(raw.trim())
+                .map(Some)
+                .map_err(|source| AdminTokenError::InvalidToken {
+                    source_desc: format!("env var {env_var:?}"),
+                    source,
+                })
+        }
+        (None, Some(path)) => {
+            let resolved_path = path.to_str().map_or_else(
+                || path.clone(),
+                |raw| cli_plugin_config::expand_tilde(raw, home_dir),
+            );
+            let raw = read_file(&resolved_path).map_err(|source| AdminTokenError::FileIo {
+                path: resolved_path.clone(),
+                source,
+            })?;
+            SessionSecret::parse(raw.trim())
+                .map(Some)
+                .map_err(|source| AdminTokenError::InvalidToken {
+                    source_desc: format!("file {}", resolved_path.display()),
+                    source,
+                })
+        }
+    }
+}
+
+/// Resolves the optional operator admin token configured on `server` from the live process
+/// environment and filesystem.
+pub fn resolve_admin_token(
+    server: &ServerConfig,
+    home_dir: Option<&FsPath>,
+) -> Result<Option<SessionSecret>, AdminTokenError> {
+    resolve_admin_token_with(
+        server,
+        home_dir,
+        |var| std::env::var(var).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+}
+
+fn push_unique_host(hosts: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !hosts
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        hosts.push(trimmed.to_owned());
+    }
+}
+
+/// Computes the effective HTTP `Host` allow-list from loopback hosts, `server.host`, and
+/// configured `server.allowed_hosts`.
+#[must_use]
+pub fn build_allowed_hosts(server: &ServerConfig) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for loopback in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+        push_unique_host(&mut hosts, loopback);
+    }
+    let configured_host = server.host.trim();
+    if !configured_host.is_empty() {
+        push_unique_host(&mut hosts, configured_host);
+        if let Ok(IpAddr::V6(v6)) = configured_host.parse::<IpAddr>() {
+            push_unique_host(&mut hosts, &format!("[{v6}]"));
+        }
+    }
+    for extra in &server.allowed_hosts {
+        push_unique_host(&mut hosts, extra);
+        if let Ok(IpAddr::V6(v6)) = extra.trim().parse::<IpAddr>() {
+            push_unique_host(&mut hosts, &format!("[{v6}]"));
+        }
+    }
+    hosts
+}
+
+/// Builds the `rmcp` Streamable HTTP server configuration with explicit SSE keep-alive,
+/// `Host` allow-list, and optional `Origin` allow-list.
+pub fn build_mcp_server_config(
+    server: &ServerConfig,
+    sse_keep_alive: Option<Duration>,
+) -> StreamableHttpServerConfig {
+    let mut cfg = StreamableHttpServerConfig::default()
+        .with_sse_keep_alive(sse_keep_alive)
+        .with_allowed_hosts(build_allowed_hosts(server));
+    if !server.allowed_origins.is_empty() {
+        cfg = cfg.with_allowed_origins(server.allowed_origins.clone());
+    }
+    cfg
+}
+
+/// Shared application state for Axum management routes.
+#[derive(Clone)]
+struct HttpAppState {
+    broker: BrokerService,
+    admin_token: Option<SessionSecret>,
+}
+
+impl FromRef<HttpAppState> for BrokerService {
+    fn from_ref(state: &HttpAppState) -> Self {
+        state.broker.clone()
+    }
+}
+
+#[derive(Clone)]
+struct HttpSecurityState {
+    allowed_hosts: Arc<Vec<String>>,
+    allowed_origins: Arc<Vec<String>>,
+}
+
+/// Splits a `Host` header value or URI authority into `(bare_host, optional_port)`.
+/// Handles IPv6 bracketed forms like `[::1]:7337` and `[::1]` as well as unbracketed
+/// IPv6 literals from config, failing closed (`None`) on trailing garbage or invalid ports.
+fn split_host_and_port(raw: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let host = &after_open[..close_idx];
+        if host.is_empty() {
+            return None;
+        }
+        let rest = &after_open[close_idx + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+    match trimmed.matches(':').count() {
+        0 => Some((trimmed, None)),
+        1 => {
+            let (host, port_str) = trimmed.split_once(':')?;
+            if host.is_empty()
+                || port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, Some(port)))
+        }
+        _ => {
+            // Unbracketed IPv6 literal (e.g. `::1` in config without port).
+            trimmed.parse::<std::net::Ipv6Addr>().ok()?;
+            Some((trimmed, None))
+        }
+    }
+}
+
+fn host_is_allowed(raw_host: &str, allowed_hosts: &[String]) -> bool {
+    let Some((req_host, req_port)) = split_host_and_port(raw_host) else {
+        return false;
+    };
+    allowed_hosts.iter().any(|allowed| {
+        let Some((allowed_host, allowed_port)) = split_host_and_port(allowed) else {
+            return false;
+        };
+        if !req_host.eq_ignore_ascii_case(allowed_host) {
+            return false;
+        }
+        match allowed_port {
+            Some(port) => req_port == Some(port),
+            None => true,
+        }
+    })
+}
+
+fn origin_is_allowed(raw_origin: &str, allowed_origins: &[String]) -> bool {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    allowed_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+}
+
+async fn http_security_middleware(
+    State(security): State<HttpSecurityState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut host_headers = request.headers().get_all(HOST).iter();
+    let host_value = match (host_headers.next(), host_headers.next()) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorResponse::new(
+                    "duplicate Host headers are not allowed",
+                )),
+            )
+                .into_response();
+        }
+        (Some(val), None) => match val.to_str() {
+            Ok(text) => Some(text.to_owned()),
+            Err(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ApiErrorResponse::new("invalid UTF-8 in Host header")),
+                )
+                    .into_response();
+            }
+        },
+        (None, _) => request.uri().authority().map(|a| a.as_str().to_owned()),
+    };
+
+    let Some(ref host) = host_value else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorResponse::new("missing Host header")),
+        )
+            .into_response();
+    };
+    if !host_is_allowed(host, &security.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorResponse::new(format!("disallowed Host: {host}"))),
+        )
+            .into_response();
+    }
+
+    for raw_origin in request.headers().get_all(ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorResponse::new("invalid UTF-8 in Origin header")),
+            )
+                .into_response();
+        };
+        if !origin_is_allowed(origin, &security.allowed_origins) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorResponse::new(format!(
+                    "disallowed Origin: {}",
+                    origin.trim()
+                ))),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(request).await
+}
+
+/// Shared JSON request body extractor that enforces `Content-Type: application/json`
+/// and maps Axum extraction rejections into [`ApiErrorResponse`] envelopes.
+struct JsonBody<T>(T);
+
+impl<S, T> FromRequest<S> for JsonBody<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                let (status, message) = match rejection {
+                    JsonRejection::MissingJsonContentType(_) => (
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "missing or invalid Content-Type header; expected application/json"
+                            .to_owned(),
+                    ),
+                    JsonRejection::BytesRejection(err) => (err.status(), err.body_text()),
+                    JsonRejection::JsonDataError(err) => (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid request body: {err}"),
+                    ),
+                    JsonRejection::JsonSyntaxError(err) => (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid request body: {err}"),
+                    ),
+                    other => (other.status(), other.body_text()),
+                };
+                Err((status, Json(ApiErrorResponse::new(message))).into_response())
+            }
+        }
+    }
 }
 
 /// Builds the Axum router mounting Streamable HTTP MCP at `config.server.mcp_path`,
@@ -179,8 +517,8 @@ fn build_router_with_shutdown(
     let mcp_broker = broker.clone();
     let session_cancellations = McpSessionCancellations::new();
     let handler_cancellations = session_cancellations.clone();
-    let mut mcp_server_config =
-        build_mcp_server_config(sse_keep_alive).with_cancellation_token(mcp_cancellation_token);
+    let mut mcp_server_config = build_mcp_server_config(&config.server, sse_keep_alive)
+        .with_cancellation_token(mcp_cancellation_token);
     mcp_server_config.session_store = Some(Arc::new(BrokerMcpSessionStore {
         broker: broker.clone(),
     }));
@@ -206,6 +544,26 @@ fn build_router_with_shutdown(
                 cancel_waiters_on_mcp_delete,
             ));
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let admin_token = match resolve_admin_token(&config.server, home.as_deref()) {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to resolve server admin token; `POST /waiters/cancel` with `all: true` remains disabled"
+            );
+            None
+        }
+    };
+    let app_state = HttpAppState {
+        broker,
+        admin_token,
+    };
+    let security_state = HttpSecurityState {
+        allowed_hosts: Arc::new(build_allowed_hosts(&config.server)),
+        allowed_origins: Arc::new(config.server.allowed_origins.clone()),
+    };
+
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/query", post(query_handler))
@@ -216,8 +574,13 @@ fn build_router_with_shutdown(
         .route("/messages/wait", post(wait_for_message_handler))
         .route("/messages/revoke", post(revoke_message_handler))
         .route("/waiters/cancel", post(cancel_waiters_handler))
-        .with_state(broker)
+        .with_state(app_state)
         .nest(&config.server.mcp_path, mcp_router)
+        .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            security_state,
+            http_security_middleware,
+        ))
 }
 
 #[derive(Clone)]
@@ -436,6 +799,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::EmptyWorkspace
         | DomainError::NixStoreWorkspace { .. }
         | DomainError::EmptyMessageBody
+        | DomainError::MessageBodyTooLarge { .. }
+        | DomainError::InvalidMessageMetadata { .. }
         | DomainError::MissingRecipientTarget
         | DomainError::AmbiguousRecipientTarget
         | DomainError::MissingMaxRecipients
@@ -489,20 +854,10 @@ fn register_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode
     }
 }
 
-async fn register_session_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
-    let params = match serde_json::from_slice::<RegisterSessionRequest>(&body) {
-        Ok(params) => params,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
+async fn register_session_handler(
+    State(broker): State<BrokerService>,
+    JsonBody(params): JsonBody<RegisterSessionRequest>,
+) -> Response {
     let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
 
     match broker.register(params, None, None).await {
@@ -642,21 +997,8 @@ async fn query_handler(
     State(broker): State<BrokerService>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
-    body: Bytes,
+    JsonBody(query): JsonBody<BrokerQuery>,
 ) -> Response {
-    let query = match serde_json::from_slice::<BrokerQuery>(&body) {
-        Ok(query) => query,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
     let requires_auth = query.effective_include_body();
     let header_creds = match extract_header_auth(&headers, raw_query.as_deref(), requires_auth) {
         Ok(creds) => creds,
@@ -741,23 +1083,11 @@ async fn update_message_status_handler(
     State(broker): State<BrokerService>,
     Path(raw_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    JsonBody(request): JsonBody<UpdateMessageStatusRequest>,
 ) -> Response {
     let message_id = match parse_message_id_path(&raw_id) {
         Ok(id) => id,
         Err(err) => return err.into_response(),
-    };
-    let request = match serde_json::from_slice::<UpdateMessageStatusRequest>(&body) {
-        Ok(req) => req,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
     };
 
     let header_session_id = match extract_auth_header(&headers, HEADER_SESSION_ID) {
@@ -798,20 +1128,10 @@ async fn update_message_status_handler(
     }
 }
 
-async fn send_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
-    let params = match serde_json::from_slice::<SendMessageRequest>(&body) {
-        Ok(params) => params,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
+async fn send_message_handler(
+    State(broker): State<BrokerService>,
+    JsonBody(params): JsonBody<SendMessageRequest>,
+) -> Response {
     let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
     let cancel = CancellationToken::new();
     let _drop_guard = CancelOnDrop(cancel.clone());
@@ -825,20 +1145,10 @@ async fn send_message_handler(State(broker): State<BrokerService>, body: Bytes) 
     }
 }
 
-async fn wait_for_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
-    let params = match serde_json::from_slice::<WaitForMessageRequest>(&body) {
-        Ok(params) => params,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
+async fn wait_for_message_handler(
+    State(broker): State<BrokerService>,
+    JsonBody(params): JsonBody<WaitForMessageRequest>,
+) -> Response {
     let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
     let cancel = CancellationToken::new();
     let _drop_guard = CancelOnDrop(cancel.clone());
@@ -852,20 +1162,10 @@ async fn wait_for_message_handler(State(broker): State<BrokerService>, body: Byt
     }
 }
 
-async fn revoke_message_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
-    let params = match serde_json::from_slice::<RevokeMessageRequest>(&body) {
-        Ok(params) => params,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new(format!(
-                    "invalid request body: {err}"
-                ))),
-            )
-                .into_response();
-        }
-    };
-
+async fn revoke_message_handler(
+    State(broker): State<BrokerService>,
+    JsonBody(params): JsonBody<RevokeMessageRequest>,
+) -> Response {
     let provided_secret = has_non_empty_secret(params.session_secret.as_deref());
 
     match broker.revoke_message(params, None).await {
@@ -877,24 +1177,64 @@ async fn revoke_message_handler(State(broker): State<BrokerService>, body: Bytes
     }
 }
 
-async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes) -> Response {
-    let request = if body.iter().all(u8::is_ascii_whitespace) {
-        CancelWaitersRequest::default()
-    } else {
-        match serde_json::from_slice::<CancelWaitersRequest>(&body) {
-            Ok(req) => req,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiErrorResponse::new(format!(
-                        "invalid request body: {err}"
-                    ))),
-                )
-                    .into_response();
-            }
+fn extract_admin_token_header(headers: &HeaderMap) -> Result<Option<String>, String> {
+    if let Some(token) = extract_auth_header(headers, HEADER_ADMIN_TOKEN)? {
+        return Ok(Some(token.to_owned()));
+    }
+    let Some(raw_auth) = headers.get(AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let text = raw_auth
+        .to_str()
+        .map_err(|_| "invalid UTF-8 in Authorization header".to_owned())?;
+    let trimmed = text.trim();
+    if let Some((scheme, rest)) = trimmed.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+    {
+        let token = rest.trim();
+        if !token.is_empty() {
+            return Ok(Some(token.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+async fn cancel_waiters_handler(
+    State(state): State<HttpAppState>,
+    headers: HeaderMap,
+    JsonBody(mut request): JsonBody<CancelWaitersRequest>,
+) -> Response {
+    let header_session_id = match extract_auth_header(&headers, HEADER_SESSION_ID) {
+        Ok(val) => val.map(str::to_owned),
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
+        }
+    };
+    let header_secret = match extract_auth_header(&headers, HEADER_SESSION_SECRET) {
+        Ok(val) => val.map(str::to_owned),
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg))).into_response();
         }
     };
 
+    if let (Some(body_id), Some(hdr_id)) =
+        (request.session_id.as_deref(), header_session_id.as_deref())
+        && body_id.trim() != hdr_id
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "conflicting session_id between request body and X-Agentelegraph-Session-Id header",
+            )),
+        )
+            .into_response();
+    }
+    if request.session_id.is_none() && request.all != Some(true) {
+        request.session_id = header_session_id;
+    }
+
+    let session_secret = request.session_secret.take().or(header_secret);
+    let provided_secret = has_non_empty_secret(session_secret.as_deref());
     let clean_exit = request.clean_exit;
     let target = match request.into_target() {
         Ok(target) => target,
@@ -912,20 +1252,56 @@ async fn cancel_waiters_handler(State(broker): State<BrokerService>, body: Bytes
     };
 
     let cancelled = match target {
-        CancelTarget::Session(session_id) if clean_exit => {
-            match broker.cancel_waiter_and_mark_exited(&session_id).await {
+        CancelTarget::Session(session_id) => {
+            match state
+                .broker
+                .cancel_waiter_authorized(&session_id, session_secret.as_deref(), clean_exit)
+                .await
+            {
                 Ok(was_cancelled) => usize::from(was_cancelled),
                 Err(err) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ApiErrorResponse::new(err.to_string())),
-                    )
-                        .into_response();
+                    let status = message_error_status(&err, provided_secret);
+                    return (status, Json(ApiErrorResponse::new(err.to_string()))).into_response();
                 }
             }
         }
-        CancelTarget::Session(session_id) => usize::from(broker.cancel_waiter(&session_id)),
-        CancelTarget::All => broker.cancel_all_waiters(),
+        CancelTarget::All => {
+            let Some(ref expected_token) = state.admin_token else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ApiErrorResponse::new(
+                        "cancelling all waiters is disabled; configure server.admin_token_env or server.admin_token_file to enable it",
+                    )),
+                )
+                    .into_response();
+            };
+            let provided_token = match extract_admin_token_header(&headers) {
+                Ok(token) => token,
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(ApiErrorResponse::new(msg)))
+                        .into_response();
+                }
+            };
+            let Some(raw_token) = provided_token else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ApiErrorResponse::new(
+                        "missing required admin token (X-Agentelegraph-Admin-Token header) for all: true",
+                    )),
+                )
+                    .into_response();
+            };
+            let valid = SessionSecret::parse(&raw_token)
+                .is_ok_and(|parsed| parsed.constant_time_eq(expected_token));
+            if !valid {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ApiErrorResponse::new("invalid admin token")),
+                )
+                    .into_response();
+            }
+            state.broker.cancel_all_waiters()
+        }
     };
 
     (StatusCode::OK, Json(CancelWaitersResponse { cancelled })).into_response()
@@ -942,9 +1318,23 @@ mod tests {
     }
 
     #[test]
-    fn mcp_server_config_sets_explicit_sse_keep_alive() {
-        let config = build_mcp_server_config(Some(DEFAULT_SSE_KEEP_ALIVE));
+    fn mcp_server_config_sets_explicit_sse_keep_alive_and_allowed_hosts() {
+        let server = ServerConfig {
+            host: "100.64.0.10".to_owned(),
+            port: 7337,
+            mcp_path: "/mcp".to_owned(),
+            allowed_hosts: vec!["devbox.tailnet.ts.net".to_owned()],
+            allowed_origins: vec!["https://console.example.com".to_owned()],
+            admin_token_env: None,
+            admin_token_file: None,
+        };
+        let config = build_mcp_server_config(&server, Some(DEFAULT_SSE_KEEP_ALIVE));
         assert_eq!(config.sse_keep_alive, Some(Duration::from_secs(15)));
+        let hosts = build_allowed_hosts(&server);
+        assert!(hosts.iter().any(|h| h == "127.0.0.1"));
+        assert!(hosts.iter().any(|h| h == "localhost"));
+        assert!(hosts.iter().any(|h| h == "100.64.0.10"));
+        assert!(hosts.iter().any(|h| h == "devbox.tailnet.ts.net"));
     }
 
     #[test]
@@ -1177,5 +1567,75 @@ mod tests {
 
         let unscoped = BrokerQuery::messages(MessageFilter::default());
         assert!(validate_message_body_scope(&unscoped, &eve).is_ok());
+    }
+
+    #[test]
+    fn split_host_and_port_rejects_malformed_brackets_and_non_numeric_ports() {
+        assert_eq!(split_host_and_port("localhost"), Some(("localhost", None)));
+        assert_eq!(
+            split_host_and_port("localhost:7337"),
+            Some(("localhost", Some(7337)))
+        );
+        assert_eq!(split_host_and_port("[::1]"), Some(("::1", None)));
+        assert_eq!(split_host_and_port("[::1]:7337"), Some(("::1", Some(7337))));
+        assert_eq!(split_host_and_port("::1"), Some(("::1", None)));
+
+        for malformed in [
+            "",
+            "   ",
+            "[::1]evil.example",
+            "[::1]:notaport",
+            "[::1]:",
+            "[::1]:99999",
+            "[::1]:+7337",
+            "localhost:",
+            "localhost:notaport",
+            "localhost:7337/evil",
+            ":7337",
+            "a:b:c",
+            "bad]host",
+        ] {
+            assert_eq!(
+                split_host_and_port(malformed),
+                None,
+                "expected malformed host {malformed:?} to be rejected"
+            );
+        }
+
+        let allowed = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+            "[::1]".to_owned(),
+        ];
+        assert!(host_is_allowed("[::1]:7337", &allowed));
+        assert!(host_is_allowed("localhost:7337", &allowed));
+        assert!(!host_is_allowed("[::1]evil.example", &allowed));
+        assert!(!host_is_allowed("[::1]:notaport", &allowed));
+        assert!(!host_is_allowed("localhost:notaport", &allowed));
+        assert!(!host_is_allowed("localhost:7337/evil", &allowed));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn extract_admin_token_header_accepts_case_insensitive_bearer_scheme() {
+        for raw in [
+            "Bearer tok-1",
+            "bearer tok-1",
+            "BEARER tok-1",
+            "BeArEr  tok-1 ",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, raw.parse().unwrap());
+            assert_eq!(
+                extract_admin_token_header(&headers).unwrap().as_deref(),
+                Some("tok-1"),
+                "failed for Authorization: {raw:?}"
+            );
+        }
+
+        let mut basic = HeaderMap::new();
+        basic.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert_eq!(extract_admin_token_header(&basic).unwrap(), None);
     }
 }

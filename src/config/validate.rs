@@ -9,7 +9,7 @@ use crate::core::{
 use super::model::{
     AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MAX_WAKE_COOLDOWN_SECONDS,
     MAX_WAKE_TIMEOUT_SECONDS, MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig,
-    PolicyConfig, StaticIdentityConfig, StorageBackendConfig,
+    PolicyConfig, ServerConfig, StaticIdentityConfig, StorageBackendConfig,
 };
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
@@ -35,6 +35,7 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             "must start with \"/\" and be non-empty",
         ));
     }
+    validate_server_security_config(&config.server)?;
     if config.storage.db_path.trim().is_empty() {
         return Err(invalid_value(
             "storage.db_path",
@@ -152,6 +153,117 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     }
     validate_plugins_config(config)?;
     validate_policy_config(&config.policy)?;
+    Ok(())
+}
+
+fn validate_server_security_config(server: &ServerConfig) -> Result<(), ConfigError> {
+    for (idx, host) in server.allowed_hosts.iter().enumerate() {
+        let key = format!("server.allowed_hosts[{idx}]");
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_value(key, host.clone(), "must not be empty"));
+        }
+        if trimmed != host {
+            return Err(invalid_value(
+                key,
+                host.clone(),
+                "must not have leading or trailing whitespace",
+            ));
+        }
+        if host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(invalid_value(
+                key,
+                host.clone(),
+                "must not contain whitespace or control characters",
+            ));
+        }
+    }
+
+    for (idx, origin) in server.allowed_origins.iter().enumerate() {
+        let key = format!("server.allowed_origins[{idx}]");
+        let trimmed = origin.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_value(key, origin.clone(), "must not be empty"));
+        }
+        if trimmed != origin {
+            return Err(invalid_value(
+                key,
+                origin.clone(),
+                "must not have leading or trailing whitespace",
+            ));
+        }
+        if origin
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(invalid_value(
+                key,
+                origin.clone(),
+                "must not contain whitespace or control characters",
+            ));
+        }
+        let authority = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"));
+        let valid_origin = authority.is_some_and(|rest| {
+            !rest.is_empty() && !rest.contains('/') && !rest.contains('?') && !rest.contains('#')
+        });
+        if !valid_origin {
+            return Err(invalid_value(
+                key,
+                origin.clone(),
+                "must be an http:// or https:// origin without a path, query, or fragment",
+            ));
+        }
+    }
+
+    match (&server.admin_token_env, &server.admin_token_file) {
+        (Some(_), Some(_)) => {
+            return Err(invalid_value(
+                "server",
+                "admin_token_env + admin_token_file",
+                "must specify at most one of `admin_token_env` or `admin_token_file`, not both",
+            ));
+        }
+        (Some(env_var), None) => {
+            if env_var.trim().is_empty() {
+                return Err(invalid_value(
+                    "server.admin_token_env",
+                    env_var.clone(),
+                    "must not be empty",
+                ));
+            }
+            if env_var
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '=')
+            {
+                return Err(invalid_value(
+                    "server.admin_token_env",
+                    env_var.clone(),
+                    "must be a valid environment variable name",
+                ));
+            }
+        }
+        (None, Some(path)) => {
+            if path.as_os_str().is_empty() || path.to_str().is_some_and(|raw| raw.trim().is_empty())
+            {
+                return Err(invalid_value(
+                    "server.admin_token_file",
+                    path.display().to_string(),
+                    "must not be empty",
+                ));
+            }
+            if path.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(invalid_value(
+                    "server.admin_token_file",
+                    path.display().to_string().replace('\0', "\\0"),
+                    "must not contain NUL bytes",
+                ));
+            }
+        }
+        (None, None) => {}
+    }
+
     Ok(())
 }
 

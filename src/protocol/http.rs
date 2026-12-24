@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::{AckStatus, DomainError, MessageRecord, SessionId};
-pub use crate::core::{CallerAwareness, CommandEnvelope, Query, QueryResponse};
+pub use crate::core::{
+    CallerAwareness, CommandEnvelope, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
+    MAX_MESSAGE_METADATA_TOTAL_BYTES, MAX_MESSAGE_METADATA_VALUE_BYTES, Query, QueryResponse,
+    validate_message_metadata,
+};
 pub use crate::protocol::mcp::{
     AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
     RevokeMessageResponse, SendMessageParams, SendMessageResponse, WaitForMessageParams,
@@ -30,8 +34,11 @@ pub type RevokeMessageRequest = RevokeMessageParams;
 pub const HEADER_SESSION_ID: &str = "x-agentelegraph-session-id";
 
 /// HTTP header carrying the calling session secret for authenticated read endpoints
-/// (`GET /messages/{id}` and `POST /query`).
+/// (`GET /messages/{id}`, `POST /query`, and `POST /waiters/cancel`).
 pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
+
+/// HTTP header carrying the operator admin token for `POST /waiters/cancel` with `all: true`.
+pub const HEADER_ADMIN_TOKEN: &str = "x-agentelegraph-admin-token";
 
 /// Internal filter payload for `BrokerService::list_messages`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +151,8 @@ pub struct CancelWaitersRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clean_exit: bool,
@@ -154,11 +163,13 @@ impl From<&CancelTarget> for CancelWaitersRequest {
         match target {
             CancelTarget::Session(id) => Self {
                 session_id: Some(id.as_str().to_owned()),
+                session_secret: None,
                 all: None,
                 clean_exit: false,
             },
             CancelTarget::All => Self {
                 session_id: None,
+                session_secret: None,
                 all: Some(true),
                 clean_exit: false,
             },
@@ -190,9 +201,20 @@ impl CancelWaitersRequest {
     pub fn for_session_exit(session_id: &SessionId) -> Self {
         Self {
             session_id: Some(session_id.as_str().to_owned()),
+            session_secret: None,
             all: None,
             clean_exit: true,
         }
+    }
+
+    /// Attaches a `session_secret` to this cancel request when non-empty.
+    #[must_use]
+    pub fn with_session_secret(mut self, secret: Option<&str>) -> Self {
+        self.session_secret = secret
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        self
     }
 
     /// Validates the wire request into a mutually exclusive [`CancelTarget`].
@@ -264,6 +286,7 @@ mod tests {
             session_id: Some("agy-main".to_owned()),
             all: Some(true),
             clean_exit: false,
+            ..CancelWaitersRequest::default()
         }
         .into_target()
         .unwrap_err();
@@ -274,6 +297,7 @@ mod tests {
             session_id: None,
             all: Some(false),
             clean_exit: false,
+            ..CancelWaitersRequest::default()
         }
         .into_target()
         .unwrap_err();
@@ -284,6 +308,7 @@ mod tests {
             session_id: None,
             all: Some(true),
             clean_exit: true,
+            ..CancelWaitersRequest::default()
         }
         .into_target()
         .unwrap_err();
@@ -301,6 +326,7 @@ mod tests {
             session_id: Some("   ".to_owned()),
             all: None,
             clean_exit: false,
+            ..CancelWaitersRequest::default()
         }
         .into_target()
         .unwrap_err();

@@ -53,6 +53,19 @@ pub struct ServerConfig {
     /// Non-empty HTTP path starting with "/" where the Streamable HTTP MCP endpoint is mounted.
     #[schemars(length(min = 2))]
     pub mcp_path: String,
+    /// Additional allowed HTTP `Host` header values (hostname or `host:port`, e.g. Tailscale MagicDNS hostnames or private VPN IPs) beyond loopback hosts and `server.host`.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Allowed HTTP `Origin` header values for browser requests; empty by default so any request carrying a non-empty `Origin` header is rejected (fail-closed).
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    /// Optional environment variable name holding the operator admin token required for `POST /waiters/cancel` with `all: true` (mutually exclusive with `admin_token_file`; unset disables `all: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub admin_token_env: Option<String>,
+    /// Optional filesystem path to a file containing the operator admin token required for `POST /waiters/cancel` with `all: true` (mutually exclusive with `admin_token_env`; unset disables `all: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token_file: Option<PathBuf>,
 }
 
 /// SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.

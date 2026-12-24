@@ -41,6 +41,24 @@ impl BrokerService {
         Ok(cancelled)
     }
 
+    /// Verifies session ownership via `session_secret`, then cancels any active waiter for
+    /// `session_id` (and marks the session cleanly exited when `clean_exit` is `true`).
+    pub async fn cancel_waiter_authorized(
+        &self,
+        session_id: &SessionId,
+        session_secret: Option<&str>,
+        clean_exit: bool,
+    ) -> Result<bool, BrokerError> {
+        let verified = self
+            .resolve_authorized_session(None, Some(session_id.as_str()), session_secret)
+            .await?;
+        if clean_exit {
+            self.cancel_waiter_and_mark_exited(&verified).await
+        } else {
+            Ok(self.cancel_waiter(&verified))
+        }
+    }
+
     /// Cancels all active `wait_for_message` listeners across all sessions.
     pub fn cancel_all_waiters(&self) -> usize {
         self.hub.cancel_all_waiters()

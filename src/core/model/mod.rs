@@ -33,7 +33,9 @@ pub use delivery::{
     validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 pub use ids::{
-    IdempotencyKey, MessageBody, MessageId, SessionId, SessionSecret, TimestampMs, Workspace,
+    IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
+    MAX_MESSAGE_METADATA_TOTAL_BYTES, MAX_MESSAGE_METADATA_VALUE_BYTES, MessageBody, MessageId,
+    SessionId, SessionSecret, TimestampMs, Workspace, validate_message_metadata,
 };
 pub use message::{
     AckMessageInput, DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES,
@@ -125,6 +127,13 @@ pub enum DomainError {
         workspace: String,
     },
     EmptyMessageBody,
+    MessageBodyTooLarge {
+        bytes: usize,
+        max_bytes: usize,
+    },
+    InvalidMessageMetadata {
+        reason: String,
+    },
     MissingRecipientTarget,
     AmbiguousRecipientTarget,
     MissingMaxRecipients,
@@ -256,6 +265,13 @@ impl fmt::Display for DomainError {
                 "workspace must be the repository checkout root directory, not a /nix/store path (got \"{workspace}\")"
             ),
             Self::EmptyMessageBody => f.write_str("message body must not be empty"),
+            Self::MessageBodyTooLarge { bytes, max_bytes } => write!(
+                f,
+                "message body is {bytes} bytes, exceeding maximum of {max_bytes} bytes"
+            ),
+            Self::InvalidMessageMetadata { reason } => {
+                write!(f, "invalid message metadata: {reason}")
+            }
             Self::MissingRecipientTarget => {
                 f.write_str("must supply either `to_session` or `to_filter`")
             }

@@ -9,7 +9,9 @@ use agentelegraph::broker::{
 };
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
-use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_unread_alert_sweeper};
+use agentelegraph::server::{
+    DEFAULT_SSE_KEEP_ALIVE, resolve_admin_token, serve_with_unread_alert_sweeper,
+};
 use agentelegraph::storage::sqlite::SqliteStore;
 
 use crate::cli::ServeOverrides;
@@ -40,6 +42,7 @@ async fn run_server(
         .init();
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let _ = resolve_admin_token(&config.server, home.as_deref())?;
     let static_identities =
         resolve_static_identities(&config.sessions.identities, home.as_deref())?;
     let static_identity_count = static_identities.len();

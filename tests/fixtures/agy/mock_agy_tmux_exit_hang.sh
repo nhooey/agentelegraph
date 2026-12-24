@@ -45,13 +45,31 @@ register_payload="$(jq --null-input --compact-output \
 	--arg ws "$workspace" \
 	'{jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"register",arguments:{session_id:$sid,vendor:"antigravity",workspace:$ws,supports_claude_channel:false}}}')"
 
+register_out="$(mktemp)"
+trap '[ ! -e "$headers_file" ] || rm -- "$headers_file"; [ ! -e "$register_out" ] || rm -- "$register_out"' EXIT
+
 curl --silent --show-error --fail --noproxy '*' \
-	--output /dev/null \
+	--output "$register_out" \
 	--header 'Accept: application/json, text/event-stream' \
 	--header 'Content-Type: application/json' \
 	--header "Mcp-Session-Id: $mcp_sid" \
 	--data "$register_payload" \
 	"$broker_url/mcp"
+
+# Cache the registered session_secret in XDG_STATE_HOME (mirroring SessionStart / PostToolUse hooks)
+# so authenticated POST /waiters/cancel on PTY exit banner can prove session ownership.
+session_secret="$(awk '/^data:/ {sub(/^data:[[:space:]]*/, ""); print}' "$register_out" | jq -r '.result.structuredContent.session_secret // (.result.content[0].text | fromjson | .session_secret) // empty' | head -n 1)"
+if [ -n "$session_secret" ]; then
+	state_root="${XDG_STATE_HOME:-$HOME/.local/state}"
+	state_dir="$state_root/agentelegraph/antigravity"
+	mkdir -p "$state_dir"
+	jq --null-input --compact-output \
+		--arg cid "mock-tmux-exit" \
+		--arg sid "$session_id" \
+		--arg sec "$session_secret" \
+		'{conversation_id:$cid,session_id:$sid,session_secret:$sec,updated_at_ms:1000}' \
+		>"$state_dir/mock-tmux-exit.json"
+fi
 
 # Park a real infinite `wait(timeout_seconds: -1)` call in the background.
 curl --silent --show-error --noproxy '*' --max-time 8 \

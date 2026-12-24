@@ -357,6 +357,8 @@ pub async fn run(cli: Cli) -> ExitCode {
             broker,
             session_id,
             all,
+            secret,
+            admin_token,
             json,
         }) => {
             let flags = FlagOverrides::from(&broker);
@@ -365,6 +367,8 @@ pub async fn run(cli: Cli) -> ExitCode {
                 &flags,
                 session_id.as_deref(),
                 all,
+                secret.as_deref(),
+                admin_token.as_deref(),
                 json,
             )
             .await

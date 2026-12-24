@@ -10,6 +10,13 @@ server:
   port: 7337
   # HTTP path where the Streamable HTTP MCP endpoint is mounted.
   mcp_path: "/mcp"
+  # Additional allowed HTTP Host header values (hostname or host:port, e.g. Tailscale MagicDNS names) beyond loopback and server.host.
+  allowed_hosts: []
+  # Allowed HTTP Origin header values for browser requests; empty rejects all non-empty Origin headers (fail-closed).
+  allowed_origins: []
+  # Optional operator admin token source for `POST /waiters/cancel` with `all: true` (unset disables `all: true`):
+  # admin_token_env: "AGENTELEGRAPH_ADMIN_TOKEN"
+  # admin_token_file: "~/.config/agentelegraph/admin.token"
 
 storage:
   # Path to the SQLite database file (WAL mode).

@@ -275,9 +275,15 @@ fn prepend_pending_display_step(
     }
 }
 
-async fn attempt_retire_previous_session(broker_base_url: &str, previous_session: &SessionId) {
+async fn attempt_retire_previous_session(
+    broker_base_url: &str,
+    previous_session: &SessionId,
+    previous_secret: Option<&str>,
+) {
     if let Ok(client) = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT) {
-        let _ = client.cancel_waiters_on_exit(previous_session).await;
+        let _ = client
+            .cancel_waiters_on_exit_with_secret(previous_session, previous_secret)
+            .await;
     }
 }
 
@@ -520,7 +526,11 @@ pub async fn handle_prompt_submit_at(
             .and_then(|s| s.session_id.as_ref())
             .filter(|prev| prev.as_str() != confirmed_sid.as_str())
         {
-            attempt_retire_previous_session(broker_url, prev_sid).await;
+            let prev_secret = cached_state
+                .as_ref()
+                .and_then(|s| s.session_secret.as_ref())
+                .map(crate::core::SessionSecret::as_str);
+            attempt_retire_previous_session(broker_url, prev_sid, prev_secret).await;
             reg_resp
                 .active_peers
                 .retain(|peer| peer.session_id.as_str() != prev_sid.as_str());

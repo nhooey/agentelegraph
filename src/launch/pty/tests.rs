@@ -33,7 +33,7 @@ async fn register_and_park(
     session_id: &str,
     vendor: &str,
     workspace: &Path,
-) -> tokio::task::JoinHandle<bool> {
+) -> (tokio::task::JoinHandle<bool>, String) {
     let reg = broker
         .register(
             RegisterParams {
@@ -55,12 +55,13 @@ async fn register_and_park(
     let broker_clone = broker.clone();
     let sid = session_id.to_owned();
     let secret = reg.data.session_secret;
-    tokio::spawn(async move {
+    let secret_for_wait = secret.clone();
+    let handle = tokio::spawn(async move {
         let (_, resp) = broker_clone
             .wait_for_message(
                 WaitForMessageParams {
                     session_id: Some(sid),
-                    session_secret: Some(secret),
+                    session_secret: Some(secret_for_wait),
                     timeout_seconds: Some(-1),
                     vendor: None,
                     workspace: None,
@@ -74,7 +75,8 @@ async fn register_and_park(
             .await
             .unwrap();
         resp.data.cancelled
-    })
+    });
+    (handle, secret)
 }
 
 #[tokio::test]
@@ -94,21 +96,38 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
         config.display.clone(),
     );
 
-    let agy_named = register_and_park(&broker, "agy-named", "antigravity", ws_a.path()).await;
-    let agy_resumed = register_and_park(&broker, "agy-resumed", "antigravity", ws_a.path()).await;
-    let agy_renamed = register_and_park(&broker, "agy-renamed", "antigravity", ws_a.path()).await;
-    let agy_sibling = register_and_park(&broker, "agy-sibling", "antigravity", ws_a.path()).await;
-    let agy_other_ws = register_and_park(&broker, "agy-other-ws", "antigravity", ws_b.path()).await;
-    let codex_same_ws = register_and_park(&broker, "codex-same", "codex", ws_a.path()).await;
+    let (agy_named, sec_named) =
+        register_and_park(&broker, "agy-named", "antigravity", ws_a.path()).await;
+    let (agy_resumed, sec_resumed) =
+        register_and_park(&broker, "agy-resumed", "antigravity", ws_a.path()).await;
+    let (agy_renamed, sec_renamed) =
+        register_and_park(&broker, "agy-renamed", "antigravity", ws_a.path()).await;
+    let (agy_sibling, _) =
+        register_and_park(&broker, "agy-sibling", "antigravity", ws_a.path()).await;
+    let (agy_other_ws, _) =
+        register_and_park(&broker, "agy-other-ws", "antigravity", ws_b.path()).await;
+    let (codex_same_ws, _) = register_and_park(&broker, "codex-same", "codex", ws_a.path()).await;
 
-    // Persist cached conversation_id -> session_id mappings for resumed and renamed sessions.
+    // Persist cached conversation_id -> session_id/secret mappings for named, resumed, and renamed sessions.
+    update_conversation_state(
+        state_dir.path(),
+        "conv-named",
+        ConversationStateUpdate {
+            title: Some("agy-named"),
+            session_id: Some("agy-named"),
+            session_secret: Some(&sec_named),
+            ..ConversationStateUpdate::default()
+        },
+        1_000,
+    )
+    .unwrap();
     update_conversation_state(
         state_dir.path(),
         "conv-resumed",
         ConversationStateUpdate {
             title: Some("agy-resumed"),
             session_id: Some("agy-resumed"),
-            session_secret: Some("sec-resumed"),
+            session_secret: Some(&sec_resumed),
             ..ConversationStateUpdate::default()
         },
         1_000,
@@ -120,7 +139,7 @@ async fn cancel_agy_session_waiters_scopes_to_conversation_or_session_and_never_
         ConversationStateUpdate {
             title: Some("agy-renamed"),
             session_id: Some("agy-renamed"),
-            session_secret: Some("sec-renamed"),
+            session_secret: Some(&sec_renamed),
             ..ConversationStateUpdate::default()
         },
         1_000,
@@ -431,13 +450,24 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
         config.display.clone(),
     );
 
-    let resumed_waiter =
+    let (resumed_waiter, resumed_secret) =
         register_and_park(&broker, "resumed-title-peer", "antigravity", ws.path()).await;
-    let sibling_waiter = register_and_park(&broker, "sibling-peer", "antigravity", ws.path()).await;
+    let (sibling_waiter, _) =
+        register_and_park(&broker, "sibling-peer", "antigravity", ws.path()).await;
     record_conversation_title(
         state_dir.path(),
         "conv-resumed-title",
         "resumed-title-peer",
+        1_000,
+    )
+    .unwrap();
+    crate::hooks::antigravity::update_conversation_state(
+        state_dir.path(),
+        "conv-resumed-title",
+        crate::hooks::antigravity::ConversationStateUpdate {
+            session_secret: Some(&resumed_secret),
+            ..crate::hooks::antigravity::ConversationStateUpdate::default()
+        },
         1_000,
     )
     .unwrap();

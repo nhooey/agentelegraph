@@ -1,5 +1,6 @@
 //! Validated identifier, timestamp, workspace, and message-body newtypes.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -241,12 +242,20 @@ impl fmt::Display for Workspace {
 pub struct MessageBody(String);
 
 impl MessageBody {
+    /// Maximum allowed UTF-8 byte length for a message body (256 KiB).
+    pub const MAX_BYTES: usize = 256 * 1024;
+
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         if raw.trim().is_empty() {
-            Err(DomainError::EmptyMessageBody)
-        } else {
-            Ok(Self(raw.to_owned()))
+            return Err(DomainError::EmptyMessageBody);
         }
+        if raw.len() > Self::MAX_BYTES {
+            return Err(DomainError::MessageBodyTooLarge {
+                bytes: raw.len(),
+                max_bytes: Self::MAX_BYTES,
+            });
+        }
+        Ok(Self(raw.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -262,4 +271,74 @@ impl fmt::Display for MessageBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Maximum number of key-value entries allowed in message `metadata`.
+pub const MAX_MESSAGE_METADATA_ENTRIES: usize = 32;
+
+/// Maximum allowed UTF-8 byte length for a message `metadata` key.
+pub const MAX_MESSAGE_METADATA_KEY_BYTES: usize = 64;
+
+/// Maximum allowed UTF-8 byte length for a message `metadata` value.
+pub const MAX_MESSAGE_METADATA_VALUE_BYTES: usize = 1024;
+
+/// Maximum combined UTF-8 byte length across all message `metadata` keys and values (16 KiB).
+pub const MAX_MESSAGE_METADATA_TOTAL_BYTES: usize = 16 * 1024;
+
+/// Validates message `metadata` entry count, key/value byte sizes, and total byte size.
+pub fn validate_message_metadata(raw: &BTreeMap<String, String>) -> Result<(), DomainError> {
+    if raw.len() > MAX_MESSAGE_METADATA_ENTRIES {
+        return Err(DomainError::InvalidMessageMetadata {
+            reason: format!(
+                "message metadata has {} entries, exceeding maximum of {MAX_MESSAGE_METADATA_ENTRIES}",
+                raw.len()
+            ),
+        });
+    }
+    let mut total_bytes: usize = 0;
+    for (key, value) in raw {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: "message metadata key must not be empty".to_owned(),
+            });
+        }
+        if trimmed_key != key {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata key \"{trimmed_key}\" must not have leading or trailing whitespace"
+                ),
+            });
+        }
+        if key.chars().any(char::is_control) {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: "message metadata key must not contain control characters".to_owned(),
+            });
+        }
+        if key.len() > MAX_MESSAGE_METADATA_KEY_BYTES {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata key \"{key}\" exceeds {MAX_MESSAGE_METADATA_KEY_BYTES} bytes"
+                ),
+            });
+        }
+        if value.len() > MAX_MESSAGE_METADATA_VALUE_BYTES {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata value for key \"{key}\" exceeds {MAX_MESSAGE_METADATA_VALUE_BYTES} bytes"
+                ),
+            });
+        }
+        total_bytes = total_bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if total_bytes > MAX_MESSAGE_METADATA_TOTAL_BYTES {
+            return Err(DomainError::InvalidMessageMetadata {
+                reason: format!(
+                    "message metadata exceeds maximum combined size of {MAX_MESSAGE_METADATA_TOTAL_BYTES} bytes"
+                ),
+            });
+        }
+    }
+    Ok(())
 }

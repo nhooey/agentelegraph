@@ -301,9 +301,11 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     let exit_wait_out = temp.path().join("exit_wait.out");
     let exit_code_file = temp.path().join("exit_hang.exit");
     let tmux_exit_fixture = fixtures_dir().join("agy/mock_agy_tmux_exit_hang.sh");
+    let exit_xdg_state = temp.path().join("xdg-state");
     let exit_cmd = format!(
-        "cd {ws} && MOCK_AGY_BROKER_URL={url} MOCK_AGY_SESSION_ID=tmux-exit-peer MOCK_AGY_WORKSPACE={ws} MOCK_AGY_WAIT_OUTPUT={wait_out} {bin} launch agy --bin {fixture} --name tmux-exit-peer --port {port}",
+        "cd {ws} && XDG_STATE_HOME={xdg_state} MOCK_AGY_BROKER_URL={url} MOCK_AGY_SESSION_ID=tmux-exit-peer MOCK_AGY_WORKSPACE={ws} MOCK_AGY_WAIT_OUTPUT={wait_out} {bin} launch agy --bin {fixture} --name tmux-exit-peer --port {port}",
         ws = temp.path().display(),
+        xdg_state = exit_xdg_state.display(),
         url = base_url,
         wait_out = exit_wait_out.display(),
         bin = broker_bin_path(),

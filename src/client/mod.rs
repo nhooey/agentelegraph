@@ -16,10 +16,11 @@ use tokio::time::Instant;
 use crate::core::SessionId;
 use crate::protocol::http::{
     AckMessageParams, AckMessageResponse, ApiErrorResponse, CancelTarget, CancelWaitersRequest,
-    CancelWaitersResponse, CommandEnvelope, HEADER_SESSION_ID, HEADER_SESSION_SECRET,
-    HealthResponse, MessageStatusResponse, Query, QueryResponse, RegisterParams, RegisterResponse,
-    RevokeMessageParams, RevokeMessageResponse, SendMessageParams, SendMessageResponse,
-    UpdateMessageStatusRequest, WaitForMessageParams, WaitForMessageResponse,
+    CancelWaitersResponse, CommandEnvelope, HEADER_ADMIN_TOKEN, HEADER_SESSION_ID,
+    HEADER_SESSION_SECRET, HealthResponse, MessageStatusResponse, Query, QueryResponse,
+    RegisterParams, RegisterResponse, RevokeMessageParams, RevokeMessageResponse,
+    SendMessageParams, SendMessageResponse, UpdateMessageStatusRequest, WaitForMessageParams,
+    WaitForMessageResponse,
 };
 
 /// Default request timeout for interactive broker management commands (`status`, `query`, `cancel-waiter`).
@@ -372,8 +373,19 @@ impl BrokerClient {
         &self,
         target: &CancelTarget,
     ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
-        let payload = CancelWaitersRequest::from(target);
-        self.send_cancel_waiters(&payload).await
+        self.cancel_waiters_with_auth(target, None, None).await
+    }
+
+    /// Sends `POST /waiters/cancel` for `target` with optional `session_secret` (for scoped
+    /// session cancellation) or operator `admin_token` (for `CancelTarget::All`).
+    pub async fn cancel_waiters_with_auth(
+        &self,
+        target: &CancelTarget,
+        session_secret: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
+        let payload = CancelWaitersRequest::from(target).with_session_secret(session_secret);
+        self.send_cancel_waiters(&payload, admin_token).await
     }
 
     /// Sends a scoped `POST /waiters/cancel` with `clean_exit: true` for `session_id`
@@ -382,20 +394,33 @@ impl BrokerClient {
         &self,
         session_id: &SessionId,
     ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
-        let payload = CancelWaitersRequest::for_session_exit(session_id);
-        self.send_cancel_waiters(&payload).await
+        self.cancel_waiters_on_exit_with_secret(session_id, None)
+            .await
+    }
+
+    /// Sends a scoped `POST /waiters/cancel` with `clean_exit: true` and `session_secret`
+    /// for `session_id`.
+    pub async fn cancel_waiters_on_exit_with_secret(
+        &self,
+        session_id: &SessionId,
+        session_secret: Option<&str>,
+    ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
+        let payload =
+            CancelWaitersRequest::for_session_exit(session_id).with_session_secret(session_secret);
+        self.send_cancel_waiters(&payload, None).await
     }
 
     async fn send_cancel_waiters(
         &self,
         payload: &CancelWaitersRequest,
+        admin_token: Option<&str>,
     ) -> Result<BrokerResponse<CancelWaitersResponse>, BrokerClientError> {
         let url = format!("{}/waiters/cancel", self.base_url);
-        let resp = self
-            .client
-            .post(&url)
-            .timeout(self.timeout)
-            .json(payload)
+        let mut req = self.client.post(&url).timeout(self.timeout).json(payload);
+        if let Some(token) = admin_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(HEADER_ADMIN_TOKEN, token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| map_send_error(&url, self.timeout, &err))?;

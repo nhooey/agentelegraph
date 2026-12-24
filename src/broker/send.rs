@@ -13,7 +13,7 @@ use crate::core::{
     evaluate_direct_send, format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
     resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
-    validate_idempotency_key, validate_wait_reply_seconds,
+    validate_idempotency_key, validate_message_metadata, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -112,6 +112,8 @@ impl BrokerService {
         let idempotency_key = validate_idempotency_key(params.idempotency_key.as_deref(), &target)?;
         let wait_reply_seconds =
             validate_wait_reply_seconds(params.wait_reply_seconds, &target, params.dry_run)?;
+        validate_message_metadata(&params.metadata)?;
+        let _ = MessageBody::parse(&params.body)?;
         let (require_ack, ack_timeout_seconds) = resolve_ack_lease(
             params.require_ack.unwrap_or(false),
             params.ack_timeout_seconds,
