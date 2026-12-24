@@ -622,7 +622,7 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
         .unwrap();
     assert!(dry.data.dry_run);
     assert_eq!(dry.data.matched_sessions, Some(vec![fast_id.clone()]));
-    assert!(dry.data.deliveries.as_ref().unwrap().is_empty());
+    assert!(dry.data.deliveries.is_none());
 
     // 4. Live send with `status: [Listening]` targets only `worker-fast` and wakes its parked waiter.
     let live = broker

@@ -7,12 +7,15 @@ use std::path::PathBuf;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, DeliveryStatus, DomainError,
-    MAX_ACTIVITY_LIMIT, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId, MessageRecord,
-    RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
+    DeliveryStatus, DomainError, MAX_ACTIVITY_LIMIT, MAX_HISTORY_LIMIT, MessageHistoryQuery,
+    MessageId, MessageRecord, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
+    SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
-use agentelegraph::storage::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
+use agentelegraph::storage::{
+    AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage,
+};
 use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
@@ -116,11 +119,15 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.mark_session_exited(session_id, exited_at)
     }
 
-    fn send_message(
-        &mut self,
-        input: SendMessageInput,
-    ) -> Result<agentelegraph::storage::StoredMessage, StorageError> {
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
         self.0.send_message(input)
+    }
+
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.0.send_messages_batch(inputs)
     }
 
     fn drain_unread(
@@ -168,6 +175,14 @@ impl BrokerStore for InMemorySqliteStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.claim_due_ack_expiry_alerts(now, limit)
+    }
+
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        self.0.claim_and_enqueue_due_alerts(kind, ctx)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
@@ -309,11 +324,15 @@ impl BrokerStore for TempSqliteStore {
         self.inner_mut().mark_session_exited(session_id, exited_at)
     }
 
-    fn send_message(
-        &mut self,
-        input: SendMessageInput,
-    ) -> Result<agentelegraph::storage::StoredMessage, StorageError> {
+    fn send_message(&mut self, input: SendMessageInput) -> Result<StoredMessage, StorageError> {
         self.inner_mut().send_message(input)
+    }
+
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.inner_mut().send_messages_batch(inputs)
     }
 
     fn drain_unread(
@@ -368,6 +387,14 @@ impl BrokerStore for TempSqliteStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner_mut().claim_due_ack_expiry_alerts(now, limit)
+    }
+
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        self.inner_mut().claim_and_enqueue_due_alerts(kind, ctx)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {

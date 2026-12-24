@@ -561,11 +561,11 @@ impl BrokerService {
             if dry_run {
                 (matched_ids, Vec::new())
             } else {
-                let mut enqueued = Vec::with_capacity(matched.len());
-                for (to_session, last_seen_at, initial_status) in matched {
-                    let stored = store.send_message(SendMessageInput {
+                let batch_inputs: Vec<SendMessageInput> = matched
+                    .iter()
+                    .map(|(to_session, _, _)| SendMessageInput {
                         from_session: from_session.clone(),
-                        to_session,
+                        to_session: to_session.clone(),
                         thread_id: thread_id.clone(),
                         idempotency_key: None,
                         body: validated_body.as_str().to_owned(),
@@ -574,9 +574,16 @@ impl BrokerService {
                         ack_timeout_seconds,
                         unread_alert_at,
                         now,
-                    })?;
-                    enqueued.push((stored.message, last_seen_at, initial_status));
-                }
+                    })
+                    .collect();
+                let stored_batch = store.send_messages_batch(batch_inputs)?;
+                let enqueued = stored_batch
+                    .into_iter()
+                    .zip(matched)
+                    .map(|(stored, (_, last_seen_at, initial_status))| {
+                        (stored.message, last_seen_at, initial_status)
+                    })
+                    .collect();
                 (matched_ids, enqueued)
             }
         };
@@ -612,7 +619,7 @@ impl BrokerService {
                     recipient_status: None,
                     recipient_last_seen_at: None,
                     recipient_warning: None,
-                    deliveries: Some(Vec::new()),
+                    deliveries: None,
                     matched_sessions: Some(matched_ids),
                     recipients_count: Some(count),
                     dry_run: true,

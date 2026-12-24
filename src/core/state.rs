@@ -1,4 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::core::alerts::{
+    AlertDecision, AlertSweepKind, AlertSweepOutcome, SuppressedAlert,
+    classify_live_session_status, decide_unread_alert,
+};
 
 use crate::core::model::{
     AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow,
@@ -39,6 +44,27 @@ pub struct EnqueueOutcome {
     pub state: BrokerState,
     pub message: MessageRecord,
     pub deduplicated: bool,
+}
+
+/// One stored (or deduplicated) message inside a batch enqueue outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueuedMessage {
+    pub message: MessageRecord,
+    pub deduplicated: bool,
+}
+
+/// Result of atomically enqueueing a batch of peer-to-peer messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueBatchOutcome {
+    pub state: BrokerState,
+    pub messages: Vec<EnqueuedMessage>,
+}
+
+/// Result of atomically claiming due alerts and enqueueing synthetic notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimAndEnqueueAlertsOutcome {
+    pub state: BrokerState,
+    pub sweep: AlertSweepOutcome,
 }
 
 /// Result of atomically delivering pending messages for a session.
@@ -309,6 +335,36 @@ impl BrokerState {
             },
             message,
             deduplicated: false,
+        })
+    }
+
+    /// Atomically enqueues a batch of durable messages.
+    ///
+    /// If any message in `inputs` fails validation or target lookup, the entire batch fails
+    /// without mutating `self`.
+    pub fn send_messages_batch(
+        &self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<EnqueueBatchOutcome, DomainError> {
+        if inputs.is_empty() {
+            return Ok(EnqueueBatchOutcome {
+                state: self.clone(),
+                messages: Vec::new(),
+            });
+        }
+        let mut next_state = self.clone();
+        let mut messages = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let outcome = next_state.send_message(input)?;
+            next_state = outcome.state;
+            messages.push(EnqueuedMessage {
+                message: outcome.message,
+                deduplicated: outcome.deduplicated,
+            });
+        }
+        Ok(EnqueueBatchOutcome {
+            state: next_state,
+            messages,
         })
     }
 
@@ -726,6 +782,89 @@ impl BrokerState {
             },
             claimed,
         }
+    }
+
+    /// Atomically claims up to `limit` due alerts of `kind`, evaluates suppression rules against
+    /// persisted session state and `active_listeners`, and enqueues synthetic broker notifications
+    /// for eligible senders.
+    ///
+    /// If any notification build or enqueue fails, no claim timestamps or synthetic alerts are
+    /// committed.
+    pub fn claim_and_enqueue_due_alerts(
+        &self,
+        kind: AlertSweepKind,
+        now: TimestampMs,
+        limit: usize,
+        session_ttl_seconds: u64,
+        active_listeners: &BTreeSet<SessionId>,
+    ) -> Result<ClaimAndEnqueueAlertsOutcome, DomainError> {
+        if limit == 0 {
+            return Ok(ClaimAndEnqueueAlertsOutcome {
+                state: self.clone(),
+                sweep: AlertSweepOutcome::default(),
+            });
+        }
+
+        let claimed_outcome = match kind {
+            AlertSweepKind::UnreadTimeout => self.claim_due_unread_alerts(now, limit),
+            AlertSweepKind::AckExpiry => self.claim_due_ack_expiry_alerts(now, limit),
+        };
+        let mut next_state = claimed_outcome.state;
+        let claimed = claimed_outcome.claimed;
+        let claimed_count = claimed.len();
+        let mut enqueued = Vec::with_capacity(claimed_count);
+        let mut suppressed = Vec::new();
+
+        for original in claimed {
+            kind.assert_claimed(&original, now);
+
+            let sender = next_state.sessions.get(&original.from_session);
+            let sender_has_listener = active_listeners.contains(&original.from_session);
+            match decide_unread_alert(
+                &original,
+                sender,
+                sender_has_listener,
+                now,
+                session_ttl_seconds,
+            ) {
+                AlertDecision::Suppress(reason) => {
+                    suppressed.push(SuppressedAlert {
+                        original_message_id: original.id,
+                        from_session: original.from_session,
+                        to_session: original.to_session,
+                        reason,
+                    });
+                    continue;
+                }
+                AlertDecision::Enqueue => {}
+            }
+
+            let recipient = next_state.sessions.get(&original.to_session);
+            let recipient_status = classify_live_session_status(
+                recipient,
+                active_listeners.contains(&original.to_session),
+                now,
+                session_ttl_seconds,
+            );
+            let alert_input = kind.build_input(&original, recipient_status, now)?;
+            let stored = next_state.send_message(alert_input)?;
+            kind.assert_stored(&stored.message);
+            debug_assert!(
+                !stored.deduplicated,
+                "synthetic broker alert must never collide on idempotency_key"
+            );
+            next_state = stored.state;
+            enqueued.push(stored.message);
+        }
+
+        Ok(ClaimAndEnqueueAlertsOutcome {
+            state: next_state,
+            sweep: AlertSweepOutcome {
+                claimed_count,
+                enqueued,
+                suppressed,
+            },
+        })
     }
 
     /// Retrieves a single message strictly scoped to `from_session` or `to_session`.

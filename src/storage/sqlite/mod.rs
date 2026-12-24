@@ -24,13 +24,14 @@ use rusqlite::Connection;
 
 use crate::config::SqliteSynchronous;
 use crate::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, Query, QueryResponse, RedeliveryPolicy, RegisterInput,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query, QueryResponse,
+    RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
+    TimestampMs,
 };
 use crate::storage::{
-    BrokerStore, CallerAwarenessRequest, RawCallerAwareness, StorageError, StorageQueryContext,
-    StoredMcpSession, StoredMessage, StoredRegistration,
+    AlertSweepContext, BrokerStore, CallerAwarenessRequest, RawCallerAwareness, StorageError,
+    StorageQueryContext, StoredMcpSession, StoredMessage, StoredRegistration,
 };
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
@@ -71,16 +72,14 @@ impl SqliteStore {
             Connection::open_in_memory()?
         } else {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let existed = parent.exists();
-                std::fs::create_dir_all(parent).map_err(|err| StorageError::Io {
+                crate::util::fs::ensure_owner_only_dir(parent).map_err(|err| StorageError::Io {
                     path: parent.display().to_string(),
                     message: err.to_string(),
                 })?;
-                if !existed {
-                    restrict_dir_permissions(parent)?;
-                }
             }
-            Connection::open(path)?
+            let conn = Connection::open(path)?;
+            restrict_single_file_permissions(path)?;
+            conn
         };
 
         conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
@@ -186,6 +185,13 @@ impl BrokerStore for SqliteStore {
         self.send_message_sql(input)
     }
 
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.send_messages_batch_sql(inputs)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -232,6 +238,14 @@ impl BrokerStore for SqliteStore {
         self.claim_due_ack_expiry_alerts_sql(now, limit)
     }
 
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        self.claim_and_enqueue_due_alerts_sql(kind, ctx)
+    }
+
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
         self.prune_expired_sql(now, ttl_seconds)
     }
@@ -262,42 +276,51 @@ impl BrokerStore for SqliteStore {
 }
 
 #[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) -> Result<(), StorageError> {
+fn restrict_single_file_permissions(path: &Path) -> Result<(), StorageError> {
     use std::os::unix::fs::PermissionsExt;
-    // u=rwx,go= (owner-only directory access)
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+    // u=rw,go= (owner-only read/write)
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
         StorageError::Io {
-            path: dir.display().to_string(),
+            path: path.display().to_string(),
             message: err.to_string(),
         }
     })
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) -> Result<(), StorageError> {
+fn restrict_single_file_permissions(_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
 #[cfg(unix)]
 fn restrict_db_file_permissions(db_path: &Path) -> Result<(), StorageError> {
-    use std::os::unix::fs::PermissionsExt;
-    // u=rw,go= (owner-only read/write on SQLite database and WAL/SHM sidecars)
-    let mode = std::fs::Permissions::from_mode(0o600);
-    let mut paths = vec![db_path.to_path_buf()];
-    let mut wal = db_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    paths.push(wal.into());
-    let mut shm = db_path.as_os_str().to_os_string();
-    shm.push("-shm");
-    paths.push(shm.into());
+    use std::os::unix::fs::OpenOptionsExt;
 
-    for candidate in paths {
-        if candidate.exists() {
-            std::fs::set_permissions(&candidate, mode.clone()).map_err(|err| StorageError::Io {
-                path: candidate.display().to_string(),
-                message: err.to_string(),
-            })?;
+    restrict_single_file_permissions(db_path)?;
+
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let candidate = std::path::PathBuf::from(sidecar);
+        // Initialize missing WAL/SHM sidecars with `O_CREAT | O_EXCL` (`create_new`) so an
+        // already-existing `-shm` inode is never opened and closed (which would release SQLite's
+        // POSIX `fcntl` WAL locks held by `self.conn`). Then `chmod` by path enforces 0o600.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(_file) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(StorageError::Io {
+                    path: candidate.display().to_string(),
+                    message: err.to_string(),
+                });
+            }
         }
+        restrict_single_file_permissions(&candidate)?;
     }
     Ok(())
 }

@@ -16,16 +16,18 @@ use crate::core::{
     ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
     ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
     ALERT_META_WAITED_SECONDS_KEY, AckMessageInput, ActivityQuery, ActivitySnapshot,
-    BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
-    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta, is_unread_timeout_alert,
+    AlertSweepKind, AlertSweepOutcome, BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId,
+    MessageRecord, PeerSummary, RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta,
+    is_unread_timeout_alert,
 };
 use crate::protocol::mcp::{
     RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
 };
 use crate::storage::sqlite::SqliteStore;
 use crate::storage::{
-    BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+    AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage,
+    StoredRegistration,
 };
 
 use super::shipped_display_format;
@@ -1255,6 +1257,13 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.send_message(input)
     }
 
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.inner.send_messages_batch(inputs)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -1306,6 +1315,22 @@ impl BrokerStore for FailOnceClaimStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner.claim_due_ack_expiry_alerts(now, limit)
+    }
+
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        if kind == AlertSweepKind::UnreadTimeout
+            && self.fail_next_claim.swap(false, Ordering::AcqRel)
+        {
+            return Err(StorageError::Io {
+                path: "simulated.db".to_owned(),
+                message: "transient busy failure".to_owned(),
+            });
+        }
+        self.inner.claim_and_enqueue_due_alerts(kind, ctx)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {
@@ -1920,4 +1945,185 @@ async fn ack_timeout_alert_covers_wait_render_suppression_anti_loop_and_multi_ba
         !rendered.contains("📩 ❮❮❮"),
         "synthetic ack alert must not use generic inbound peer header: {rendered:?}"
     );
+}
+
+#[tokio::test]
+async fn alert_sweep_rolls_back_atomically_and_skips_wakeups_on_mid_batch_storage_failure() {
+    use crate::core::AckStatus;
+    use crate::protocol::mcp::AckMessageParams;
+
+    let clock = ManualClock::from_millis(10_000).unwrap();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("broker-alerts-atomic.sqlite3");
+
+    let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let broker = build_broker(
+        Box::new(store),
+        clock.clone(),
+        3_600,
+        MessagesConfig::default(),
+        PolicyConfig::default(),
+    );
+
+    let alice_secret = register_session(&broker, "alice", Some(RegisterMode::Listen)).await;
+    let bob_secret = register_session(&broker, "bob", Some(RegisterMode::Listen)).await;
+
+    // Register a push channel subscriber for alice so any leaked wakeup/push is caught immediately.
+    let (push_tx, mut push_rx) = mpsc::channel(16);
+    broker
+        .channels
+        .register(sid("alice"), PushDriver::LocalEventBridge(push_tx));
+
+    let u1 = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("u-ok"),
+            body: "first unread",
+            notify_after: Some(10),
+            idempotency_key: None,
+        },
+    )
+    .await;
+    let u2 = send_direct(
+        &broker,
+        DirectSend {
+            from: "alice",
+            from_secret: &alice_secret,
+            to: "bob",
+            thread_id: Some("u-fail"),
+            body: "second unread",
+            notify_after: Some(10),
+            idempotency_key: None,
+        },
+    )
+    .await;
+
+    let a1 = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("a-ok".to_owned()),
+                body: "first ack".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    let a2 = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("alice".to_owned()),
+                session_secret: Some(alice_secret.clone()),
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("a-fail".to_owned()),
+                body: "second ack".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+
+    clock.set_millis(11_000).unwrap();
+    for id in [a1, a2] {
+        broker
+            .ack_message(
+                AckMessageParams {
+                    message_id: id.as_i64(),
+                    status: AckStatus::Started,
+                    note: None,
+                    session_id: Some("bob".to_owned()),
+                    session_secret: Some(bob_secret.clone()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Install a persistent trigger on the database that aborts on the 2nd synthetic alert.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_alert
+             BEFORE INSERT ON messages
+             WHEN NEW.from_session = 'agentelegraph' AND NEW.thread_id IN ('u-fail', 'a-fail')
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected broker alert failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    // Both sweeps must fail atomically with zero pushes and zero persisted stamps.
+    assert!(broker.process_due_unread_alerts(ts(25_000)).await.is_err());
+    assert!(
+        broker
+            .process_due_ack_expiry_alerts(ts(25_000))
+            .await
+            .is_err()
+    );
+    assert!(
+        push_rx.try_recv().is_err(),
+        "rolled-back alert sweeps must not push or wake recipients"
+    );
+
+    for id in [u1, u2] {
+        let rec = broker
+            .get_message(Some("alice"), Some(&alice_secret), id.as_i64(), None)
+            .await
+            .unwrap()
+            .message;
+        assert_eq!(rec.unread_alert_sent_at, None);
+    }
+    for id in [a1, a2] {
+        let rec = broker
+            .get_message(Some("alice"), Some(&alice_secret), id.as_i64(), None)
+            .await
+            .unwrap()
+            .message;
+        assert_eq!(rec.ack_expiry_alert_sent_at, None);
+    }
+
+    // Dropping the trigger allows both sweeps to succeed cleanly on retry.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_second_alert;")
+            .unwrap();
+    }
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(25_000)).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(25_000))
+            .await
+            .unwrap(),
+        2
+    );
+
+    let mut pushed = 0usize;
+    while push_rx.try_recv().is_ok() {
+        pushed += 1;
+    }
+    assert_eq!(pushed, 4);
 }

@@ -2,6 +2,7 @@
 //!
 //! Uses immutable values, algebraic data types, and deterministic collections.
 
+pub mod alerts;
 pub mod display;
 pub mod env;
 pub mod filter;
@@ -11,6 +12,11 @@ pub mod policy;
 pub mod query;
 pub mod state;
 
+pub use alerts::{
+    AlertDecision, AlertSuppressionReason, AlertSweepKind, AlertSweepOutcome, SuppressedAlert,
+    build_ack_timeout_alert_input, build_unread_timeout_alert_input, classify_live_session_status,
+    decide_unread_alert,
+};
 pub use display::{
     CallerAwarenessFooter, CardRenderContext, DisplayCapability, DisplayFormat,
     InboundDisplayCapability, InboundMessageSummary, MessageCard, MultiMessageCard,
@@ -80,6 +86,7 @@ pub use query::{
     is_within_seconds,
 };
 pub use state::{
-    AckOutcome, BrokerState, ClaimDueAlertsOutcome, ClaimReplyOutcome, DeliverOutcome,
-    EnqueueOutcome, RegisterOutcome, RevokeOutcome,
+    AckOutcome, BrokerState, ClaimAndEnqueueAlertsOutcome, ClaimDueAlertsOutcome,
+    ClaimReplyOutcome, DeliverOutcome, EnqueueBatchOutcome, EnqueueOutcome, EnqueuedMessage,
+    RegisterOutcome, RevokeOutcome,
 };

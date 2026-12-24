@@ -1351,3 +1351,429 @@ fn sqlite_explain_requeue_expired_pre_start_leases_uses_partial_index_without_ta
         "drain_unread requeue UPDATE must not full-table SCAN messages; plan:\n{joined}"
     );
 }
+
+/// Counts WAL commit frames (`db_size > 0` in the 24-byte WAL frame header) in `db_path-wal`.
+fn count_wal_commit_frames(db_path: &std::path::Path) -> usize {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_os);
+    let Ok(bytes) = std::fs::read(&wal_path) else {
+        return 0;
+    };
+    if bytes.len() < 32 {
+        return 0;
+    }
+    let page_size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if page_size == 0 {
+        return 0;
+    }
+    let frame_size = 24 + page_size;
+    let mut offset = 32;
+    let mut commits = 0;
+    while offset + frame_size <= bytes.len() {
+        let db_size = u32::from_be_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        if db_size > 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+#[test]
+fn sqlite_send_messages_batch_rolls_back_on_mid_batch_failure_and_commits_in_one_transaction() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("batch-atomic.sqlite3");
+    let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+    for (name, secret) in [
+        ("sender", "sec-s"),
+        ("worker-1", "sec-1"),
+        ("worker-2", "sec-2"),
+        ("worker-3", "sec-3"),
+    ] {
+        store
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse(secret).unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+    }
+
+    // Inject a mid-batch SQLite failure on the 2nd recipient.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_worker_2
+             BEFORE INSERT ON messages
+             WHEN NEW.to_session = 'worker-2'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected mid-batch failure');
+             END;",
+        )
+        .unwrap();
+
+    let batch_inputs = |now_ms: i64| -> Vec<SendMessageInput> {
+        ["worker-1", "worker-2", "worker-3"]
+            .into_iter()
+            .map(|target| SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid(target),
+                thread_id: Some("broadcast".to_owned()),
+                idempotency_key: None,
+                body: "all or nothing".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(now_ms),
+            })
+            .collect()
+    };
+
+    let err = store.send_messages_batch(batch_inputs(2_000)).unwrap_err();
+    assert!(matches!(err, crate::storage::StorageError::Sqlite(_)));
+    let count_after_abort: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        count_after_abort, 0,
+        "injected mid-batch failure must roll back worker-1 insert"
+    );
+
+    // Drop the trigger and verify a 3-recipient batch commits in exactly ONE SQLite transaction.
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_worker_2;")
+        .unwrap();
+    let commits_before = count_wal_commit_frames(&db_path);
+    let stored = store.send_messages_batch(batch_inputs(3_000)).unwrap();
+    let commits_after = count_wal_commit_frames(&db_path);
+
+    assert_eq!(stored.len(), 3);
+    assert_eq!(
+        commits_after - commits_before,
+        1,
+        "send_messages_batch must commit all recipients in a single WAL transaction"
+    );
+}
+
+#[test]
+fn sqlite_claim_and_enqueue_due_alerts_rolls_back_atomically_and_commits_in_one_transaction() {
+    use std::collections::BTreeSet;
+
+    use crate::core::{AckMessageInput, AckStatus, AlertSweepKind};
+    use crate::storage::AlertSweepContext;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("alerts-atomic.sqlite3");
+    let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+
+    for (name, secret) in [("alice", "sec-a"), ("bob", "sec-b")] {
+        store
+            .register(RegisterInput {
+                session_id: sid(name),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse(secret).unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+    }
+
+    // Seed two due unread alerts and two due ack-expiry alerts.
+    let u1 = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("u1".to_owned()),
+            idempotency_key: None,
+            body: "unread 1".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(5_000)),
+            now: ts(1_100),
+        })
+        .unwrap()
+        .message;
+    let u2 = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("u2".to_owned()),
+            idempotency_key: None,
+            body: "unread 2".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(5_000)),
+            now: ts(1_200),
+        })
+        .unwrap()
+        .message;
+
+    let a1 = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("a1".to_owned()),
+            idempotency_key: None,
+            body: "ack 1".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(1_300),
+        })
+        .unwrap()
+        .message;
+    let a2 = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("a2".to_owned()),
+            idempotency_key: None,
+            body: "ack 2".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(1_400),
+        })
+        .unwrap()
+        .message;
+    for id in [a1.id, a2.id] {
+        store
+            .ack_message(AckMessageInput {
+                caller_session: sid("bob"),
+                message_id: id,
+                status: AckStatus::Started,
+                note: None,
+                now: ts(2_000),
+            })
+            .unwrap();
+    }
+
+    // Fail mid-batch on the 2nd synthetic alert for both UnreadTimeout ('u2') and AckExpiry ('a2').
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second_alert
+             BEFORE INSERT ON messages
+             WHEN NEW.from_session = 'agentelegraph' AND NEW.thread_id IN ('u2', 'a2')
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected alert insert failure');
+             END;",
+        )
+        .unwrap();
+
+    let listeners = BTreeSet::new();
+    let unread_ctx = AlertSweepContext {
+        now: ts(5_000),
+        limit: 10,
+        session_ttl_seconds: 3_600,
+        active_listeners: &listeners,
+    };
+    let unread_err = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::UnreadTimeout, &unread_ctx)
+        .unwrap_err();
+    assert!(matches!(
+        unread_err,
+        crate::storage::StorageError::Sqlite(_)
+    ));
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), u1.id)
+            .unwrap()
+            .unread_alert_sent_at,
+        None,
+        "u1 unread_alert_sent_at stamp must roll back on mid-batch failure"
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), u2.id)
+            .unwrap()
+            .unread_alert_sent_at,
+        None,
+        "u2 unread_alert_sent_at stamp must roll back on mid-batch failure"
+    );
+
+    let ack_ctx = AlertSweepContext {
+        now: ts(12_000),
+        limit: 10,
+        session_ttl_seconds: 3_600,
+        active_listeners: &listeners,
+    };
+    let ack_err = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::AckExpiry, &ack_ctx)
+        .unwrap_err();
+    assert!(matches!(ack_err, crate::storage::StorageError::Sqlite(_)));
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), a1.id)
+            .unwrap()
+            .ack_expiry_alert_sent_at,
+        None,
+        "a1 ack_expiry_alert_sent_at stamp must roll back on mid-batch failure"
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), a2.id)
+            .unwrap()
+            .ack_expiry_alert_sent_at,
+        None,
+        "a2 ack_expiry_alert_sent_at stamp must roll back on mid-batch failure"
+    );
+
+    let synthetic_count: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE from_session = 'agentelegraph'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        synthetic_count, 0,
+        "rolled-back alert sweeps must persist zero synthetic alerts"
+    );
+
+    // Drop the trigger and confirm each sweep commits in exactly ONE WAL transaction.
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_second_alert;")
+        .unwrap();
+
+    let commits_before_unread = count_wal_commit_frames(&db_path);
+    let unread_ok = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::UnreadTimeout, &unread_ctx)
+        .unwrap();
+    let commits_after_unread = count_wal_commit_frames(&db_path);
+    assert_eq!(unread_ok.claimed_count, 2);
+    assert_eq!(unread_ok.enqueued.len(), 2);
+    assert_eq!(commits_after_unread - commits_before_unread, 1);
+
+    let commits_before_ack = count_wal_commit_frames(&db_path);
+    let ack_ok = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::AckExpiry, &ack_ctx)
+        .unwrap();
+    let commits_after_ack = count_wal_commit_frames(&db_path);
+    assert_eq!(ack_ok.claimed_count, 2);
+    assert_eq!(ack_ok.enqueued.len(), 2);
+    assert_eq!(commits_after_ack - commits_before_ack, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_open_tightens_existing_parent_dir_and_holds_wal_shm_0600_across_checkpointed_reopen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let parent = dir.path().join("preexisting");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db_path = parent.join("broker.sqlite3");
+    let wal_path = parent.join("broker.sqlite3-wal");
+    let shm_path = parent.join("broker.sqlite3-shm");
+
+    let assert_modes = |phase: &str| {
+        let dir_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "{phase}: parent dir must be 0o700");
+        for (label, path) in [(".db", &db_path), ("-wal", &wal_path), ("-shm", &shm_path)] {
+            assert!(path.exists(), "{phase}: {label} must exist");
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{phase}: {label} must be 0o600");
+        }
+    };
+
+    // 1. Fresh open tightens pre-existing 0o755 parent to 0o700 and creates 0o600 .db/-wal/-shm.
+    {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        assert_modes("fresh open");
+
+        store
+            .register(RegisterInput {
+                session_id: sid("alpha"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-alpha").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 3_600,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+        assert_modes("after initial write");
+
+        // Checkpoint cleanly before closing.
+        let _: (i64, i64, i64) = store
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+    }
+
+    // Loosen parent dir back to 0o755 to verify reopen also enforces 0o700.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Reopen after clean checkpointed close preserves 0o700/0o600 both immediately and after writing again.
+    {
+        let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        assert_modes("reopen before write");
+
+        reopened
+            .send_message(SendMessageInput {
+                from_session: sid("alpha"),
+                to_session: sid("alpha"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "post-reopen write".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(2_000),
+            })
+            .unwrap();
+        assert_modes("reopen after write");
+    }
+}

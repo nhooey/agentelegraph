@@ -8,12 +8,13 @@ mod oracle;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs,
+    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
+    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
+    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::{
-    BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage, StoredRegistration,
+    AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage,
+    StoredRegistration,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestRunnerConfig, TestError, TestRunner};
@@ -145,6 +146,13 @@ impl BrokerStore for FaultyExitStore {
         self.0.send_message(input)
     }
 
+    fn send_messages_batch(
+        &mut self,
+        inputs: Vec<SendMessageInput>,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        self.0.send_messages_batch(inputs)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -190,6 +198,14 @@ impl BrokerStore for FaultyExitStore {
         limit: usize,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.claim_due_ack_expiry_alerts(now, limit)
+    }
+
+    fn claim_and_enqueue_due_alerts(
+        &mut self,
+        kind: AlertSweepKind,
+        ctx: &AlertSweepContext<'_>,
+    ) -> Result<AlertSweepOutcome, StorageError> {
+        self.0.claim_and_enqueue_due_alerts(kind, ctx)
     }
 
     fn prune_expired(&mut self, now: TimestampMs, ttl_seconds: u64) -> Result<usize, StorageError> {

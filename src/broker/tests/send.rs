@@ -531,7 +531,7 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
             .collect::<Vec<_>>(),
         vec!["worker-1", "worker-2"]
     );
-    assert!(dry.deliveries.as_ref().unwrap().is_empty());
+    assert!(dry.deliveries.is_none());
     assert!(dry.rendered.as_deref().unwrap().contains("[dry-run]"));
 
     // 5. min_recipients default 1 rejects 0 matches; explicit min_recipients: 0 succeeds.
@@ -1612,4 +1612,163 @@ async fn send_message_idempotency_skips_duplicate_wakeups_and_interacts_cleanly_
             DomainError::IdempotencyConflict { existing_message_id, .. }
         )) if existing_message_id == first_id
     ));
+}
+
+#[tokio::test]
+async fn filtered_broadcast_rolls_back_atomically_and_skips_wakeups_on_mid_batch_storage_failure() {
+    use tempfile::tempdir;
+    use tokio::sync::mpsc;
+
+    use crate::channels::PushDriver;
+    use crate::config::SqliteSynchronous;
+    use crate::storage::sqlite::SqliteStore;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("broadcast-atomic.sqlite3");
+    let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let broker = BrokerService::with_display_format(
+        Box::new(store),
+        SessionsConfig {
+            ttl_seconds: 3_600,
+            max_wait_seconds: 0,
+            identities: std::collections::BTreeMap::new(),
+        },
+        shipped_display_format(),
+    );
+
+    let coord = broker
+        .register(
+            RegisterParams {
+                session_id: Some("coord".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/app".to_owned(),
+                mode: Some(RegisterMode::SendOnly),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let w1 = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-1".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/app".to_owned(),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let _w2 = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-2".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo/app".to_owned(),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    let (w1_tx, mut w1_rx) = mpsc::channel(8);
+    broker.channels.register(
+        w1.session.session_id.clone(),
+        PushDriver::LocalEventBridge(w1_tx),
+    );
+
+    // Dry-run returns deliveries: None while populating matched_sessions cleanly.
+    let dry = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                dry_run: true,
+                body: "preview".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord.session.session_id),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(dry.dry_run);
+    assert_eq!(dry.deliveries, None);
+    assert_eq!(dry.recipients_count, Some(2));
+    assert_eq!(
+        dry.matched_sessions
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(SessionId::as_str)
+            .collect::<Vec<_>>(),
+        vec!["worker-1", "worker-2"]
+    );
+    assert!(w1_rx.try_recv().is_err());
+
+    // Inject mid-batch failure on worker-2.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_worker_2
+             BEFORE INSERT ON messages
+             WHEN NEW.to_session = 'worker-2'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected broadcast failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                body: "atomic broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord.session.session_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Storage(_)));
+    assert!(
+        w1_rx.try_recv().is_err(),
+        "failed broadcast must not wake or push to earlier recipients"
+    );
+
+    let (_, w1_inbox) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&w1.session.session_id),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        w1_inbox.data.messages.is_empty(),
+        "worker-1 message must be rolled back on worker-2 failure"
+    );
 }

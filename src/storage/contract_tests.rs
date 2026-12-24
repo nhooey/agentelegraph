@@ -3,17 +3,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
-    AckMessageInput, AckState, AckStatus, ActivityQuery, ClientVendor, DeliveryState,
-    DeliveryStatus, DomainError, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT,
-    MessageHistoryQuery, MessageId, RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode,
-    SendMessageInput, SessionId, SessionSecret, StaticIdentityPolicy, TimestampMs,
+    AckMessageInput, AckState, AckStatus, ActivityQuery, AlertSuppressionReason, AlertSweepKind,
+    BROKER_SYSTEM_SESSION_ID, ClientVendor, DeliveryState, DeliveryStatus, DomainError, Harness,
+    IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MessageHistoryQuery, MessageId,
+    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
+    SessionSecret, StaticIdentityPolicy, TimestampMs, is_ack_timeout_alert,
+    is_unread_timeout_alert,
 };
 
 use super::sqlite::SqliteStore;
-use super::{BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
+use super::{AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession};
 
 fn sid(raw: &str) -> SessionId {
     SessionId::parse(raw).unwrap()
@@ -63,6 +65,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_mark_session_exited_and_reclaim(make_store);
     contract_list_sessions_ordering_ttl_and_unread_counts(make_store);
     contract_send_and_drain_unread_fifo(make_store);
+    contract_send_messages_batch_atomicity_parity(make_store);
     contract_send_message_idempotency_keys(make_store);
     contract_list_messages_history_scoping_filters_and_non_destructive(make_store);
     contract_ack_message_and_get_message_parity(make_store);
@@ -71,6 +74,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_drain_matching_reply(make_store);
     contract_revoke_message(make_store);
     contract_claim_due_unread_alerts_parity(make_store);
+    contract_claim_and_enqueue_due_alerts_parity(make_store);
     contract_prune_expired(make_store);
     contract_mcp_sessions_round_trip(make_store);
 }
@@ -3011,6 +3015,289 @@ fn contract_claim_due_unread_alerts_parity<S: BrokerStore>(make_store: fn() -> S
     let drained_earliest = drained.iter().find(|m| m.id == m_earliest.id).unwrap();
     assert_eq!(drained_earliest.unread_alert_at, Some(ts(6_000)));
     assert_eq!(drained_earliest.unread_alert_sent_at, Some(ts(10_000)));
+}
+
+fn contract_send_messages_batch_atomicity_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    for (name, secret) in [
+        ("sender", "sec-sender"),
+        ("worker-1", "sec-w1"),
+        ("worker-2", "sec-w2"),
+    ] {
+        store
+            .register(register_input(name, Harness::Codex, secret, 1_000, 3_600))
+            .unwrap();
+    }
+
+    // Empty batch is a no-op.
+    assert!(store.send_messages_batch(Vec::new()).unwrap().is_empty());
+
+    // Mid-batch failure (unknown target on item #2) rolls back item #1 completely.
+    let err = store
+        .send_messages_batch(vec![
+            SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("worker-1"),
+                thread_id: Some("atomic-fail".to_owned()),
+                idempotency_key: None,
+                body: "must roll back".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(2_000),
+            },
+            SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("unknown-worker"),
+                thread_id: Some("atomic-fail".to_owned()),
+                idempotency_key: None,
+                body: "causes failure".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(2_000),
+            },
+        ])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StorageError::Domain(DomainError::UnknownTargetSession { .. })
+    ));
+    assert!(
+        store
+            .drain_unread(&sid("worker-1"), ts(2_100), RedeliveryPolicy::DISABLED)
+            .unwrap()
+            .is_empty(),
+        "mid-batch failure must roll back earlier recipients"
+    );
+
+    // Valid multi-recipient batch commits all messages atomically.
+    let stored = store
+        .send_messages_batch(vec![
+            SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("worker-1"),
+                thread_id: Some("atomic-ok".to_owned()),
+                idempotency_key: None,
+                body: "hello batch".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(3_000),
+            },
+            SendMessageInput {
+                from_session: sid("sender"),
+                to_session: sid("worker-2"),
+                thread_id: Some("atomic-ok".to_owned()),
+                idempotency_key: None,
+                body: "hello batch".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(3_000),
+            },
+        ])
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored[0].message.id < stored[1].message.id);
+    assert_eq!(
+        store
+            .drain_unread(&sid("worker-1"), ts(3_100), RedeliveryPolicy::DISABLED)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .drain_unread(&sid("worker-2"), ts(3_100), RedeliveryPolicy::DISABLED)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+fn contract_claim_and_enqueue_due_alerts_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    store
+        .register(register_input(
+            "alice",
+            Harness::Codex,
+            "sec-alice",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(register_input(
+            "bob",
+            Harness::Codex,
+            "sec-bob",
+            1_000,
+            3_600,
+        ))
+        .unwrap();
+    store
+        .register(RegisterInput {
+            mode: RegisterMode::SendOnly,
+            ..register_input("send-only", Harness::Codex, "sec-so", 1_000, 3_600)
+        })
+        .unwrap();
+
+    // Unread timeout: one eligible (alice -> bob) and one suppressed (send-only -> bob).
+    let unread_ok = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("unread-t".to_owned()),
+            idempotency_key: None,
+            body: "unread body".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(5_000)),
+            now: ts(1_500),
+        })
+        .unwrap()
+        .message;
+    let unread_suppressed = store
+        .send_message(SendMessageInput {
+            from_session: sid("send-only"),
+            to_session: sid("bob"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "send-only body".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(5_000)),
+            now: ts(1_600),
+        })
+        .unwrap()
+        .message;
+
+    let listeners = BTreeSet::new();
+    let zero_ctx = AlertSweepContext {
+        now: ts(5_000),
+        limit: 0,
+        session_ttl_seconds: 3_600,
+        active_listeners: &listeners,
+    };
+    assert_eq!(
+        store
+            .claim_and_enqueue_due_alerts(AlertSweepKind::UnreadTimeout, &zero_ctx)
+            .unwrap()
+            .claimed_count,
+        0
+    );
+
+    let unread_ctx = AlertSweepContext {
+        now: ts(5_000),
+        limit: 10,
+        session_ttl_seconds: 3_600,
+        active_listeners: &listeners,
+    };
+    let unread_outcome = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::UnreadTimeout, &unread_ctx)
+        .unwrap();
+    assert_eq!(unread_outcome.claimed_count, 2);
+    assert_eq!(unread_outcome.enqueued.len(), 1);
+    assert_eq!(
+        unread_outcome.enqueued[0].from_session,
+        sid(BROKER_SYSTEM_SESSION_ID)
+    );
+    assert_eq!(unread_outcome.enqueued[0].to_session, sid("alice"));
+    assert!(is_unread_timeout_alert(&unread_outcome.enqueued[0]));
+    assert_eq!(unread_outcome.suppressed.len(), 1);
+    assert_eq!(
+        unread_outcome.suppressed[0].original_message_id,
+        unread_suppressed.id
+    );
+    assert_eq!(
+        unread_outcome.suppressed[0].reason,
+        AlertSuppressionReason::SenderSendOnly
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), unread_ok.id)
+            .unwrap()
+            .unread_alert_sent_at,
+        Some(ts(5_000))
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("send-only"), unread_suppressed.id)
+            .unwrap()
+            .unread_alert_sent_at,
+        Some(ts(5_000))
+    );
+    // Repeat sweep is idempotent.
+    assert_eq!(
+        store
+            .claim_and_enqueue_due_alerts(AlertSweepKind::UnreadTimeout, &unread_ctx)
+            .unwrap()
+            .claimed_count,
+        0
+    );
+
+    // Ack expiry: deliver and mark Started, then sweep after ack_deadline_at_ms.
+    let ack_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("ack-t".to_owned()),
+            idempotency_key: None,
+            body: "ack body".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(6_000),
+        })
+        .unwrap()
+        .message;
+    store
+        .drain_unread(&sid("bob"), ts(6_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("bob"),
+            message_id: ack_msg.id,
+            status: AckStatus::Started,
+            note: None,
+            now: ts(7_000),
+        })
+        .unwrap();
+
+    let ack_ctx = AlertSweepContext {
+        now: ts(17_000),
+        limit: 10,
+        session_ttl_seconds: 3_600,
+        active_listeners: &listeners,
+    };
+    let ack_outcome = store
+        .claim_and_enqueue_due_alerts(AlertSweepKind::AckExpiry, &ack_ctx)
+        .unwrap();
+    assert_eq!(ack_outcome.claimed_count, 1);
+    assert_eq!(ack_outcome.enqueued.len(), 1);
+    assert!(is_ack_timeout_alert(&ack_outcome.enqueued[0]));
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), ack_msg.id)
+            .unwrap()
+            .ack_expiry_alert_sent_at,
+        Some(ts(17_000))
+    );
+    assert_eq!(
+        store
+            .claim_and_enqueue_due_alerts(AlertSweepKind::AckExpiry, &ack_ctx)
+            .unwrap()
+            .claimed_count,
+        0
+    );
 }
 
 fn make_in_memory_store() -> InMemoryStore {
