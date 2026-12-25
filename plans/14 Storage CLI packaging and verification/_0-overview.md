@@ -41,7 +41,7 @@ Consolidate duplicated SQLite decoders, CLI response shells, display renderers, 
 
 ### Non-Goals
 
-- **Critical `v0.2.1` security, session-epoch, stream-drop, pre-registration, OpenCode, `push-bridge`, and PTY deadlock fixes:** owned by [Security and reliability hardening](../13%20Security%20and%20reliability%20hardening/_0-overview.md).
+- **Critical `v0.2.1` security, session-epoch, stream-drop, pre-registration, OpenCode, `push-bridge`, and PTY deadlock fixes:** already landed (see `docs/development.md`).
 - **General stdio JSON-RPC 2.0 plugin runtime, external `cmux`/`tmux` plugin extraction, and `ExternalPluginStore`:** owned by [06 Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [07 Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md); this plan fixes immediate in-place bugs and retires legacy store shims cleanly ahead of those plans.
 - **`crates/agentelegraph-core` extraction, `stateright` model checking, virtual-clock DST, `cargo-mutants`, and LLM skill evals:** owned by [09 Long-tail verification and formal methods](../09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md).
 
@@ -52,7 +52,7 @@ Consolidate duplicated SQLite decoders, CLI response shells, display renderers, 
 > Keep `CompactQuerySchema` flat Draft 2020-12 (`<= 4,500 B`, zero `$defs`/`$ref`/`oneOf`/`anyOf`) when exposing missing `query` parameters.
 
 - Do not leave dead `BrokerStore::activity_snapshot`, `BrokerService::{list_sessions, list_messages, activity}`, or `StorageError::Unsupported` fallback branches behind once `InMemoryStore::query` and `caller_awareness` land.
-- Do not introduce SQLite migrations in this plan; migration `0015` is owned by Plan `13`.
+- Do not introduce SQLite migrations in this plan; schema `0001`–`0015` is already landed.
 
 ## Architecture and domains
 
@@ -68,11 +68,6 @@ Each consolidation replaces duplicated logic with one canonical owner before exp
 
 ```mermaid
 flowchart LR
-  p13Http["13: http-middleware-and-cancel-auth"]
-  p13Hooks["13: pre-reg-and-hook-hardening"]
-  p13Send["13: cli-send-reply-and-dry-run"]
-  p13Stream["13: stream-drop-and-channel-safety"]
-
   nixPkg["nix-config-serve-and-setup-parity"]
   muxHook["mux-title-transcript-and-launch-hygiene"]
   sqlDec["sqlite-decoder-and-query-hardening"]
@@ -82,14 +77,10 @@ flowchart LR
   testE2e["test-harness-cli-and-alert-e2e"]
   docsPar["docs-schema-and-canary-parity"]
 
-  p13Http --> nixPkg
-  p13Hooks --> muxHook
-  p13Stream --> sqlDec
   sqlDec --> memOracle
   display --> cliProto
   memOracle --> cliProto
   nixPkg --> cliProto
-  p13Send --> cliProto
   cliProto --> testE2e
   muxHook --> testE2e
   cliProto --> docsPar
