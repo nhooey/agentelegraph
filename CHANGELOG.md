@@ -3,6 +3,31 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.2.1] - 2026-12-26
+
+### Added
+
+- **Per-identity wake commands:** Added optional per-identity `wake_command` configuration across Antigravity, Claude Code, Codex, and OpenCode so idle headless bots can be woken automatically on inbound messages (#220).
+- **Started-lapse sender alerts and full ack-lease renewal:** Added `ack_timeout_alert` notifications to senders when an acknowledged `started` lease lapses, alongside non-terminal ack-lease renewal and heartbeat support across the ack lifecycle (#219).
+- **HTTP security middleware and authenticated waiter cancellation:** Added `Host`, `Origin`, and request body-size enforcement middleware, `server.allowed_hosts` for Tailscale and non-loopback `/mcp` binds, and authenticated `POST /waiters/cancel` (#226).
+- **Durable push-bridge outbox and graceful shutdown:** Added a durable retry outbox, `SIGTERM` shutdown handling, and shared alert-card rendering to `agentelegraph push-bridge` (#225).
+
+### Changed
+
+- **Atomic ack promotion and pre-start redelivery:** Made `ack` atomically promote `Pending` messages to `Delivered` and restricted ack-timeout redelivery to pre-start leases so in-flight work is never duplicated (#219).
+- **Unified locked credential store and six-tool hook patcher:** Consolidated credential storage behind a `std::fs::File::lock`-locked `0o600` store and shared six-tool `PreToolUse` hook patching across harnesses, resolving Codex pre-registration lockout and `on-demand`/`send-only` MCP tool handling (#222, #227).
+- **Atomic batch sends, alert sweeps, and WAL permissions:** Wrapped multi-recipient batch sends and alert sweeps in single SQLite transactions and tightened SQLite WAL sidecar files to `0o600` permissions (#224).
+
+### Fixed
+
+- **OpenCode zero-echo delivery and persistence:** Fixed OpenCode plugin zero-echo delivery, disk state persistence, and broker parity (#223).
+- **CLI send dry-run and wait-reply handling:** Fixed `agentelegraph send --dry-run` card rendering, `--wait-reply` fallback behavior, and filter guards (#228).
+- **Antigravity PTY shutdown and cancel flush:** Fixed the Antigravity PTY `SIGTERM` `--continue` deadlock, flushed cancel HTTP requests on exit, and guarded prompt origin handling (#229).
+- **Session ownership epochs and activity refresh:** Enforced session ownership epochs to prevent stale-session takeover while refreshing live activity and auth checks (#230).
+- **MCP proxy reconnect hardening:** Hardened `agentelegraph mcp-proxy` reconnect flows, startup configuration handling, and credential injection (#231).
+- **Alert spoofing defense, query redaction, and pagination:** Blocked alert spoofing, enforced `include_body: false` redaction in queries, and switched `since_id` pagination to primary-key seek queries (#232).
+- **MCP stream cleanup, DELETE ownership, and push channel safety:** Cleaned up dropped `/mcp` streams promptly, enforced owner checks on `DELETE /mcp`, and hardened push channel safety (#233).
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -58,6 +83,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.2.1]: https://github.com/nhooey/agentelegraph/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nhooey/agentelegraph/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nhooey/agentelegraph/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nhooey/agentelegraph/releases/tag/v0.1.0
