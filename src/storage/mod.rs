@@ -14,6 +14,12 @@ use crate::core::{
     SessionRecord, SessionSecret, TimestampMs,
 };
 
+/// Default TTL in seconds after which detached `mcp_sessions` rows are pruned.
+pub const DEFAULT_DETACHED_MCP_SESSION_TTL_SECONDS: u64 = 3600;
+
+/// Default maximum number of detached `mcp_sessions` rows retained before evicting the oldest.
+pub const DEFAULT_MAX_DETACHED_MCP_SESSIONS: usize = 1024;
+
 /// Persisted Streamable HTTP MCP transport session state used to transparently
 /// restore `Mcp-Session-Id` connections across broker restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +336,23 @@ pub trait BrokerStore: Send {
     ) -> Result<(), StorageError>;
 
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError>;
+
+    /// Counts persisted `mcp_sessions` rows bound to `(session_id, session_epoch)`.
+    fn count_mcp_sessions_for_binding(
+        &self,
+        session_id: &SessionId,
+        session_epoch: u64,
+    ) -> Result<usize, StorageError>;
+
+    /// Prunes detached `mcp_sessions` rows (unbound or referencing a missing/exited/superseded
+    /// session) older than `ttl_seconds` relative to `now`, then evicts the oldest remaining
+    /// detached rows beyond `max_detached`.
+    fn prune_detached_mcp_sessions(
+        &mut self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+        max_detached: usize,
+    ) -> Result<usize, StorageError>;
 }
 
 /// In-memory fake backed directly by the pure `BrokerState` for fast unit tests.
@@ -585,6 +608,11 @@ impl BrokerStore for InMemoryStore {
                 updated_at_ms: session.updated_at_ms,
             },
         );
+        let _ = self.prune_detached_mcp_sessions(
+            session.updated_at_ms,
+            DEFAULT_DETACHED_MCP_SESSION_TTL_SECONDS,
+            DEFAULT_MAX_DETACHED_MCP_SESSIONS,
+        )?;
         Ok(())
     }
 
@@ -606,5 +634,67 @@ impl BrokerStore for InMemoryStore {
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
         self.mcp_sessions.remove(mcp_session_id);
         Ok(())
+    }
+
+    fn count_mcp_sessions_for_binding(
+        &self,
+        session_id: &SessionId,
+        session_epoch: u64,
+    ) -> Result<usize, StorageError> {
+        Ok(self
+            .mcp_sessions
+            .values()
+            .filter(|stored| {
+                stored.bound_session_id.as_ref() == Some(session_id)
+                    && stored.session_epoch == session_epoch
+            })
+            .count())
+    }
+
+    fn prune_detached_mcp_sessions(
+        &mut self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+        max_detached: usize,
+    ) -> Result<usize, StorageError> {
+        let cutoff = now.saturating_sub_secs(ttl_seconds);
+        let is_detached = |stored: &StoredMcpSession, state: &BrokerState| -> bool {
+            let Some(ref bound_id) = stored.bound_session_id else {
+                return true;
+            };
+            !state.sessions.get(bound_id).is_some_and(|session| {
+                session.session_epoch == stored.session_epoch && session.exited_at.is_none()
+            })
+        };
+
+        let mut removed = 0usize;
+        let expired_keys: Vec<String> = self
+            .mcp_sessions
+            .iter()
+            .filter(|(_, stored)| is_detached(stored, &self.state) && stored.updated_at_ms < cutoff)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_keys {
+            if self.mcp_sessions.remove(&key).is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+
+        let mut remaining_detached: Vec<(TimestampMs, String)> = self
+            .mcp_sessions
+            .iter()
+            .filter(|(_, stored)| is_detached(stored, &self.state))
+            .map(|(k, stored)| (stored.updated_at_ms, k.clone()))
+            .collect();
+        if remaining_detached.len() > max_detached {
+            // Sort newest first; evict everything past `max_detached`.
+            remaining_detached.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, key) in remaining_detached.into_iter().skip(max_detached) {
+                if self.mcp_sessions.remove(&key).is_some() {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+        Ok(removed)
     }
 }

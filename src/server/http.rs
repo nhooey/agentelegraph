@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRef, FromRequest, Path, RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
@@ -13,6 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::Stream;
 use rmcp::model::InitializeRequestParams;
 use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
 use rmcp::transport::streamable_http_server::session::store::{
@@ -35,13 +39,17 @@ use crate::protocol::http::{
     Query as BrokerQuery, RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest,
     UpdateMessageStatusRequest, WaitForMessageRequest,
 };
-use crate::server::mcp::{BrokerMcpHandler, McpSessionCancellations};
+use crate::server::mcp::{BrokerMcpHandler, McpRequestCancelToken, McpSessionCancellations};
 use crate::storage::{StorageError, StoredMcpSession};
 use crate::util::now_unix_ms;
 
 /// Interval between SSE comment keep-alive frames (`:\n\n`) on both `GET /mcp`
 /// and long-running `POST /mcp` (`wait`) streams.
 pub const DEFAULT_SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// Grace window after the last `GET /mcp` SSE stream for an `Mcp-Session-Id` drops
+/// before retiring that connection's `ClaudeMcpChannel` push subscriber.
+pub const DEFAULT_SSE_DROP_GRACE_WINDOW: Duration = Duration::from_millis(500);
 
 /// Maximum allowed HTTP request body size across all routes, including `/mcp` (512 KiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
@@ -533,16 +541,17 @@ fn build_router_with_shutdown(
         Arc::new(build_session_manager()),
         mcp_server_config,
     );
-    let delete_state = McpDeleteState {
+    let lifecycle_state = McpLifecycleState {
         cancellations: session_cancellations,
         broker: broker.clone(),
+        streams: McpStreamTracker::new(DEFAULT_SSE_DROP_GRACE_WINDOW),
     };
     let mcp_router =
         Router::new()
             .fallback_service(mcp_service)
             .layer(middleware::from_fn_with_state(
-                delete_state,
-                cancel_waiters_on_mcp_delete,
+                lifecycle_state,
+                mcp_lifecycle_middleware,
             ));
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -585,39 +594,278 @@ fn build_router_with_shutdown(
 }
 
 #[derive(Clone)]
-struct McpDeleteState {
+struct McpLifecycleState {
     cancellations: McpSessionCancellations,
     broker: BrokerService,
+    streams: McpStreamTracker,
 }
 
-async fn cancel_waiters_on_mcp_delete(
-    State(state): State<McpDeleteState>,
-    request: Request,
+#[derive(Clone)]
+struct McpStreamTracker {
+    inner: Arc<Mutex<BTreeMap<String, McpStreamEntry>>>,
+    grace_window: Duration,
+}
+
+struct McpStreamEntry {
+    active_get_streams: usize,
+    pending_cleanup: Option<(u64, CancellationToken)>,
+    next_cleanup_id: u64,
+}
+
+impl McpStreamTracker {
+    fn new(grace_window: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            grace_window,
+        }
+    }
+
+    fn on_get_stream_open(&self, mcp_session_id: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard
+            .entry(mcp_session_id.to_owned())
+            .or_insert(McpStreamEntry {
+                active_get_streams: 0,
+                pending_cleanup: None,
+                next_cleanup_id: 0,
+            });
+        entry.active_get_streams = entry.active_get_streams.saturating_add(1);
+        if let Some((_, token)) = entry.pending_cleanup.take() {
+            token.cancel();
+        }
+    }
+
+    fn cancel_cleanup(&self, mcp_session_id: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut entry) = guard.remove(mcp_session_id)
+            && let Some((_, token)) = entry.pending_cleanup.take()
+        {
+            token.cancel();
+        }
+    }
+
+    fn on_get_stream_drop(&self, mcp_session_id: String, broker: BrokerService) {
+        let scheduled = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&mcp_session_id) {
+                entry.active_get_streams = entry.active_get_streams.saturating_sub(1);
+                if entry.active_get_streams == 0 {
+                    entry.next_cleanup_id = entry.next_cleanup_id.wrapping_add(1);
+                    let cleanup_id = entry.next_cleanup_id;
+                    let token = CancellationToken::new();
+                    if let Some((_, prev)) =
+                        entry.pending_cleanup.replace((cleanup_id, token.clone()))
+                    {
+                        prev.cancel();
+                    }
+                    Some((cleanup_id, token))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((cleanup_id, token)) = scheduled {
+            let tracker = self.clone();
+            let grace_window = self.grace_window;
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    () = tokio::time::sleep(grace_window) => {}
+                }
+                if tracker.take_if_idle(&mcp_session_id, cleanup_id) {
+                    let removed = broker.unregister_claude_channel_by_mcp_session(&mcp_session_id);
+                    if !removed.is_empty() {
+                        tracing::debug!(
+                            mcp_session_id = mcp_session_id.as_str(),
+                            sessions = ?removed,
+                            "retired disconnected Claude MCP push channel after grace window"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    fn take_if_idle(&self, mcp_session_id: &str, cleanup_id: u64) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_remove = guard.get(mcp_session_id).is_some_and(|entry| {
+            entry.active_get_streams == 0
+                && entry
+                    .pending_cleanup
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == cleanup_id)
+        });
+        if should_remove {
+            guard.remove(mcp_session_id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct DropTrackingStream<F: FnOnce() + Send + Unpin + 'static> {
+    inner: BodyDataStream,
+    only_if_incomplete: bool,
+    completed: bool,
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce() + Send + Unpin + 'static> DropTrackingStream<F> {
+    fn on_any_drop(inner: Body, on_drop: F) -> Self {
+        Self {
+            inner: inner.into_data_stream(),
+            only_if_incomplete: false,
+            completed: false,
+            on_drop: Some(on_drop),
+        }
+    }
+
+    fn on_aborted_drop(inner: Body, on_drop: F) -> Self {
+        let completed = inner.is_end_stream();
+        Self {
+            inner: inner.into_data_stream(),
+            only_if_incomplete: true,
+            completed,
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<F: FnOnce() + Send + Unpin + 'static> Drop for DropTrackingStream<F> {
+    fn drop(&mut self) {
+        if (!self.only_if_incomplete || !self.completed)
+            && let Some(on_drop) = self.on_drop.take()
+        {
+            on_drop();
+        }
+    }
+}
+
+impl<F: FnOnce() + Send + Unpin + 'static> Stream for DropTrackingStream<F> {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            this.completed = true;
+        }
+        poll
+    }
+}
+
+struct PreResponseCancelGuard {
+    token: Option<CancellationToken>,
+}
+
+impl PreResponseCancelGuard {
+    const fn armed(token: CancellationToken) -> Self {
+        Self { token: Some(token) }
+    }
+
+    fn disarm(&mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for PreResponseCancelGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+    }
+}
+
+fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok())
+        .is_some_and(|raw| {
+            raw.trim()
+                .get(.."text/event-stream".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+async fn mcp_lifecycle_middleware(
+    State(state): State<McpLifecycleState>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let delete_mcp_session_id = if request.method() == Method::DELETE {
-        request
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|val| val.to_str().ok())
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    if let Some(ref mcp_session_id) = delete_mcp_session_id {
-        state.cancellations.cancel_session(mcp_session_id);
+    let method = request.method().clone();
+    let mcp_session_id = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|val| val.to_str().ok())
+        .map(str::to_owned);
+
+    match method {
+        Method::DELETE => {
+            if let Some(ref mcp_session_id) = mcp_session_id {
+                state.cancellations.cancel_session(mcp_session_id);
+                state.streams.cancel_cleanup(mcp_session_id);
+            }
+            // `rmcp`'s `handle_delete` invokes `BrokerMcpSessionStore::delete` once; do not
+            // duplicate `broker.delete_mcp_session` here.
+            next.run(request).await
+        }
+        Method::GET => {
+            let response = next.run(request).await;
+            if let Some(mcp_id) = mcp_session_id
+                && response.status().is_success()
+            {
+                state.streams.on_get_stream_open(&mcp_id);
+                let streams = state.streams.clone();
+                let broker = state.broker.clone();
+                return response.map(|body| {
+                    Body::from_stream(DropTrackingStream::on_any_drop(body, move || {
+                        streams.on_get_stream_drop(mcp_id, broker);
+                    }))
+                });
+            }
+            response
+        }
+        Method::POST => {
+            if mcp_session_id.is_some() {
+                let req_cancel = CancellationToken::new();
+                request
+                    .extensions_mut()
+                    .insert(McpRequestCancelToken(req_cancel.clone()));
+                let mut pre_guard = PreResponseCancelGuard::armed(req_cancel.clone());
+                let response = next.run(request).await;
+                pre_guard.disarm();
+                if response.status().is_success()
+                    && is_event_stream_content_type(response.headers())
+                {
+                    return response.map(|body| {
+                        Body::from_stream(DropTrackingStream::on_aborted_drop(body, move || {
+                            req_cancel.cancel();
+                        }))
+                    });
+                }
+                return response;
+            }
+            next.run(request).await
+        }
+        _ => next.run(request).await,
     }
-    let response = next.run(request).await;
-    if let Some(ref mcp_session_id) = delete_mcp_session_id
-        && let Err(err) = state.broker.delete_mcp_session(mcp_session_id).await
-    {
-        tracing::warn!(
-            mcp_session_id = mcp_session_id.as_str(),
-            error = %err,
-            "failed to clean up deleted MCP session"
-        );
-    }
-    response
 }
 
 /// Runs the HTTP server on `listener` until `shutdown` completes.
@@ -730,6 +978,12 @@ where
 async fn healthz_handler(
     State(broker): State<BrokerService>,
 ) -> (StatusCode, Json<HealthResponse>) {
+    if broker.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse::degraded("broker shutting down".to_owned())),
+        );
+    }
     match broker.health_metrics().await {
         Ok(metrics) => (
             StatusCode::OK,

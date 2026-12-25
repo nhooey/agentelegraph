@@ -9,6 +9,7 @@ use crate::core::{SessionId, normalize_optional_text};
 #[derive(Debug)]
 struct ActiveWaiter {
     generation: u64,
+    owner_mcp_session_id: Option<String>,
     notify: Arc<Notify>,
     cancel: CancellationToken,
 }
@@ -16,6 +17,7 @@ struct ActiveWaiter {
 #[derive(Debug)]
 struct ActiveReplyWaiter {
     id: u64,
+    owner_mcp_session_id: Option<String>,
     expected_peer: SessionId,
     expected_thread_id: Option<String>,
     notify: Arc<Notify>,
@@ -124,6 +126,16 @@ impl WakeupHub {
     /// Registers a new active waiter for `session_id`, cancelling any previously
     /// registered waiter for the same session.
     pub fn register_waiter(&self, session_id: &SessionId) -> WaiterGuard {
+        self.register_waiter_with_owner(session_id, None)
+    }
+
+    /// Registers a new active waiter for `session_id` tagged with an optional owning
+    /// `Mcp-Session-Id`, cancelling any previously registered waiter for the same session.
+    pub fn register_waiter_with_owner(
+        &self,
+        session_id: &SessionId,
+        owner_mcp_session_id: Option<String>,
+    ) -> WaiterGuard {
         let notifier = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let (generation, previous) = {
@@ -137,6 +149,7 @@ impl WakeupHub {
                 session_id.clone(),
                 ActiveWaiter {
                     generation,
+                    owner_mcp_session_id,
                     notify: Arc::clone(&notifier),
                     cancel: cancel.clone(),
                 },
@@ -168,6 +181,18 @@ impl WakeupHub {
         expected_peer: &SessionId,
         expected_thread_id: Option<&str>,
     ) -> ReplyWaiterGuard {
+        self.register_reply_waiter_with_owner(sender, expected_peer, expected_thread_id, None)
+    }
+
+    /// Registers a non-superseding scoped reply waiter for `sender` tagged with an optional
+    /// owning `Mcp-Session-Id`.
+    pub fn register_reply_waiter_with_owner(
+        &self,
+        sender: &SessionId,
+        expected_peer: &SessionId,
+        expected_thread_id: Option<&str>,
+        owner_mcp_session_id: Option<String>,
+    ) -> ReplyWaiterGuard {
         let notifier = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let normalized_thread = normalize_optional_text(expected_thread_id);
@@ -184,6 +209,7 @@ impl WakeupHub {
                 .or_default()
                 .push(ActiveReplyWaiter {
                     id,
+                    owner_mcp_session_id,
                     expected_peer: expected_peer.clone(),
                     expected_thread_id: normalized_thread,
                     notify: Arc::clone(&notifier),
@@ -265,6 +291,51 @@ impl WakeupHub {
         cancelled
     }
 
+    /// Cancels any active waiter or scoped reply waiters for `session_id` that are owned by
+    /// `mcp_session_id`, leaving waiters owned by other connections untouched.
+    pub fn cancel_waiter_if_owner(&self, session_id: &SessionId, mcp_session_id: &str) -> bool {
+        let (removed_waiter, removed_reply_waiters) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed_waiter = if state
+                .waiters
+                .get(session_id)
+                .is_some_and(|w| w.owner_mcp_session_id.as_deref() == Some(mcp_session_id))
+            {
+                state.waiters.remove(session_id)
+            } else {
+                None
+            };
+            let mut removed_replies = Vec::new();
+            if let Some(entries) = state.reply_waiters.get_mut(session_id) {
+                let mut i = 0;
+                while i < entries.len() {
+                    if entries[i].owner_mcp_session_id.as_deref() == Some(mcp_session_id) {
+                        removed_replies.push(entries.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if entries.is_empty() {
+                    state.reply_waiters.remove(session_id);
+                }
+            }
+            (removed_waiter, removed_replies)
+        };
+        let mut cancelled = false;
+        if let Some(waiter) = removed_waiter {
+            waiter.cancel.cancel();
+            cancelled = true;
+        }
+        for reply_waiter in removed_reply_waiters {
+            reply_waiter.cancel.cancel();
+            cancelled = true;
+        }
+        cancelled
+    }
+
     /// Cancels all active waiters and scoped reply waiters across all sessions,
     /// returning the number cancelled.
     pub fn cancel_all_waiters(&self) -> usize {
@@ -290,13 +361,18 @@ impl WakeupHub {
         count
     }
 
-    /// Returns `true` when `session_id` currently has an active parked `wait_for_message` listener.
+    /// Returns `true` when `session_id` currently has an active parked `wait_for_message`
+    /// listener or scoped `wait_reply_seconds` reply waiter.
     pub fn has_active_waiter(&self, session_id: &SessionId) -> bool {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.waiters.contains_key(session_id)
+            || state
+                .reply_waiters
+                .get(session_id)
+                .is_some_and(|entries| entries.iter().any(|entry| !entry.cancel.is_cancelled()))
     }
 
     /// Returns the number of currently parked `wait_for_message` listeners across all sessions.
@@ -308,13 +384,20 @@ impl WakeupHub {
         state.waiters.len()
     }
 
-    /// Returns a snapshot of all session IDs currently holding an active parked `wait_for_message` listener.
+    /// Returns a snapshot of all session IDs currently holding an active parked
+    /// `wait_for_message` listener or scoped `wait_reply_seconds` reply waiter.
     pub fn active_waiter_ids(&self) -> BTreeSet<SessionId> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.waiters.keys().cloned().collect()
+        let mut ids: BTreeSet<SessionId> = state.waiters.keys().cloned().collect();
+        for (session_id, entries) in &state.reply_waiters {
+            if entries.iter().any(|entry| !entry.cancel.is_cancelled()) {
+                ids.insert(session_id.clone());
+            }
+        }
+        ids
     }
 
     /// Wakes the active waiter for `session_id`, if one is currently parked.
@@ -570,5 +653,41 @@ mod tests {
         assert!(reply_after.token().is_cancelled());
         drop(general);
         drop(reply_after);
+    }
+
+    #[test]
+    fn reply_waiters_count_in_active_waiters_and_cancel_if_owner_is_scoped() {
+        let hub = WakeupHub::new();
+        let sender = SessionId::parse("sender-only-reply").unwrap();
+        let peer = SessionId::parse("peer-a").unwrap();
+
+        let reply_guard = hub.register_reply_waiter_with_owner(
+            &sender,
+            &peer,
+            Some("t1"),
+            Some("mcp-reply".to_owned()),
+        );
+        assert!(hub.has_active_waiter(&sender));
+        assert_eq!(hub.active_waiter_ids(), BTreeSet::from([sender.clone()]));
+
+        // Stale owner cannot cancel the active reply waiter.
+        assert!(!hub.cancel_waiter_if_owner(&sender, "mcp-stale"));
+        assert!(!reply_guard.token().is_cancelled());
+        assert!(hub.has_active_waiter(&sender));
+
+        // Matching owner cancels only its own reply waiter.
+        assert!(hub.cancel_waiter_if_owner(&sender, "mcp-reply"));
+        assert!(reply_guard.token().is_cancelled());
+        assert!(!hub.has_active_waiter(&sender));
+        assert!(hub.active_waiter_ids().is_empty());
+        drop(reply_guard);
+
+        // Same owner scoping for general wait_for_message listeners.
+        let waiter = hub.register_waiter_with_owner(&sender, Some("mcp-live".to_owned()));
+        assert!(!hub.cancel_waiter_if_owner(&sender, "mcp-stale"));
+        assert!(!waiter.token().is_cancelled());
+        assert!(hub.cancel_waiter_if_owner(&sender, "mcp-live"));
+        assert!(waiter.token().is_cancelled());
+        drop(waiter);
     }
 }

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - http-middleware-and-cancel-auth
   - unified-credential-store-and-patcher

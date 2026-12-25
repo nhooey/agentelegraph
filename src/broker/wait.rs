@@ -155,6 +155,33 @@ impl BrokerService {
         F: FnOnce(SessionId, u64) -> Fut,
         Fut: Future<Output = ()>,
     {
+        self.wait_for_message_with_on_bind_and_owner(
+            params,
+            bound_session,
+            peer,
+            cancel,
+            None,
+            on_bind,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::wait_for_message_with_on_bind`] that also tags the registered
+    /// `WakeupHub` waiter (and any auto-registered Claude channel driver) with the owning
+    /// `Mcp-Session-Id`.
+    pub async fn wait_for_message_with_on_bind_and_owner<F, Fut>(
+        &self,
+        params: WaitForMessageParams,
+        bound_session: Option<&(SessionId, u64)>,
+        peer: Option<Peer<RoleServer>>,
+        cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
+        on_bind: F,
+    ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError>
+    where
+        F: FnOnce(SessionId, u64) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let ((session_id, session_epoch), echo_rendered, auto_secret) =
             match WaitAuthPlan::plan(bound_session, &params) {
                 WaitAuthPlan::Bound => {
@@ -172,7 +199,7 @@ impl BrokerService {
                     let vendor = params.vendor.unwrap_or_default();
                     let workspace = params.workspace.unwrap_or_default();
                     let reg = self
-                        .register(
+                        .register_with_mcp_session(
                             RegisterParams {
                                 session_id: params.session_id,
                                 vendor,
@@ -186,6 +213,7 @@ impl BrokerService {
                             },
                             None,
                             peer,
+                            mcp_session_id,
                         )
                         .await?
                         .data;
@@ -224,7 +252,7 @@ impl BrokerService {
                         let vendor = params.vendor.unwrap_or_default();
                         let workspace = params.workspace.unwrap_or_default();
                         let reg = self
-                            .register(
+                            .register_with_mcp_session(
                                 RegisterParams {
                                     session_id: Some(missing.as_str().to_owned()),
                                     vendor,
@@ -238,6 +266,7 @@ impl BrokerService {
                                 },
                                 None,
                                 peer,
+                                mcp_session_id,
                             )
                             .await?
                             .data;
@@ -283,7 +312,9 @@ impl BrokerService {
             ));
         }
 
-        let waiter = self.hub.register_waiter(&session_id);
+        let waiter = self
+            .hub
+            .register_waiter_with_owner(&session_id, mcp_session_id.map(str::to_owned));
         let notifier = waiter.notifier();
         let superseded = waiter.token();
         let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);

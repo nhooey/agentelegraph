@@ -279,6 +279,23 @@ impl BrokerStore for SqliteStore {
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
         self.delete_mcp_session_sql(mcp_session_id)
     }
+
+    fn count_mcp_sessions_for_binding(
+        &self,
+        session_id: &SessionId,
+        session_epoch: u64,
+    ) -> Result<usize, StorageError> {
+        self.count_mcp_sessions_for_binding_sql(session_id, session_epoch)
+    }
+
+    fn prune_detached_mcp_sessions(
+        &mut self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+        max_detached: usize,
+    ) -> Result<usize, StorageError> {
+        self.prune_detached_mcp_sessions_sql(now, ttl_seconds, max_detached)
+    }
 }
 
 #[cfg(unix)]

@@ -23,6 +23,17 @@ impl BrokerService {
         bound_session: Option<&(SessionId, u64)>,
         peer: Option<Peer<RoleServer>>,
     ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
+        self.register_with_mcp_session(params, bound_session, peer, None)
+            .await
+    }
+
+    pub async fn register_with_mcp_session(
+        &self,
+        params: RegisterParams,
+        bound_session: Option<&(SessionId, u64)>,
+        peer: Option<Peer<RoleServer>>,
+        mcp_session_id: Option<&str>,
+    ) -> Result<CommandEnvelope<RegisterResponse>, BrokerError> {
         let raw_id = params
             .session_id
             .filter(|s| !s.trim().is_empty())
@@ -119,8 +130,11 @@ impl BrokerService {
 
         if supports_claude_channel {
             if let Some(peer) = peer {
-                self.channels
-                    .register(session_id, PushDriver::ClaudeMcpChannel(peer));
+                let _ = self.channels.register_with_owner(
+                    session_id,
+                    mcp_session_id.map(str::to_owned),
+                    PushDriver::ClaudeMcpChannel(peer),
+                );
             }
         } else {
             self.channels
