@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 13 Security and reliability hardening/http-middleware-and-cancel-auth
 touches:
   - src/cli/daemon/serve.rs
   - src/cli/config/setup.rs

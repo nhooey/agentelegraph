@@ -4,7 +4,6 @@ needs:
   - display-and-awareness-escaping
   - in-memory-query-and-differential-oracle
   - nix-config-serve-and-setup-parity
-  - 13 Security and reliability hardening/cli-send-reply-and-dry-run
 touches:
   - src/cli/args.rs
   - src/cli/mod.rs

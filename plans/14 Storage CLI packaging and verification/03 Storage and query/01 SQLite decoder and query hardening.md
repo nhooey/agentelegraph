@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 13 Security and reliability hardening/stream-drop-and-channel-safety
 touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs

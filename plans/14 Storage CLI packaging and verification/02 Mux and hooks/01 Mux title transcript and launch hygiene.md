@@ -1,7 +1,5 @@
 ---
 state: proposed
-needs:
-  - 13 Security and reliability hardening/pre-reg-and-hook-hardening
 touches:
   - src/launch/mux_title.rs
   - src/cli/harness/session_title.rs
