@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentelegraph"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agentelegraph-workarounds-antigravity",
  "anstyle-parse",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agentelegraph-workarounds-antigravity"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
