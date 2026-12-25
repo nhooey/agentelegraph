@@ -5,15 +5,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use agentelegraph::broker::BrokerService;
+use agentelegraph::broker::{BrokerOptions, BrokerService, ManualClock};
 use agentelegraph::channels::{PushDriver, PushDriverKind};
 use agentelegraph::config::{FlagOverrides, load_config};
-use agentelegraph::core::{RecipientStatus, SessionFilter, SessionId};
+use agentelegraph::core::{RecipientStatus, SessionFilter, SessionId, TimestampMs};
 use agentelegraph::hooks::antigravity::record_registration_credentials;
 use agentelegraph::protocol::mcp::{RegisterParams, SendMessageParams, WaitForMessageParams};
 use agentelegraph::server::build_router;
@@ -388,4 +391,163 @@ async fn push_bridge_cli_delivers_via_mock_agentapi_and_exits_cleanly_when_missi
     assert_eq!(manifest["restart_policy"], "on-failure");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn wait_reply_seconds_counts_active_waiter_and_hands_off_late_reply_to_push_channel() {
+    let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    let clock = Arc::new(ManualClock::new(TimestampMs::new(10_000).unwrap()));
+    let options = BrokerOptions::new(config.sessions, config.display)
+        .with_clock(clock)
+        .with_timing_dir(None);
+    let broker =
+        BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options);
+
+    let sender_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender-push".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let non_push_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender-reply-only".to_owned()),
+                vendor: "antigravity".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let worker_reg = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-peer".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    // 1. A session parked ONLY in `wait_reply_seconds` (with no general waiter and no push
+    //    channel) must report `has_active_listener == true` and appear in `active_listeners()`.
+    let reply_only_id = SessionId::parse("sender-reply-only").unwrap();
+    assert!(!broker.has_active_listener(&reply_only_id));
+    let cancel_reply_only = CancellationToken::new();
+    let broker_for_wait = broker.clone();
+    let secret_for_wait = non_push_reg.session_secret.clone();
+    let cancel_for_task = cancel_reply_only.clone();
+    let wait_handle = tokio::spawn(async move {
+        broker_for_wait
+            .send_message_with_cancel(
+                SendMessageParams {
+                    from_session: Some("sender-reply-only".to_owned()),
+                    to_session: Some("worker-peer".to_owned()),
+                    thread_id: Some("t-liveness".to_owned()),
+                    body: "waiting for reply".to_owned(),
+                    wait_reply_seconds: Some(30),
+                    session_secret: Some(secret_for_wait),
+                    ..SendMessageParams::default()
+                },
+                None,
+                cancel_for_task,
+            )
+            .await
+            .unwrap()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !broker.has_active_listener(&reply_only_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reply waiter must register as active listener"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(broker.active_listeners().contains(&reply_only_id));
+    cancel_reply_only.cancel();
+    let cancelled_resp = wait_handle.await.unwrap();
+    assert!(cancelled_resp.data.reply.is_none());
+    assert!(!broker.has_active_listener(&reply_only_id));
+
+    // 2. When `wait_reply_seconds` exits without claiming a matching reply (e.g. cancelled at the
+    //    boundary), any unclaimed pending matching reply is handed off to `PushChannelRegistry`.
+    let sender_id = SessionId::parse("sender-push").unwrap();
+    // Enqueue two replies at the same ManualClock timestamp BEFORE registering the push channel so
+    // they start unclaimed in SQLite, simulating replies that skipped push due to `woke_reply`.
+    for body in ["Late reply 1", "Late reply 2"] {
+        broker
+            .send_message(
+                SendMessageParams {
+                    from_session: Some("worker-peer".to_owned()),
+                    to_session: Some("sender-push".to_owned()),
+                    thread_id: Some("t-handoff".to_owned()),
+                    body: body.to_owned(),
+                    session_secret: Some(worker_reg.session_secret.clone()),
+                    ..SendMessageParams::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (tx, mut rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(sender_id, PushDriver::LocalEventBridge(tx));
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let resp = broker
+        .send_message_with_cancel(
+            SendMessageParams {
+                from_session: Some("sender-push".to_owned()),
+                to_session: Some("worker-peer".to_owned()),
+                thread_id: Some("t-handoff".to_owned()),
+                body: "Question before cancel".to_owned(),
+                wait_reply_seconds: Some(5),
+                session_secret: Some(sender_reg.session_secret),
+                ..SendMessageParams::default()
+            },
+            None,
+            pre_cancelled,
+        )
+        .await
+        .unwrap();
+    assert!(resp.data.reply.is_none());
+    assert!(!resp.data.reply_timed_out);
+
+    let pushed_first = tokio::time::timeout(Duration::from_millis(250), rx.recv())
+        .await
+        .expect("first late reply must be handed off to PushChannelRegistry on non-Received exit")
+        .expect("event bridge channel must stay open");
+    let pushed_second = tokio::time::timeout(Duration::from_millis(250), rx.recv())
+        .await
+        .expect("second late reply must be handed off in chronological order")
+        .expect("event bridge channel must stay open");
+    assert_eq!(pushed_first.message.body, "Late reply 1");
+    assert_eq!(pushed_second.message.body, "Late reply 2");
 }

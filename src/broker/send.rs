@@ -6,13 +6,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
 use crate::core::{
-    ClientVendor, CommandEnvelope, DomainError, IdempotencyKey, MAX_QUERY_LIMIT, MessageBody,
-    MessageId, MessageRecord, MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus,
-    RegisterInput, RegisterMode, RenderTarget, SendMessageInput, SendTarget, SessionFilter,
-    SessionId, TimestampMs, check_recipient_count_guard, evaluate_broadcast_send,
-    evaluate_direct_send, format_inbound_message_with_style, format_multi_message_with_style,
+    ClientVendor, CommandEnvelope, DeliveryStatus, DomainError, IdempotencyKey, MAX_HISTORY_LIMIT,
+    MAX_QUERY_LIMIT, MessageBody, MessageHistoryQuery, MessageId, MessageRecord,
+    MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus, RegisterInput,
+    RegisterMode, RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId,
+    TimestampMs, check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
+    format_inbound_message_with_style, format_multi_message_with_style,
     format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
-    resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
+    normalize_optional_text, resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
     validate_idempotency_key, validate_user_message_metadata, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
@@ -95,6 +96,19 @@ impl BrokerService {
         bound_session: Option<&(SessionId, u64)>,
         cancel: CancellationToken,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
+        self.send_message_with_cancel_and_owner(params, bound_session, cancel, None)
+            .await
+    }
+
+    /// Sends a message with an explicit [`CancellationToken`] and optional owning `Mcp-Session-Id`
+    /// for any scoped `wait_reply_seconds` waiter.
+    pub async fn send_message_with_cancel_and_owner(
+        &self,
+        params: SendMessageParams,
+        bound_session: Option<&(SessionId, u64)>,
+        cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
                 bound_session,
@@ -146,6 +160,7 @@ impl BrokerService {
                         now,
                     },
                     cancel,
+                    mcp_session_id,
                 )
                 .await
             }
@@ -178,6 +193,7 @@ impl BrokerService {
         &self,
         request: SendSingleRequest,
         cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let SendSingleRequest {
             from_session,
@@ -291,10 +307,11 @@ impl BrokerService {
         // Register our scoped reply waiter BEFORE waking the recipient so an immediate reply
         // routes directly to this synchronous call instead of racing a parked background listener.
         let reply_waiter = wait_reply_duration.map(|_| {
-            self.hub.register_reply_waiter(
+            self.hub.register_reply_waiter_with_owner(
                 &message.from_session,
                 &message.to_session,
                 message.thread_id.as_deref(),
+                mcp_session_id.map(str::to_owned),
             )
         });
 
@@ -427,7 +444,48 @@ impl BrokerService {
                 if !matches!(outcome, ReplyWaitOutcome::Received(_)) {
                     // Poke any parked general listener in case a reply arrived right at the
                     // timeout/cancellation boundary and skipped waking the general waiter.
-                    self.hub.notify(&message.from_session);
+                    let another_reply_waiter = self.hub.notify_reply_waiters(
+                        &message.from_session,
+                        &message.to_session,
+                        message.thread_id.as_deref(),
+                    );
+                    if !another_reply_waiter {
+                        self.hub.notify(&message.from_session);
+                        if self.channels.has_subscriber(&message.from_session) {
+                            let expected_thread =
+                                normalize_optional_text(message.thread_id.as_deref());
+                            let mut unclaimed_replies: Vec<MessageRecord> = {
+                                let store = self.store.lock().await;
+                                store
+                                    .list_messages(&MessageHistoryQuery {
+                                        caller_session: message.from_session.clone(),
+                                        peer: Some(message.to_session.clone()),
+                                        thread_id: expected_thread.clone(),
+                                        since_id: None,
+                                        limit: MAX_HISTORY_LIMIT,
+                                    })?
+                                    .into_iter()
+                                    .filter(|candidate| {
+                                        candidate.to_session == message.from_session
+                                            && candidate.from_session == message.to_session
+                                            && matches!(candidate.status, DeliveryStatus::Pending)
+                                            && candidate.created_at >= message.created_at
+                                            && expected_thread.as_deref().is_none_or(|t| {
+                                                normalize_optional_text(
+                                                    candidate.thread_id.as_deref(),
+                                                )
+                                                .as_deref()
+                                                    == Some(t)
+                                            })
+                                    })
+                                    .collect()
+                            };
+                            unclaimed_replies.sort_by_key(|reply| reply.id);
+                            for reply in &unclaimed_replies {
+                                let _ = self.channels.push_message(reply).await;
+                            }
+                        }
+                    }
                 }
                 outcome
             }

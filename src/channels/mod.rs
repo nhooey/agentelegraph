@@ -104,25 +104,58 @@ pub type ChannelRegistry = PushChannelRegistry;
 /// Tracks live push subscribers across transport drivers keyed by [`SessionId`].
 #[derive(Clone)]
 pub struct PushChannelRegistry {
-    subscribers: Arc<Mutex<BTreeMap<SessionId, PushDriver>>>,
+    state: Arc<Mutex<RegistryState>>,
     display_format: Arc<DisplayFormat>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    subscribers: BTreeMap<SessionId, SubscriberEntry>,
+    next_registration_id: u64,
+}
+
+struct SubscriberEntry {
+    registration_id: u64,
+    owner_mcp_session_id: Option<String>,
+    driver: PushDriver,
 }
 
 impl PushChannelRegistry {
     pub fn with_display_format(display_format: DisplayFormat) -> Self {
         Self {
-            subscribers: Arc::new(Mutex::new(BTreeMap::new())),
+            state: Arc::new(Mutex::new(RegistryState::default())),
             display_format: Arc::new(display_format),
         }
     }
 
-    /// Registers or replaces the active [`PushDriver`] for `session_id`.
+    /// Registers or replaces the active [`PushDriver`] for `session_id` without an MCP owner.
     pub fn register(&self, session_id: SessionId, driver: PushDriver) {
+        let _ = self.register_with_owner(session_id, None, driver);
+    }
+
+    /// Registers or replaces the active [`PushDriver`] for `session_id` with an optional owning
+    /// `Mcp-Session-Id`, returning the monotonic registration ID for this entry.
+    pub fn register_with_owner(
+        &self,
+        session_id: SessionId,
+        owner_mcp_session_id: Option<String>,
+        driver: PushDriver,
+    ) -> u64 {
         let mut guard = self
-            .subscribers
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(session_id, driver);
+        guard.next_registration_id = guard.next_registration_id.wrapping_add(1);
+        let registration_id = guard.next_registration_id;
+        guard.subscribers.insert(
+            session_id,
+            SubscriberEntry {
+                registration_id,
+                owner_mcp_session_id,
+                driver,
+            },
+        );
+        registration_id
     }
 
     /// Registers a Claude Code MCP channel peer for `session_id`.
@@ -133,24 +166,90 @@ impl PushChannelRegistry {
     /// Unregisters any active push driver for `session_id`.
     pub fn unregister(&self, session_id: &SessionId) -> Option<PushDriver> {
         let mut guard = self
-            .subscribers
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(session_id)
+        guard.subscribers.remove(session_id).map(|e| e.driver)
     }
 
     /// Unregisters `session_id` only if its active driver matches `kind`.
     pub fn unregister_if_kind(&self, session_id: &SessionId, kind: PushDriverKind) -> bool {
         let mut guard = self
-            .subscribers
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.get(session_id).is_some_and(|d| d.kind() == kind) {
-            guard.remove(session_id);
+        if guard
+            .subscribers
+            .get(session_id)
+            .is_some_and(|e| e.driver.kind() == kind)
+        {
+            guard.subscribers.remove(session_id);
             true
         } else {
             false
         }
+    }
+
+    /// Unregisters `session_id` only if its active entry matches the exact `registration_id`.
+    pub fn unregister_if_registration(&self, session_id: &SessionId, registration_id: u64) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .subscribers
+            .get(session_id)
+            .is_some_and(|e| e.registration_id == registration_id)
+        {
+            guard.subscribers.remove(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unregisters `session_id` only if its active entry is owned by `mcp_session_id`.
+    pub fn unregister_by_mcp_session(&self, session_id: &SessionId, mcp_session_id: &str) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .subscribers
+            .get(session_id)
+            .is_some_and(|e| e.owner_mcp_session_id.as_deref() == Some(mcp_session_id))
+        {
+            guard.subscribers.remove(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unregisters every active subscriber owned by `mcp_session_id` whose driver matches `kind`,
+    /// returning the removed session IDs.
+    pub fn unregister_by_mcp_session_and_kind(
+        &self,
+        mcp_session_id: &str,
+        kind: PushDriverKind,
+    ) -> Vec<SessionId> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matching: Vec<SessionId> = guard
+            .subscribers
+            .iter()
+            .filter(|(_, entry)| {
+                entry.owner_mcp_session_id.as_deref() == Some(mcp_session_id)
+                    && entry.driver.kind() == kind
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in &matching {
+            guard.subscribers.remove(session_id);
+        }
+        matching
     }
 
     /// Removes any active push subscriber for `session_id`.
@@ -160,33 +259,51 @@ impl PushChannelRegistry {
 
     /// Returns `true` when `session_id` has an active push subscriber on any driver.
     pub fn has_subscriber(&self, session_id: &SessionId) -> bool {
-        self.subscribers
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
             .contains_key(session_id)
+    }
+
+    /// Returns `true` when `session_id` has an active push subscriber owned by `mcp_session_id`.
+    pub fn has_subscriber_for_mcp_session(
+        &self,
+        session_id: &SessionId,
+        mcp_session_id: &str,
+    ) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
+            .get(session_id)
+            .is_some_and(|e| e.owner_mcp_session_id.as_deref() == Some(mcp_session_id))
     }
 
     /// Returns the active [`PushDriverKind`] registered for `session_id`, if any.
     pub fn subscriber_driver(&self, session_id: &SessionId) -> Option<PushDriverKind> {
-        self.subscribers
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
             .get(session_id)
-            .map(PushDriver::kind)
+            .map(|e| e.driver.kind())
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.subscribers
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
             .len()
     }
 
     /// Returns a snapshot of all session IDs currently registered on any push channel driver.
     pub fn subscriber_session_ids(&self) -> BTreeSet<SessionId> {
-        self.subscribers
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscribers
             .keys()
             .cloned()
             .collect()
@@ -194,18 +311,22 @@ impl PushChannelRegistry {
 
     /// Dispatches `message` to `message.to_session`'s active push driver, if any.
     ///
-    /// Disconnected subscribers are unregistered cleanly on send failure.
+    /// Disconnected subscribers are unregistered by their exact monotonic registration ID on send
+    /// failure so a concurrent replacement peer is never evicted.
     /// Messages remain durable in SQLite regardless of push outcome.
     pub async fn push_message(&self, message: &MessageRecord) -> PushOutcome {
-        let driver = {
+        let snapshot = {
             let guard = self
-                .subscribers
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(&message.to_session).cloned()
+            guard
+                .subscribers
+                .get(&message.to_session)
+                .map(|entry| (entry.registration_id, entry.driver.clone()))
         };
 
-        let Some(driver) = driver else {
+        let Some((registration_id, driver)) = snapshot else {
             return PushOutcome::NoSubscriber;
         };
 
@@ -225,13 +346,11 @@ impl PushChannelRegistry {
                         tracing::debug!(
                             session_id = %message.to_session,
                             driver = ?PushDriverKind::ClaudeMcpChannel,
+                            registration_id,
                             error = %err,
                             "dropping disconnected push channel subscriber"
                         );
-                        self.unregister_if_kind(
-                            &message.to_session,
-                            PushDriverKind::ClaudeMcpChannel,
-                        );
+                        self.unregister_if_registration(&message.to_session, registration_id);
                         PushOutcome::Disconnected
                     }
                 }
@@ -251,13 +370,11 @@ impl PushChannelRegistry {
                         tracing::debug!(
                             session_id = %message.to_session,
                             driver = ?PushDriverKind::AntigravityMcpChannel,
+                            registration_id,
                             error = %err,
                             "dropping disconnected push channel subscriber"
                         );
-                        self.unregister_if_kind(
-                            &message.to_session,
-                            PushDriverKind::AntigravityMcpChannel,
-                        );
+                        self.unregister_if_registration(&message.to_session, registration_id);
                         PushOutcome::Disconnected
                     }
                 }
@@ -267,20 +384,26 @@ impl PushChannelRegistry {
                     message: message.clone(),
                     formatted_content: format_channel_content(message, &self.display_format),
                 };
-                match tx.send(event).await {
+                match tx.try_send(event) {
                     Ok(()) => PushOutcome::Pushed(PushDriverKind::LocalEventBridge),
-                    Err(err) => {
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
                         tracing::debug!(
                             session_id = %message.to_session,
                             driver = ?PushDriverKind::LocalEventBridge,
-                            error = %err,
+                            registration_id,
                             "dropping disconnected local event-bridge subscriber"
                         );
-                        self.unregister_if_kind(
-                            &message.to_session,
-                            PushDriverKind::LocalEventBridge,
-                        );
+                        self.unregister_if_registration(&message.to_session, registration_id);
                         PushOutcome::Disconnected
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            session_id = %message.to_session,
+                            driver = ?PushDriverKind::LocalEventBridge,
+                            registration_id,
+                            "local event-bridge channel is full; skipping push notification (message remains durable)"
+                        );
+                        PushOutcome::NoSubscriber
                     }
                 }
             }
@@ -601,5 +724,83 @@ mod tests {
         let content = params["content"].as_str().unwrap();
         assert!(content.contains("mallory"), "content: {content}");
         assert!(!content.starts_with("⏳"), "content: {content}");
+    }
+
+    #[tokio::test]
+    async fn push_registry_registration_id_and_owner_prevent_toctou_eviction() {
+        let registry = PushChannelRegistry::with_display_format(default_display_format());
+        let target = SessionId::parse("claude-race").unwrap();
+        let msg = sample_message("claude-race");
+
+        let (tx1, rx1) = mpsc::channel(4);
+        let reg1 = registry.register_with_owner(
+            target.clone(),
+            Some("mcp-old".to_owned()),
+            PushDriver::LocalEventBridge(tx1),
+        );
+        drop(rx1);
+
+        // Concurrent replacement registers a newer driver with the same kind and a new owner.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let reg2 = registry.register_with_owner(
+            target.clone(),
+            Some("mcp-live".to_owned()),
+            PushDriver::LocalEventBridge(tx2),
+        );
+        assert!(reg2 > reg1);
+
+        // Stale registration_id and stale mcp_session_id must NOT evict the live replacement.
+        assert!(!registry.unregister_if_registration(&target, reg1));
+        assert!(!registry.unregister_by_mcp_session(&target, "mcp-old"));
+        assert!(
+            registry
+                .unregister_by_mcp_session_and_kind("mcp-old", PushDriverKind::LocalEventBridge)
+                .is_empty()
+        );
+        assert!(registry.has_subscriber_for_mcp_session(&target, "mcp-live"));
+
+        // Live replacement still receives pushed messages.
+        assert_eq!(
+            registry.push_message(&msg).await,
+            PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+        );
+        assert_eq!(rx2.recv().await.unwrap().message, msg);
+
+        // Exact owner or registration_id cleanly removes the entry.
+        assert!(registry.unregister_if_registration(&target, reg2));
+        assert!(!registry.has_subscriber(&target));
+    }
+
+    #[tokio::test]
+    async fn push_registry_stalled_local_event_bridge_does_not_block() {
+        let registry = PushChannelRegistry::with_display_format(default_display_format());
+        let target = SessionId::parse("stalled-bridge").unwrap();
+        let msg = sample_message("stalled-bridge");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        registry.register(target.clone(), PushDriver::LocalEventBridge(tx));
+
+        // First push fills the 1-slot buffer.
+        assert_eq!(
+            registry.push_message(&msg).await,
+            PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+        );
+
+        // Second push while receiver is stalled must return immediately without blocking.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            registry.push_message(&msg),
+        )
+        .await
+        .expect("push_message must not block on a full LocalEventBridge channel");
+        assert_eq!(outcome, PushOutcome::NoSubscriber);
+        assert!(registry.has_subscriber(&target));
+
+        // Once the receiver drains, subsequent pushes succeed again.
+        let _ = rx.recv().await.unwrap();
+        assert_eq!(
+            registry.push_message(&msg).await,
+            PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+        );
     }
 }

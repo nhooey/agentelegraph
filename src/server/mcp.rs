@@ -6,7 +6,8 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolsCapability,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
+use rmcp::transport::streamable_http_server::SessionRestoreMarker;
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde::Serialize;
 use tokio::sync::watch;
@@ -90,6 +91,22 @@ impl Drop for RegisterFlightGuard {
     }
 }
 
+/// Per-HTTP-request cancellation token attached to `POST /mcp` request extensions so an aborted
+/// SSE response stream cancels only its own tool call without disturbing sibling requests on the
+/// same `Mcp-Session-Id`.
+#[derive(Clone, Debug)]
+pub struct McpRequestCancelToken(pub CancellationToken);
+
+struct CancelForwardGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CancelForwardGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Tracks per-`Mcp-Session-Id` cancellation tokens for in-flight `wait` calls
 /// so `DELETE /mcp` immediately cancels and drops parked listeners instead of leaving
 /// orphaned tasks in `WakeupHub`.
@@ -106,7 +123,16 @@ impl McpSessionCancellations {
     /// Registers a fresh cancellation token for `mcp_session_id`, returning an RAII guard
     /// that removes the token when the in-flight `wait` completes or drops.
     pub fn register(&self, mcp_session_id: String) -> McpSessionCancelGuard {
-        let token = CancellationToken::new();
+        self.register_with_token(mcp_session_id, CancellationToken::new())
+    }
+
+    /// Registers an existing cancellation token for `mcp_session_id`, returning an RAII guard
+    /// that cancels and removes the token when dropped.
+    pub fn register_with_token(
+        &self,
+        mcp_session_id: String,
+        token: CancellationToken,
+    ) -> McpSessionCancelGuard {
         {
             let mut map = self
                 .tokens
@@ -247,30 +273,53 @@ impl BrokerMcpHandler {
     async fn resolve_bound_session(
         &self,
         mcp_session_id: Option<&str>,
+        peer: Option<Peer<RoleServer>>,
     ) -> Option<(SessionId, u64)> {
-        if let Some(bound) = self.current_bound_session() {
-            return Some(bound);
-        }
-        if let Some(mcp_id) = mcp_session_id
+        let bound = if let Some(bound) = self.current_bound_session() {
+            Some(bound)
+        } else if let Some(mcp_id) = mcp_session_id
             && let Ok(Some(stored)) = self.broker.load_mcp_session(mcp_id).await
             && let Some(restored) = stored.bound_session_id
         {
             self.set_bound_session(restored.clone(), stored.session_epoch);
-            return Some((restored, stored.session_epoch));
+            Some((restored, stored.session_epoch))
+        } else {
+            None
+        };
+
+        if let (Some((session_id, session_epoch)), Some(mcp_id), Some(peer)) =
+            (&bound, mcp_session_id, peer)
+            && !self
+                .broker
+                .push_channels()
+                .has_subscriber_for_mcp_session(session_id, mcp_id)
+            && let Err(err) = self
+                .broker
+                .reregister_claude_channel_if_supported(session_id, *session_epoch, mcp_id, peer)
+                .await
+        {
+            tracing::warn!(
+                mcp_session_id = mcp_id,
+                session_id = %session_id,
+                error = %err,
+                "failed to re-register Claude MCP push channel on session restore"
+            );
         }
-        None
+
+        bound
     }
 
     async fn resolve_bound_session_after_barrier(
         &self,
         mcp_session_id: Option<&str>,
+        peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
     ) -> Option<(SessionId, u64)> {
         if let Some(bound) = self.current_bound_session() {
             return Some(bound);
         }
         self.bind_barrier.wait_if_in_flight(cancel).await;
-        self.resolve_bound_session(mcp_session_id).await
+        self.resolve_bound_session(mcp_session_id, peer).await
     }
 
     async fn resolve_query_caller(
@@ -303,7 +352,7 @@ impl BrokerMcpHandler {
         tool_name: &str,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
-        peer: Option<rmcp::service::Peer<RoleServer>>,
+        peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         match tool_name {
@@ -311,10 +360,13 @@ impl BrokerMcpHandler {
                 self.handle_register(args, mcp_session_id, peer, &cancel)
                     .await
             }
-            "query" => self.handle_query(args, mcp_session_id, &cancel).await,
-            "send" => self.handle_send(args, mcp_session_id, cancel).await,
-            "revoke" => self.handle_revoke(args, mcp_session_id, &cancel).await,
-            "ack" => self.handle_ack(args, mcp_session_id, &cancel).await,
+            "query" => self.handle_query(args, mcp_session_id, peer, &cancel).await,
+            "send" => self.handle_send(args, mcp_session_id, peer, cancel).await,
+            "revoke" => {
+                self.handle_revoke(args, mcp_session_id, peer, &cancel)
+                    .await
+            }
+            "ack" => self.handle_ack(args, mcp_session_id, peer, &cancel).await,
             "wait" => self.handle_wait(args, mcp_session_id, peer, cancel).await,
             other => Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -328,7 +380,7 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
-        peer: Option<rmcp::service::Peer<RoleServer>>,
+        peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: RegisterParams = match serde_json::from_value(args) {
@@ -339,8 +391,14 @@ impl BrokerMcpHandler {
             self.bind_barrier.wait_if_in_flight(cancel).await;
         }
         let _register_guard = self.bind_barrier.begin_register();
-        let bound = self.resolve_bound_session(mcp_session_id.as_deref()).await;
-        match self.broker.register(params, bound.as_ref(), peer).await {
+        let bound = self
+            .resolve_bound_session(mcp_session_id.as_deref(), None)
+            .await;
+        match self
+            .broker
+            .register_with_mcp_session(params, bound.as_ref(), peer, mcp_session_id.as_deref())
+            .await
+        {
             Ok(resp) => {
                 self.persist_bound_session(
                     mcp_session_id.as_deref(),
@@ -359,6 +417,7 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
+        peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: QueryParams = match serde_json::from_value(args) {
@@ -370,7 +429,7 @@ impl BrokerMcpHandler {
             Err(err) => return Ok(tool_error_result(&err.to_string())),
         };
         let bound = self
-            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), peer, cancel)
             .await;
         let caller = match self.resolve_query_caller(&params, bound.as_ref()).await {
             Ok(caller) => caller,
@@ -389,14 +448,24 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
+        peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: SendMessageParams = match serde_json::from_value(args) {
             Ok(p) => p,
             Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
         };
+        let send_cancel = cancel.child_token();
+        let _mcp_session_guard = if params.wait_reply_seconds.is_some() {
+            mcp_session_id.as_deref().map(|id| {
+                self.session_cancellations
+                    .register_with_token(id.to_owned(), send_cancel.clone())
+            })
+        } else {
+            None
+        };
         let bound = self
-            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &cancel)
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), peer, &send_cancel)
             .await;
         let authorized = match self
             .broker
@@ -412,7 +481,12 @@ impl BrokerMcpHandler {
         };
         match self
             .broker
-            .send_message_with_cancel(params, Some(&authorized), cancel)
+            .send_message_with_cancel_and_owner(
+                params,
+                Some(&authorized),
+                send_cancel,
+                mcp_session_id.as_deref(),
+            )
             .await
         {
             Ok(resp) => {
@@ -434,6 +508,7 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
+        peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: RevokeMessageParams = match serde_json::from_value(args) {
@@ -441,7 +516,7 @@ impl BrokerMcpHandler {
             Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
         };
         let bound = self
-            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), peer, cancel)
             .await;
         let authorized = match self
             .broker
@@ -475,6 +550,7 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
+        peer: Option<Peer<RoleServer>>,
         cancel: &CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: AckMessageParams = match serde_json::from_value(args) {
@@ -482,7 +558,7 @@ impl BrokerMcpHandler {
             Err(err) => return Ok(tool_error_result(&format!("invalid arguments: {err}"))),
         };
         let bound = self
-            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), cancel)
+            .resolve_bound_session_after_barrier(mcp_session_id.as_deref(), peer, cancel)
             .await;
         let authorized = match self
             .broker
@@ -516,7 +592,7 @@ impl BrokerMcpHandler {
         &self,
         args: serde_json::Value,
         mcp_session_id: Option<String>,
-        peer: Option<rmcp::service::Peer<RoleServer>>,
+        peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         let params: WaitForMessageParams = match serde_json::from_value(args) {
@@ -535,12 +611,17 @@ impl BrokerMcpHandler {
                 }
                 resolved = self.resolve_bound_session_after_barrier(
                     mcp_session_id.as_deref(),
+                    peer.clone(),
                     &cancel,
                 ) => resolved,
             }
         } else {
-            self.resolve_bound_session_after_barrier(mcp_session_id.as_deref(), &cancel)
-                .await
+            self.resolve_bound_session_after_barrier(
+                mcp_session_id.as_deref(),
+                peer.clone(),
+                &cancel,
+            )
+            .await
         };
 
         let was_unbound = bound.is_none();
@@ -557,11 +638,12 @@ impl BrokerMcpHandler {
         let handler_for_bind = self.clone();
         let mcp_id_for_bind = mcp_session_id.clone();
         let bound_for_bind = bound.clone();
-        let wait_fut = self.broker.wait_for_message_with_on_bind(
+        let wait_fut = self.broker.wait_for_message_with_on_bind_and_owner(
             params,
             bound.as_ref(),
             peer,
             cancel,
+            mcp_session_id.as_deref(),
             move |session_id, session_epoch| async move {
                 if bound_for_bind.as_ref() != Some(&(session_id.clone(), session_epoch)) {
                     handler_for_bind
@@ -648,6 +730,14 @@ fn extract_mcp_session_id(context: &RequestContext<RoleServer>) -> Option<String
         .map(str::to_owned)
 }
 
+fn extract_request_cancel_token(context: &RequestContext<RoleServer>) -> Option<CancellationToken> {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<McpRequestCancelToken>())
+        .map(|wrapper| wrapper.0.clone())
+}
+
 impl ServerHandler for BrokerMcpHandler {
     fn get_info(&self) -> ServerInfo {
         let experimental = advertised_mcp_capabilities();
@@ -665,6 +755,21 @@ impl ServerHandler for BrokerMcpHandler {
                 .to_owned(),
         );
         info
+    }
+
+    fn on_initialized(
+        &self,
+        context: NotificationContext<RoleServer>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        let handler = self.clone();
+        async move {
+            if let Some(marker) = context.extensions.get::<SessionRestoreMarker>() {
+                let mcp_session_id = marker.id.as_ref();
+                let _ = handler
+                    .resolve_bound_session(Some(mcp_session_id), Some(context.peer))
+                    .await;
+            }
+        }
     }
 
     fn list_tools(
@@ -692,13 +797,22 @@ impl ServerHandler for BrokerMcpHandler {
         async move {
             let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let mcp_session_id = extract_mcp_session_id(&context);
+            let request_cancel = extract_request_cancel_token(&context);
+            let combined_cancel = context.ct.child_token();
+            let _forward_guard = request_cancel.map(|req_ct| {
+                let target = combined_cancel.clone();
+                CancelForwardGuard(Some(tokio::spawn(async move {
+                    req_ct.cancelled().await;
+                    target.cancel();
+                })))
+            });
             handler
                 .dispatch_tool(
                     request.name.as_ref(),
                     args,
                     mcp_session_id,
                     Some(context.peer),
-                    context.ct,
+                    combined_cancel,
                 )
                 .await
         }
@@ -1442,9 +1556,34 @@ mod tests {
         .expect("bob must receive ping");
         assert_eq!(bob_wait["messages"].as_array().unwrap().len(), 1);
 
-        // Advance clock past TTL (3600s default) and reclaim `alice` on a brand-new handler -> epoch 2.
+        // Advance clock past TTL (3600s default): while `stale_sender`'s scoped reply waiter is
+        // still active, `has_active_waiter` includes `reply_waiters`, so unauthenticated reclaim
+        // must fail closed.
         clock.advance_ms(4_000_000);
         let alice_new = BrokerMcpHandler::new(broker.clone());
+        let blocked_reclaim = call_err(
+            &alice_new,
+            "register",
+            json!({
+                "session_id": "alice",
+                "vendor": "antigravity",
+                "workspace": "/repo/alice-new",
+                "supports_claude_channel": false
+            }),
+        )
+        .await;
+        assert!(
+            blocked_reclaim.contains("unauthorized"),
+            "active reply waiter must block unauthenticated reclaim, got: {blocked_reclaim}"
+        );
+
+        // Authenticated clean exit cancels the parked reply waiter and allows `alice_new` to
+        // reclaim `alice` at epoch 2 while `sender_task` finishes and binds its authorization-time
+        // epoch 1.
+        broker
+            .cancel_waiter_and_mark_exited(&crate::core::SessionId::parse("alice").unwrap())
+            .await
+            .unwrap();
         let reclaimed = call_ok(
             &alice_new,
             "register",
@@ -1459,19 +1598,9 @@ mod tests {
         assert_eq!(reclaimed["created"], true);
         assert_eq!(reclaimed["session"]["session_epoch"], 2);
 
-        // `bob` replies so `sender_task` completes and persists its binding.
-        call_ok(
-            &bob,
-            "send",
-            json!({
-                "to_session": "alice",
-                "body": "pong"
-            }),
-        )
-        .await;
         let _send_resp = tokio::time::timeout(Duration::from_secs(2), sender_task)
             .await
-            .expect("parked send must complete after reply")
+            .expect("parked send must complete after cancellation")
             .unwrap();
 
         // `stale_sender` must have bound authorization-time epoch 1 (NOT post-reclaim epoch 2),

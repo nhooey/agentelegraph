@@ -13,6 +13,12 @@ impl BrokerService {
         self.hub.cancel_all_waiters()
     }
 
+    /// Returns `true` once graceful broker shutdown has been initiated.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_token.is_cancelled()
+    }
+
     /// Returns the number of currently parked `wait_for_message` listeners.
     #[must_use]
     pub fn active_waiter_count(&self) -> usize {

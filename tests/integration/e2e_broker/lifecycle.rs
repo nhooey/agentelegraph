@@ -23,9 +23,13 @@ use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp
 #[allow(unused_imports)]
 use agentelegraph::config::{FlagOverrides, load_config};
 #[allow(unused_imports)]
-use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
+use agentelegraph::core::{SessionId, TimestampMs};
 #[allow(unused_imports)]
-use agentelegraph::storage::sqlite::SqliteStore;
+use agentelegraph::server::{
+    DEFAULT_SSE_DROP_GRACE_WINDOW, DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive,
+};
+#[allow(unused_imports)]
+use agentelegraph::storage::{BrokerStore, InMemoryStore, StoredMcpSession, sqlite::SqliteStore};
 
 use super::support::{McpHttpClient, TestServer, localhost_http_client};
 
@@ -677,4 +681,536 @@ async fn e2e_http_security_middleware_enforces_content_type_origin_host_body_lim
     }
 
     ts_server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_abrupt_get_mcp_drop_retires_zombie_claude_subscriber_after_grace_window() {
+    let server = TestServer::start_in_memory().await;
+    let claude_id = SessionId::parse("claude-zombie").unwrap();
+
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-zombie").await;
+    claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-zombie",
+                "vendor": "claude-code",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+    assert!(server.broker.push_channels().has_subscriber(&claude_id));
+
+    // Open GET /mcp, drop it, and immediately reconnect within the grace window:
+    // the subscriber must remain registered.
+    let sse_first = claude.open_sse_stream().await;
+    assert_eq!(sse_first.status(), reqwest::StatusCode::OK);
+    drop(sse_first);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let sse_reconnected = claude.open_sse_stream().await;
+    assert_eq!(sse_reconnected.status(), reqwest::StatusCode::OK);
+    tokio::time::sleep(DEFAULT_SSE_DROP_GRACE_WINDOW + Duration::from_millis(150)).await;
+    assert!(
+        server.broker.push_channels().has_subscriber(&claude_id),
+        "reconnecting GET /mcp within the grace window must keep Claude subscriber alive"
+    );
+
+    // Abruptly drop the last GET /mcp stream without reconnecting:
+    // after the grace window elapses, the zombie subscriber must be retired.
+    drop(sse_reconnected);
+    let deadline =
+        tokio::time::Instant::now() + DEFAULT_SSE_DROP_GRACE_WINDOW + Duration::from_secs(2);
+    while server.broker.push_channels().has_subscriber(&claude_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "zombie Claude subscriber was not retired after GET /mcp drop + grace window"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_abrupt_post_mcp_wait_drop_cancels_before_draining_incoming_messages() {
+    let server = TestServer::start_in_memory().await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "sender-drop").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "sender-drop",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-drop").await;
+    agy.call_tool(
+        "register",
+        json!({
+            "session_id": "agy-drop",
+            "vendor": "antigravity",
+            "workspace": "/repo/agentelegraph"
+        }),
+    )
+    .await;
+
+    // Start an indefinite POST /mcp `wait` stream and wait until WakeupHub reports it listening.
+    let req_id = agy.next_request_id();
+    let wait_stream = agy
+        .post_tool_call_stream(req_id, "wait", json!({ "timeout_seconds": -1 }))
+        .await;
+    assert_eq!(wait_stream.status(), reqwest::StatusCode::OK);
+    sender
+        .wait_for_session_status("agy-drop", "listening", true)
+        .await;
+
+    // Abruptly drop the POST /mcp response body without sending notifications/cancelled.
+    drop(wait_stream);
+
+    // The orphaned wait task must be cancelled and leave WakeupHub cleanly.
+    sender
+        .wait_for_session_status("agy-drop", "listening", false)
+        .await;
+
+    // A message sent after the abrupt drop must stay pending in SQLite rather than being
+    // silently drained and discarded by an orphaned waiter task.
+    sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "agy-drop",
+                "body": "Must survive dropped POST /mcp wait"
+            }),
+        )
+        .await;
+
+    let drained = agy.call_tool("wait", json!({ "timeout_seconds": 0 })).await;
+    let messages = drained["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], "Must survive dropped POST /mcp wait");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_sibling_post_mcp_error_or_abort_does_not_cancel_active_wait() {
+    let server = TestServer::start_in_memory().await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "sender-sibling").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "sender-sibling",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+
+    let mut agy = McpHttpClient::connect(&server.base_url, "agy-sibling").await;
+    agy.call_tool(
+        "register",
+        json!({
+            "session_id": "agy-sibling",
+            "vendor": "antigravity",
+            "workspace": "/repo/agentelegraph"
+        }),
+    )
+    .await;
+
+    // Advance `sibling_req_id` before cloning so the parked `wait` and sibling `send` use
+    // distinct JSON-RPC request IDs on the same `Mcp-Session-Id`.
+    let sibling_req_id = agy.next_request_id();
+    let mut agy_for_wait = agy.clone();
+    let wait_task = tokio::spawn(async move {
+        agy_for_wait
+            .call_tool("wait", json!({ "timeout_seconds": -1 }))
+            .await
+    });
+
+    sender
+        .wait_for_session_status("agy-sibling", "listening", true)
+        .await;
+
+    // 1. A non-SSE error response (406 Not Acceptable) on the same Mcp-Session-Id must not cancel
+    //    the active `wait`.
+    let not_acceptable = agy
+        .http_client()
+        .post(agy.mcp_url())
+        .header("Mcp-Session-Id", agy.session_id())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":9001,"method":"tools/list","params":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_acceptable.status(), reqwest::StatusCode::NOT_ACCEPTABLE);
+
+    // 2. A 400 Bad Request (invalid JSON) on the same Mcp-Session-Id must not cancel the `wait`.
+    let bad_request = agy
+        .http_client()
+        .post(agy.mcp_url())
+        .header("Mcp-Session-Id", agy.session_id())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body("{not-json")
+        .send()
+        .await
+        .unwrap();
+    assert!(bad_request.status().is_client_error());
+
+    // 3. Abruptly dropping a sibling SSE POST /mcp (`send` with `wait_reply_seconds`) on the same
+    //    Mcp-Session-Id must cancel only that sibling request, leaving the parked `wait` intact.
+    let sibling_stream = agy
+        .post_tool_call_stream(
+            sibling_req_id,
+            "send",
+            json!({
+                "to_session": "sender-sibling",
+                "thread_id": "sibling-thread",
+                "body": "sibling request",
+                "wait_reply_seconds": 30
+            }),
+        )
+        .await;
+    assert_eq!(sibling_stream.status(), reqwest::StatusCode::OK);
+    drop(sibling_stream);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The original parked `wait` must still be active and receive the next message.
+    sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "agy-sibling",
+                "body": "Delivered to surviving wait"
+            }),
+        )
+        .await;
+
+    let wait_resp = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("parked wait must survive sibling POST errors and aborts")
+        .unwrap();
+    assert_eq!(wait_resp["timed_out"], false);
+    assert!(wait_resp.get("cancelled").is_none());
+    let messages = wait_resp["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], "Delivered to surviving wait");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_stale_delete_mcp_leaves_live_owner_channel_and_waiter_untouched() {
+    let server = TestServer::start_in_memory().await;
+    let http = localhost_http_client();
+    let shared_id = SessionId::parse("shared-claude").unwrap();
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "sender-owner").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "sender-owner",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+
+    // Connection 1 registers `shared-claude` (Claude push channel) and opens GET /mcp.
+    let mut conn1 = McpHttpClient::connect(&server.base_url, "claude-conn1").await;
+    let reg1 = conn1
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "shared-claude",
+                "vendor": "claude-code",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+    let secret = reg1["session_secret"].as_str().unwrap().to_owned();
+    let _sse1 = conn1.open_sse_stream().await;
+
+    // Connection 2 re-registers the SAME session with the matching secret (same session_epoch),
+    // replacing the active ClaudeMcpChannel peer.
+    let mut conn2 = McpHttpClient::connect(&server.base_url, "claude-conn2").await;
+    conn2
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "shared-claude",
+                "session_secret": secret,
+                "vendor": "claude-code",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+    let sse2 = conn2.open_sse_stream().await;
+    assert_eq!(sse2.status(), reqwest::StatusCode::OK);
+
+    // Stale connection 1 sends DELETE /mcp: it must NOT evict connection 2's push channel
+    // or mark `shared-claude` exited.
+    let del_status = conn1.delete_session().await;
+    assert!(del_status.is_success());
+    assert!(
+        server.broker.push_channels().has_subscriber(&shared_id),
+        "stale DELETE /mcp must not evict live owner's push channel"
+    );
+
+    let sessions: Value = http
+        .post(format!("{}/query", server.base_url))
+        .json(&json!({ "view": "sessions", "sessions": { "session_id": "shared-claude" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions["items"].as_array().unwrap().len(),
+        1,
+        "stale DELETE /mcp must not mark session exited while live mcp_sessions binding remains"
+    );
+
+    // Sending a message still pushes live over connection 2's GET /mcp SSE stream.
+    let send_resp = sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "shared-claude",
+                "body": "Delivered to live conn2 after stale DELETE"
+            }),
+        )
+        .await;
+    assert_eq!(send_resp["pushed_via_claude_channel"], true);
+
+    let mut sse_stream = sse2.bytes_stream();
+    let mut received = String::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = sse_stream.next().await {
+            let bytes = chunk.unwrap();
+            received.push_str(&String::from_utf8_lossy(&bytes));
+            if received.contains("Delivered to live conn2 after stale DELETE") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        read_res.is_ok(),
+        "live conn2 SSE stream did not receive push notification; got: {received:?}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_direct_http_claude_sse_reconnect_receives_push_after_broker_restart() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("claude-restart-push.sqlite3");
+    let server = TestServer::start(&db_path).await;
+    let claude_id = SessionId::parse("claude-restart").unwrap();
+
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-restart").await;
+    claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-restart",
+                "vendor": "claude-code",
+                "workspace": "/repo/agentelegraph",
+                "supports_claude_channel": true
+            }),
+        )
+        .await;
+
+    let mut sender = McpHttpClient::connect(&server.base_url, "sender-restart").await;
+    sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "sender-restart",
+                "vendor": "codex",
+                "workspace": "/repo/agentelegraph"
+            }),
+        )
+        .await;
+
+    // Restart the broker on the same SQLite DB.
+    server.stop().await;
+    let restarted = TestServer::start(&db_path).await;
+
+    claude.set_mcp_url(format!("{}/mcp", restarted.base_url));
+    sender.set_mcp_url(format!("{}/mcp", restarted.base_url));
+
+    // Direct-HTTP Claude client reconnects ONLY its GET /mcp SSE stream with its pre-restart
+    // Mcp-Session-Id (no re-initialize, no register tool call).
+    let sse = claude.open_sse_stream().await;
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    assert!(
+        restarted.broker.push_channels().has_subscriber(&claude_id),
+        "GET /mcp restore must re-register ClaudeMcpChannel via on_initialized(SessionRestoreMarker)"
+    );
+
+    let send_resp = sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "claude-restart",
+                "body": "Pushed across broker restart"
+            }),
+        )
+        .await;
+    assert_eq!(send_resp["pushed_via_claude_channel"], true);
+
+    let mut sse_stream = sse.bytes_stream();
+    let mut received = String::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = sse_stream.next().await {
+            let bytes = chunk.unwrap();
+            received.push_str(&String::from_utf8_lossy(&bytes));
+            if received.contains("Pushed across broker restart") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        read_res.is_ok(),
+        "restored Claude SSE stream must receive notifications/claude/channel; got: {received:?}"
+    );
+    assert!(received.contains("notifications/claude/channel"));
+
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_healthz_returns_503_during_shutdown_drain() {
+    let server = TestServer::start_in_memory().await;
+    let http = localhost_http_client();
+
+    let before = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(before.status(), reqwest::StatusCode::OK);
+
+    // Initiate graceful shutdown drain (cancels `shutdown_token`).
+    let _ = server.broker.begin_shutdown();
+
+    let during_drain = http
+        .get(format!("{}/healthz", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        during_drain.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let body: Value = during_drain.json().await.unwrap();
+    assert_eq!(body["status"], "degraded");
+
+    server.stop().await;
+}
+
+#[test]
+fn e2e_detached_mcp_sessions_prune_by_ttl_and_count_cap() {
+    fn exercise_store(store: &mut dyn BrokerStore) {
+        let now = TimestampMs::new(100_000).unwrap();
+        let live_id = SessionId::parse("live-session").unwrap();
+        let secret = agentelegraph::core::SessionSecret::parse("secret-live").unwrap();
+        let reg = store
+            .register(agentelegraph::core::RegisterInput {
+                session_id: live_id.clone(),
+                vendor: agentelegraph::core::ClientVendor::Known(
+                    agentelegraph::core::Harness::Codex,
+                ),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: agentelegraph::core::RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: secret,
+                has_active_listener: false,
+                session_ttl_seconds: 300,
+                static_identity: None,
+                now,
+            })
+            .unwrap();
+
+        // Attached mcp_session with an old timestamp must NEVER be pruned as detached.
+        store
+            .save_mcp_session(&StoredMcpSession {
+                mcp_session_id: "mcp-live".to_owned(),
+                initialize_params_json: "{}".to_owned(),
+                bound_session_id: Some(live_id),
+                session_epoch: reg.session.session_epoch,
+                updated_at_ms: TimestampMs::new(1_000).unwrap(),
+            })
+            .unwrap();
+
+        // Two expired detached sessions (older than 10s TTL relative to now = 100_000)
+        // plus three fresh detached sessions.
+        for (id, ts) in [
+            ("detached-exp-1", 10_000),
+            ("detached-exp-2", 20_000),
+            ("detached-fresh-1", 95_000),
+            ("detached-fresh-2", 96_000),
+            ("detached-fresh-3", 97_000),
+        ] {
+            store
+                .save_mcp_session(&StoredMcpSession {
+                    mcp_session_id: id.to_owned(),
+                    initialize_params_json: "{}".to_owned(),
+                    bound_session_id: None,
+                    session_epoch: 1,
+                    updated_at_ms: TimestampMs::new(ts).unwrap(),
+                })
+                .unwrap();
+        }
+
+        // TTL = 10s prunes `detached-exp-1` & `detached-exp-2`; max_detached = 2 evicts
+        // `detached-fresh-1`, leaving `detached-fresh-2`, `detached-fresh-3`, and `mcp-live`.
+        let pruned = store.prune_detached_mcp_sessions(now, 10, 2).unwrap();
+        assert_eq!(pruned, 3);
+        assert!(store.load_mcp_session("mcp-live").unwrap().is_some());
+        assert!(store.load_mcp_session("detached-exp-1").unwrap().is_none());
+        assert!(store.load_mcp_session("detached-exp-2").unwrap().is_none());
+        assert!(
+            store
+                .load_mcp_session("detached-fresh-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_mcp_session("detached-fresh-2")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .load_mcp_session("detached-fresh-3")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    let mut sqlite = SqliteStore::open_in_memory().unwrap();
+    exercise_store(&mut sqlite);
+
+    let mut memory = InMemoryStore::new();
+    exercise_store(&mut memory);
 }

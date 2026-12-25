@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - spoofing-privacy-and-pagination
   - mcp-proxy-reconnect-hardening

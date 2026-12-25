@@ -1366,6 +1366,25 @@ impl BrokerStore for FailOnceClaimStore {
     fn delete_mcp_session(&mut self, mcp_session_id: &str) -> Result<(), StorageError> {
         self.inner.delete_mcp_session(mcp_session_id)
     }
+
+    fn count_mcp_sessions_for_binding(
+        &self,
+        session_id: &SessionId,
+        session_epoch: u64,
+    ) -> Result<usize, StorageError> {
+        self.inner
+            .count_mcp_sessions_for_binding(session_id, session_epoch)
+    }
+
+    fn prune_detached_mcp_sessions(
+        &mut self,
+        now: TimestampMs,
+        ttl_seconds: u64,
+        max_detached: usize,
+    ) -> Result<usize, StorageError> {
+        self.inner
+            .prune_detached_mcp_sessions(now, ttl_seconds, max_detached)
+    }
 }
 
 #[tokio::test(start_paused = true)]

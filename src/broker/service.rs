@@ -8,10 +8,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rmcp::service::{Peer, RoleServer};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::channels::PushChannelRegistry;
+use crate::channels::{PushChannelRegistry, PushDriver, PushDriverKind};
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
     ActivityQuery, ActivitySnapshot, BROKER_SYSTEM_SESSION_ID, ClientVendor, DEFAULT_HISTORY_LIMIT,
@@ -648,8 +649,9 @@ impl BrokerService {
     }
 
     /// Removes a persisted `Mcp-Session-Id` (for example on explicit `DELETE /mcp`),
-    /// cancelling any active waiter or push channel subscriber for its bound broker
-    /// session and marking that session cleanly exited when no other active listener remains.
+    /// cancelling only the waiter or push channel subscriber owned by `mcp_session_id`
+    /// and marking the bound session cleanly exited only when no live `mcp_sessions`
+    /// binding or active listener remains.
     pub async fn delete_mcp_session(&self, mcp_session_id: &str) -> Result<(), BrokerError> {
         let now = self.clock.now_ms()?;
         let mut store = self.store.lock().await;
@@ -660,14 +662,65 @@ impl BrokerService {
         if let Some((session_id, bound_epoch)) = bound {
             let active_epoch = store.get_session(&session_id)?.map(|s| s.session_epoch);
             if active_epoch == Some(bound_epoch) {
-                self.channels.unregister(&session_id);
-                self.hub.cancel_waiter(&session_id);
-                if !self.has_active_listener(&session_id) {
+                self.channels
+                    .unregister_by_mcp_session(&session_id, mcp_session_id);
+                self.hub.cancel_waiter_if_owner(&session_id, mcp_session_id);
+                let remaining_bindings =
+                    store.count_mcp_sessions_for_binding(&session_id, bound_epoch)?;
+                if remaining_bindings == 0 && !self.has_active_listener(&session_id) {
                     store.mark_session_exited(&session_id, now)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Re-registers `PushDriver::ClaudeMcpChannel(peer)` for `(session_id, bound_epoch)` when
+    /// the stored session still matches `bound_epoch`, is not exited, and has
+    /// `supports_claude_channel == true`.
+    pub async fn reregister_claude_channel_if_supported(
+        &self,
+        session_id: &SessionId,
+        bound_epoch: u64,
+        mcp_session_id: &str,
+        peer: Peer<RoleServer>,
+    ) -> Result<bool, BrokerError> {
+        let should_register = {
+            let store = self.store.lock().await;
+            store.get_session(session_id)?.is_some_and(|record| {
+                record.session_epoch == bound_epoch
+                    && record.exited_at.is_none()
+                    && record.supports_claude_channel
+            })
+        };
+        if should_register {
+            let _ = self.channels.register_with_owner(
+                session_id.clone(),
+                Some(mcp_session_id.to_owned()),
+                PushDriver::ClaudeMcpChannel(peer),
+            );
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Unregisters any `ClaudeMcpChannel` push subscriber owned by `mcp_session_id`.
+    pub fn unregister_claude_channel_by_mcp_session(&self, mcp_session_id: &str) -> Vec<SessionId> {
+        self.channels
+            .unregister_by_mcp_session_and_kind(mcp_session_id, PushDriverKind::ClaudeMcpChannel)
+    }
+
+    /// Prunes detached `mcp_sessions` rows older than `ttl_seconds` relative to `now` and caps
+    /// remaining detached rows at `max_detached`.
+    pub async fn prune_detached_mcp_sessions(
+        &self,
+        now: crate::core::TimestampMs,
+        ttl_seconds: u64,
+        max_detached: usize,
+    ) -> Result<usize, BrokerError> {
+        let mut store = self.store.lock().await;
+        Ok(store.prune_detached_mcp_sessions(now, ttl_seconds, max_detached)?)
     }
 }
 
