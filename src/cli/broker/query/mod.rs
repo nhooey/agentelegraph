@@ -8,7 +8,6 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -18,6 +17,7 @@ use agentelegraph::core::{
     MessageId, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RegisterMode,
     SessionSelector, SummaryGroupBy, TimestampMs, append_awareness_footer, normalize_optional_text,
 };
+use agentelegraph::util::StdoutTerminalEnv;
 
 use super::credentials::resolve_credentials_from_env;
 use super::{BrokerCliContext, open_broker_client, report_client_error};
@@ -231,12 +231,6 @@ pub fn format_query_json(
     serde_json::to_string_pretty(envelope)
 }
 
-fn detect_table_color() -> bool {
-    let is_tty = std::io::stdout().is_terminal();
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    is_tty && !no_color
-}
-
 pub async fn run(
     config_path: Option<&Path>,
     flags: &FlagOverrides,
@@ -311,7 +305,7 @@ pub async fn run(
             }
         },
         (false, Ok(payload)) => {
-            let color = detect_table_color();
+            let color = StdoutTerminalEnv::detect().table_color();
             println!(
                 "{}",
                 format_query_envelope(payload, &effective.config.display, color, args.verbose)

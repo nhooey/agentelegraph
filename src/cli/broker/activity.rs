@@ -2,7 +2,6 @@
 //! requests over `POST /query`.
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -10,10 +9,10 @@ use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     ActivityQuery, ActivitySnapshot, ConversationActivityRow, DEFAULT_ACTIVITY_LIMIT,
     DEFAULT_ACTIVITY_WINDOW_SECONDS, DeliveryState, MAX_ACTIVITY_LIMIT, MAX_QUERY_LIMIT, MessageId,
-    MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RenderTarget,
-    SessionId, TimestampMs, WaitingRequestRow, elapsed_ms_since, format_activity_snapshot,
+    MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, SessionId,
+    TimestampMs, WaitingRequestRow, elapsed_ms_since, format_activity_snapshot,
 };
-use agentelegraph::util::now_unix_ms;
+use agentelegraph::util::{StdoutTerminalEnv, now_unix_ms};
 
 use super::{BrokerCliContext, open_broker_client, report_client_error};
 
@@ -24,14 +23,6 @@ pub struct ActivityCliArgs {
     pub waiting_only: bool,
     pub limit: Option<usize>,
     pub json: bool,
-}
-
-fn detect_table_render_target() -> RenderTarget {
-    let is_tty = std::io::stdout().is_terminal();
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    RenderTarget::Terminal {
-        color: is_tty && !no_color,
-    }
 }
 
 /// Builds the metadata-only `POST /query` request backing `agentelegraph activity`.
@@ -309,7 +300,7 @@ pub async fn run(
                 return ExitCode::FAILURE;
             };
             let snapshot = project_activity_snapshot(rows, &activity_query, fallback_now);
-            let target = detect_table_render_target();
+            let target = StdoutTerminalEnv::detect().terminal_table_target();
             println!("{}", format_activity_snapshot(&snapshot, target));
         }
         (false, Err(api_err)) => {

@@ -1,14 +1,84 @@
 //! Aligned terminal and Markdown formatting for strictly metadata-only [`ActivitySnapshot`] views.
 
-use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
 
 use crate::core::model::{
     AckState, ActivitySnapshot, ConversationActivityRow, DeliveryState, RecipientStatus,
     WaitingRequestRow,
 };
+use crate::util::ansi::strip_ansi;
 
-use super::format::{RenderTarget, format_duration_seconds, format_humantime_ms};
+use super::format::{
+    RenderTarget, format_duration_seconds, format_humantime_ms, format_markdown_table_code_cell,
+};
+use super::ir::{ColumnAlign, TableColumn};
+use super::table::new_styled_table;
+
+const CONVERSATION_COLUMNS: [TableColumn; 6] = [
+    TableColumn {
+        label: "From",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "To",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Thread",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Messages",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Latest",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Idle",
+        align: ColumnAlign::Right,
+    },
+];
+
+const WAITING_COLUMNS: [TableColumn; 9] = [
+    TableColumn {
+        label: "ID",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "From",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "To",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Thread",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "State",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Ack",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Attempts",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Waiting",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Recipient",
+        align: ColumnAlign::Left,
+    },
+];
 
 /// Formats an [`ActivitySnapshot`] for terminal, plain, or Markdown output.
 ///
@@ -40,18 +110,6 @@ fn format_section_header(title: &str, target: RenderTarget) -> String {
     }
 }
 
-fn header_cell(label: &str, alignment: Option<CellAlignment>, color: bool) -> Cell {
-    let cell = match alignment {
-        Some(align) => Cell::new(label).set_alignment(align),
-        None => Cell::new(label),
-    };
-    if color {
-        cell.add_attribute(Attribute::Bold)
-    } else {
-        cell
-    }
-}
-
 fn render_conversations_section(snapshot: &ActivitySnapshot, target: RenderTarget) -> String {
     let window = format_duration_seconds(snapshot.window_seconds);
     let title = format!(
@@ -69,17 +127,16 @@ fn render_conversations_section(snapshot: &ActivitySnapshot, target: RenderTarge
                 .conversations
                 .iter()
                 .map(|row| {
+                    let from = format_markdown_table_code_cell(row.from_session.as_str());
+                    let to = format_markdown_table_code_cell(row.to_session.as_str());
                     let thread = row
                         .thread_id
                         .as_deref()
-                        .map_or_else(|| "-".to_owned(), |t| format!("`{t}`"));
+                        .map_or_else(|| "-".to_owned(), format_markdown_table_code_cell);
+                    let latest = format_markdown_table_code_cell(row.latest_status.as_str());
                     format!(
-                        "| `{}` | `{}` | {} | {} | `{}` | {} |",
-                        row.from_session,
-                        row.to_session,
-                        thread,
+                        "| {from} | {to} | {thread} | {} | {latest} | {} |",
                         row.message_count,
-                        row.latest_status.as_str(),
                         format_humantime_ms(row.idle_ms),
                     )
                 })
@@ -90,7 +147,7 @@ fn render_conversations_section(snapshot: &ActivitySnapshot, target: RenderTarge
             )
         }
         RenderTarget::Plain | RenderTarget::Terminal { .. } => {
-            let color = matches!(target, RenderTarget::Terminal { color: true });
+            let color = target.uses_color();
             let table = build_conversations_table(&snapshot.conversations, color);
             format!("{header}\n{table}")
         }
@@ -98,36 +155,29 @@ fn render_conversations_section(snapshot: &ActivitySnapshot, target: RenderTarge
 }
 
 fn build_conversations_table(rows: &[ConversationActivityRow], color: bool) -> Table {
-    let mut table = Table::new();
-    table.load_preset(UTF8_FULL).force_no_tty();
-    if color {
-        table.enforce_styling();
-    }
-    table.set_header([
-        header_cell("From", None, color),
-        header_cell("To", None, color),
-        header_cell("Thread", None, color),
-        header_cell("Messages", Some(CellAlignment::Right), color),
-        header_cell("Latest", None, color),
-        header_cell("Idle", Some(CellAlignment::Right), color),
-    ]);
+    let mut table = new_styled_table(&CONVERSATION_COLUMNS, color);
     for row in rows {
         let from_cell = if color {
             Cell::new(row.from_session.as_str()).fg(Color::Cyan)
         } else {
-            Cell::new(row.from_session.as_str())
+            Cell::new(strip_ansi(row.from_session.as_str()))
         };
         let to_cell = if color {
             Cell::new(row.to_session.as_str()).fg(Color::Cyan)
         } else {
-            Cell::new(row.to_session.as_str())
+            Cell::new(strip_ansi(row.to_session.as_str()))
         };
         let thread = row.thread_id.as_deref().unwrap_or("-");
+        let thread_cell = if color {
+            Cell::new(thread)
+        } else {
+            Cell::new(strip_ansi(thread))
+        };
         let status_cell = style_delivery_state(row.latest_status, color);
         table.add_row([
             from_cell,
             to_cell,
-            Cell::new(thread),
+            thread_cell,
             Cell::new(row.message_count).set_alignment(CellAlignment::Right),
             status_cell,
             Cell::new(format_humantime_ms(row.idle_ms)).set_alignment(CellAlignment::Right),
@@ -161,22 +211,23 @@ fn render_waiting_section(snapshot: &ActivitySnapshot, target: RenderTarget) -> 
                 .waiting_requests
                 .iter()
                 .map(|row| {
+                    let from = format_markdown_table_code_cell(row.from_session.as_str());
+                    let to = format_markdown_table_code_cell(row.to_session.as_str());
                     let thread = row
                         .thread_id
                         .as_deref()
-                        .map_or_else(|| "-".to_owned(), |t| format!("`{t}`"));
-                    let ack = format_ack_cell(row.ack_state, row.ack_expired);
+                        .map_or_else(|| "-".to_owned(), format_markdown_table_code_cell);
+                    let state = format_markdown_table_code_cell(row.delivery_state.as_str());
+                    let ack = format_markdown_table_code_cell(&format_ack_cell(
+                        row.ack_state,
+                        row.ack_expired,
+                    ));
+                    let recipient = format_markdown_table_code_cell(row.recipient_status.as_str());
                     format!(
-                        "| {} | `{}` | `{}` | {} | `{}` | `{}` | {} | {} | `{}` |",
+                        "| {} | {from} | {to} | {thread} | {state} | {ack} | {} | {} | {recipient} |",
                         row.message_id,
-                        row.from_session,
-                        row.to_session,
-                        thread,
-                        row.delivery_state.as_str(),
-                        ack,
                         row.delivery_attempts,
                         format_humantime_ms(row.waiting_ms),
-                        row.recipient_status.as_str(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -186,7 +237,7 @@ fn render_waiting_section(snapshot: &ActivitySnapshot, target: RenderTarget) -> 
             )
         }
         RenderTarget::Plain | RenderTarget::Terminal { .. } => {
-            let color = matches!(target, RenderTarget::Terminal { color: true });
+            let color = target.uses_color();
             let table = build_waiting_table(&snapshot.waiting_requests, color);
             format!("{header}\n{table}")
         }
@@ -194,34 +245,24 @@ fn render_waiting_section(snapshot: &ActivitySnapshot, target: RenderTarget) -> 
 }
 
 fn build_waiting_table(rows: &[WaitingRequestRow], color: bool) -> Table {
-    let mut table = Table::new();
-    table.load_preset(UTF8_FULL).force_no_tty();
-    if color {
-        table.enforce_styling();
-    }
-    table.set_header([
-        header_cell("ID", Some(CellAlignment::Right), color),
-        header_cell("From", None, color),
-        header_cell("To", None, color),
-        header_cell("Thread", None, color),
-        header_cell("State", None, color),
-        header_cell("Ack", None, color),
-        header_cell("Attempts", Some(CellAlignment::Right), color),
-        header_cell("Waiting", Some(CellAlignment::Right), color),
-        header_cell("Recipient", None, color),
-    ]);
+    let mut table = new_styled_table(&WAITING_COLUMNS, color);
     for row in rows {
         let from_cell = if color {
             Cell::new(row.from_session.as_str()).fg(Color::Cyan)
         } else {
-            Cell::new(row.from_session.as_str())
+            Cell::new(strip_ansi(row.from_session.as_str()))
         };
         let to_cell = if color {
             Cell::new(row.to_session.as_str()).fg(Color::Cyan)
         } else {
-            Cell::new(row.to_session.as_str())
+            Cell::new(strip_ansi(row.to_session.as_str()))
         };
         let thread = row.thread_id.as_deref().unwrap_or("-");
+        let thread_cell = if color {
+            Cell::new(thread)
+        } else {
+            Cell::new(strip_ansi(thread))
+        };
         let state_cell = style_delivery_state(row.delivery_state, color);
         let ack_text = format_ack_cell(row.ack_state, row.ack_expired);
         let ack_cell = if color && row.ack_expired {
@@ -236,7 +277,7 @@ fn build_waiting_table(rows: &[WaitingRequestRow], color: bool) -> Table {
             Cell::new(row.message_id).set_alignment(CellAlignment::Right),
             from_cell,
             to_cell,
-            Cell::new(thread),
+            thread_cell,
             state_cell,
             ack_cell,
             Cell::new(row.delivery_attempts).set_alignment(CellAlignment::Right),

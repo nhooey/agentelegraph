@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/core/display/activity.rs
   - src/core/display/awareness.rs

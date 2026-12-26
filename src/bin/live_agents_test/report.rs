@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use agentelegraph::core::Harness;
+use agentelegraph::core::display::{ColumnAlign, TableColumn, render_plain_comfy_table};
 use serde::Serialize;
 
 use crate::prompts::test_session_id;
@@ -202,43 +203,82 @@ fn format_optional_u64_ms(ms: Option<u64>) -> String {
     ms.map_or_else(|| "-".to_string(), format_ms_u64)
 }
 
-fn render_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
-    let widths: Vec<usize> = headers
-        .iter()
-        .enumerate()
-        .map(|(col, header)| {
-            rows.iter()
-                .filter_map(|row| row.get(col))
-                .map(String::len)
-                .fold(header.len(), usize::max)
-        })
-        .collect();
+const AGENT_TABLE_COLUMNS: [TableColumn; 6] = [
+    TableColumn {
+        label: "Agent",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Role",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Session",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Register",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Wall Time",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Exit",
+        align: ColumnAlign::Right,
+    },
+];
 
-    let format_row = |cells: &[String]| -> String {
-        cells
-            .iter()
-            .enumerate()
-            .map(|(col, cell)| {
-                let width = widths.get(col).copied().unwrap_or(0);
-                if right_align.get(col).copied().unwrap_or(false) {
-                    format!("{cell:>width$}")
-                } else {
-                    format!("{cell:<width$}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
+const HOP_TABLE_COLUMNS: [TableColumn; 4] = [
+    TableColumn {
+        label: "Hop",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Route",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Broker Delivery",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Agent Turn",
+        align: ColumnAlign::Right,
+    },
+];
 
-    let header_cells: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
-    let separator_cells: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
-
-    std::iter::once(format_row(&header_cells))
-        .chain(std::iter::once(format_row(&separator_cells)))
-        .chain(rows.iter().map(|row| format_row(row)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+const CONTINUE_TABLE_COLUMNS: [TableColumn; 7] = [
+    TableColumn {
+        label: "Agent",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Session",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Status",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Re-Register",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Wall Time",
+        align: ColumnAlign::Right,
+    },
+    TableColumn {
+        label: "Preserved",
+        align: ColumnAlign::Left,
+    },
+    TableColumn {
+        label: "Detail",
+        align: ColumnAlign::Left,
+    },
+];
 
 pub(crate) fn format_benchmark_tables(report: &BenchmarkReport) -> String {
     let agent_rows: Vec<Vec<String>> = report
@@ -258,11 +298,7 @@ pub(crate) fn format_benchmark_tables(report: &BenchmarkReport) -> String {
         })
         .collect();
 
-    let agents_table = render_table(
-        &["Agent", "Role", "Session", "Register", "Wall Time", "Exit"],
-        &agent_rows,
-        &[false, false, false, true, true, true],
-    );
+    let agents_table = render_plain_comfy_table(&AGENT_TABLE_COLUMNS, &agent_rows);
 
     let hop_rows: Vec<Vec<String>> = report
         .hops
@@ -277,11 +313,7 @@ pub(crate) fn format_benchmark_tables(report: &BenchmarkReport) -> String {
         })
         .collect();
 
-    let hops_table = render_table(
-        &["Hop", "Route", "Broker Delivery", "Agent Turn"],
-        &hop_rows,
-        &[true, false, true, true],
-    );
+    let hops_table = render_plain_comfy_table(&HOP_TABLE_COLUMNS, &hop_rows);
 
     let continue_section = if report.continue_resume.is_empty() {
         String::new()
@@ -313,19 +345,7 @@ pub(crate) fn format_benchmark_tables(report: &BenchmarkReport) -> String {
                 ]
             })
             .collect();
-        let continue_table = render_table(
-            &[
-                "Agent",
-                "Session",
-                "Status",
-                "Re-Register",
-                "Wall Time",
-                "Preserved",
-                "Detail",
-            ],
-            &continue_rows,
-            &[false, false, false, true, true, false, false],
-        );
+        let continue_table = render_plain_comfy_table(&CONTINUE_TABLE_COLUMNS, &continue_rows);
         format!("\nContinue / Resume Timings\n{continue_table}\n")
     };
 

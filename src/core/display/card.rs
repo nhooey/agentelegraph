@@ -1,10 +1,14 @@
 //! Single-recipient and multi-recipient message card builders and target renderers.
 
+use std::borrow::Cow;
+
 use crate::core::model::RegisterMode;
+use crate::util::ansi::strip_ansi;
 
 use super::format::{
     AGE_EMOJI, DisplayFormat, RenderTarget, format_denoted_field, format_humantime_ms,
-    format_optional_underline, normalized_body_lines, normalized_thread_id, repeat_rule_chars,
+    format_markdown_code_span, format_optional_underline, normalized_body_lines,
+    normalized_thread_id, repeat_rule_chars,
 };
 use super::ir::{BadgeStyle, CardRecipient, CardRecipients, DisplayBadge, DisplayCard};
 use super::wrap::{strip_ansi_and_backticks_width, visible_width_ansi, wrap_ansi_line_to_width};
@@ -298,13 +302,19 @@ fn format_header_line(card: &DisplayCard, fmt: &DisplayFormat, target: RenderTar
         .map(|badge| format_badge(badge, fmt, target))
         .collect::<Vec<_>>()
         .join(&fmt.group_separator);
-    let base = if meta.is_empty() {
-        card.prefix.clone()
+    let prefix = if target.uses_color() {
+        Cow::Borrowed(card.prefix.as_str())
     } else {
-        format!("{} {meta}", card.prefix)
+        Cow::Owned(strip_ansi(&card.prefix))
+    };
+    let base = if meta.is_empty() {
+        prefix.into_owned()
+    } else {
+        format!("{prefix} {meta}")
     };
     match card.suffix.as_deref() {
-        Some(suffix) => format!("{base} {suffix}"),
+        Some(suffix) if target.uses_color() => format!("{base} {suffix}"),
+        Some(suffix) => format!("{base} {}", strip_ansi(suffix)),
         None => base,
     }
 }
@@ -317,13 +327,19 @@ fn format_recipients_line(recipients: &CardRecipients, target: RenderTarget) -> 
             .entries
             .iter()
             .map(|entry| match (target, entry.message_id) {
-                (RenderTarget::Markdown, Some(id)) => format!("`{}` (#{id})", entry.session_id),
-                (RenderTarget::Markdown, None) => format!("`{}`", entry.session_id),
-                (RenderTarget::Plain | RenderTarget::Terminal { .. }, Some(id)) => {
+                (RenderTarget::Markdown, Some(id)) => {
+                    format!("{} (#{id})", format_markdown_code_span(&entry.session_id))
+                }
+                (RenderTarget::Markdown, None) => format_markdown_code_span(&entry.session_id),
+                (RenderTarget::Terminal { color: true }, Some(id)) => {
                     format!("{} (#{id})", entry.session_id)
                 }
-                (RenderTarget::Plain | RenderTarget::Terminal { .. }, None) => {
-                    entry.session_id.clone()
+                (RenderTarget::Terminal { color: true }, None) => entry.session_id.clone(),
+                (RenderTarget::Plain | RenderTarget::Terminal { color: false }, Some(id)) => {
+                    format!("{} (#{id})", strip_ansi(&entry.session_id))
+                }
+                (RenderTarget::Plain | RenderTarget::Terminal { color: false }, None) => {
+                    strip_ansi(&entry.session_id)
                 }
             })
             .collect::<Vec<_>>()
@@ -390,9 +406,10 @@ fn render_box_section<'a>(
     inner_width: usize,
     left_border: &'a str,
     right_border: &'a str,
+    color: bool,
 ) -> impl Iterator<Item = String> + 'a {
     section.iter().flat_map(move |raw| {
-        wrap_ansi_line_to_width(raw, inner_width)
+        wrap_ansi_line_to_width(raw, inner_width, color)
             .into_iter()
             .map(move |wrapped| {
                 let pad = inner_width.saturating_sub(visible_width_ansi(&wrapped));
@@ -437,6 +454,7 @@ fn format_terminal_box_lines(
             inner_width,
             left_border,
             right_border,
+            color,
         ))
         .chain(std::iter::once(divider))
         .chain(render_box_section(
@@ -444,16 +462,36 @@ fn format_terminal_box_lines(
             inner_width,
             left_border,
             right_border,
+            color,
         ))
         .chain(std::iter::once(bottom))
         .collect()
 }
 
-fn append_warnings(base: String, warnings: &[String]) -> String {
+fn sanitize_lines<'a>(lines: &'a [String], strip: bool) -> Vec<Cow<'a, str>> {
+    if strip {
+        lines
+            .iter()
+            .map(|line| Cow::Owned(strip_ansi(line)))
+            .collect()
+    } else {
+        lines
+            .iter()
+            .map(|line| Cow::Borrowed(line.as_str()))
+            .collect()
+    }
+}
+
+fn append_warnings(base: String, warnings: &[Cow<'_, str>]) -> String {
     if warnings.is_empty() {
         base
     } else {
-        format!("{base}\n\n{}", warnings.join("\n"))
+        let joined = warnings
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{base}\n\n{joined}")
     }
 }
 
@@ -492,7 +530,9 @@ pub fn render_markdown(
         .recipients
         .as_ref()
         .map(|r| format_recipients_line(r, target));
-    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+    let body_owned = sanitize_lines(&card.body_lines, true);
+    let body_refs: Vec<&str> = body_owned.iter().map(AsRef::as_ref).collect();
+    let warnings = sanitize_lines(&card.warnings, true);
 
     let base = if body_refs.is_empty() {
         if let Some(recipients) = recipients_line {
@@ -519,7 +559,7 @@ pub fn render_markdown(
         )
     };
 
-    append_warnings(base, &card.warnings)
+    append_warnings(base, &warnings)
 }
 
 /// Projects a [`DisplayCard`] into terminal output (rounded box frame or unframed).
@@ -535,7 +575,9 @@ pub fn render_terminal(
         .recipients
         .as_ref()
         .map(|r| format_recipients_line(r, target));
-    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+    let body_owned = sanitize_lines(&card.body_lines, !color);
+    let body_refs: Vec<&str> = body_owned.iter().map(AsRef::as_ref).collect();
+    let warnings = sanitize_lines(&card.warnings, !color);
 
     let base = if body_refs.is_empty() {
         if let Some(recipients) = recipients_line {
@@ -562,7 +604,7 @@ pub fn render_terminal(
         )
     };
 
-    append_warnings(base, &card.warnings)
+    append_warnings(base, &warnings)
 }
 
 /// Projects a [`DisplayCard`] into compact plain text (no backticks, frames, or ANSI escapes).
@@ -573,7 +615,9 @@ pub fn render_plain(card: &DisplayCard, fmt: &DisplayFormat) -> String {
         .recipients
         .as_ref()
         .map(|r| format_recipients_line(r, target));
-    let body_refs: Vec<&str> = card.body_lines.iter().map(String::as_str).collect();
+    let body_owned = sanitize_lines(&card.body_lines, true);
+    let body_refs: Vec<&str> = body_owned.iter().map(AsRef::as_ref).collect();
+    let warnings = sanitize_lines(&card.warnings, true);
 
     let base = if body_refs.is_empty() {
         if let Some(recipients) = recipients_line {
@@ -592,7 +636,7 @@ pub fn render_plain(card: &DisplayCard, fmt: &DisplayFormat) -> String {
         )
     };
 
-    append_warnings(base, &card.warnings)
+    append_warnings(base, &warnings)
 }
 
 /// Projects a [`DisplayCard`] using the target and width in [`CardRenderContext`].

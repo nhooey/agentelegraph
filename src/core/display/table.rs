@@ -4,9 +4,10 @@ use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
 
 use crate::core::model::{PeerSummary, RegisterMode};
+use crate::util::ansi::strip_ansi;
 
 use super::card::{CardRenderContext, MessageCard, format_badge, format_message_card};
-use super::format::{DisplayFormat, RenderTarget};
+use super::format::{DisplayFormat, RenderTarget, format_markdown_table_code_cell};
 use super::format_registration_with_style;
 use super::ir::{
     BadgeStyle, ColumnAlign, DisplayBadge, SessionsTable, SessionsTableRow, TableColumn,
@@ -132,23 +133,22 @@ pub fn render_table(table: &SessionsTable, fmt: &DisplayFormat, target: RenderTa
                 .rows
                 .iter()
                 .map(|row| {
+                    let session = format_markdown_table_code_cell(&row.session_id);
+                    let vendor = format_markdown_table_code_cell(&row.vendor);
+                    let workspace = format_markdown_table_code_cell(&row.workspace);
                     if include_conversation {
-                        let conversation = match row.conversation_id.as_deref() {
-                            Some(id) => format!("`{id}`"),
-                            None => "-".to_owned(),
-                        };
+                        let conversation = row
+                            .conversation_id
+                            .as_deref()
+                            .map_or_else(|| "-".to_owned(), format_markdown_table_code_cell);
                         format!(
-                            "| `{}` | `{}` | {} | `{}` | {} |",
-                            row.session_id,
-                            row.vendor,
-                            row.unread_count,
-                            row.workspace,
-                            conversation
+                            "| {session} | {vendor} | {} | {workspace} | {conversation} |",
+                            row.unread_count
                         )
                     } else {
                         format!(
-                            "| `{}` | `{}` | {} | `{}` |",
-                            row.session_id, row.vendor, row.unread_count, row.workspace
+                            "| {session} | {vendor} | {} | {workspace} |",
+                            row.unread_count
                         )
                     }
                 })
@@ -173,11 +173,17 @@ pub fn format_sessions_with_style(
     render_table(&build_sessions_table(rows, fmt), fmt, target)
 }
 
+/// Converts a [`ColumnAlign`] into a `comfy_table::CellAlignment`.
+#[must_use]
+pub const fn comfy_cell_alignment(align: ColumnAlign) -> CellAlignment {
+    match align {
+        ColumnAlign::Left => CellAlignment::Left,
+        ColumnAlign::Right => CellAlignment::Right,
+    }
+}
+
 fn header_cell(column: TableColumn, color: bool) -> Cell {
-    let cell = match column.align {
-        ColumnAlign::Left => Cell::new(column.label),
-        ColumnAlign::Right => Cell::new(column.label).set_alignment(CellAlignment::Right),
-    };
+    let cell = Cell::new(column.label).set_alignment(comfy_cell_alignment(column.align));
     if color {
         cell.add_attribute(Attribute::Bold)
     } else {
@@ -185,31 +191,71 @@ fn header_cell(column: TableColumn, color: bool) -> Cell {
     }
 }
 
-fn build_comfy_sessions_table(ir: &SessionsTable, color: bool) -> Table {
+/// Builds a `comfy_table::Table` preconfigured with the shared `UTF8_FULL` preset,
+/// deterministic non-TTY rendering, optional ANSI styling, and aligned bold headers.
+#[must_use]
+pub fn new_styled_table(columns: &[TableColumn], color: bool) -> Table {
     let mut table = Table::new();
     table.load_preset(UTF8_FULL).force_no_tty();
     if color {
         table.enforce_styling();
     }
+    table.set_header(columns.iter().map(|&col| header_cell(col, color)));
+    table
+}
+
+/// Renders an uncolored Unicode box-drawn table from typed column metadata and string rows.
+#[must_use]
+pub fn render_plain_comfy_table<R, S>(columns: &[TableColumn], rows: &[R]) -> String
+where
+    R: AsRef<[S]>,
+    S: AsRef<str>,
+{
+    let mut table = new_styled_table(columns, false);
+    for row in rows {
+        table.add_row(row.as_ref().iter().enumerate().map(|(idx, text)| {
+            let align = columns.get(idx).map_or(ColumnAlign::Left, |col| col.align);
+            Cell::new(text.as_ref()).set_alignment(comfy_cell_alignment(align))
+        }));
+    }
+    table.to_string()
+}
+
+fn build_comfy_sessions_table(ir: &SessionsTable, color: bool) -> Table {
+    let mut table = new_styled_table(&ir.columns, color);
     let include_conversation = ir
         .columns
         .iter()
         .any(|col| col.label == SESSION_TABLE_CONVERSATION_COLUMN.label);
-    table.set_header(ir.columns.iter().map(|&col| header_cell(col, color)));
     for row in &ir.rows {
         let session_cell = if color {
             Cell::new(&row.session_id).fg(Color::Cyan)
         } else {
-            Cell::new(&row.session_id)
+            Cell::new(strip_ansi(&row.session_id))
+        };
+        let vendor = if color {
+            Cell::new(&row.vendor)
+        } else {
+            Cell::new(strip_ansi(&row.vendor))
+        };
+        let workspace = if color {
+            Cell::new(&row.workspace)
+        } else {
+            Cell::new(strip_ansi(&row.workspace))
         };
         let mut cells = vec![
             session_cell,
-            Cell::new(&row.vendor),
+            vendor,
             Cell::new(row.unread_count).set_alignment(CellAlignment::Right),
-            Cell::new(&row.workspace),
+            workspace,
         ];
         if include_conversation {
-            cells.push(Cell::new(row.conversation_id.as_deref().unwrap_or("-")));
+            let conversation = row.conversation_id.as_deref().unwrap_or("-");
+            cells.push(if color {
+                Cell::new(conversation)
+            } else {
+                Cell::new(strip_ansi(conversation))
+            });
         }
         table.add_row(cells);
     }

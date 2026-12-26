@@ -22,7 +22,7 @@ use super::card::{
 };
 use super::format::{DisplayFormat, RenderTarget, format_relative_age};
 use super::ir::{BadgeStyle, DisplayBadge, DisplayCard, DisplayView};
-use super::table::{SessionRow, build_sessions_table, render_table};
+use super::table::{SessionRow, build_sessions_table_with_options, render_table};
 
 /// Builds a pure [`DisplayView`] IR from a broker MCP tool response JSON envelope.
 ///
@@ -170,7 +170,12 @@ fn build_query_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView
                 })
             })
             .collect();
-        return Some(DisplayView::Table(build_sessions_table(&rows, fmt)));
+        let include_conversation = rows.iter().any(|row| row.conversation_id.is_some());
+        return Some(DisplayView::Table(build_sessions_table_with_options(
+            &rows,
+            fmt,
+            include_conversation,
+        )));
     }
 
     let (count, noun) = match (view, items) {
@@ -267,6 +272,10 @@ fn build_send_view(
         card
     };
 
+    if envelope.get("deduplicated").and_then(Value::as_bool) == Some(true) {
+        outbound.suffix = Some("(deduplicated)".to_owned());
+    }
+
     if let Some(reply_val) = envelope.get("reply")
         && let Some(reply_card) = build_inbound_card(reply_val, fmt, fallback_now_ms)
     {
@@ -274,6 +283,12 @@ fn build_send_view(
             cards: vec![outbound, reply_card],
             plain_compact: false,
         });
+    }
+
+    if envelope.get("reply_timed_out").and_then(Value::as_bool) == Some(true) {
+        outbound
+            .warnings
+            .push("Timed out waiting for a reply.".to_owned());
     }
 
     // Ensure non-empty warnings stay attached on the single card.

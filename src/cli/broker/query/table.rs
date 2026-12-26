@@ -1,9 +1,10 @@
 //! Pure table IR projection and terminal rendering for `agentelegraph query`.
 
-use comfy_table::presets::UTF8_FULL;
-use comfy_table::{Attribute, Cell, CellAlignment, Color, Table};
+use comfy_table::{Attribute, Cell, Color};
 
-use agentelegraph::core::display::{ColumnAlign, TableColumn};
+use agentelegraph::core::display::{
+    ColumnAlign, TableColumn, comfy_cell_alignment, new_styled_table,
+};
 use agentelegraph::core::{
     AckState, DeliveryState, MessageQueryRow, QueryResponse, RecipientStatus, SessionQueryRow,
     SummaryBucket, ThreadSummaryRow, format_duration_seconds,
@@ -416,15 +417,8 @@ pub fn build_query_table(response: &QueryResponse, verbose: bool) -> QueryTableI
     }
 }
 
-fn cell_alignment(align: ColumnAlign) -> CellAlignment {
-    match align {
-        ColumnAlign::Left => CellAlignment::Left,
-        ColumnAlign::Right => CellAlignment::Right,
-    }
-}
-
 fn style_comfy_cell(cell: &StyledCell, color: bool) -> Cell {
-    let styled = Cell::new(&cell.text).set_alignment(cell_alignment(cell.align));
+    let styled = Cell::new(&cell.text).set_alignment(comfy_cell_alignment(cell.align));
     if !color {
         return styled;
     }
@@ -445,21 +439,7 @@ pub fn render_query_table(ir: &QueryTableIr, color: bool) -> String {
         return ir.empty_message.to_owned();
     }
 
-    let mut table = Table::new();
-    table.load_preset(UTF8_FULL).force_no_tty();
-    if color {
-        table.enforce_styling();
-    }
-
-    table.set_header(ir.columns.iter().map(|col| {
-        let header = Cell::new(col.label).set_alignment(cell_alignment(col.align));
-        if color {
-            header.add_attribute(Attribute::Bold)
-        } else {
-            header
-        }
-    }));
-
+    let mut table = new_styled_table(&ir.columns, color);
     for row in &ir.rows {
         table.add_row(row.iter().map(|cell| style_comfy_cell(cell, color)));
     }

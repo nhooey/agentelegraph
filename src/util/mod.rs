@@ -11,6 +11,7 @@ pub mod xdg;
 
 pub use shell::{format_shell_command, format_shell_command_with_env, shell_quote};
 
+use std::io::IsTerminal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch.
@@ -21,6 +22,49 @@ pub fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Detected stdout terminal environment for CLI render-target and color selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdoutTerminalEnv {
+    pub is_tty: bool,
+    pub in_agent_context: bool,
+    pub no_color: bool,
+}
+
+impl StdoutTerminalEnv {
+    /// Probes process stdout TTY status, agent context environment markers, and `NO_COLOR`.
+    #[must_use]
+    pub fn detect() -> Self {
+        let is_tty = std::io::stdout().is_terminal();
+        let in_agent_context = crate::core::AGENT_CONTEXT_ENV_VARS
+            .iter()
+            .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self {
+            is_tty,
+            in_agent_context,
+            no_color,
+        }
+    }
+
+    /// Resolves the [`crate::core::RenderTarget`] for card/preview commands.
+    #[must_use]
+    pub const fn render_target(self, mode: crate::core::PreviewMode) -> crate::core::RenderTarget {
+        crate::core::detect_render_target(mode, self.is_tty, self.in_agent_context, self.no_color)
+    }
+
+    /// Resolves the [`crate::core::RenderTarget`] for terminal table commands (`activity`, `query`).
+    #[must_use]
+    pub const fn terminal_table_target(self) -> crate::core::RenderTarget {
+        crate::core::detect_terminal_table_target(self.is_tty, self.no_color)
+    }
+
+    /// Returns whether terminal table output should emit ANSI color styling.
+    #[must_use]
+    pub const fn table_color(self) -> bool {
+        self.terminal_table_target().uses_color()
+    }
 }
 
 /// Detects the active terminal column width from `$COLUMNS` or attached TTYs.

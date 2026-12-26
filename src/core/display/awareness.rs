@@ -3,8 +3,14 @@
 
 use crate::core::model::{MessageId, RecipientStatus, SessionId};
 use crate::core::query::{CallerAwareness, PendingOutboundSummary};
+use crate::util::ansi::strip_ansi;
 
-use super::format::{DisplayFormat, format_duration_seconds, normalized_thread_id};
+use super::format::{DisplayFormat, format_duration_seconds};
+use super::wrap::truncate_display_width;
+
+/// Maximum visible terminal columns rendered for a thread subject inside a
+/// single-line caller awareness footer before truncating with `…`.
+pub const MAX_AWARENESS_THREAD_WIDTH: usize = 48;
 
 /// One pending outbound message projected for the caller awareness footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +41,25 @@ pub struct CallerAwarenessFooter {
     pub pending_inbound_count: Option<usize>,
 }
 
+fn normalize_awareness_thread_id(thread_id: Option<&str>) -> Option<String> {
+    let raw = thread_id?;
+    let stripped = strip_ansi(raw);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(truncate_display_width(
+            &collapsed,
+            MAX_AWARENESS_THREAD_WIDTH,
+        ))
+    }
+}
+
 fn project_outbound_item(item: &PendingOutboundSummary) -> OutboundAwarenessItem {
     OutboundAwarenessItem {
         message_id: item.message_id,
         to_session: item.to_session.clone(),
-        thread_id: normalized_thread_id(item.thread_id.as_deref()).map(ToOwned::to_owned),
+        thread_id: normalize_awareness_thread_id(item.thread_id.as_deref()),
         recipient_status: item.recipient_status,
         age_seconds: item.age_seconds,
         unread_alert_in_seconds: item.unread_alert_in_seconds,
@@ -73,14 +93,14 @@ fn build_outbound_section(
         return None;
     }
 
-    let filtered_out = awareness
-        .pending_outbound
-        .len()
-        .saturating_sub(eligible.len());
-    let total_count = awareness
-        .pending_outbound_total
-        .saturating_sub(filtered_out)
-        .max(eligible.len());
+    // `pending_outbound` is ordered oldest-first, so once `min_age_seconds` filters out
+    // any entry in the slice, every truncated entry beyond the slice is strictly younger
+    // and also ineligible; clamp `total_count` to `eligible.len()`.
+    let total_count = if eligible.len() < awareness.pending_outbound.len() {
+        eligible.len()
+    } else {
+        awareness.pending_outbound_total.max(eligible.len())
+    };
     let max_items = fmt.outbound_unread_max_items.max(1);
     let items: Vec<OutboundAwarenessItem> = eligible.into_iter().take(max_items).collect();
     let overflow_count = total_count.saturating_sub(items.len());
@@ -379,7 +399,10 @@ mod tests {
         assert_eq!(outbound.items.len(), 2);
         assert_eq!(outbound.overflow_count, 1);
 
-        // Store pre-truncation (total exceeds returned slice) plus min-age filtering.
+        // Store pre-truncation (total exceeds returned slice) plus min-age filtering:
+        // because `pending_outbound` is oldest-first, filtering out item #2 (age 5s < 10s)
+        // proves all truncated items beyond the slice are also younger than 10s, so
+        // `total_count` clamps to `eligible.len()` (1) with zero overflow.
         let pre_truncated = CallerAwareness {
             pending_outbound: vec![
                 pending(1, "peer-a", None, RecipientStatus::Idle, 90, Some(0)),
@@ -395,10 +418,27 @@ mod tests {
         };
         let filtered_footer = build_caller_awareness_footer(&pre_truncated, &min_age_fmt).unwrap();
         let filtered_outbound = filtered_footer.outbound.unwrap();
-        assert_eq!(filtered_outbound.total_count, 6);
+        assert_eq!(filtered_outbound.total_count, 1);
         assert_eq!(filtered_outbound.items.len(), 1);
         assert_eq!(filtered_outbound.items[0].unread_alert_in_seconds, Some(0));
-        assert_eq!(filtered_outbound.overflow_count, 5);
+        assert_eq!(filtered_outbound.overflow_count, 0);
+
+        // When no item in the truncated slice is filtered out by min-age, the store total
+        // is preserved for `+N more`.
+        let pre_truncated_all_old = CallerAwareness {
+            pending_outbound: vec![
+                pending(1, "peer-a", None, RecipientStatus::Idle, 90, Some(0)),
+                pending(2, "peer-b", None, RecipientStatus::Idle, 40, None),
+            ],
+            pending_outbound_total: 7,
+            pending_inbound_count: 0,
+        };
+        let all_old_footer =
+            build_caller_awareness_footer(&pre_truncated_all_old, &min_age_fmt).unwrap();
+        let all_old_outbound = all_old_footer.outbound.unwrap();
+        assert_eq!(all_old_outbound.total_count, 7);
+        assert_eq!(all_old_outbound.items.len(), 2);
+        assert_eq!(all_old_outbound.overflow_count, 5);
 
         // Count-only fallback when pending_outbound is empty but pending_outbound_total > 0.
         let count_only = CallerAwareness {
