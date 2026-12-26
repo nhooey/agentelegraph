@@ -9,7 +9,10 @@ pub mod shell;
 pub mod sse;
 pub mod xdg;
 
-pub use shell::{format_shell_command, format_shell_command_with_env, shell_quote};
+pub use shell::{
+    InvalidEnvVarNameError, format_shell_command, format_shell_command_with_env,
+    is_valid_posix_env_name, shell_quote,
+};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

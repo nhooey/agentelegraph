@@ -34,23 +34,49 @@ pub fn format_shell_command(program: &str, args: &[String]) -> String {
     })
 }
 
+/// Error returned when formatting a POSIX shell command with an invalid environment variable name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid POSIX environment variable name: {name:?}")]
+pub struct InvalidEnvVarNameError {
+    pub name: String,
+}
+
+/// Returns `true` when `name` is a valid POSIX shell environment variable name
+/// matching `[A-Za-z_][A-Za-z0-9_]*`.
+#[must_use]
+pub fn is_valid_posix_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Formats leading `KEY=VALUE` environment assignments, a command, and its arguments
 /// as a copy-pastable POSIX shell command line.
-#[must_use]
+///
+/// Rejects any environment variable key that does not match `[A-Za-z_][A-Za-z0-9_]*`.
 pub fn format_shell_command_with_env(
     env: &[(String, String)],
     program: &str,
     args: &[String],
-) -> String {
+) -> Result<String, InvalidEnvVarNameError> {
+    for (key, _) in env {
+        if !is_valid_posix_env_name(key) {
+            return Err(InvalidEnvVarNameError { name: key.clone() });
+        }
+    }
     let command = format_shell_command(program, args);
     if env.is_empty() {
-        return command;
+        return Ok(command);
     }
-    env.iter()
+    Ok(env
+        .iter()
         .map(|(key, value)| format!("{key}={}", shell_quote(value)))
         .chain(std::iter::once(command))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" "))
 }
 
 #[cfg(test)]
@@ -110,8 +136,7 @@ mod tests {
             "agy",
             &["arg\x001".to_owned()],
         );
-        assert!(!with_env.contains('\0'));
-        assert_eq!(with_env, "KEY=value agy arg1");
+        assert_eq!(with_env, Ok("KEY=value agy arg1".to_owned()));
     }
 
     #[test]
@@ -127,7 +152,44 @@ mod tests {
         );
         assert_eq!(
             formatted,
-            "MODE=listen TITLE='two words' EMPTY='' '/opt/my wrappers/agy-env' --flag 'hello world'"
+            Ok(
+                "MODE=listen TITLE='two words' EMPTY='' '/opt/my wrappers/agy-env' --flag 'hello world'"
+                    .to_owned()
+            )
         );
+    }
+
+    #[test]
+    fn format_shell_command_with_env_rejects_invalid_posix_env_names() {
+        for valid in ["A", "_", "_FOO_1", "AGENTELEGRAPH_LAUNCH_MODE", "a0_Z9"] {
+            assert!(is_valid_posix_env_name(valid), "expected valid: {valid:?}");
+        }
+
+        for invalid in [
+            "",
+            "1ABC",
+            "FOO-BAR",
+            "FOO=BAR",
+            "FOO BAR",
+            "FOO;rm -rf /",
+            "FOO\nBAR",
+            "FOO\0BAR",
+            "café",
+        ] {
+            assert!(
+                !is_valid_posix_env_name(invalid),
+                "expected invalid: {invalid:?}"
+            );
+            assert_eq!(
+                format_shell_command_with_env(
+                    &[(invalid.to_owned(), "val".to_owned())],
+                    "agy",
+                    &[],
+                ),
+                Err(InvalidEnvVarNameError {
+                    name: invalid.to_owned()
+                })
+            );
+        }
     }
 }

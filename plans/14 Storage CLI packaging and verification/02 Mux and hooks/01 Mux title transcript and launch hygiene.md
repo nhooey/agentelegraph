@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/launch/mux_title.rs
   - src/cli/harness/session_title.rs

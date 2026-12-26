@@ -239,6 +239,9 @@ pub(super) async fn run_pty_launch_with_state_dir(
     let mut cmd = CommandBuilder::new(&spec.program);
     cmd.args(&spec.args);
     cmd.cwd(&cancel_ctx.workspace);
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }

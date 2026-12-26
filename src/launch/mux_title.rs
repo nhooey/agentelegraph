@@ -1,9 +1,10 @@
 //! Best-effort multiplexer and terminal tab-title synchronization.
 //!
 //! Priority order:
-//! 1. `cmux` (`$CMUX_SURFACE_ID` set): `cmux rename-tab --surface <id> <title>`, plus
-//!    `cmux rename-workspace <title>` only when `sync_cmux_workspace` is explicitly enabled.
-//! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window <title>`.
+//! 1. `cmux` (`$CMUX_SURFACE_ID` set): `cmux rename-tab --surface <id> -- <title>`, plus
+//!    `cmux rename-workspace -- <title>` only when `sync_cmux_workspace` is explicitly enabled.
+//! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window -t <TMUX_PANE> -- <title>`
+//!    when `$TMUX_PANE` is set, or `tmux rename-window -- <title>` otherwise.
 //! 3. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ const MUX_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub struct MuxEnv {
     pub cmux_surface_id: Option<String>,
     pub tmux: Option<String>,
+    pub tmux_pane: Option<String>,
 }
 
 impl MuxEnv {
@@ -45,6 +47,7 @@ impl MuxEnv {
         Self {
             cmux_surface_id: read(ENV_CMUX_SURFACE_ID),
             tmux: read(ENV_TMUX),
+            tmux_pane: read(ENV_TMUX_PANE),
         }
     }
 
@@ -133,6 +136,7 @@ pub fn plan_mux_title_sync(
                 "rename-tab".to_owned(),
                 "--surface".to_owned(),
                 surface_id.to_owned(),
+                "--".to_owned(),
                 trimmed.to_owned(),
             ],
         };
@@ -141,7 +145,11 @@ pub fn plan_mux_title_sync(
                 rename_tab,
                 MuxCommand {
                     program: "cmux".to_owned(),
-                    args: vec!["rename-workspace".to_owned(), trimmed.to_owned()],
+                    args: vec![
+                        "rename-workspace".to_owned(),
+                        "--".to_owned(),
+                        trimmed.to_owned(),
+                    ],
                 },
             ]
         } else {
@@ -156,9 +164,21 @@ pub fn plan_mux_title_sync(
         .map(str::trim)
         .is_some_and(|value| !value.is_empty())
     {
+        let mut args = vec!["rename-window".to_owned()];
+        if let Some(pane) = env
+            .tmux_pane
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            args.push("-t".to_owned());
+            args.push(pane.to_owned());
+        }
+        args.push("--".to_owned());
+        args.push(trimmed.to_owned());
         return Some(MuxTitleAction::RunCommands(vec![MuxCommand {
             program: "tmux".to_owned(),
-            args: vec!["rename-window".to_owned(), trimmed.to_owned()],
+            args,
         }]));
     }
 
@@ -368,6 +388,126 @@ pub fn sync_mux_title_from_env(title: &str) {
     sync_mux_title(title, options);
 }
 
+async fn run_command_async(
+    command: &MuxCommand,
+    command_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    if command.program == "cmux"
+        && let Some(socket_path) = resolve_cmux_socket_path(|key| std::env::var(key).ok())
+        && !tokio::fs::try_exists(&socket_path).await.unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("cmux socket not found at {}", socket_path.display()),
+        ));
+    }
+
+    let mut child = tokio::process::Command::new(&command.program)
+        .args(&command.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    match tokio::time::timeout(command_timeout, child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(std::io::Error::other(format!(
+            "{} exited with status {status}",
+            command.program
+        ))),
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "{} timed out after {}ms",
+                    command.program,
+                    command_timeout.as_millis()
+                ),
+            ))
+        }
+    }
+}
+
+async fn write_osc2_async(sequence: String) -> Result<(), std::io::Error> {
+    tokio::task::spawn_blocking(move || write_osc2_to_tty(&sequence))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Executes `action` asynchronously using `tokio::process::Command` (with bounded
+/// `tokio::time::timeout`) and `tokio::task::spawn_blocking` for `/dev/tty`, ignoring
+/// all I/O or subprocess errors so title sync remains strictly best-effort and never
+/// blocks Tokio runtime worker threads.
+pub async fn apply_mux_title_action_async(action: &MuxTitleAction, command_timeout: Duration) {
+    match action {
+        MuxTitleAction::RunCommands(commands) => {
+            for command in commands {
+                let started = Instant::now();
+                match run_command_async(command, command_timeout).await {
+                    Ok(()) => {
+                        tracing::debug!(
+                            program = %command.program,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "best-effort async mux title command succeeded"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            program = %command.program,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            error = %err,
+                            "best-effort async mux title command failed"
+                        );
+                    }
+                }
+            }
+        }
+        MuxTitleAction::WriteOsc2(sequence) => {
+            let started = Instant::now();
+            match write_osc2_async(sequence.clone()).await {
+                Ok(()) => {
+                    tracing::debug!(
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "best-effort async OSC 2 title write succeeded"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        elapsed_ms = started.elapsed().as_millis(),
+                        error = %err,
+                        "best-effort async OSC 2 title write failed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Async best-effort multiplexer title sync using the process environment and explicit `options`.
+pub async fn sync_mux_title_async(title: &str, options: MuxTitleOptions) {
+    let env = MuxEnv::from_env();
+    if let Some(action) = plan_mux_title_sync(title, &env, options) {
+        apply_mux_title_action_async(&action, DEFAULT_MUX_COMMAND_TIMEOUT).await;
+    }
+}
+
+/// Async best-effort multiplexer title sync using the process environment and effective
+/// `launch` configuration (loaded off the Tokio worker thread, falling back to defaults).
+pub async fn sync_mux_title_from_env_async(title: &str) {
+    let options = tokio::task::spawn_blocking(|| {
+        load_from_environment(None, &FlagOverrides::default())
+            .map(|effective| MuxTitleOptions::from(&effective.config.launch))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    sync_mux_title_async(title, options).await;
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -414,6 +554,7 @@ mod tests {
         let both_env = MuxEnv {
             cmux_surface_id: Some("surface-42".to_owned()),
             tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+            tmux_pane: Some("%7".to_owned()),
         };
         assert_eq!(
             plan_mux_title_sync("agentelegraph: ux", &both_env, MuxTitleOptions::default()),
@@ -423,20 +564,52 @@ mod tests {
                     "rename-tab".to_owned(),
                     "--surface".to_owned(),
                     "surface-42".to_owned(),
+                    "--".to_owned(),
                     "agentelegraph: ux".to_owned(),
                 ],
             }]))
         );
 
-        let tmux_only = MuxEnv {
-            cmux_surface_id: None,
+        let tmux_with_pane = MuxEnv {
             tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+            tmux_pane: Some("%7".to_owned()),
+            ..MuxEnv::default()
         };
         assert_eq!(
-            plan_mux_title_sync("agentelegraph: ux", &tmux_only, MuxTitleOptions::default()),
+            plan_mux_title_sync(
+                "agentelegraph: ux",
+                &tmux_with_pane,
+                MuxTitleOptions::default()
+            ),
             Some(MuxTitleAction::RunCommands(vec![MuxCommand {
                 program: "tmux".to_owned(),
-                args: vec!["rename-window".to_owned(), "agentelegraph: ux".to_owned()],
+                args: vec![
+                    "rename-window".to_owned(),
+                    "-t".to_owned(),
+                    "%7".to_owned(),
+                    "--".to_owned(),
+                    "agentelegraph: ux".to_owned(),
+                ],
+            }]))
+        );
+
+        let tmux_without_pane = MuxEnv {
+            tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+            ..MuxEnv::default()
+        };
+        assert_eq!(
+            plan_mux_title_sync(
+                "agentelegraph: ux",
+                &tmux_without_pane,
+                MuxTitleOptions::default()
+            ),
+            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+                program: "tmux".to_owned(),
+                args: vec![
+                    "rename-window".to_owned(),
+                    "--".to_owned(),
+                    "agentelegraph: ux".to_owned(),
+                ],
             }]))
         );
 
@@ -459,10 +632,12 @@ mod tests {
             MuxEnv {
                 cmux_surface_id: Some("surface-1".to_owned()),
                 tmux: Some("/tmp/tmux".to_owned()),
+                ..MuxEnv::default()
             },
             MuxEnv {
-                cmux_surface_id: None,
                 tmux: Some("/tmp/tmux".to_owned()),
+                tmux_pane: Some("%1".to_owned()),
+                ..MuxEnv::default()
             },
             MuxEnv::default(),
         ] {
@@ -477,7 +652,7 @@ mod tests {
     fn cmux_workspace_rename_is_only_emitted_when_opted_in() {
         let cmux_env = MuxEnv {
             cmux_surface_id: Some("surf-7".to_owned()),
-            tmux: None,
+            ..MuxEnv::default()
         };
 
         let safe_default = plan_mux_title_sync(
@@ -496,6 +671,7 @@ mod tests {
                     "rename-tab".to_owned(),
                     "--surface".to_owned(),
                     "surf-7".to_owned(),
+                    "--".to_owned(),
                     "agentelegraph: naming".to_owned(),
                 ],
             }]))
@@ -518,6 +694,7 @@ mod tests {
                         "rename-tab".to_owned(),
                         "--surface".to_owned(),
                         "surf-7".to_owned(),
+                        "--".to_owned(),
                         "agentelegraph: naming".to_owned(),
                     ],
                 },
@@ -525,6 +702,7 @@ mod tests {
                     program: "cmux".to_owned(),
                     args: vec![
                         "rename-workspace".to_owned(),
+                        "--".to_owned(),
                         "agentelegraph: naming".to_owned(),
                     ],
                 },
@@ -533,10 +711,69 @@ mod tests {
     }
 
     #[test]
+    fn leading_dash_titles_are_separated_by_double_dash_for_tmux_and_cmux() {
+        let title = "-t injected --flag";
+
+        let cmux_env = MuxEnv {
+            cmux_surface_id: Some("surf-dash".to_owned()),
+            ..MuxEnv::default()
+        };
+        assert_eq!(
+            plan_mux_title_sync(
+                title,
+                &cmux_env,
+                MuxTitleOptions {
+                    sync_mux_title: true,
+                    sync_cmux_workspace: true,
+                },
+            ),
+            Some(MuxTitleAction::RunCommands(vec![
+                MuxCommand {
+                    program: "cmux".to_owned(),
+                    args: vec![
+                        "rename-tab".to_owned(),
+                        "--surface".to_owned(),
+                        "surf-dash".to_owned(),
+                        "--".to_owned(),
+                        title.to_owned(),
+                    ],
+                },
+                MuxCommand {
+                    program: "cmux".to_owned(),
+                    args: vec![
+                        "rename-workspace".to_owned(),
+                        "--".to_owned(),
+                        title.to_owned(),
+                    ],
+                },
+            ]))
+        );
+
+        let tmux_pane_env = MuxEnv {
+            tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
+            tmux_pane: Some("%42".to_owned()),
+            ..MuxEnv::default()
+        };
+        assert_eq!(
+            plan_mux_title_sync(title, &tmux_pane_env, MuxTitleOptions::default()),
+            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
+                program: "tmux".to_owned(),
+                args: vec![
+                    "rename-window".to_owned(),
+                    "-t".to_owned(),
+                    "%42".to_owned(),
+                    "--".to_owned(),
+                    title.to_owned(),
+                ],
+            }]))
+        );
+    }
+
+    #[test]
     fn best_effort_execution_ignores_command_and_tty_errors_and_continues_remaining_commands() {
         let cmux_env = MuxEnv {
             cmux_surface_id: Some("surf-9".to_owned()),
-            tmux: None,
+            ..MuxEnv::default()
         };
         let mut failing_cmd_sink = RecordingSink {
             fail_commands: true,
@@ -584,6 +821,7 @@ mod tests {
         let vars = BTreeMap::from([
             (ENV_CMUX_SURFACE_ID, "  surface-5  ".to_owned()),
             (ENV_TMUX, "   ".to_owned()),
+            (ENV_TMUX_PANE, "  %12  ".to_owned()),
         ]);
         let env = MuxEnv::from_lookup(|key| vars.get(key).cloned());
         assert_eq!(
@@ -591,7 +829,44 @@ mod tests {
             MuxEnv {
                 cmux_surface_id: Some("surface-5".to_owned()),
                 tmux: None,
+                tmux_pane: Some("%12".to_owned()),
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_async_bounds_hanging_subprocesses_and_completes_fast_ones() {
+        let fast = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "exit 0".to_owned()],
+        };
+        run_command_async(&fast, Duration::from_secs(2))
+            .await
+            .expect("fast async command should succeed");
+
+        let failing = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "exit 7".to_owned()],
+        };
+        let fail_err = run_command_async(&failing, Duration::from_secs(2))
+            .await
+            .expect_err("non-zero async exit should fail");
+        assert_eq!(fail_err.kind(), std::io::ErrorKind::Other);
+
+        let hanging = MuxCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+        };
+        let started = Instant::now();
+        let timeout_err = run_command_async(&hanging, Duration::from_millis(100))
+            .await
+            .expect_err("hanging async command must time out");
+        let elapsed = started.elapsed();
+        assert_eq!(timeout_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected bounded async timeout, took {elapsed:?}"
         );
     }
 

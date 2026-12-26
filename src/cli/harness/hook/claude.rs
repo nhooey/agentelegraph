@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use agentelegraph::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use agentelegraph::hooks::{HookDecision, claude, timing};
-use agentelegraph::launch::sync_mux_title_from_env;
+use agentelegraph::launch::{sync_mux_title_from_env, sync_mux_title_from_env_async};
 use agentelegraph::util::now_unix_ms;
 
 use super::is_hooks_disabled_from_env;
@@ -21,7 +21,7 @@ pub(super) async fn run_session_start() -> ExitCode {
     let env = claude::ClaudeHookEnv::from_env();
     let outcome = claude::handle_session_start_with_env(&input, &env).await;
     if let Some(title) = outcome.mux_title.as_deref() {
-        sync_mux_title_from_env(title);
+        sync_mux_title_from_env_async(title).await;
     }
     if let Some(json_out) = outcome.hook_output {
         println!("{json_out}");
@@ -41,7 +41,7 @@ pub(super) async fn run_prompt_submit() -> ExitCode {
     let outcome =
         claude::handle_prompt_submit_with_env(&input, dir.as_deref(), &env, now_unix_ms()).await;
     if let Some(title) = outcome.mux_title.as_deref() {
-        sync_mux_title_from_env(title);
+        sync_mux_title_from_env_async(title).await;
     }
     if let Some(json_out) = outcome.hook_output {
         println!("{json_out}");

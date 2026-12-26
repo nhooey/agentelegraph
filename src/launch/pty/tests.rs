@@ -857,7 +857,7 @@ async fn run_pty_launch_flushes_authenticated_cancel_http_before_returning() {
             "printf 'Resume with -c (or command below):\\nagy --conversation=conv-flush-1\\n'"
                 .to_owned(),
         ],
-        env: Vec::new(),
+        ..LaunchSpec::default()
     };
     let code = run_pty_launch_with_state_dir(
         &spec,
@@ -928,7 +928,7 @@ async fn run_pty_launch_awaits_slow_in_flight_cancel_http_handle_before_returnin
             "printf 'Resume with -c (or command below):\\nagy --conversation=conv-slow-cancel\\n'; sleep 0.05"
                 .to_owned(),
         ],
-        env: Vec::new(),
+        ..LaunchSpec::default()
     };
     let code = run_pty_launch_with_state_dir(
         &spec,

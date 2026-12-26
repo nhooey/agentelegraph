@@ -14,7 +14,7 @@ use agentelegraph::core::{Harness, RegisterMode};
 use agentelegraph::hooks::antigravity::{
     default_state_dir, load_surface_conversation_state, resolve_surface_key_from_env,
 };
-use agentelegraph::hooks::codex::resolve_codex_identity_from_env;
+use agentelegraph::hooks::codex::{CodexSessionIdentity, resolve_codex_identity_from_env};
 use agentelegraph::hooks::state_store::{
     CredentialUpdate, default_harness_state_dir, load_credential_in_dir, save_credential_in_dir,
 };
@@ -29,7 +29,7 @@ use agentelegraph::launch::{
     exec_direct_launch, exec_launch, extract_no_agentelegraph_from_extra_args,
     is_disable_env_value, is_tty_available, mux_pane_env_overrides_from_env,
     prompt_session_name_on_tty, resolve_launch_inputs, rewrite_agy_continue_arg,
-    should_query_broker_for_prompt, sync_mux_title,
+    should_query_broker_for_prompt, sync_mux_title_async,
 };
 #[cfg(unix)]
 use agentelegraph::launch::{
@@ -124,13 +124,28 @@ async fn pre_register_codex_session(
     true
 }
 
+fn resolve_codex_pre_register_identity<F>(
+    is_resuming: bool,
+    resolver: F,
+) -> Option<CodexSessionIdentity>
+where
+    F: FnOnce() -> Option<CodexSessionIdentity>,
+{
+    if is_resuming { resolver() } else { None }
+}
+
 fn exec_direct_or_dry_run(spec: &LaunchSpec, bin: Option<&Path>, dry_run: bool) -> ExitCode {
     if dry_run {
-        println!(
-            "{}",
-            format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
-        );
-        return ExitCode::SUCCESS;
+        return match format_shell_command_with_env(&spec.env, &spec.program, &spec.args) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("launch error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     match exec_direct_launch(spec) {
@@ -262,7 +277,10 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         && let Some(session_name) = final_name.session_name.as_deref()
     {
         let codex_state_dir = default_harness_state_dir(Harness::Codex);
-        let codex_identity = resolve_codex_identity_from_env();
+        let codex_identity = resolve_codex_pre_register_identity(
+            inputs.is_resuming,
+            resolve_codex_identity_from_env,
+        );
         let mut codex_metadata = collect_mux_pane_metadata_from_env();
         if let Some(identity) = codex_identity.as_ref() {
             codex_metadata.extend(identity.to_metadata());
@@ -302,11 +320,16 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
     );
 
     if req.dry_run {
-        println!(
-            "{}",
-            format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
-        );
-        return ExitCode::SUCCESS;
+        return match format_shell_command_with_env(&spec.env, &spec.program, &spec.args) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("launch error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if is_resuming_agy {
@@ -324,10 +347,11 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
         .map(|(_, v)| v.clone());
 
     if let Some(session_name) = launch_session_name.as_deref() {
-        sync_mux_title(
+        sync_mux_title_async(
             session_name,
             MuxTitleOptions::from(&effective.config.launch),
-        );
+        )
+        .await;
     }
 
     if let Some(timing_dir) = default_register_timing_dir() {
@@ -419,7 +443,7 @@ mod tests {
             Some(Path::new("/opt/my wrappers/agy-env")),
         );
         assert_eq!(
-            format_shell_command_with_env(&spec.env, &spec.program, &spec.args),
+            format_shell_command_with_env(&spec.env, &spec.program, &spec.args).unwrap(),
             "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=my-agy '/opt/my wrappers/agy-env' --prompt-interactive '/agentelegraph register as \"my-agy\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
         );
     }
@@ -754,7 +778,7 @@ mod tests {
                 codex_pre_registered: false,
             },
         );
-        format_shell_command_with_env(&spec.env, &spec.program, &spec.args)
+        format_shell_command_with_env(&spec.env, &spec.program, &spec.args).unwrap()
     }
 
     #[test]
@@ -934,6 +958,82 @@ mod tests {
                 out,
                 format!("AGENTELEGRAPH_LAUNCH_MODE=on-demand {harness} --continue"),
                 "unexpected on-demand --continue dry-run for {harness}"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_nested_codex_launch_scrubs_codex_thread_id_while_resume_preserves_it() {
+        use std::ffi::OsStr;
+
+        use agentelegraph::core::env::ENV_CODEX_THREAD_ID;
+        use agentelegraph::launch::build_launch_command;
+
+        let ws = Path::new("/tmp/codex-nested");
+        let parent_identity = CodexSessionIdentity {
+            conversation_id: Some("thr-parent-123".to_owned()),
+            rollout_path: Some(std::path::PathBuf::from("/tmp/codex/parent-rollout.jsonl")),
+        };
+
+        // 1. Fresh non-resume Codex launch ignores parent Codex identity during pre-register
+        //    and removes CODEX_THREAD_ID from the child process environment.
+        assert_eq!(
+            resolve_codex_pre_register_identity(false, || Some(parent_identity.clone())),
+            None
+        );
+        let fresh_spec = build_launch_spec(
+            Harness::Codex,
+            Some("child-codex"),
+            ws,
+            RegisterMode::OnDemand,
+            &[],
+            None,
+        );
+        assert_eq!(fresh_spec.env_remove, vec![ENV_CODEX_THREAD_ID.to_owned()]);
+        let fresh_cmd = build_launch_command(&fresh_spec, false);
+        assert!(
+            fresh_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new(ENV_CODEX_THREAD_ID) && v.is_none()),
+            "fresh Codex launch must remove inherited CODEX_THREAD_ID"
+        );
+
+        let direct_fresh_spec = build_direct_launch_spec(Harness::Codex, &[], None);
+        assert_eq!(
+            direct_fresh_spec.env_remove,
+            vec![ENV_CODEX_THREAD_ID.to_owned()]
+        );
+
+        // 2. Resumed Codex launch preserves inherited CODEX_THREAD_ID and identity lookup.
+        assert_eq!(
+            resolve_codex_pre_register_identity(true, || Some(parent_identity.clone())),
+            Some(parent_identity)
+        );
+        let resume_args = vec!["--resume".to_owned()];
+        let resumed_spec = build_launch_spec(
+            Harness::Codex,
+            None,
+            ws,
+            RegisterMode::OnDemand,
+            &resume_args,
+            None,
+        );
+        assert!(resumed_spec.env_remove.is_empty());
+        let resumed_cmd = build_launch_command(&resumed_spec, false);
+        assert!(
+            !resumed_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new(ENV_CODEX_THREAD_ID) && v.is_none()),
+            "resumed Codex launch must preserve CODEX_THREAD_ID"
+        );
+
+        // 3. Non-Codex harnesses never scrub CODEX_THREAD_ID.
+        for harness in [Harness::Antigravity, Harness::ClaudeCode, Harness::OpenCode] {
+            let spec =
+                build_launch_spec(harness, Some("peer"), ws, RegisterMode::Listen, &[], None);
+            assert!(
+                spec.env_remove.is_empty(),
+                "{harness:?} should not scrub CODEX_THREAD_ID"
             );
         }
     }
