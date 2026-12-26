@@ -48,6 +48,7 @@ impl HarnessAdapter for OpenCodeAdapter {
             plugin_manifest: None,
             mcp_config: None,
             hooks_config: None,
+            sidecar_config: None,
             plugin_script: Some(OPENCODE_PLUGIN_TS),
         }
     }

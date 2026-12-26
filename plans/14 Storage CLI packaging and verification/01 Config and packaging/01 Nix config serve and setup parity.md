@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/cli/daemon/serve.rs
   - src/cli/config/setup.rs

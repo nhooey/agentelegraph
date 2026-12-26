@@ -198,8 +198,8 @@ pub const MIN_UNREAD_ALERT_POLL_INTERVAL_MS: u64 = 100;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessagesConfig {
-    /// Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).
-    #[schemars(range(min = 1))]
+    /// Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (1..=86400).
+    #[schemars(range(min = 1, max = 86_400))]
     pub default_ack_timeout_seconds: u64,
     /// Opt-in flag to atomically re-queue expired pre-start (`unacked` or `accepted`, never `started`) `require_ack` messages ahead of draining on `wait` (capped by `max_delivery_attempts`).
     pub redeliver_on_ack_timeout: bool,
@@ -379,6 +379,21 @@ pub struct SqliteBackendOptions {
     /// SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
     #[serde(default)]
     pub synchronous: SqliteSynchronous,
+}
+
+impl SqliteBackendOptions {
+    /// Expands a leading `~/` in `db_path` against `home_dir`, preserving `:memory:`.
+    #[must_use]
+    pub fn resolved_db_path(&self, home_dir: Option<&Path>) -> PathBuf {
+        resolve_sqlite_db_path(&self.db_path, home_dir)
+    }
+}
+
+fn resolve_sqlite_db_path(raw: &str, home_dir: Option<&Path>) -> PathBuf {
+    if raw == ":memory:" {
+        return PathBuf::from(":memory:");
+    }
+    cli_plugin_config::expand_tilde(raw, home_dir)
 }
 
 /// Named storage backend definition under `plugins.storage.backends.<alias>`.
@@ -568,6 +583,8 @@ pub struct ConfigWarning {
     pub canonical_key: String,
     /// Provenance label of the layer that supplied `legacy_key`.
     pub source: String,
+    /// Optional extra diagnostic detail (for example when an active backend is `kind: external`).
+    pub detail: Option<String>,
 }
 
 impl fmt::Display for ConfigWarning {
@@ -576,7 +593,11 @@ impl fmt::Display for ConfigWarning {
             f,
             "deprecated config key `{}` (from {}); use `{}` instead",
             self.legacy_key, self.source, self.canonical_key
-        )
+        )?;
+        if let Some(detail) = &self.detail {
+            write!(f, " ({detail})")?;
+        }
+        Ok(())
     }
 }
 
@@ -624,10 +645,7 @@ pub enum ConfigError {
 impl AppConfig {
     /// Expands a leading `~/` in `storage.db_path` against `home_dir`.
     pub fn resolved_db_path(&self, home_dir: Option<&Path>) -> PathBuf {
-        if self.storage.db_path == ":memory:" {
-            return PathBuf::from(":memory:");
-        }
-        cli_plugin_config::expand_tilde(&self.storage.db_path, home_dir)
+        resolve_sqlite_db_path(&self.storage.db_path, home_dir)
     }
 
     pub fn bind_addr(&self) -> Result<std::net::SocketAddr, ConfigError> {

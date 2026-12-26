@@ -28,6 +28,15 @@ enum LegacyField {
     LaunchSyncCmuxWorkspace,
 }
 
+impl LegacyField {
+    const fn is_storage(self) -> bool {
+        matches!(
+            self,
+            Self::StorageDbPath | Self::StorageBusyTimeoutMs | Self::StorageSynchronous
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LegacyKeyMapping {
     field: LegacyField,
@@ -80,22 +89,64 @@ pub(super) fn bridge_legacy_keys(
         let (canonical_rank, _) =
             resolve_key_origin(loaded, canonical_flag_set, mapping.canonical_path);
 
+        let bridge_detail = if legacy_rank > canonical_rank {
+            apply_legacy_to_canonical(&mut config, mapping.field)
+        } else {
+            apply_canonical_to_legacy(&mut config, mapping.field, flags);
+            None
+        };
+
         if legacy_rank > LayerRank::Defaults {
+            let detail = bridge_detail.or_else(|| {
+                if mapping.field.is_storage() {
+                    external_active_backend_note(&config)
+                } else {
+                    None
+                }
+            });
             warnings.push(ConfigWarning {
                 legacy_key: mapping.legacy_path.to_owned(),
                 canonical_key: mapping.canonical_path.to_owned(),
                 source: legacy_source,
+                detail,
             });
-        }
-
-        if legacy_rank > canonical_rank {
-            apply_legacy_to_canonical(&mut config, mapping.field);
-        } else {
-            apply_canonical_to_legacy(&mut config, mapping.field, flags);
         }
     }
 
+    if flags.db_path.is_some()
+        && let Some(detail) = non_sqlite_default_backend_note(&config)
+    {
+        warnings.push(ConfigWarning {
+            legacy_key: "--db-path".to_owned(),
+            canonical_key: "plugins.storage.backends.sqlite.options.db_path".to_owned(),
+            source: "cli: --db-path".to_owned(),
+            detail: Some(detail),
+        });
+    }
+
     (config, warnings)
+}
+
+fn non_sqlite_default_backend_note(config: &AppConfig) -> Option<String> {
+    match config.plugins.storage.backends.get("sqlite") {
+        Some(StorageBackendConfig::External(_)) => Some(
+            "`plugins.storage.backends.sqlite` is overridden with `kind: external`, so built-in SQLite settings are not applied to it".to_owned(),
+        ),
+        None => Some(
+            "`plugins.storage.backends.sqlite` is not defined, so built-in SQLite settings are not applied".to_owned(),
+        ),
+        Some(StorageBackendConfig::Sqlite { .. }) => None,
+    }
+}
+
+fn external_active_backend_note(config: &AppConfig) -> Option<String> {
+    let active = &config.plugins.storage.backend;
+    match config.plugins.storage.backends.get(active) {
+        Some(StorageBackendConfig::External(_)) => Some(format!(
+            "active storage backend `{active}` has `kind: external`, so SQLite-specific settings are not applied to it"
+        )),
+        Some(StorageBackendConfig::Sqlite { .. }) | None => None,
+    }
 }
 
 fn resolve_key_origin(
@@ -115,31 +166,53 @@ fn resolve_key_origin(
     }
 }
 
-fn apply_legacy_to_canonical(config: &mut AppConfig, field: LegacyField) {
+fn apply_legacy_to_canonical(config: &mut AppConfig, field: LegacyField) -> Option<String> {
     match field {
-        LegacyField::StorageDbPath => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get_mut("sqlite")
-            {
+        LegacyField::StorageDbPath => match config.plugins.storage.backends.get_mut("sqlite") {
+            Some(StorageBackendConfig::Sqlite { options }) => {
                 options.db_path = config.storage.db_path.clone();
+                None
             }
-        }
+            Some(StorageBackendConfig::External(_)) => Some(
+                "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`".to_owned(),
+            ),
+            None => Some(
+                "not applied because `plugins.storage.backends.sqlite` is not defined".to_owned(),
+            ),
+        },
         LegacyField::StorageBusyTimeoutMs => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get_mut("sqlite")
-            {
-                options.busy_timeout_ms = config.storage.busy_timeout_ms;
+            match config.plugins.storage.backends.get_mut("sqlite") {
+                Some(StorageBackendConfig::Sqlite { options }) => {
+                    options.busy_timeout_ms = config.storage.busy_timeout_ms;
+                    None
+                }
+                Some(StorageBackendConfig::External(_)) => Some(
+                    "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`".to_owned(),
+                ),
+                None => Some(
+                    "not applied because `plugins.storage.backends.sqlite` is not defined"
+                        .to_owned(),
+                ),
             }
         }
         LegacyField::StorageSynchronous => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get_mut("sqlite")
-            {
-                options.synchronous = config.storage.synchronous;
+            match config.plugins.storage.backends.get_mut("sqlite") {
+                Some(StorageBackendConfig::Sqlite { options }) => {
+                    options.synchronous = config.storage.synchronous;
+                    None
+                }
+                Some(StorageBackendConfig::External(_)) => Some(
+                    "not applied because `plugins.storage.backends.sqlite` is overridden with `kind: external`".to_owned(),
+                ),
+                None => Some(
+                    "not applied because `plugins.storage.backends.sqlite` is not defined"
+                        .to_owned(),
+                ),
             }
         }
         LegacyField::LaunchSyncMuxTitle => {
             config.plugins.multiplexer.sync_title = config.launch.sync_mux_title;
+            None
         }
         LegacyField::LaunchSyncCmuxWorkspace => {
             if let Some(MultiplexerPluginConfig::External(ext)) =
@@ -150,32 +223,46 @@ fn apply_legacy_to_canonical(config: &mut AppConfig, field: LegacyField) {
                     serde_json::Value::Bool(config.launch.sync_cmux_workspace),
                 );
             }
+            None
         }
     }
+}
+
+fn active_or_default_sqlite_options(
+    config: &AppConfig,
+) -> Option<&super::model::SqliteBackendOptions> {
+    if let Some(StorageBackendConfig::Sqlite { options }) = config
+        .plugins
+        .storage
+        .backends
+        .get(&config.plugins.storage.backend)
+    {
+        return Some(options);
+    }
+    if let Some(StorageBackendConfig::Sqlite { options }) =
+        config.plugins.storage.backends.get("sqlite")
+    {
+        return Some(options);
+    }
+    None
 }
 
 fn apply_canonical_to_legacy(config: &mut AppConfig, field: LegacyField, flags: &FlagOverrides) {
     match field {
         LegacyField::StorageDbPath => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get("sqlite")
-            {
+            if let Some(options) = active_or_default_sqlite_options(config) {
                 config.storage.db_path = options.db_path.clone();
             } else if let Some(db_path) = &flags.db_path {
                 config.storage.db_path = db_path.clone();
             }
         }
         LegacyField::StorageBusyTimeoutMs => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get("sqlite")
-            {
+            if let Some(options) = active_or_default_sqlite_options(config) {
                 config.storage.busy_timeout_ms = options.busy_timeout_ms;
             }
         }
         LegacyField::StorageSynchronous => {
-            if let Some(StorageBackendConfig::Sqlite { options }) =
-                config.plugins.storage.backends.get("sqlite")
-            {
+            if let Some(options) = active_or_default_sqlite_options(config) {
                 config.storage.synchronous = options.synchronous;
             }
         }

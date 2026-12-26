@@ -64,6 +64,13 @@ let
           and .mcpServers.broker.tools.ack.eager == true
         ' "${pluginPackages.antigravity-plugin}/mcp_config.json" > /dev/null
 
+        jq --exit-status --arg bin "${agentelegraphBin}" '
+          .command == $bin
+          and .args == ["push-bridge", "--harness", "antigravity-app"]
+        ' "${pluginPackages.antigravity-plugin}/sidecars/agentelegraph-push/sidecar.json" > /dev/null
+
+        test -f "${pluginPackages.opencode-plugin}/skills/agentelegraph/SKILL.md"
+
         touch "$out"
       '';
 in

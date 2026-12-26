@@ -26,6 +26,10 @@ const ANTIGRAVITY_HOOKS_JSON: EmbeddedAsset = EmbeddedAsset {
     repo_relative_path: "plugins/antigravity/hooks.json",
     contents: include_str!("../../../plugins/antigravity/hooks.json"),
 };
+const ANTIGRAVITY_SIDECAR_JSON: EmbeddedAsset = EmbeddedAsset {
+    repo_relative_path: "plugins/antigravity/sidecars/agentelegraph-push/sidecar.json",
+    contents: include_str!("../../../plugins/antigravity/sidecars/agentelegraph-push/sidecar.json"),
+};
 
 /// Adapter for the Antigravity CLI (`agy`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -83,6 +87,7 @@ impl HarnessAdapter for AntigravityAdapter {
             plugin_manifest: Some(ANTIGRAVITY_PLUGIN_JSON),
             mcp_config: Some(ANTIGRAVITY_MCP_JSON),
             hooks_config: Some(ANTIGRAVITY_HOOKS_JSON),
+            sidecar_config: Some(ANTIGRAVITY_SIDECAR_JSON),
             plugin_script: None,
         }
     }
@@ -93,6 +98,7 @@ impl HarnessAdapter for AntigravityAdapter {
             manifest_rel: &["plugin.json"],
             mcp_rel: &["mcp_config.json"],
             hooks_rel: Some(&["hooks.json"]),
+            sidecar_rel: Some(&["sidecars", "agentelegraph-push", "sidecar.json"]),
         }
     }
 

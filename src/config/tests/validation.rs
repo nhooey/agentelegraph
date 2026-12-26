@@ -941,3 +941,131 @@ sessions:
             if key == "sessions.identities.bot.wake_working_dir"
     ));
 }
+
+#[test]
+fn rejects_adversarial_and_reserved_mcp_paths_and_accepts_clean_segments() {
+    for good_path in ["/mcp", "/custom-mcp", "/v1/mcp_2.0", "/api/v2/broker"] {
+        let effective = load_config(
+            None,
+            &BTreeMap::new(),
+            &FlagOverrides {
+                mcp_path: Some(good_path.to_owned()),
+                ..FlagOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(effective.config.server.mcp_path, good_path);
+    }
+
+    for bad_path in [
+        "",
+        "/",
+        "mcp",
+        "/mcp/",
+        "/mcp//v1",
+        "/mcp/{bad",
+        "/mcp/{id}",
+        "/mcp/{*rest}",
+        "/mcp/*rest",
+        "/mcp/:id",
+        "/mcp?foo=1",
+        "/mcp#frag",
+        "/mcp/a b",
+        "/./mcp",
+        "/../mcp",
+        "/healthz",
+        "/healthz/mcp",
+        "/query",
+        "/query/mcp",
+        "/sessions",
+        "/sessions/register",
+        "/messages",
+        "/messages/send",
+        "/waiters",
+        "/waiters/cancel",
+        "/HEALTHZ",
+    ] {
+        let err = load_config(
+            None,
+            &BTreeMap::new(),
+            &FlagOverrides {
+                mcp_path: Some(bad_path.to_owned()),
+                ..FlagOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "server.mcp_path"
+            ),
+            "expected server.mcp_path InvalidValue for {bad_path:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn shipped_schema_allows_sparse_user_configs_and_enforces_bounds_and_secret_exclusivity() {
+    let schema: serde_json::Value = serde_yaml_ng::from_str(SHIPPED_SCHEMA).unwrap();
+
+    // Top-level AppConfig and config sections must not require every key in sparse user YAML.
+    assert!(
+        schema.get("required").is_none(),
+        "root AppConfig must omit `required` for sparse user configs"
+    );
+    let defs = schema["$defs"].as_object().unwrap();
+    for section in [
+        "ServerConfig",
+        "StorageConfig",
+        "SessionsConfig",
+        "MessagesConfig",
+        "LoggingConfig",
+        "DisplayFormat",
+        "LaunchConfig",
+        "HooksConfig",
+        "ProxyConfig",
+        "PluginsConfig",
+        "StoragePluginDomainConfig",
+        "MultiplexerPluginDomainConfig",
+        "SqliteBackendOptions",
+    ] {
+        assert!(
+            defs[section].get("required").is_none(),
+            "$defs.{section} must omit `required` for sparse user configs"
+        );
+    }
+
+    // PolicyGrant list items still require both `from` and `to`.
+    assert_eq!(
+        defs["PolicyGrant"]["required"],
+        serde_json::json!(["from", "to"])
+    );
+
+    // Timeout ceilings enforce maximum: 86400.
+    assert_eq!(
+        defs["MessagesConfig"]["properties"]["default_ack_timeout_seconds"]["maximum"],
+        serde_json::json!(86400)
+    );
+    assert_eq!(
+        defs["StaticIdentityConfig"]["properties"]["wake_cooldown_seconds"]["maximum"],
+        serde_json::json!(86400)
+    );
+    assert_eq!(
+        defs["StaticIdentityConfig"]["properties"]["wake_timeout_seconds"]["maximum"],
+        serde_json::json!(86400)
+    );
+
+    // StaticIdentityConfig enforces oneOf exclusivity between secret_env and secret_file.
+    let one_of = defs["StaticIdentityConfig"]["oneOf"].as_array().unwrap();
+    assert_eq!(one_of.len(), 2);
+    assert_eq!(one_of[0]["required"], serde_json::json!(["secret_env"]));
+    assert_eq!(
+        one_of[0]["properties"]["secret_file"]["type"],
+        serde_json::json!("null")
+    );
+    assert_eq!(one_of[1]["required"], serde_json::json!(["secret_file"]));
+    assert_eq!(
+        one_of[1]["properties"]["secret_env"]["type"],
+        serde_json::json!("null")
+    );
+}
