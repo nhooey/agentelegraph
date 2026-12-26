@@ -71,7 +71,7 @@ impl BrokerService {
             .map(|count| count.min(MAX_REGISTER_RECENT_MESSAGES));
         let mode = params.mode.unwrap_or_default();
         let now = self.clock.now_ms()?;
-        let (stored, active_peers, recent_messages) = {
+        let (stored, active_peers, recent_messages, awareness) = {
             let mut store = self.store.lock().await;
             let caller_already_bound = match bound_session {
                 Some((bound_id, bound_epoch)) if *bound_id == session_id => {
@@ -108,6 +108,18 @@ impl BrokerService {
                 self.hub.cancel_waiter(&session_id);
                 self.channels.unregister(&session_id);
             }
+            if supports_claude_channel {
+                if let Some(peer) = peer {
+                    let _ = self.channels.register_with_owner(
+                        session_id,
+                        mcp_session_id.map(str::to_owned),
+                        PushDriver::ClaudeMcpChannel(peer),
+                    );
+                }
+            } else {
+                self.channels
+                    .unregister_if_kind(&session_id, PushDriverKind::ClaudeMcpChannel);
+            }
             let active_peers = store.list_sessions(now, self.sessions_config.ttl_seconds)?;
             let recent_messages = match include_recent_limit {
                 Some(limit) => Some(
@@ -125,21 +137,15 @@ impl BrokerService {
                 ),
                 None => None,
             };
-            (stored, active_peers, recent_messages)
+            let active_listeners = self.active_listeners();
+            let awareness = self.compute_caller_awareness_locked(
+                &**store,
+                &stored.session.session_id,
+                now,
+                &active_listeners,
+            )?;
+            (stored, active_peers, recent_messages, awareness)
         };
-
-        if supports_claude_channel {
-            if let Some(peer) = peer {
-                let _ = self.channels.register_with_owner(
-                    session_id,
-                    mcp_session_id.map(str::to_owned),
-                    PushDriver::ClaudeMcpChannel(peer),
-                );
-            }
-        } else {
-            self.channels
-                .unregister_if_kind(&session_id, PushDriverKind::ClaudeMcpChannel);
-        }
 
         let duration_ms = self.timing_dir.as_deref().and_then(|dir| {
             consume_register_timing(
@@ -149,9 +155,6 @@ impl BrokerService {
                 now.as_i64(),
             )
         });
-        let awareness = self
-            .compute_caller_awareness(&stored.session.session_id, now)
-            .await?;
         let echo_rendered = self.should_echo_rendered_for_vendor(&stored.session.vendor);
         let rendered = echo_rendered.then(|| {
             format_registration_with_style(

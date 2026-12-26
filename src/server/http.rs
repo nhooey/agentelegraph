@@ -1066,7 +1066,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::InvalidQueryAgeBounds { .. }
         | DomainError::InvalidQueryLimit { .. }
         | DomainError::InvalidQueryGroupBy { .. }
-        | DomainError::InvalidQuerySort { .. } => StatusCode::BAD_REQUEST,
+        | DomainError::InvalidQuerySort { .. }
+        | DomainError::InvalidQueryFilter { .. } => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -1078,7 +1079,10 @@ fn message_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode 
         BrokerError::InvalidTimeout { .. } => StatusCode::BAD_REQUEST,
         BrokerError::UnknownTargetSession { .. } => StatusCode::NOT_FOUND,
         BrokerError::Storage(
-            StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
+            StorageError::Sqlite(_)
+            | StorageError::Serialization(_)
+            | StorageError::Io { .. }
+            | StorageError::SchemaVersionTooNew { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
         BrokerError::Storage(StorageError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
     }
@@ -1104,7 +1108,10 @@ fn register_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode
         BrokerError::InvalidTimeout { .. } => StatusCode::BAD_REQUEST,
         BrokerError::UnknownTargetSession { .. } => StatusCode::NOT_FOUND,
         BrokerError::Storage(
-            StorageError::Sqlite(_) | StorageError::Serialization(_) | StorageError::Io { .. },
+            StorageError::Sqlite(_)
+            | StorageError::Serialization(_)
+            | StorageError::Io { .. }
+            | StorageError::SchemaVersionTooNew { .. },
         ) => StatusCode::SERVICE_UNAVAILABLE,
         BrokerError::Storage(StorageError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
     }
@@ -1756,6 +1763,12 @@ mod tests {
 
         let bad_group = BrokerError::Domain(DomainError::InvalidQueryGroupBy { view: "sessions" });
         assert_eq!(query_error_status(&bad_group), StatusCode::BAD_REQUEST);
+
+        let bad_filter = BrokerError::Domain(DomainError::InvalidQueryFilter {
+            field: "messages.peer",
+            reason: "must not contain NUL bytes".to_owned(),
+        });
+        assert_eq!(query_error_status(&bad_filter), StatusCode::BAD_REQUEST);
 
         let bad_conv = BrokerError::Domain(DomainError::InvalidConversationId {
             reason: "exceeds limit".to_owned(),

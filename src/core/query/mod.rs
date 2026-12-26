@@ -28,6 +28,43 @@ pub const DEFAULT_QUERY_LIMIT: usize = 100;
 /// Hard upper bound on rows returned by a single query.
 pub const MAX_QUERY_LIMIT: usize = 1_000;
 
+/// Maximum byte length of a single exact or glob filter pattern in a [`Query`].
+pub const MAX_QUERY_PATTERN_BYTES: usize = 1_024;
+
+/// Maximum number of items allowed in a single array facet of a [`Query`].
+pub const MAX_QUERY_FACET_ITEMS: usize = 128;
+
+fn validate_query_pattern(field: &'static str, value: &str) -> Result<(), DomainError> {
+    if value.contains('\0') {
+        return Err(DomainError::InvalidQueryFilter {
+            field,
+            reason: "must not contain NUL bytes".to_owned(),
+        });
+    }
+    if value.len() > MAX_QUERY_PATTERN_BYTES {
+        return Err(DomainError::InvalidQueryFilter {
+            field,
+            reason: format!(
+                "length ({} bytes) exceeds maximum allowed ({MAX_QUERY_PATTERN_BYTES} bytes)",
+                value.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_query_facet_len(field: &'static str, len: usize) -> Result<(), DomainError> {
+    if len > MAX_QUERY_FACET_ITEMS {
+        return Err(DomainError::InvalidQueryFilter {
+            field,
+            reason: format!(
+                "contains {len} items, exceeding maximum allowed ({MAX_QUERY_FACET_ITEMS})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Returns `true` when `timestamp` is at most `window_seconds` behind `now` (inclusive).
 #[must_use]
 pub fn is_within_seconds(timestamp: TimestampMs, now: TimestampMs, window_seconds: u64) -> bool {
@@ -127,6 +164,35 @@ pub struct SessionSelector {
 }
 
 impl SessionSelector {
+    /// Rejects NUL bytes, oversized glob patterns, and oversized facet arrays with typed
+    /// [`DomainError`] variants (mapped to HTTP `400 Bad Request`).
+    pub fn validate(&self) -> Result<(), DomainError> {
+        for (field, pattern) in [
+            ("sessions.session_id", self.session_id.as_deref()),
+            ("sessions.conversation_id", self.conversation_id.as_deref()),
+            ("sessions.workspace", self.workspace.as_deref()),
+        ] {
+            if let Some(value) = pattern {
+                validate_query_pattern(field, value)?;
+            }
+        }
+        for (field, len) in [
+            ("sessions.vendor", self.vendor.len()),
+            ("sessions.mode", self.mode.len()),
+            ("sessions.status", self.status.len()),
+            ("sessions.exclude_sessions", self.exclude_sessions.len()),
+        ] {
+            validate_query_facet_len(field, len)?;
+        }
+        for vendor in &self.vendor {
+            validate_query_pattern("sessions.vendor", vendor.as_label())?;
+        }
+        for excluded in &self.exclude_sessions {
+            validate_query_pattern("sessions.exclude_sessions", excluded)?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` when this selector explicitly asks to include `RecipientStatus::Stale` sessions.
     #[must_use]
     pub fn includes_stale(&self) -> bool {
@@ -342,8 +408,27 @@ pub struct MessageFilter {
 }
 
 impl MessageFilter {
-    /// Rejects contradictory time-interval or age bounds with typed [`DomainError`] variants.
+    /// Rejects contradictory time-interval or age bounds, NUL bytes, oversized glob patterns,
+    /// and oversized facet arrays with typed [`DomainError`] variants.
     pub fn validate(&self) -> Result<(), DomainError> {
+        for (field, pattern) in [
+            ("messages.from_session", self.from_session.as_deref()),
+            ("messages.to_session", self.to_session.as_deref()),
+            ("messages.peer", self.peer.as_deref()),
+            ("messages.thread_id", self.thread_id.as_deref()),
+        ] {
+            if let Some(value) = pattern {
+                validate_query_pattern(field, value)?;
+            }
+        }
+        for (field, len) in [
+            ("messages.state", self.state.len()),
+            ("messages.sender_status", self.sender_status.len()),
+            ("messages.recipient_status", self.recipient_status.len()),
+            ("messages.ack_state", self.ack_state.len()),
+        ] {
+            validate_query_facet_len(field, len)?;
+        }
         if let Some(since_id) = self.since_id {
             MessageId::new(since_id.as_i64())?;
         }
@@ -560,6 +645,9 @@ impl Query {
             return Err(DomainError::InvalidQueryGroupBy {
                 view: self.view.as_str(),
             });
+        }
+        if let Some(selector) = self.sessions.as_ref() {
+            selector.validate()?;
         }
         if let Some(filter) = self.messages.as_ref() {
             filter.validate()?;

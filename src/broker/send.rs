@@ -583,7 +583,7 @@ impl BrokerService {
             .with_default_exclude_self(true)
             .with_active_listeners(&active_listeners);
 
-        let (matched_ids, enqueued) = {
+        let (matched_ids, enqueued, dry_run_awareness) = {
             let mut store = self.store.lock().await;
             let matched: Vec<(SessionId, TimestampMs, RecipientStatus)> =
                 match store.query(&selector_query, &query_ctx) {
@@ -634,7 +634,13 @@ impl BrokerService {
             check_recipient_count_guard(&matched_ids, min_recipients, max_recipients)?;
 
             if dry_run {
-                (matched_ids, Vec::new())
+                let awareness = self.compute_caller_awareness_locked(
+                    &**store,
+                    &from_session,
+                    now,
+                    &active_listeners,
+                )?;
+                (matched_ids, Vec::new(), awareness)
             } else {
                 let batch_inputs: Vec<SendMessageInput> = matched
                     .iter()
@@ -659,14 +665,14 @@ impl BrokerService {
                         (stored.message, last_seen_at, initial_status)
                     })
                     .collect();
-                (matched_ids, enqueued)
+                (matched_ids, enqueued, None)
             }
         };
 
         let echo_rendered = self.echo_rendered_for(&from_session).await?;
 
         if dry_run {
-            let awareness = self.compute_caller_awareness(&from_session, now).await?;
+            let awareness = dry_run_awareness;
             let rendered = echo_rendered.then(|| {
                 let items: Vec<MultiRecipientItem<'_>> = matched_ids
                     .iter()
@@ -822,12 +828,21 @@ impl BrokerService {
         let message_id = MessageId::new(params.message_id)?;
         let now = self.clock.now_ms()?;
 
-        let message = {
+        let (message, awareness, echo_rendered) = {
             let mut store = self.store.lock().await;
-            store.revoke_message(&from_session, message_id, now)?
+            let message = store.revoke_message(&from_session, message_id, now)?;
+            let active_listeners = self.active_listeners();
+            let awareness = self.compute_caller_awareness_locked(
+                &**store,
+                &from_session,
+                now,
+                &active_listeners,
+            )?;
+            let echo_rendered = store
+                .get_session(&from_session)?
+                .is_none_or(|session| self.should_echo_rendered_for_vendor(&session.vendor));
+            (message, awareness, echo_rendered)
         };
-        let awareness = self.compute_caller_awareness(&from_session, now).await?;
-        let echo_rendered = self.echo_rendered_for(&from_session).await?;
         let rendered = echo_rendered.then(|| {
             format_revoke_with_style(
                 message.to_session.as_str(),

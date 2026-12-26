@@ -1,12 +1,12 @@
-//! `QueryView::Threads` SQL builder (`sea-query` CTEs + window functions) and row decoder.
+//! Single-pass `QueryView::Threads` SQL builder (`sea-query` `GROUP BY` + SQLite JSON1)
+//! and row decoder.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use sea_query::{
-    Asterisk, BinOper, CaseStatement, CommonTableExpression, Condition, Expr, ExprTrait, Func,
-    Iden, JoinType, Order, OverStatement, Query as SeaQuery, SqliteQueryBuilder, WindowStatement,
-    WithClause, WithQuery,
+    Asterisk, CaseStatement, ColumnRef, Expr, ExprTrait, Func, Iden, Order, Query as SeaQuery,
+    SelectStatement, SqliteQueryBuilder,
 };
 use sea_query_rusqlite::RusqliteBinder;
 
@@ -25,43 +25,10 @@ use super::schema::{
     message_activity_at_expr,
 };
 
-/// ASCII Unit Separator (`0x1F`) guaranteed absent from every valid `SessionId`.
-const PARTICIPANT_SEPARATOR_CODE: i64 = 31;
-const PARTICIPANT_SEPARATOR_CHAR: char = '\x1f';
-
-#[derive(Debug, Clone, Copy)]
-enum ThreadCte {
-    Filtered,
-    Grouped,
-    Ranked,
-}
-
-impl ThreadCte {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Filtered => "filtered",
-            Self::Grouped => "grouped",
-            Self::Ranked => "ranked",
-        }
-    }
-}
-
-impl Iden for ThreadCte {
-    fn quoted(&self) -> Cow<'static, str> {
-        Cow::Borrowed(self.as_str())
-    }
-
-    fn unquoted(&self) -> &str {
-        self.as_str()
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum ThreadCol {
     PeerA,
     PeerB,
-    ActivityAtMs,
-    IsAckExpired,
     FromSessions,
     ToSessions,
     MessageCount,
@@ -69,14 +36,10 @@ enum ThreadCol {
     DeliveredCount,
     RevokedCount,
     AckExpiredCount,
+    LatestJson,
+    LatestMessageId,
     FirstActivityAt,
     LastActivityAt,
-    LatestMessageId,
-    LatestFromSession,
-    LatestToSession,
-    LatestState,
-    LatestAckState,
-    RowNum,
 }
 
 impl ThreadCol {
@@ -84,8 +47,6 @@ impl ThreadCol {
         match self {
             Self::PeerA => "peer_a",
             Self::PeerB => "peer_b",
-            Self::ActivityAtMs => "activity_at_ms",
-            Self::IsAckExpired => "is_ack_expired",
             Self::FromSessions => "from_sessions",
             Self::ToSessions => "to_sessions",
             Self::MessageCount => "message_count",
@@ -93,14 +54,10 @@ impl ThreadCol {
             Self::DeliveredCount => "delivered_count",
             Self::RevokedCount => "revoked_count",
             Self::AckExpiredCount => "ack_expired_count",
+            Self::LatestJson => "latest_json",
+            Self::LatestMessageId => "latest_message_id",
             Self::FirstActivityAt => "first_activity_at",
             Self::LastActivityAt => "last_activity_at",
-            Self::LatestMessageId => "latest_message_id",
-            Self::LatestFromSession => "latest_from_session",
-            Self::LatestToSession => "latest_to_session",
-            Self::LatestState => "latest_state",
-            Self::LatestAckState => "latest_ack_state",
-            Self::RowNum => "rn",
         }
     }
 }
@@ -119,7 +76,7 @@ fn state_count_sum(state: DeliveryState) -> Expr {
     Func::sum(
         CaseStatement::new()
             .case(
-                Expr::col((ThreadCte::Filtered, Messages::DeliveryState)).eq(state.as_str()),
+                Expr::col((TableAlias::Messages, Messages::DeliveryState)).eq(state.as_str()),
                 1i64,
             )
             .finally(0i64),
@@ -127,20 +84,23 @@ fn state_count_sum(state: DeliveryState) -> Expr {
     .into()
 }
 
-fn group_concat_participants(col: Messages) -> Expr {
-    Func::cust("GROUP_CONCAT")
-        .args([
-            Expr::col((ThreadCte::Filtered, col)),
-            Func::cust("CHAR").arg(PARTICIPANT_SEPARATOR_CODE).into(),
-        ])
-        .into()
+fn json_group_distinct_sessions(col: Messages) -> Expr {
+    Expr::cust_with_expr(
+        "json_group_array(DISTINCT ?)",
+        Expr::col((TableAlias::Messages, col)),
+    )
 }
 
-/// Builds the CTE-based parameterized `WITH ... SELECT` statement for
-/// [`crate::core::QueryView::Threads`], grouping named threads by `thread_id` and unthreaded
-/// messages by unordered peer-pair `(MIN(from, to), MAX(from, to))`.
+fn zero_padded_i64_expr(expr: Expr) -> Expr {
+    Func::cust("printf").args([Expr::val("%020d"), expr]).into()
+}
+
+/// Builds a single-pass `GROUP BY` `SELECT` statement for [`crate::core::QueryView::Threads`],
+/// grouping named threads by `thread_id` and unthreaded messages by unordered peer-pair
+/// `(MIN(from, to), MAX(from, to))`, deduplicating participants with `json_group_array(DISTINCT ...)`,
+/// and selecting the latest message deterministically by `(activity_at_ms DESC, id DESC)`.
 #[must_use]
-pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) -> WithQuery {
+pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) -> SelectStatement {
     let default_filter = MessageFilter::default();
     let filter = query.messages.as_ref().unwrap_or(&default_filter);
     let ttl_seconds = effective_message_ttl_seconds(query, ctx);
@@ -167,52 +127,57 @@ pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) 
         .finally(Expr::val(Option::<String>::None))
         .into();
 
-    let ack_expired_flag: Expr = CaseStatement::new()
-        .case(
-            ack_expired_condition(TableAlias::Messages, ctx.now.as_i64()),
-            1i64,
-        )
-        .finally(0i64)
+    let activity_expr = message_activity_at_expr(TableAlias::Messages);
+    let ack_expired_sum: Expr = Func::sum(
+        CaseStatement::new()
+            .case(
+                ack_expired_condition(TableAlias::Messages, ctx.now.as_i64()),
+                1i64,
+            )
+            .finally(0i64),
+    )
+    .into();
+
+    let padded_activity = zero_padded_i64_expr(activity_expr.clone());
+    let padded_id = zero_padded_i64_expr(Expr::col((TableAlias::Messages, Messages::Id)));
+
+    // Lexicographical `MAX(json_array(printf('%020d', activity_at), printf('%020d', id), ...))`
+    // orders strictly by `(activity_at_ms, id)` across all non-negative 64-bit timestamps and IDs
+    // without relying on SQLite's bare-column extension (which is unspecified when `MIN()` and
+    // `MAX()` both appear in the same aggregate projection).
+    let latest_json_expr: Expr = Func::max(Func::cust("json_array").args([
+        padded_activity.clone(),
+        padded_id.clone(),
+        Expr::col((TableAlias::Messages, Messages::Id)),
+        Expr::col((TableAlias::Messages, Messages::FromSession)),
+        Expr::col((TableAlias::Messages, Messages::ToSession)),
+        Expr::col((TableAlias::Messages, Messages::DeliveryState)),
+        Expr::col((TableAlias::Messages, Messages::AckState)),
+    ]))
+    .into();
+
+    let latest_id_expr: Expr = Func::cust("json_extract")
+        .args([
+            Func::max(Func::cust("json_array").args([
+                padded_activity,
+                padded_id,
+                Expr::col((TableAlias::Messages, Messages::Id)),
+            ]))
+            .into(),
+            Expr::val("$[2]"),
+        ])
         .into();
 
-    let mut filtered_select = SeaQuery::select();
-    filtered_select
-        .columns([
-            (TableAlias::Messages, Messages::Id),
-            (TableAlias::Messages, Messages::FromSession),
-            (TableAlias::Messages, Messages::ToSession),
-            (TableAlias::Messages, Messages::ThreadId),
-            (TableAlias::Messages, Messages::DeliveryState),
-            (TableAlias::Messages, Messages::AckState),
-            (TableAlias::Messages, Messages::CreatedAtMs),
-        ])
+    let mut stmt = SeaQuery::select();
+    stmt.column((TableAlias::Messages, Messages::ThreadId))
         .expr_as(peer_a_expr, ThreadCol::PeerA)
         .expr_as(peer_b_expr, ThreadCol::PeerB)
         .expr_as(
-            message_activity_at_expr(TableAlias::Messages),
-            ThreadCol::ActivityAtMs,
-        )
-        .expr_as(ack_expired_flag, ThreadCol::IsAckExpired)
-        .from_as(Messages::Table, TableAlias::Messages);
-
-    apply_message_session_joins(
-        &mut filtered_select,
-        !filter.sender_status.is_empty(),
-        !filter.recipient_status.is_empty(),
-    );
-    apply_message_filter(&mut filtered_select, filter, ctx, ttl_seconds);
-
-    let mut grouped_select = SeaQuery::select();
-    grouped_select
-        .columns([(ThreadCte::Filtered, Messages::ThreadId)])
-        .column((ThreadCte::Filtered, ThreadCol::PeerA))
-        .column((ThreadCte::Filtered, ThreadCol::PeerB))
-        .expr_as(
-            group_concat_participants(Messages::FromSession),
+            json_group_distinct_sessions(Messages::FromSession),
             ThreadCol::FromSessions,
         )
         .expr_as(
-            group_concat_participants(Messages::ToSession),
+            json_group_distinct_sessions(Messages::ToSession),
             ThreadCol::ToSessions,
         )
         .expr_as(Func::count(Expr::col(Asterisk)), ThreadCol::MessageCount)
@@ -228,177 +193,78 @@ pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) 
             state_count_sum(DeliveryState::Revoked),
             ThreadCol::RevokedCount,
         )
+        .expr_as(ack_expired_sum, ThreadCol::AckExpiredCount)
+        .expr_as(latest_json_expr, ThreadCol::LatestJson)
+        .expr_as(latest_id_expr, ThreadCol::LatestMessageId)
         .expr_as(
-            Func::sum(Expr::col((ThreadCte::Filtered, ThreadCol::IsAckExpired))),
-            ThreadCol::AckExpiredCount,
-        )
-        .expr_as(
-            Func::min(Expr::col((ThreadCte::Filtered, Messages::CreatedAtMs))),
+            Func::min(Expr::col((TableAlias::Messages, Messages::CreatedAtMs))),
             ThreadCol::FirstActivityAt,
         )
-        .expr_as(
-            Func::max(Expr::col((ThreadCte::Filtered, ThreadCol::ActivityAtMs))),
-            ThreadCol::LastActivityAt,
-        )
-        .from(ThreadCte::Filtered)
-        .group_by_col((ThreadCte::Filtered, Messages::ThreadId))
-        .group_by_col((ThreadCte::Filtered, ThreadCol::PeerA))
-        .group_by_col((ThreadCte::Filtered, ThreadCol::PeerB));
+        .expr_as(Func::max(activity_expr), ThreadCol::LastActivityAt)
+        .from_as(Messages::Table, TableAlias::Messages);
 
-    let rank_window = WindowStatement::partition_by((ThreadCte::Filtered, Messages::ThreadId))
-        .partition_by((ThreadCte::Filtered, ThreadCol::PeerA))
-        .partition_by((ThreadCte::Filtered, ThreadCol::PeerB))
-        .order_by((ThreadCte::Filtered, ThreadCol::ActivityAtMs), Order::Desc)
-        .order_by((ThreadCte::Filtered, Messages::Id), Order::Desc)
-        .to_owned();
+    apply_message_session_joins(
+        &mut stmt,
+        !filter.sender_status.is_empty(),
+        !filter.recipient_status.is_empty(),
+    );
+    apply_message_filter(&mut stmt, filter, ctx, ttl_seconds);
 
-    let mut ranked_select = SeaQuery::select();
-    ranked_select
-        .column((ThreadCte::Filtered, Messages::ThreadId))
-        .column((ThreadCte::Filtered, ThreadCol::PeerA))
-        .column((ThreadCte::Filtered, ThreadCol::PeerB))
-        .expr_as(
-            Expr::col((ThreadCte::Filtered, Messages::Id)),
-            ThreadCol::LatestMessageId,
-        )
-        .expr_as(
-            Expr::col((ThreadCte::Filtered, Messages::FromSession)),
-            ThreadCol::LatestFromSession,
-        )
-        .expr_as(
-            Expr::col((ThreadCte::Filtered, Messages::ToSession)),
-            ThreadCol::LatestToSession,
-        )
-        .expr_as(
-            Expr::col((ThreadCte::Filtered, Messages::DeliveryState)),
-            ThreadCol::LatestState,
-        )
-        .expr_as(
-            Expr::col((ThreadCte::Filtered, Messages::AckState)),
-            ThreadCol::LatestAckState,
-        )
-        .expr_window_as(Func::cust("ROW_NUMBER"), rank_window, ThreadCol::RowNum)
-        .from(ThreadCte::Filtered);
-
-    let join_cond = Condition::all()
-        .add(Expr::col((ThreadCte::Ranked, ThreadCol::RowNum)).eq(1i64))
-        .add(Expr::col((ThreadCte::Grouped, Messages::ThreadId)).binary(
-            BinOper::Is,
-            Expr::col((ThreadCte::Ranked, Messages::ThreadId)),
-        ))
-        .add(Expr::col((ThreadCte::Grouped, ThreadCol::PeerA)).binary(
-            BinOper::Is,
-            Expr::col((ThreadCte::Ranked, ThreadCol::PeerA)),
-        ))
-        .add(Expr::col((ThreadCte::Grouped, ThreadCol::PeerB)).binary(
-            BinOper::Is,
-            Expr::col((ThreadCte::Ranked, ThreadCol::PeerB)),
-        ));
-
-    let mut final_select = SeaQuery::select();
-    final_select
-        .column((ThreadCte::Grouped, Messages::ThreadId))
-        .column((ThreadCte::Grouped, ThreadCol::FromSessions))
-        .column((ThreadCte::Grouped, ThreadCol::ToSessions))
-        .column((ThreadCte::Grouped, ThreadCol::MessageCount))
-        .column((ThreadCte::Grouped, ThreadCol::PendingCount))
-        .column((ThreadCte::Grouped, ThreadCol::DeliveredCount))
-        .column((ThreadCte::Grouped, ThreadCol::RevokedCount))
-        .column((ThreadCte::Grouped, ThreadCol::AckExpiredCount))
-        .column((ThreadCte::Ranked, ThreadCol::LatestMessageId))
-        .column((ThreadCte::Ranked, ThreadCol::LatestFromSession))
-        .column((ThreadCte::Ranked, ThreadCol::LatestToSession))
-        .column((ThreadCte::Ranked, ThreadCol::LatestState))
-        .column((ThreadCte::Ranked, ThreadCol::LatestAckState))
-        .column((ThreadCte::Grouped, ThreadCol::FirstActivityAt))
-        .column((ThreadCte::Grouped, ThreadCol::LastActivityAt))
-        .from(ThreadCte::Grouped)
-        .join(JoinType::InnerJoin, ThreadCte::Ranked, join_cond);
+    stmt.group_by_columns([
+        ColumnRef::from((TableAlias::Messages, Messages::ThreadId)),
+        ColumnRef::from(ThreadCol::PeerA),
+        ColumnRef::from(ThreadCol::PeerB),
+    ]);
 
     match query.effective_sort() {
         QuerySort::IdAsc => {
-            final_select.order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Asc);
+            stmt.order_by(ThreadCol::LatestMessageId, Order::Asc);
         }
         QuerySort::LastSeenDesc => {
-            final_select
-                .order_by((ThreadCte::Grouped, ThreadCol::LastActivityAt), Order::Desc)
-                .order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Desc);
+            stmt.order_by(ThreadCol::LastActivityAt, Order::Desc)
+                .order_by(ThreadCol::LatestMessageId, Order::Desc);
         }
         QuerySort::CreatedDesc => {
-            final_select
-                .order_by(
-                    (ThreadCte::Grouped, ThreadCol::FirstActivityAt),
-                    Order::Desc,
-                )
-                .order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Desc);
+            stmt.order_by(ThreadCol::FirstActivityAt, Order::Desc)
+                .order_by(ThreadCol::LatestMessageId, Order::Desc);
         }
         QuerySort::CreatedAsc | QuerySort::AgeDesc => {
-            final_select
-                .order_by((ThreadCte::Grouped, ThreadCol::FirstActivityAt), Order::Asc)
-                .order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Asc);
+            stmt.order_by(ThreadCol::FirstActivityAt, Order::Asc)
+                .order_by(ThreadCol::LatestMessageId, Order::Asc);
         }
         QuerySort::SessionIdAsc => {
-            final_select
-                .order_by_expr(
-                    Func::coalesce([
-                        Expr::col((ThreadCte::Grouped, Messages::ThreadId)),
-                        Expr::col((ThreadCte::Grouped, ThreadCol::PeerA)),
-                    ])
-                    .into(),
-                    Order::Asc,
-                )
-                .order_by_expr(
-                    Func::coalesce([
-                        Expr::col((ThreadCte::Grouped, ThreadCol::PeerB)),
-                        Expr::val(""),
-                    ])
-                    .into(),
-                    Order::Asc,
-                )
-                .order_by((ThreadCte::Ranked, ThreadCol::LatestMessageId), Order::Asc);
+            stmt.order_by_expr(
+                Func::coalesce([
+                    Expr::col((TableAlias::Messages, Messages::ThreadId)),
+                    Expr::col(ThreadCol::PeerA),
+                ])
+                .into(),
+                Order::Asc,
+            )
+            .order_by_expr(
+                Func::coalesce([Expr::col(ThreadCol::PeerB), Expr::val("")]).into(),
+                Order::Asc,
+            )
+            .order_by(ThreadCol::LatestMessageId, Order::Asc);
         }
     }
 
-    final_select.limit(limit_to_u64(query.effective_limit()));
-
-    let with_clause = WithClause::new()
-        .cte(
-            CommonTableExpression::new()
-                .query(filtered_select)
-                .table_name(ThreadCte::Filtered)
-                .to_owned(),
-        )
-        .cte(
-            CommonTableExpression::new()
-                .query(grouped_select)
-                .table_name(ThreadCte::Grouped)
-                .to_owned(),
-        )
-        .cte(
-            CommonTableExpression::new()
-                .query(ranked_select)
-                .table_name(ThreadCte::Ranked)
-                .to_owned(),
-        )
-        .to_owned();
-
-    final_select.with(with_clause)
+    stmt.limit(limit_to_u64(query.effective_limit()));
+    stmt
 }
+
+type PackedLatestMessage = (String, String, i64, String, String, String, String);
 
 struct RawThreadSummaryRow {
     thread_id: Option<String>,
-    from_sessions: Option<String>,
-    to_sessions: Option<String>,
+    from_sessions_json: String,
+    to_sessions_json: String,
     message_count: i64,
     pending_count: i64,
     delivered_count: i64,
     revoked_count: i64,
     ack_expired_count: i64,
-    latest_message_id: i64,
-    latest_from_session: String,
-    latest_to_session: String,
-    latest_state: String,
-    latest_ack_state: String,
+    latest_json: String,
     first_activity_at: i64,
     last_activity_at: i64,
 }
@@ -407,39 +273,44 @@ impl RawThreadSummaryRow {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             thread_id: row.get(0)?,
-            from_sessions: row.get(1)?,
-            to_sessions: row.get(2)?,
-            message_count: row.get(3)?,
-            pending_count: row.get(4)?,
-            delivered_count: row.get(5)?,
-            revoked_count: row.get(6)?,
-            ack_expired_count: row.get(7)?,
-            latest_message_id: row.get(8)?,
-            latest_from_session: row.get(9)?,
-            latest_to_session: row.get(10)?,
-            latest_state: row.get(11)?,
-            latest_ack_state: row.get(12)?,
-            first_activity_at: row.get(13)?,
-            last_activity_at: row.get(14)?,
+            // Columns 1 and 2 are `peer_a` and `peer_b` (used for GROUP BY / SessionIdAsc sort).
+            from_sessions_json: row.get(3)?,
+            to_sessions_json: row.get(4)?,
+            message_count: row.get(5)?,
+            pending_count: row.get(6)?,
+            delivered_count: row.get(7)?,
+            revoked_count: row.get(8)?,
+            ack_expired_count: row.get(9)?,
+            latest_json: row.get(10)?,
+            // Column 11 is `latest_message_id` (used for ORDER BY).
+            first_activity_at: row.get(12)?,
+            last_activity_at: row.get(13)?,
         })
     }
 
     fn into_row(self, now: TimestampMs) -> Result<ThreadSummaryRow, StorageError> {
+        let from_sessions: Vec<String> = serde_json::from_str(&self.from_sessions_json)?;
+        let to_sessions: Vec<String> = serde_json::from_str(&self.to_sessions_json)?;
         let mut unique_participants = BTreeSet::new();
-        for packed in [self.from_sessions.as_deref(), self.to_sessions.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            for part in packed.split(PARTICIPANT_SEPARATOR_CHAR) {
-                if !part.is_empty() {
-                    unique_participants.insert(part);
-                }
+        for session in from_sessions.into_iter().chain(to_sessions) {
+            if !session.is_empty() {
+                unique_participants.insert(session);
             }
         }
         let participants = unique_participants
             .into_iter()
-            .map(SessionId::parse)
+            .map(|id| SessionId::parse(&id))
             .collect::<Result<Vec<_>, _>>()?;
+
+        let (
+            _,
+            _,
+            latest_message_id,
+            latest_from_session,
+            latest_to_session,
+            latest_state,
+            latest_ack_state,
+        ): PackedLatestMessage = serde_json::from_str(&self.latest_json)?;
 
         let first_activity_at = TimestampMs::new(self.first_activity_at)?;
         let last_activity_at = TimestampMs::new(self.last_activity_at)?;
@@ -452,11 +323,11 @@ impl RawThreadSummaryRow {
             delivered_count: decode_count(self.delivered_count),
             revoked_count: decode_count(self.revoked_count),
             ack_expired_count: decode_count(self.ack_expired_count),
-            latest_message_id: MessageId::new(self.latest_message_id)?,
-            latest_from_session: SessionId::parse(&self.latest_from_session)?,
-            latest_to_session: SessionId::parse(&self.latest_to_session)?,
-            latest_state: DeliveryState::parse(&self.latest_state)?,
-            latest_ack_state: AckState::parse(&self.latest_ack_state)?,
+            latest_message_id: MessageId::new(latest_message_id)?,
+            latest_from_session: SessionId::parse(&latest_from_session)?,
+            latest_to_session: SessionId::parse(&latest_to_session)?,
+            latest_state: DeliveryState::parse(&latest_state)?,
+            latest_ack_state: AckState::parse(&latest_ack_state)?,
             first_activity_at,
             last_activity_at,
             idle_seconds: elapsed_ms_since(now, last_activity_at) / 1_000,

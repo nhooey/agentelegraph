@@ -1843,3 +1843,351 @@ fn sqlite_migration_0014_to_0015_defaults_session_epoch_and_creates_binding_inde
         .unwrap();
     assert_eq!(index_exists, 1);
 }
+
+#[test]
+fn sqlite_migration_rejects_newer_schema_version_downgrade() {
+    use crate::storage::StorageError;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("future.sqlite3");
+    let latest_known = MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap();
+
+    {
+        let store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![latest_known + 1],
+            )
+            .unwrap();
+    }
+
+    let err = match SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full) {
+        Ok(_) => panic!("expected downgrade rejection for newer schema version"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            StorageError::SchemaVersionTooNew { found, supported }
+                if found == latest_known + 1 && supported == latest_known
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn sqlite_migration_v10_to_v12_and_out_of_order_upgrade_preserve_rows_and_indexes() {
+    let dir = tempdir().unwrap();
+    let v10_path = dir.path().join("legacy_v10.sqlite3");
+    {
+        let conn = Connection::open(&v10_path).unwrap();
+        for &(version, sql) in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, session_secret)
+             VALUES ('v10-peer', 'codex', '/repo/v10', NULL, 0, 'listen', 1000, 1000, 'sec-v10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (from_session, to_session, thread_id, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms)
+             VALUES ('sender', 'v10-peer', 't10', 'hello from v10', '{}', 'pending', 1100, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut upgraded = SqliteStore::open(&v10_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let drained = upgraded
+        .drain_unread(&sid("v10-peer"), ts(2_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].body, "hello from v10");
+    assert_eq!(drained[0].unread_alert_at, None);
+
+    // Out-of-order: v1..v10 + v13 already applied; opening applies missing v11, v12, v14, v15 cleanly.
+    let ooo_path = dir.path().join("out_of_order.sqlite3");
+    {
+        let conn = Connection::open(&ooo_path).unwrap();
+        for &(version, sql) in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        let (v13, v13_sql) = MIGRATIONS[12];
+        assert_eq!(v13, 13);
+        conn.execute_batch(v13_sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+            params![v13],
+        )
+        .unwrap();
+    }
+    let ooo_store = SqliteStore::open(&ooo_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let expected_versions: Vec<i64> = MIGRATIONS.iter().map(|(v, _)| *v).collect();
+    let applied: Vec<i64> = ooo_store
+        .conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(applied, expected_versions);
+}
+
+#[test]
+fn sqlite_rebuild_migration_preserves_sqlite_sequence_across_deleted_tail_rows() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v2_seq.sqlite3");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for &(version, sql) in &MIGRATIONS[..2] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, registered_at_ms, last_seen_at_ms, session_secret)
+             VALUES ('peer', 'codex', '/repo', NULL, 0, 1000, 1000, 'sec-peer')",
+            [],
+        )
+        .unwrap();
+        for i in 1..=5 {
+            conn.execute(
+                "INSERT INTO messages (from_session, to_session, thread_id, body, metadata_json, delivery_state, created_at_ms)
+                 VALUES ('sender', 'peer', NULL, ?1, '{}', 'pending', 1100)",
+                params![format!("msg-{i}")],
+            )
+            .unwrap();
+        }
+        // Delete the tail rows so MAX(id) < sqlite_sequence.seq before migration 0003 rebuilds `messages`.
+        conn.execute("DELETE FROM messages WHERE id >= 3", [])
+            .unwrap();
+    }
+
+    let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let sent = store
+        .send_message(SendMessageInput {
+            from_session: sid("peer"),
+            to_session: sid("peer"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "after rebuild".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(2_000),
+        })
+        .unwrap();
+    assert!(
+        sent.message.id.as_i64() > 5,
+        "expected new message id > 5 after rebuild migration, got {}",
+        sent.message.id.as_i64()
+    );
+}
+
+#[test]
+fn sqlite_busy_multi_connection_contention_returns_busy_then_succeeds() {
+    use crate::storage::StorageError;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("busy.sqlite3");
+
+    let mut store = SqliteStore::open(&db_path, 50, SqliteSynchronous::Full).unwrap();
+    let blocker = Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let busy_err = store
+        .register(RegisterInput {
+            session_id: sid("contended"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-contended").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 300,
+            static_identity: None,
+            now: ts(1_000),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            busy_err,
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy
+        ),
+        "expected SQLITE_BUSY error, got: {busy_err:?}"
+    );
+
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    store
+        .register(RegisterInput {
+            session_id: sid("contended"),
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            provided_secret: None,
+            generated_secret: SessionSecret::parse("sec-contended").unwrap(),
+            has_active_listener: false,
+            session_ttl_seconds: 300,
+            static_identity: None,
+            now: ts(1_000),
+        })
+        .unwrap();
+}
+
+#[test]
+fn sqlite_prune_expired_preserves_static_identities_and_their_message_history() {
+    use crate::core::StaticIdentityPolicy;
+    use std::collections::BTreeSet;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("prune_static.sqlite3");
+
+    {
+        let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+        let static_policy = StaticIdentityPolicy {
+            secret: SessionSecret::parse("sec-static-bot").unwrap(),
+            allow_takeover: true,
+            dormant_seed: false,
+        };
+        // 1. Registered static identity (with a normal harness vendor).
+        store
+            .register(RegisterInput {
+                session_id: sid("static-bot"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: Some(SessionSecret::parse("sec-static-bot").unwrap()),
+                generated_secret: SessionSecret::parse("sec-static-bot").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: Some(static_policy),
+                now: ts(1_000),
+            })
+            .unwrap();
+        // 2. Dormant seeded static identity (`vendor = "static"`).
+        store
+            .register(RegisterInput {
+                session_id: sid("dormant-bot"),
+                vendor: ClientVendor::parse("static").unwrap(),
+                workspace: "/".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-dormant").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+        // 3. Ephemeral stale session (should be pruned).
+        store
+            .register(RegisterInput {
+                session_id: sid("ephemeral-stale"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: SessionSecret::parse("sec-ephem").unwrap(),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+
+        for (target, body) in [
+            ("static-bot", "keep for static-bot"),
+            ("dormant-bot", "keep for dormant-bot"),
+            ("ephemeral-stale", "cascade with ephemeral"),
+        ] {
+            store
+                .send_message(SendMessageInput {
+                    from_session: sid("static-bot"),
+                    to_session: sid(target),
+                    thread_id: None,
+                    idempotency_key: None,
+                    body: body.to_owned(),
+                    metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
+                    unread_alert_at: None,
+                    now: ts(1_500),
+                })
+                .unwrap();
+        }
+
+        // Only `ephemeral-stale` is pruned; both static identities & their messages survive.
+        let removed = store.prune_expired(ts(60_000), 30).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            store
+                .get_session(&sid("ephemeral-stale"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_session(&sid("static-bot")).unwrap().is_some());
+        assert!(store.get_session(&sid("dormant-bot")).unwrap().is_some());
+    }
+
+    // Reopen with configured protected static identities and prune again: history still survives.
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full)
+        .unwrap()
+        .with_protected_sessions(BTreeSet::from([sid("static-bot")]));
+    assert_eq!(reopened.prune_expired(ts(120_000), 30).unwrap(), 0);
+
+    let static_msgs = reopened
+        .drain_unread(&sid("static-bot"), ts(120_100), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(static_msgs.len(), 1);
+    assert_eq!(static_msgs[0].body, "keep for static-bot");
+
+    let dormant_msgs = reopened
+        .drain_unread(&sid("dormant-bot"), ts(120_100), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    assert_eq!(dormant_msgs.len(), 1);
+    assert_eq!(dormant_msgs[0].body, "keep for dormant-bot");
+}

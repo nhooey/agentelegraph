@@ -1,5 +1,6 @@
 //! Indexed per-command `caller_awareness` SQL builders (`sea-query`) and execution.
 
+use rusqlite::{Transaction, TransactionBehavior};
 use sea_query::{
     Asterisk, Expr, ExprTrait, Func, JoinType, Order, Query as SeaQuery, SelectStatement,
     SqliteQueryBuilder,
@@ -184,36 +185,46 @@ impl SqliteStore {
         &self,
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError> {
-        let (outbound_count_sql, outbound_count_values) =
-            build_pending_outbound_count_select(request).build_rusqlite(SqliteQueryBuilder);
-        let pending_outbound_total: i64 = self.conn.query_row(
-            &outbound_count_sql,
-            &*outbound_count_values.as_params(),
-            |row| row.get(0),
-        )?;
-        let pending_outbound_total = decode_count(pending_outbound_total);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
 
-        let pending_outbound = if pending_outbound_total > 0 && request.max_items > 0 {
-            let (rows_sql, rows_values) =
-                build_pending_outbound_rows_select(request).build_rusqlite(SqliteQueryBuilder);
-            let mut stmt = self.conn.prepare(&rows_sql)?;
-            let mapped = stmt.query_map(&*rows_values.as_params(), RawAwarenessRow::from_row)?;
-            let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;
-            raw_rows
-                .into_iter()
-                .map(|raw| raw.into_item(request.now, request.session_ttl_seconds))
-                .collect::<Result<Vec<_>, _>>()?
+        let (pending_outbound, pending_outbound_total) = if request.max_items == 0 {
+            (Vec::new(), 0)
         } else {
-            Vec::new()
+            let (outbound_count_sql, outbound_count_values) =
+                build_pending_outbound_count_select(request).build_rusqlite(SqliteQueryBuilder);
+            let total: i64 = tx.query_row(
+                &outbound_count_sql,
+                &*outbound_count_values.as_params(),
+                |row| row.get(0),
+            )?;
+            let total = decode_count(total);
+
+            let items = if total > 0 {
+                let (rows_sql, rows_values) =
+                    build_pending_outbound_rows_select(request).build_rusqlite(SqliteQueryBuilder);
+                let mut stmt = tx.prepare(&rows_sql)?;
+                let mapped =
+                    stmt.query_map(&*rows_values.as_params(), RawAwarenessRow::from_row)?;
+                let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;
+                raw_rows
+                    .into_iter()
+                    .map(|raw| raw.into_item(request.now, request.session_ttl_seconds))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            (items, total)
         };
 
         let (inbound_count_sql, inbound_count_values) =
             build_pending_inbound_count_select(request).build_rusqlite(SqliteQueryBuilder);
-        let pending_inbound_count: i64 = self.conn.query_row(
+        let pending_inbound_count: i64 = tx.query_row(
             &inbound_count_sql,
             &*inbound_count_values.as_params(),
             |row| row.get(0),
         )?;
+
+        tx.commit()?;
 
         Ok(RawCallerAwareness {
             pending_outbound,

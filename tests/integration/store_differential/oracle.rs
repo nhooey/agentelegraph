@@ -477,9 +477,15 @@ impl BrokerStore for TempSqliteStore {
 
 impl RestartableStore for TempSqliteStore {
     fn restart(&mut self) -> Result<(), StorageError> {
-        // Explicitly drop the live connection before reopening the same file path.
-        drop(self.inner.take());
-        let reopened = SqliteStore::open(&self.db_path, 5_000, self.synchronous)?;
+        // Explicitly drop the live connection before reopening the same file path,
+        // re-applying configured static-identity protections just like `serve.rs`.
+        let protected = self
+            .inner
+            .take()
+            .map(|store| store.protected_sessions().clone())
+            .unwrap_or_default();
+        let reopened = SqliteStore::open(&self.db_path, 5_000, self.synchronous)?
+            .with_protected_sessions(protected);
         self.inner = Some(reopened);
         Ok(())
     }
@@ -510,6 +516,11 @@ fn project_result<'a, T>(
         Err(StorageError::Io { path, message }) => Err(TestCaseError::fail(format!(
             "step {step} ({label}): unexpected {side} I/O error at {path}: {message}"
         ))),
+        Err(StorageError::SchemaVersionTooNew { found, supported }) => {
+            Err(TestCaseError::fail(format!(
+                "step {step} ({label}): unexpected {side} schema version {found} > {supported}"
+            )))
+        }
         Err(StorageError::Unsupported(reason)) => Err(TestCaseError::fail(format!(
             "step {step} ({label}): unexpected {side} unsupported error: {reason}"
         ))),

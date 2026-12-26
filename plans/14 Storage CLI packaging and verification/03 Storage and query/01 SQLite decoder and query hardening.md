@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/storage/sqlite/messages.rs
   - src/storage/sqlite/migrations.rs

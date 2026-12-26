@@ -51,7 +51,8 @@ async fn run_server(
         &db_path,
         config.storage.busy_timeout_ms,
         config.storage.synchronous,
-    )?;
+    )?
+    .with_protected_sessions(static_identities.keys().cloned().collect());
     let agy_version = detect_agy_version();
     let antigravity_user_markdown_safe = is_user_markdown_safe(agy_version.as_deref());
 
