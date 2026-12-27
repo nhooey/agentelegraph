@@ -3,6 +3,29 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.2.2] - 2026-12-27
+
+### Added
+
+- **Typed Nix service module options and storage backend dispatch:** Added typed Nix module options for `plugins`, `sessions.identities` (including `wake_*`), `messages`, `policy`, and `display`, wired `serve` to dispatch `plugins.storage.backend`, and aligned sparse `config/schema.yaml`, `setup`, and `flake.nix` exports (#237).
+- **Pure in-memory query engine and differential oracle:** Added pure `BrokerState::query` execution paired with a full differential query oracle against SQLite and retired legacy store query shims (#241).
+- **Unified integration harness and live-broker E2E coverage:** Added a unified integration test harness and expanded live-broker CLI and unread-alert end-to-end test coverage (#244).
+
+### Changed
+
+- **Unified SQLite message decoding and query hardening:** Consolidated SQLite message projection and decoding, switched `Threads` aggregation to a single pass, moved reads to `DEFERRED` transactions, used `i128` age arithmetic, added a schema downgrade guard, and hardened `prune_expired` (#236).
+- **Unified CLI response shell and protocol parity:** Consolidated CLI rendering behind a unified response shell with `CommandEnvelope<T>` client parity, aligned MCP and HTTP `query` semantics, defaulted `unread` to `--no-body`, and filtered SSE frames consistently (#242).
+- **Documentation, schema, and canary ANSI parity:** Aligned configuration documentation, JSON Schema exports, and Antigravity workaround canary ANSI handling (#243).
+
+### Fixed
+
+- **Multiplexer targeting, launch hygiene, and bounded transcript reads:** Fixed async `tmux -t <TMUX_PANE> --` targeting, nested `CODEX_THREAD_ID` scrubbing, bounded transcript tail reads, and `util::shell` environment variable validation (#238).
+- **Display escaping, color handling, and table rendering:** Fixed ANSI stripping, `NO_COLOR` and compound SGR handling, Markdown escaping, awareness footer bounds, and shared `comfy-table` rendering (#239).
+
+### Removed
+
+- **Removed `cmux` multiplexer support:** Removed `cmux` support across runtime title sync, surface caching, configuration (`launch.sync_cmux_workspace` and `plugins.multiplexer.order`), documentation, and tests while retaining `tmux` and OSC 2 terminal title sync (#246).
+
 ## [0.2.1] - 2026-12-26
 
 ### Added
@@ -83,6 +106,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.2.2]: https://github.com/nhooey/agentelegraph/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/nhooey/agentelegraph/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nhooey/agentelegraph/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nhooey/agentelegraph/compare/v0.1.0...v0.1.1
