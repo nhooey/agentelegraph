@@ -812,6 +812,19 @@ async fn e2e_faceted_session_search_and_multi_recipient_count_guards() {
     server.stop().await;
 }
 
+async fn wait_until_store_locked(broker: &BrokerService) {
+    crate::common::wait_until(
+        Duration::from_secs(3),
+        "broker store mutex to block on SQLite write lock",
+        || async {
+            tokio::time::timeout(Duration::from_millis(5), broker.health_metrics())
+                .await
+                .is_err()
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() {
     use agentelegraph::storage::BrokerStore;
@@ -858,7 +871,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until_store_locked(&server.broker).await;
 
     let bare_wait_task = tokio::spawn(async move {
         let resp = agy_bare_wait
@@ -867,7 +880,9 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         let body = resp.text().await.unwrap();
         parse_mcp_envelope(&body).unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
     lock_conn.execute_batch("ROLLBACK;").unwrap();
     drop(lock_conn);
@@ -954,7 +969,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until_store_locked(&server.broker).await;
 
     let dup_wait_task = tokio::spawn(async move {
         let resp = agy_dup_wait
@@ -973,7 +988,9 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
         let body = resp.text().await.unwrap();
         parse_mcp_envelope(&body).unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
     lock_conn.execute_batch("ROLLBACK;").unwrap();
     drop(lock_conn);
@@ -1047,7 +1064,7 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until_store_locked(&server.broker).await;
 
     let send_msg_task = tokio::spawn(async move {
         agy_send
@@ -1060,7 +1077,9 @@ async fn parallel_register_and_wait_or_send_on_same_mcp_session_are_race_free() 
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
     lock_conn.execute_batch("ROLLBACK;").unwrap();
     drop(lock_conn);
@@ -1772,4 +1791,556 @@ async fn e2e_cli_send_enforces_broker_policy() {
     );
 
     server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_unread_and_ack_timeout_alerts_over_claude_channel_and_cli_rendering() {
+    use std::sync::Arc;
+
+    use agentelegraph::broker::{Clock, ManualClock};
+    use agentelegraph::core::{
+        ALERT_KIND_ACK_TIMEOUT, ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY,
+        ALERT_META_ORIGINAL_MESSAGE_ID_KEY, ALERT_META_ORIGINAL_TO_SESSION_KEY,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("alerts-channel-cli.sqlite3");
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+    let options = TestServer::default_broker_options().with_clock(Arc::new(clock.clone()));
+    let server =
+        TestServer::start_with_broker_options(&db_path, Some(DEFAULT_SSE_KEEP_ALIVE), options)
+            .await;
+    let port = server.port().to_string();
+
+    let mut claude = McpHttpClient::connect(&server.base_url, "claude-sender").await;
+    let claude_sse = claude.open_sse_stream().await;
+    let claude_reg = claude
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "claude-sender",
+                "vendor": "claude-code",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    assert_eq!(claude_reg["session"]["supports_claude_channel"], true);
+
+    let mut cli_sender = McpHttpClient::connect(&server.base_url, "cli-sender").await;
+    let cli_reg = cli_sender
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "cli-sender",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let cli_secret = cli_reg["session_secret"].as_str().unwrap().to_owned();
+
+    let mut worker = McpHttpClient::connect(&server.base_url, "worker").await;
+    worker
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "worker",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    // Collect Claude Channel SSE notifications on a background channel.
+    let (sse_tx, mut sse_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let sse_reader = tokio::spawn(async move {
+        let mut stream = claude_sse.bytes_stream();
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.unwrap();
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim_end_matches('\r').to_owned();
+                buffer.drain(..=pos);
+                if let Some(data) = line.strip_prefix("data:")
+                    && let Ok(val) = serde_json::from_str::<Value>(data.trim())
+                    && val["method"] == "notifications/claude/channel"
+                {
+                    let _ = sse_tx.send(val);
+                }
+            }
+        }
+    });
+
+    // 1. Unread-timeout alert pushed over Claude Channel.
+    let sent_unread = claude
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "worker",
+                "thread_id": "UnreadPush",
+                "body": "Please review PR",
+                "notify_if_unread_after_seconds": 15
+            }),
+        )
+        .await;
+    let unread_msg_id = sent_unread["message"]["id"].as_i64().unwrap();
+
+    clock.advance_secs(15);
+    let enqueued_unread = server
+        .broker
+        .process_due_unread_alerts(clock.now_ms().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(enqueued_unread, 1);
+
+    let unread_event = tokio::time::timeout(Duration::from_secs(3), sse_rx.recv())
+        .await
+        .expect("Claude SSE stream must receive unread_timeout_alert")
+        .expect("SSE channel closed");
+    assert_eq!(
+        unread_event["params"]["meta"][ALERT_META_KIND_KEY],
+        ALERT_KIND_UNREAD_TIMEOUT
+    );
+    assert_eq!(
+        unread_event["params"]["meta"][ALERT_META_ORIGINAL_MESSAGE_ID_KEY],
+        unread_msg_id.to_string()
+    );
+    assert_eq!(
+        unread_event["params"]["meta"][ALERT_META_ORIGINAL_TO_SESSION_KEY],
+        "worker"
+    );
+    let unread_content = unread_event["params"]["content"].as_str().unwrap();
+    assert!(
+        unread_content.contains("Unread after 15s:") && unread_content.contains("UnreadPush"),
+        "unexpected Claude Channel unread alert content: {unread_content:?}"
+    );
+
+    // 2. Ack-timeout alert pushed over Claude Channel.
+    let sent_ack = claude
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "worker",
+                "thread_id": "AckPush",
+                "body": "Run deploy",
+                "require_ack": true,
+                "ack_timeout_seconds": 20
+            }),
+        )
+        .await;
+    let ack_msg_id = sent_ack["message"]["id"].as_i64().unwrap();
+    // Worker drains pending messages and starts the ack-tracked task.
+    let _ = worker
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    worker
+        .call_tool(
+            "ack",
+            json!({ "message_id": ack_msg_id, "status": "started" }),
+        )
+        .await;
+
+    clock.advance_secs(21);
+    let enqueued_ack = server
+        .broker
+        .process_due_ack_expiry_alerts(clock.now_ms().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(enqueued_ack, 1);
+
+    let ack_event = tokio::time::timeout(Duration::from_secs(3), sse_rx.recv())
+        .await
+        .expect("Claude SSE stream must receive ack_timeout_alert")
+        .expect("SSE channel closed");
+    assert_eq!(
+        ack_event["params"]["meta"][ALERT_META_KIND_KEY],
+        ALERT_KIND_ACK_TIMEOUT
+    );
+    assert_eq!(
+        ack_event["params"]["meta"][ALERT_META_ORIGINAL_MESSAGE_ID_KEY],
+        ack_msg_id.to_string()
+    );
+    let ack_content = ack_event["params"]["content"].as_str().unwrap();
+    assert!(
+        ack_content.contains("Ack lease expired") && ack_content.contains("AckPush"),
+        "unexpected Claude Channel ack alert content: {ack_content:?}"
+    );
+
+    // 3. CLI `wait` renders both unread-timeout and ack-timeout alerts cleanly.
+    let sent_cli_ack = cli_sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "worker",
+                "thread_id": "CliAck",
+                "body": "CLI ack task",
+                "require_ack": true,
+                "ack_timeout_seconds": 12
+            }),
+        )
+        .await;
+    let cli_ack_id = sent_cli_ack["message"]["id"].as_i64().unwrap();
+    let _ = worker
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    worker
+        .call_tool(
+            "ack",
+            json!({ "message_id": cli_ack_id, "status": "started" }),
+        )
+        .await;
+
+    cli_sender
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "worker",
+                "thread_id": "CliUnread",
+                "body": "CLI unread task",
+                "notify_if_unread_after_seconds": 10
+            }),
+        )
+        .await;
+
+    clock.advance_secs(15);
+    assert_eq!(
+        server
+            .broker
+            .process_due_unread_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        server
+            .broker
+            .process_due_ack_expiry_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        1
+    );
+
+    let cli_wait_out = crate::common::agentelegraph_tokio_cmd()
+        .args([
+            "wait",
+            "--session",
+            "cli-sender",
+            "--secret",
+            &cli_secret,
+            "--timeout",
+            "0",
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_wait_out.status.success(),
+        "CLI wait alert render failed: {}",
+        String::from_utf8_lossy(&cli_wait_out.stderr)
+    );
+    let cli_stdout = String::from_utf8_lossy(&cli_wait_out.stdout);
+    assert!(
+        cli_stdout.contains("Unread after") && cli_stdout.contains("CliUnread"),
+        "expected unread-timeout alert in CLI wait output, got: {cli_stdout:?}"
+    );
+    assert!(
+        cli_stdout.contains("Ack lease expired") && cli_stdout.contains("CliAck"),
+        "expected ack-timeout alert in CLI wait output, got: {cli_stdout:?}"
+    );
+
+    sse_reader.abort();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_alerts_suppress_send_only_revoked_delivered_expired_and_dedup_across_restart() {
+    use std::sync::Arc;
+
+    use agentelegraph::broker::{BrokerOptions, Clock, ManualClock};
+    use agentelegraph::core::{
+        ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+    };
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("alerts-suppress-restart.sqlite3");
+    let clock = ManualClock::from_millis(1_700_000_000_000).unwrap();
+
+    let make_server = |clock: ManualClock| {
+        let db_path = db_path.clone();
+        async move {
+            let flags = FlagOverrides {
+                host: Some("127.0.0.1".to_owned()),
+                port: Some(7337),
+                db_path: Some(db_path.display().to_string()),
+                ttl_seconds: Some(30),
+                ..FlagOverrides::default()
+            };
+            let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
+            let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+                .with_messages_config(config.messages.clone())
+                .with_clock(Arc::new(clock));
+            TestServer::start_with_config(
+                &db_path,
+                config,
+                Some(DEFAULT_SSE_KEEP_ALIVE),
+                options,
+                false,
+            )
+            .await
+        }
+    };
+
+    let server = make_server(clock.clone()).await;
+
+    let mut send_only = McpHttpClient::connect(&server.base_url, "send-only").await;
+    let mut normal = McpHttpClient::connect(&server.base_url, "normal").await;
+    let mut expiring = McpHttpClient::connect(&server.base_url, "expiring").await;
+    let mut recipient = McpHttpClient::connect(&server.base_url, "recipient").await;
+
+    send_only
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "send-only",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "send-only"
+            }),
+        )
+        .await;
+    let normal_reg = normal
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "normal",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let normal_secret = normal_reg["session_secret"].as_str().unwrap().to_owned();
+    expiring
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "expiring",
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let recipient_reg = recipient
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "recipient",
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let recipient_secret = recipient_reg["session_secret"].as_str().unwrap().to_owned();
+
+    // 1. `send-only` sender must have unread alerts suppressed.
+    send_only
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "body": "from send-only",
+                "notify_if_unread_after_seconds": 5
+            }),
+        )
+        .await;
+
+    // 2. Delivered message before deadline must have unread alerts suppressed.
+    normal
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "body": "delivered before deadline",
+                "notify_if_unread_after_seconds": 5
+            }),
+        )
+        .await;
+    let _ = recipient
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+
+    // 3. Revoked message before deadline must have unread alerts suppressed.
+    let revoked_sent = normal
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "body": "revoked before deadline",
+                "notify_if_unread_after_seconds": 5
+            }),
+        )
+        .await;
+    let revoked_id = revoked_sent["message"]["id"].as_i64().unwrap();
+    normal
+        .call_tool("revoke", json!({ "message_id": revoked_id }))
+        .await;
+
+    // 4. Active pending message from `normal` (eligible) + pending message from `expiring` (due after TTL).
+    let active_sent = normal
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "thread_id": "EligibleAlert",
+                "body": "stays pending",
+                "notify_if_unread_after_seconds": 5
+            }),
+        )
+        .await;
+    let active_id = active_sent["message"]["id"].as_i64().unwrap();
+    expiring
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "body": "sender will expire before alert",
+                "notify_if_unread_after_seconds": 40
+            }),
+        )
+        .await;
+
+    // Advance 6s: only `active_sent` is eligible.
+    clock.advance_secs(6);
+    assert_eq!(
+        server
+            .broker
+            .process_due_unread_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        1
+    );
+    let send_only_drain = send_only
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    assert!(send_only_drain["messages"].as_array().unwrap().is_empty());
+
+    let normal_drain = normal
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    let normal_msgs = normal_drain["messages"].as_array().unwrap();
+    assert_eq!(normal_msgs.len(), 1);
+    assert_eq!(
+        normal_msgs[0]["metadata"][ALERT_META_KIND_KEY],
+        ALERT_KIND_UNREAD_TIMEOUT
+    );
+    assert_eq!(
+        normal_msgs[0]["metadata"][ALERT_META_ORIGINAL_MESSAGE_ID_KEY],
+        active_id.to_string()
+    );
+
+    // Advance 40s (total 46s > 30s TTL): `expiring` is now stale/expired -> alert suppressed.
+    clock.advance_secs(40);
+    assert_eq!(
+        server
+            .broker
+            .process_due_unread_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Restart broker on the same SQLite DB & clock: already-claimed alerts must NOT re-fire.
+    server.stop().await;
+    let restarted = make_server(clock.clone()).await;
+    assert_eq!(
+        restarted
+            .broker
+            .process_due_unread_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Verify ack-timeout alert deduplication across restart as well.
+    let mut normal2 = McpHttpClient::connect(&restarted.base_url, "normal-2").await;
+    normal2
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "normal",
+                "session_secret": normal_secret,
+                "vendor": "antigravity",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+    let mut recipient2 = McpHttpClient::connect(&restarted.base_url, "recipient-2").await;
+    recipient2
+        .call_tool(
+            "register",
+            json!({
+                "session_id": "recipient",
+                "session_secret": recipient_secret,
+                "vendor": "codex",
+                "workspace": "/repo/app",
+                "mode": "listen"
+            }),
+        )
+        .await;
+
+    let ack_sent = normal2
+        .call_tool(
+            "send",
+            json!({
+                "to_session": "recipient",
+                "thread_id": "AckDedup",
+                "body": "ack dedup check",
+                "require_ack": true,
+                "ack_timeout_seconds": 10
+            }),
+        )
+        .await;
+    let ack_id = ack_sent["message"]["id"].as_i64().unwrap();
+    let _ = recipient2
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+    recipient2
+        .call_tool("ack", json!({ "message_id": ack_id, "status": "started" }))
+        .await;
+
+    clock.advance_secs(11);
+    assert_eq!(
+        restarted
+            .broker
+            .process_due_ack_expiry_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        1
+    );
+    let _ = normal2
+        .call_tool("wait", json!({ "timeout_seconds": 0 }))
+        .await;
+
+    restarted.stop().await;
+    let restarted2 = make_server(clock.clone()).await;
+    assert_eq!(
+        restarted2
+            .broker
+            .process_due_ack_expiry_alerts(clock.now_ms().unwrap())
+            .await
+            .unwrap(),
+        0,
+        "ack_timeout_alert must be deduplicated across broker restart"
+    );
+
+    restarted2.stop().await;
 }

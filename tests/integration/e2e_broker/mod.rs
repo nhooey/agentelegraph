@@ -2,6 +2,7 @@ mod ack;
 mod ack_lease;
 mod activity;
 mod cancellation;
+mod cli;
 mod delivery;
 mod display;
 mod history;

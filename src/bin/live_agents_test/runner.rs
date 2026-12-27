@@ -39,6 +39,63 @@ impl AgentRole {
     }
 }
 
+/// RAII guard that terminates a spawned [`Child`] on drop unless already shut down.
+///
+/// Callers should configure the spawned command with `kill_on_drop(true)` (or await
+/// [`ChildGuard::shutdown`]) so the child is reaped cleanly even on synchronous drop.
+pub(crate) struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    pub(crate) const fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// RAII guard that aborts a spawned collector task on drop if it has not completed.
+///
+/// Polling `&mut self.handle` inside [`AbortOnDropTask::join_with_timeout`] keeps ownership of
+/// the [`tokio::task::JoinHandle`] across timeouts and cancellations so [`Drop`] always aborts
+/// an unfinished task and drops its owned [`SpawnedAgent`] (`kill_on_drop(true)`).
+pub(crate) struct AbortOnDropTask<T> {
+    handle: tokio::task::JoinHandle<T>,
+}
+
+impl<T> AbortOnDropTask<T> {
+    pub(crate) const fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self { handle }
+    }
+
+    pub(crate) async fn join_with_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<Result<T, tokio::task::JoinError>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(timeout, &mut self.handle).await
+    }
+}
+
+impl<T> Drop for AbortOnDropTask<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 pub(crate) struct SpawnedAgent {
     pub(crate) child: Child,
     pub(crate) spawn_epoch_ms: i64,
@@ -101,7 +158,7 @@ async fn run_test_in_dir(
         ),
     );
     let broker_start = Instant::now();
-    let mut broker = spawn_broker(&cli.broker_bin, port, &db_path, &logs_dir)?;
+    let mut broker = ChildGuard::new(spawn_broker(&cli.broker_bin, port, &db_path, &logs_dir)?);
     let broker_client = BrokerClient::from_base_url(&base_url, Duration::from_secs(1))?;
     broker_client
         .wait_for_healthz(Duration::from_secs(15))
@@ -133,12 +190,12 @@ async fn run_test_in_dir(
             cli.test_continue,
             false,
         )?;
-        tasks.push(spawn_collector(
+        tasks.push(AbortOnDropTask::new(spawn_collector(
             agent,
             AgentRole::Relay,
             spawned,
             logs_dir.clone(),
-        ));
+        )));
     }
 
     // 2. Wait until every relay peer has called `register` on the broker.
@@ -150,18 +207,13 @@ async fn run_test_in_dir(
             required_peers.join(", ")
         ),
     );
-    if let Err(err) = wait_for_sessions(
+    wait_for_sessions(
         &db_path,
         &required_peers,
         Duration::from_secs(cli.timeout_seconds),
         cli.json,
     )
-    .await
-    {
-        let _ = broker.start_kill();
-        let _ = broker.wait().await;
-        return Err(err);
-    }
+    .await?;
     let peer_registration_phase_ms = elapsed_ms(peer_reg_start);
 
     // 3. Spawn the initiator to query sessions, send the nonce into the ring, and await its return.
@@ -186,22 +238,20 @@ async fn run_test_in_dir(
         cli.test_continue,
         false,
     )?;
-    tasks.push(spawn_collector(
+    tasks.push(AbortOnDropTask::new(spawn_collector(
         initiator,
         AgentRole::Initiator,
         initiator_spawned,
         logs_dir.clone(),
-    ));
+    )));
 
     // 4. Wait for all agent CLIs to exit.
     let mut results = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let output = tokio::time::timeout(
-            Duration::from_secs(cli.timeout_seconds.saturating_add(30)),
-            task,
-        )
-        .await
-        .map_err(LiveTestError::AgentExitTimeout)??;
+        let output = task
+            .join_with_timeout(Duration::from_secs(cli.timeout_seconds.saturating_add(30)))
+            .await
+            .map_err(LiveTestError::AgentExitTimeout)??;
         results.push(output);
     }
 
@@ -225,8 +275,6 @@ async fn run_test_in_dir(
         .map(|r| r.harness.binary_name())
         .collect();
     if !failed_agents.is_empty() {
-        let _ = broker.start_kill();
-        let _ = broker.wait().await;
         return Err(format!(
             "one or more agent CLIs exited non-zero: {}",
             failed_agents.join(", ")
@@ -238,7 +286,7 @@ async fn run_test_in_dir(
 
     // 5. Optionally benchmark `--continue` resume per harness while the broker is still up.
     let continue_resume = if cli.test_continue {
-        let res = run_continue_resume_phase(
+        run_continue_resume_phase(
             &agents,
             root,
             &logs_dir,
@@ -248,20 +296,13 @@ async fn run_test_in_dir(
             cli.timeout_seconds,
             cli.json,
         )
-        .await;
-        if let Err(err) = res {
-            let _ = broker.start_kill();
-            let _ = broker.wait().await;
-            return Err(err);
-        }
-        res?
+        .await?
     } else {
         Vec::new()
     };
 
     // Stop the broker cleanly after all phases complete.
-    let _ = broker.start_kill();
-    let _ = broker.wait().await;
+    broker.shutdown().await;
     let total_wall_ms = elapsed_ms(run_start);
 
     let report = build_benchmark_report(&BenchmarkInputs {
@@ -574,4 +615,116 @@ fn spawn_collector(
             }
         }
     })
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use tokio::process::Command;
+
+    use super::{AbortOnDropTask, ChildGuard};
+
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    async fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn child_guard_kills_child_on_early_drop() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("spawned sleep must have pid");
+
+        {
+            let _guard = ChildGuard::new(child);
+            assert!(pid_is_alive(pid));
+        }
+
+        assert!(
+            wait_for_pid_exit(pid, Duration::from_secs(3)).await,
+            "ChildGuard drop must terminate child pid {pid}"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_task_kills_spawned_child_on_early_drop() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("spawned sleep must have pid");
+
+        {
+            let _task = AbortOnDropTask::new(tokio::spawn(async move {
+                let _ = child.wait().await;
+            }));
+            tokio::task::yield_now().await;
+            assert!(pid_is_alive(pid));
+        }
+
+        assert!(
+            wait_for_pid_exit(pid, Duration::from_secs(3)).await,
+            "AbortOnDropTask drop must abort collector and terminate child pid {pid}"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_task_kills_spawned_child_on_timeout() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("spawned sleep must have pid");
+
+        let task = AbortOnDropTask::new(tokio::spawn(async move {
+            let _ = child.wait().await;
+        }));
+        tokio::task::yield_now().await;
+        assert!(pid_is_alive(pid));
+
+        let result = task.join_with_timeout(Duration::from_millis(20)).await;
+        assert!(
+            result.is_err(),
+            "expected join_with_timeout to time out on long-running child"
+        );
+
+        assert!(
+            wait_for_pid_exit(pid, Duration::from_secs(3)).await,
+            "timed-out join_with_timeout must abort collector and terminate child pid {pid}"
+        );
+    }
 }

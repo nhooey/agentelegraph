@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - unified-cli-shell-and-protocol-parity
   - mux-title-transcript-and-launch-hygiene

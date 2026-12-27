@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -9,49 +8,11 @@ use tokio::net::TcpListener;
 use agentelegraph::client::EXIT_BROKER_UNAVAILABLE;
 use agentelegraph::launch::{ENV_DISABLE, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME};
 
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_agentelegraph")
-}
-
-/// Multiplexer environment variables scrubbed from spawned `agentelegraph` test
-/// processes so running `cargo test` inside a live `cmux` or `tmux` session never
-/// renames the developer's active tab or window via `sync_mux_title`.
-const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
-    "CMUX_SURFACE_ID",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_TAB_ID",
-    "CMUX_SOCKET_PATH",
-    "TMUX",
-    "TMUX_PANE",
-];
-
-const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
-
-/// Builds an isolated `agentelegraph` `Command` that scrubs live multiplexer
-/// environment variables (`CMUX_*`, `TMUX*`) and sets
-/// `AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE=false` so integration tests never mutate
-/// the developer's live terminal tab or window title.
-fn agentelegraph_cmd() -> Command {
-    let mut cmd = Command::new(bin_path());
-    for key in SCRUBBED_MUX_ENV_VARS {
-        cmd.env_remove(key);
-    }
-    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false");
-    cmd
-}
-
-/// Builds an isolated `agentelegraph` PTY `CommandBuilder` that scrubs live
-/// multiplexer environment variables (`CMUX_*`, `TMUX*`) and sets
-/// `AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE=false`.
 #[cfg(unix)]
-fn agentelegraph_pty_cmd() -> portable_pty::CommandBuilder {
-    let mut cmd = portable_pty::CommandBuilder::new(bin_path());
-    for key in SCRUBBED_MUX_ENV_VARS {
-        cmd.env_remove(key);
-    }
-    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false");
-    cmd
-}
+use crate::common::agentelegraph_pty_cmd;
+use crate::common::{
+    ENV_LAUNCH_SYNC_MUX_TITLE, SCRUBBED_MUX_ENV_VARS, agentelegraph_cmd, wait_until,
+};
 
 #[cfg(unix)]
 fn copy_executable_fixture(
@@ -577,7 +538,8 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     .expect("idle named PTY launch must exit promptly")
     .unwrap();
     assert_eq!(code_idle, 0, "expected exit code 0; output={out_idle:?}");
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(broker.active_waiter_count(), 2);
     assert!(
         !resumed_waiter.is_finished(),
         "cancelled == 0 named exit must not touch resumed sibling waiter"
@@ -619,7 +581,8 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
             .unwrap()
             .unwrap()
     );
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(broker.active_waiter_count(), 1);
     assert!(
         !sibling_waiter.is_finished(),
         "conversation_id-resolved cancel must leave sibling antigravity waiter untouched"
@@ -989,23 +952,35 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
 
             let mut reader = pair.master.try_clone_reader().unwrap();
             let mut writer = pair.master.take_writer().unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
             let drain = std::thread::spawn(move || {
                 let mut out = Vec::new();
-                let _ = reader.read_to_end(&mut out);
+                let mut buf = [0u8; 256];
+                let mut signaled = false;
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                    if !signaled && String::from_utf8_lossy(&out).contains("? for shortcuts") {
+                        signaled = true;
+                        let _ = ready_tx.send(());
+                    }
+                }
                 String::from_utf8_lossy(&out).into_owned()
             });
 
-            // Synchronous PTY timing pause inside `spawn_blocking`.
-            #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(Duration::from_millis(60));
-            // Write pasted user command WITHOUT Enter yet, then sleep past the 200ms fallback.
+            ready_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("mock agy must emit prompt readiness marker");
+            // Write pasted user command WITHOUT Enter yet, then wait past the 200ms fallback.
             writer
                 .write_all(b"\x1b[200~/agentelegraph register as \"custom-peer\"\x1b[201~")
                 .unwrap();
             writer.flush().unwrap();
-            // Synchronous PTY timing pause inside `spawn_blocking`.
+            // Synchronous PTY timing pause inside `spawn_blocking` to verify the 200ms fallback does not fire.
             #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(Duration::from_millis(350));
+            std::thread::sleep(Duration::from_millis(300));
             writer.write_all(b"\r").unwrap();
             writer.flush().unwrap();
 
@@ -1077,15 +1052,27 @@ async fn launch_agy_pty_cancels_prompt_injection_on_user_stdin_while_ignoring_te
 
             let mut reader = pair.master.try_clone_reader().unwrap();
             let mut writer = pair.master.take_writer().unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
             let drain = std::thread::spawn(move || {
                 let mut out = Vec::new();
-                let _ = reader.read_to_end(&mut out);
+                let mut buf = [0u8; 256];
+                let mut signaled = false;
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                    if !signaled && String::from_utf8_lossy(&out).contains("? for shortcuts") {
+                        signaled = true;
+                        let _ = ready_tx.send(());
+                    }
+                }
                 String::from_utf8_lossy(&out).into_owned()
             });
 
-            // Synchronous PTY timing pause inside `spawn_blocking`.
-            #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(Duration::from_millis(60));
+            ready_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("mock agy must emit prompt readiness marker");
             writer
                 .write_all(
                     b"\x1b[?62;1c\x1b[?0u\x1b]11;rgb:0000/0000/0000\x1b\\\x1bP>|rex 1.0.1\x1b\\",
@@ -1447,7 +1434,12 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
         resp.data.cancelled
     });
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until(
+        Duration::from_secs(3),
+        "pty-surface-peer waiter to park",
+        || async { broker.active_waiter_count() >= 1 },
+    )
+    .await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

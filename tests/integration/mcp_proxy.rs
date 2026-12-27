@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,10 +14,9 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use agentelegraph::broker::BrokerService;
 use agentelegraph::client::BrokerClient;
 use agentelegraph::client::mcp::{McpHttpClient, unwrap_tool_call_result};
-use agentelegraph::config::{FlagOverrides, load_config, load_shipped_defaults};
+use agentelegraph::config::load_shipped_defaults;
 use agentelegraph::core::Harness;
 use agentelegraph::hooks::antigravity::drain_display_cards;
 use agentelegraph::hooks::state_store::{CredentialUpdate, harness_state_dir, save_credential};
@@ -27,106 +24,8 @@ use agentelegraph::proxy::state::{MAX_RECONNECT_ATTEMPTS, ProxyRetryPolicy};
 use agentelegraph::proxy::{
     ProxyEndpoint, ProxyRuntimeConfig, run_proxy_io, run_proxy_io_with_config,
 };
-use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
-use agentelegraph::storage::sqlite::SqliteStore;
 
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_agentelegraph")
-}
-
-struct RestartableBroker {
-    addr: SocketAddr,
-    broker: BrokerService,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl RestartableBroker {
-    async fn start_in_memory() -> Self {
-        Self::start_with_store(
-            "127.0.0.1:0".parse().unwrap(),
-            SqliteStore::open_in_memory().unwrap(),
-            None,
-        )
-        .await
-    }
-
-    async fn start_on(addr: SocketAddr, db_path: &Path) -> Self {
-        let flags = FlagOverrides {
-            host: Some(addr.ip().to_string()),
-            port: Some(if addr.port() == 0 { 7337 } else { addr.port() }),
-            db_path: Some(db_path.display().to_string()),
-            ..FlagOverrides::default()
-        };
-        let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
-        let store = SqliteStore::open(
-            db_path,
-            config.storage.busy_timeout_ms,
-            config.storage.synchronous,
-        )
-        .unwrap();
-        Self::start_with_store(addr, store, Some(config)).await
-    }
-
-    async fn start_with_store(
-        addr: SocketAddr,
-        store: SqliteStore,
-        config_override: Option<agentelegraph::config::AppConfig>,
-    ) -> Self {
-        let config = config_override.unwrap_or_else(|| {
-            let flags = FlagOverrides {
-                host: Some(addr.ip().to_string()),
-                port: Some(if addr.port() == 0 { 7337 } else { addr.port() }),
-                ..FlagOverrides::default()
-            };
-            load_config(None, &BTreeMap::new(), &flags).unwrap().config
-        });
-        let broker = BrokerService::with_display_format(
-            Box::new(store),
-            config.sessions.clone(),
-            config.display.clone(),
-        );
-
-        let listener = TcpListener::bind(addr).await.unwrap();
-        let bound_addr = listener.local_addr().unwrap();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let broker_for_serve = broker.clone();
-
-        let handle = tokio::spawn(async move {
-            serve_with_sse_keep_alive(
-                listener,
-                broker_for_serve,
-                &config,
-                Some(DEFAULT_SSE_KEEP_ALIVE),
-                async {
-                    let _ = shutdown_rx.await;
-                },
-            )
-            .await
-            .unwrap();
-        });
-
-        let client = BrokerClient::from_socket_addr(bound_addr, Duration::from_secs(2)).unwrap();
-        client
-            .wait_for_healthz(Duration::from_secs(3))
-            .await
-            .unwrap();
-
-        Self {
-            addr: bound_addr,
-            broker,
-            shutdown_tx: Some(shutdown_tx),
-            handle,
-        }
-    }
-
-    async fn stop(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.handle).await;
-    }
-}
+use crate::common::{RestartableBroker, broker_bin_path as bin_path};
 
 async fn write_ndjson<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) {
     let mut line = serde_json::to_string(value).unwrap();
@@ -434,9 +333,6 @@ async fn proxy_relays_claude_channel_sse_notifications_across_broker_restart() {
         sub2.is_ok(),
         "proxy did not re-establish Claude channel subscriber after broker restart"
     );
-
-    // Small settle so GET /mcp SSE listener is ready to receive pushes.
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (mut peer, _) = McpHttpClient::connect(format!("http://{addr}/mcp"), "peer-sender")
         .await
