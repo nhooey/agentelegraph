@@ -1186,7 +1186,7 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
         .collect();
     assert_eq!(newest_ids, vec![o4, o3]);
 
-    // 2b. max_items == 0 returns no rows while preserving exact total & inbound counts.
+    // 2b. max_items == 0 skips outbound counting and row fetch while preserving inbound count.
     let zero_items = store
         .caller_awareness(&CallerAwarenessRequest {
             session_id: &caller,
@@ -1198,7 +1198,7 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
         })
         .unwrap();
     assert!(zero_items.pending_outbound.is_empty());
-    assert_eq!(zero_items.pending_outbound_total, 4);
+    assert_eq!(zero_items.pending_outbound_total, 0);
     assert_eq!(zero_items.pending_inbound_count, 2);
 
     // 3. Non-destructive check: both outbound and inbound messages remain pending with delivered_at_ms IS NULL.
@@ -2071,4 +2071,369 @@ fn since_id_pagination_uses_primary_key_seek_and_handles_backward_timestamps() {
         collected.extend(rows.into_iter().map(|r| r.id));
     }
     assert_eq!(collected, ids[1..].to_vec());
+}
+
+#[test]
+fn explain_query_plan_proves_single_pass_threads_and_indexed_drain_matching_reply() {
+    use super::messages::SQL_DRAIN_MATCHING_REPLY_PENDING;
+
+    let mut store = open_in_memory_store();
+    let now = ts(1_000_000);
+    register_session(
+        &mut store,
+        "coord",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        990_000,
+    );
+    register_session(
+        &mut store,
+        "worker-1",
+        ClientVendor::Known(Harness::Codex),
+        "/repos/agentelegraph",
+        RegisterMode::Listen,
+        995_000,
+    );
+    for i in 0..40 {
+        send_msg(
+            &mut store,
+            "coord",
+            "worker-1",
+            Some(if i % 2 == 0 { "t-even" } else { "t-odd" }),
+            "msg",
+            900_000 + i * 1_000,
+            None,
+        );
+    }
+    store.conn.execute_batch("ANALYZE;").unwrap();
+
+    // 1. QueryView::Threads must execute a single pass over `messages` (no CTE self-join / dual SCAN m).
+    let ctx = StorageQueryContext::new(now, 300);
+    let threads_plan = store
+        .explain_query(&Query::threads(MessageFilter::default()), &ctx)
+        .unwrap();
+    let message_scans = threads_plan
+        .iter()
+        .filter(|line| {
+            let upper = line.to_ascii_uppercase();
+            upper.contains("SCAN M") || upper.contains("SEARCH M")
+        })
+        .count();
+    assert_eq!(
+        message_scans, 1,
+        "expected exactly one pass over messages for QueryView::Threads, got: {threads_plan:?}"
+    );
+    assert!(
+        !threads_plan
+            .iter()
+            .any(|line| line.to_ascii_uppercase().contains("CO-ROUTINE")),
+        "QueryView::Threads should not materialize CTE co-routines: {threads_plan:?}"
+    );
+
+    // 2. drain_matching_reply with redelivery disabled must seek idx_messages_target_state_id
+    //    without scanning historical delivered rows or sorting via temp B-tree.
+    let explain_sql = format!("EXPLAIN QUERY PLAN {SQL_DRAIN_MATCHING_REPLY_PENDING}");
+    let mut stmt = store.conn.prepare(&explain_sql).unwrap();
+    let reply_plan: Vec<String> = stmt
+        .query_map(
+            rusqlite::params!["coord", "worker-1", 900_000_i64, Some("t-even")],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_no_messages_table_scan("drain_matching_reply_pending", &reply_plan);
+    assert_no_temp_sort("drain_matching_reply_pending", &reply_plan);
+    assert!(
+        reply_plan
+            .iter()
+            .any(|line| line.contains("idx_messages_target_state_id")),
+        "expected idx_messages_target_state_id seek for drain_matching_reply, got: {reply_plan:?}"
+    );
+}
+
+#[test]
+fn messages_query_handles_subsecond_age_bounds_i64_max_clamping_and_facets() {
+    let mut store = open_in_memory_store();
+    register_session(
+        &mut store,
+        "alice",
+        ClientVendor::Known(Harness::Antigravity),
+        "/repo",
+        RegisterMode::Listen,
+        10_000,
+    );
+    register_session(
+        &mut store,
+        "bob",
+        ClientVendor::Known(Harness::Codex),
+        "/repo",
+        RegisterMode::Listen,
+        10_000,
+    );
+
+    let now = ts(100_000);
+    // Ages at now = 100_000: m_500ms -> 500ms (0s), m_999ms -> 999ms (0s), m_1000ms -> 1000ms (1s), m_zero -> epoch 0.
+    let m_zero = send_msg(&mut store, "alice", "bob", None, "epoch", 0, None);
+    let m_1000ms = send_msg(&mut store, "alice", "bob", None, "1s", 99_000, None);
+    let m_999ms = send_msg(&mut store, "alice", "bob", None, "999ms", 99_001, None);
+    let m_500ms = send_msg(&mut store, "alice", "bob", None, "500ms", 99_500, None);
+
+    store
+        .ack_message(AckMessageInput {
+            caller_session: sid("bob"),
+            message_id: m_1000ms,
+            status: AckStatus::Accepted,
+            note: Some("ack".to_owned()),
+            now,
+        })
+        .unwrap();
+
+    let ctx = StorageQueryContext::new(now, 300);
+
+    // max_age_seconds: 0 includes 500 ms and 999 ms old messages, excludes 1000 ms old message.
+    let QueryResponse::Messages(age_zero) = store
+        .query(
+            &Query {
+                include_body: false,
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    max_age_seconds: Some(0),
+                    ..MessageFilter::default()
+                })
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let age_zero_ids: Vec<MessageId> = age_zero.iter().map(|r| r.id).collect();
+    assert_eq!(age_zero_ids, vec![m_999ms, m_500ms]);
+    assert!(age_zero.iter().all(|r| r.age_seconds == 0));
+
+    // min_age_seconds: 1 includes 1000 ms and epoch 0, excludes 999 ms and 500 ms.
+    let QueryResponse::Messages(min_one) = store
+        .query(
+            &Query {
+                include_body: false,
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    min_age_seconds: Some(1),
+                    ..MessageFilter::default()
+                })
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let min_one_ids: Vec<MessageId> = min_one.iter().map(|r| r.id).collect();
+    assert_eq!(min_one_ids, vec![m_zero, m_1000ms]);
+
+    // TimestampMs(i64::MAX) boundary checks with i128 clamping:
+    // min_age_seconds > i64::MAX / 1000 must match ZERO rows (not even created_at_ms == 0).
+    let max_ctx = StorageQueryContext::new(ts(i64::MAX), 300);
+    let over_max_secs = (i64::MAX as u64) / 1_000 + 1;
+    for huge_min in [over_max_secs, u64::MAX] {
+        let QueryResponse::Messages(rows) = store
+            .query(
+                &Query {
+                    include_body: false,
+                    ..Query::messages(MessageFilter {
+                        min_age_seconds: Some(huge_min),
+                        ..MessageFilter::default()
+                    })
+                },
+                &max_ctx,
+            )
+            .unwrap()
+        else {
+            panic!("expected Messages response");
+        };
+        assert!(
+            rows.is_empty(),
+            "min_age_seconds={huge_min} at i64::MAX must match 0 rows, got {}",
+            rows.len()
+        );
+    }
+
+    // max_age_seconds = u64::MAX at i64::MAX must match all rows cleanly without overflow.
+    let QueryResponse::Messages(all_at_max) = store
+        .query(
+            &Query {
+                include_body: false,
+                ..Query::messages(MessageFilter {
+                    max_age_seconds: Some(u64::MAX),
+                    ..MessageFilter::default()
+                })
+            },
+            &max_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(all_at_max.len(), 4);
+
+    // Explicit facet coverage: ack_state + created_after_ms / created_before_ms.
+    let QueryResponse::Messages(ack_filtered) = store
+        .query(
+            &Query {
+                include_body: false,
+                ..Query::messages(MessageFilter {
+                    ack_state: vec![AckState::Accepted],
+                    created_after_ms: Some(ts(99_000)),
+                    created_before_ms: Some(ts(99_500)),
+                    ..MessageFilter::default()
+                })
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    assert_eq!(ack_filtered.len(), 1);
+    assert_eq!(ack_filtered[0].id, m_1000ms);
+
+    // NUL byte and oversized facet array rejected at storage query boundary with DomainError.
+    assert!(matches!(
+        store.query(
+            &Query::messages(MessageFilter {
+                peer: Some("alice\0bob".to_owned()),
+                ..MessageFilter::default()
+            }),
+            &ctx,
+        ),
+        Err(StorageError::Domain(DomainError::InvalidQueryFilter { .. }))
+    ));
+    assert!(matches!(
+        store.query(
+            &Query::messages(MessageFilter {
+                state: vec![DeliveryState::Pending; crate::core::query::MAX_QUERY_FACET_ITEMS + 1],
+                ..MessageFilter::default()
+            }),
+            &ctx,
+        ),
+        Err(StorageError::Domain(DomainError::InvalidQueryFilter { .. }))
+    ));
+}
+
+#[test]
+fn messages_query_peer_equals_caller_matches_only_self_addressed_messages() {
+    use crate::core::MessageHistoryQuery;
+
+    let mut store = open_in_memory_store();
+    for name in ["alice", "alison", "bob"] {
+        register_session(
+            &mut store,
+            name,
+            ClientVendor::Known(Harness::Codex),
+            "/repo",
+            RegisterMode::Listen,
+            1_000,
+        );
+    }
+
+    let self_msg = send_msg(
+        &mut store,
+        "alice",
+        "alice",
+        None,
+        "note to self",
+        2_000,
+        None,
+    );
+    let to_bob = send_msg(&mut store, "alice", "bob", None, "hi bob", 3_000, None);
+    let from_bob = send_msg(&mut store, "bob", "alice", None, "hi alice", 4_000, None);
+    let to_alison = send_msg(
+        &mut store,
+        "alice",
+        "alison",
+        None,
+        "hi alison",
+        5_000,
+        None,
+    );
+    let _bob_to_alison = send_msg(&mut store, "bob", "alison", None, "hi", 6_000, None);
+
+    let alice = sid("alice");
+    let ctx = StorageQueryContext::new(ts(10_000), 300).with_caller(Some(&alice));
+
+    // 1. Authenticated `include_body: true` with `peer == caller` matches ONLY `alice -> alice`,
+    //    achieving parity with `list_messages(&MessageHistoryQuery { peer: Some(alice), .. })`.
+    let QueryResponse::Messages(self_rows) = store
+        .query(
+            &Query {
+                include_body: true,
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    peer: Some("alice".to_owned()),
+                    ..MessageFilter::default()
+                })
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let history_self = store
+        .list_messages(&MessageHistoryQuery {
+            caller_session: alice.clone(),
+            peer: Some(alice.clone()),
+            thread_id: None,
+            since_id: None,
+            limit: 50,
+        })
+        .unwrap();
+    let query_ids: Vec<MessageId> = self_rows.iter().map(|r| r.id).collect();
+    let history_ids: Vec<MessageId> = history_self.iter().map(|r| r.id).collect();
+    assert_eq!(query_ids, vec![self_msg]);
+    assert_eq!(query_ids, history_ids);
+
+    // 2. Glob `peer: "ali*"` with `caller == "alice"` matches `alice -> alice` and `alice -> alison`
+    //    without leaking `alice <-> bob`.
+    let QueryResponse::Messages(glob_rows) = store
+        .query(
+            &Query {
+                include_body: true,
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    peer: Some("ali*".to_owned()),
+                    ..MessageFilter::default()
+                })
+            },
+            &ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let glob_ids: Vec<MessageId> = glob_rows.iter().map(|r| r.id).collect();
+    assert_eq!(glob_ids, vec![self_msg, to_alison]);
+
+    // 3. Unscoped metadata-only `include_body: false` with `peer: "alice"` returns every message
+    //    involving `alice` regardless of counterparty.
+    let QueryResponse::Messages(meta_rows) = store
+        .query(
+            &Query {
+                include_body: false,
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    peer: Some("alice".to_owned()),
+                    ..MessageFilter::default()
+                })
+            },
+            &StorageQueryContext::new(ts(10_000), 300),
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let meta_ids: Vec<MessageId> = meta_rows.iter().map(|r| r.id).collect();
+    assert_eq!(meta_ids, vec![self_msg, to_bob, from_bob, to_alison]);
 }

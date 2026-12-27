@@ -190,6 +190,10 @@ pub enum DomainError {
         sort: &'static str,
         reason: &'static str,
     },
+    InvalidQueryFilter {
+        field: &'static str,
+        reason: String,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -384,6 +388,9 @@ impl fmt::Display for DomainError {
             ),
             Self::InvalidQuerySort { sort, reason } => {
                 write!(f, "invalid query sort \"{sort}\": {reason}")
+            }
+            Self::InvalidQueryFilter { field, reason } => {
+                write!(f, "invalid query filter `{field}`: {reason}")
             }
         }
     }

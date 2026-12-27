@@ -2,17 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::core::{
     AckMessageInput, AckState, ActivityQuery, ActivitySnapshot, AlertDecision, AlertSweepKind,
     AlertSweepOutcome, ConversationActivityRow, DeliveryState, DeliveryStatus, DomainError,
-    IdempotencyKey, MessageBody, MessageHistoryQuery, MessageId, MessageRecord, RedeliveryPolicy,
-    SendMessageInput, SessionId, SuppressedAlert, TimestampMs, WaitingRequestRow,
-    classify_live_session_status, classify_stored_recipient_status, decide_unread_alert,
-    elapsed_ms_since, is_ack_lease_expired, next_ack_deadline_on_ack, normalize_optional_text,
-    validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
-    validate_send_ack_lease,
+    IdempotencyKey, MessageBody, MessageHistoryQuery, MessageId, MessageQueryRow, MessageRecord,
+    RecipientStatus, RedeliveryPolicy, SendMessageInput, SessionId, SuppressedAlert, TimestampMs,
+    WaitingRequestRow, classify_live_session_status, classify_stored_recipient_status,
+    decide_unread_alert, elapsed_ms_since, is_ack_lease_expired, next_ack_deadline_on_ack,
+    normalize_optional_text, validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds,
+    validate_ack_transition, validate_send_ack_lease,
 };
 use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
 
@@ -39,131 +39,65 @@ pub(super) fn decode_delivery_attempts(raw: i64) -> Result<u32, DomainError> {
     Ok(u32::try_from(raw).unwrap_or(u32::MAX))
 }
 
-struct RawPendingRow {
-    id: i64,
-    from_session: String,
-    to_session: String,
+/// Number of columns projected by [`msg_cols!`] and decoded by [`RawMessageRow::from_row`].
+pub(super) const MESSAGE_COLUMN_COUNT: usize = 21;
+
+/// Canonical 21-column `messages` projection shared across every raw SQL `SELECT` in this module.
+macro_rules! msg_cols {
+    () => {
+        "id, from_session, to_session, thread_id, idempotency_key, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms, ack_state, ack_updated_at_ms, ack_note, require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts, unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms"
+    };
+}
+
+/// Single shared SQLite message row decoder used across both raw SQLite queries and `sea-query`
+/// `QueryView::Messages` projections.
+pub(super) struct RawMessageRow {
+    pub(super) id: i64,
+    pub(super) from_session: String,
+    pub(super) to_session: String,
+    pub(super) thread_id: Option<String>,
+    pub(super) idempotency_key: Option<String>,
+    pub(super) body: Option<String>,
+    pub(super) metadata_json: String,
+    pub(super) delivery_state: String,
+    pub(super) created_at: i64,
+    pub(super) delivered_at: Option<i64>,
+    pub(super) revoked_at: Option<i64>,
+    pub(super) ack_state: String,
+    pub(super) ack_updated_at_ms: Option<i64>,
+    pub(super) ack_note: Option<String>,
+    pub(super) require_ack: i64,
+    pub(super) ack_timeout_seconds: Option<i64>,
+    pub(super) ack_deadline_at_ms: Option<i64>,
+    pub(super) delivery_attempts: i64,
+    pub(super) unread_alert_at_ms: Option<i64>,
+    pub(super) unread_alert_sent_at_ms: Option<i64>,
+    pub(super) ack_expiry_alert_sent_at_ms: Option<i64>,
+}
+
+struct DecodedMessageFields {
+    id: MessageId,
+    from_session: SessionId,
+    to_session: SessionId,
     thread_id: Option<String>,
-    idempotency_key: Option<String>,
-    body: String,
-    metadata_json: String,
-    created_at: i64,
-    ack_state: String,
-    ack_updated_at_ms: Option<i64>,
+    idempotency_key: Option<IdempotencyKey>,
+    body: Option<String>,
+    metadata: BTreeMap<String, String>,
+    created_at: TimestampMs,
+    ack_state: AckState,
+    ack_updated_at_ms: Option<TimestampMs>,
     ack_note: Option<String>,
-    require_ack: i64,
-    ack_timeout_seconds: Option<i64>,
-    delivery_attempts: i64,
-    unread_alert_at_ms: Option<i64>,
-    unread_alert_sent_at_ms: Option<i64>,
-    ack_expiry_alert_sent_at_ms: Option<i64>,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+    ack_deadline_at_ms: Option<TimestampMs>,
+    delivery_attempts: u32,
+    unread_alert_at: Option<TimestampMs>,
+    unread_alert_sent_at: Option<TimestampMs>,
+    ack_expiry_alert_sent_at: Option<TimestampMs>,
 }
 
-impl RawPendingRow {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            from_session: row.get(1)?,
-            to_session: row.get(2)?,
-            thread_id: row.get(3)?,
-            idempotency_key: row.get(4)?,
-            body: row.get(5)?,
-            metadata_json: row.get(6)?,
-            created_at: row.get(7)?,
-            ack_state: row.get(8)?,
-            ack_updated_at_ms: row.get(9)?,
-            ack_note: row.get(10)?,
-            require_ack: row.get(11)?,
-            ack_timeout_seconds: row.get(12)?,
-            delivery_attempts: row.get(13)?,
-            unread_alert_at_ms: row.get(14)?,
-            unread_alert_sent_at_ms: row.get(15)?,
-            ack_expiry_alert_sent_at_ms: row.get(16)?,
-        })
-    }
-
-    fn into_delivered_record(
-        self,
-        delivered_at: TimestampMs,
-    ) -> Result<MessageRecord, StorageError> {
-        let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
-        let ack_state = AckState::parse(&self.ack_state)?;
-        let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
-        let ack_note = validate_ack_parts(ack_state, ack_updated_at_ms, self.ack_note.as_deref())?;
-        let require_ack = self.require_ack != 0;
-        let ack_timeout_seconds = decode_ack_timeout_seconds(self.ack_timeout_seconds)?;
-        let ack_deadline_at_ms = next_ack_deadline_on_ack(
-            DeliveryState::Delivered,
-            require_ack,
-            ack_timeout_seconds,
-            ack_state,
-            delivered_at,
-        );
-        let delivery_attempts = decode_delivery_attempts(self.delivery_attempts)?.saturating_add(1);
-        let unread_alert_at = self.unread_alert_at_ms.map(TimestampMs::new).transpose()?;
-        let unread_alert_sent_at = self
-            .unread_alert_sent_at_ms
-            .map(TimestampMs::new)
-            .transpose()?;
-        let ack_expiry_alert_sent_at = self
-            .ack_expiry_alert_sent_at_ms
-            .map(TimestampMs::new)
-            .transpose()?;
-        Ok(MessageRecord {
-            id: MessageId::new(self.id)?,
-            from_session: SessionId::parse(&self.from_session)?,
-            to_session: SessionId::parse(&self.to_session)?,
-            thread_id: self.thread_id,
-            idempotency_key: self
-                .idempotency_key
-                .as_deref()
-                .map(IdempotencyKey::parse)
-                .transpose()?,
-            body: self.body,
-            metadata,
-            status: DeliveryStatus::Delivered { at: delivered_at },
-            created_at: TimestampMs::new(self.created_at)?,
-            ack_state,
-            ack_updated_at_ms,
-            ack_note,
-            require_ack,
-            ack_timeout_seconds,
-            ack_deadline_at_ms,
-            delivery_attempts,
-            ack_expired: false,
-            unread_alert_at,
-            unread_alert_sent_at,
-            ack_expiry_alert_sent_at,
-        })
-    }
-}
-
-struct RawFullMessageRow {
-    id: i64,
-    from_session: String,
-    to_session: String,
-    thread_id: Option<String>,
-    idempotency_key: Option<String>,
-    body: String,
-    metadata_json: String,
-    delivery_state: String,
-    created_at: i64,
-    delivered_at: Option<i64>,
-    revoked_at: Option<i64>,
-    ack_state: String,
-    ack_updated_at_ms: Option<i64>,
-    ack_note: Option<String>,
-    require_ack: i64,
-    ack_timeout_seconds: Option<i64>,
-    ack_deadline_at_ms: Option<i64>,
-    delivery_attempts: i64,
-    unread_alert_at_ms: Option<i64>,
-    unread_alert_sent_at_ms: Option<i64>,
-    ack_expiry_alert_sent_at_ms: Option<i64>,
-}
-
-impl RawFullMessageRow {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+impl RawMessageRow {
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             from_session: row.get(1)?,
@@ -189,7 +123,7 @@ impl RawFullMessageRow {
         })
     }
 
-    fn decode_status(&self) -> Result<DeliveryStatus, DomainError> {
+    pub(super) fn decode_status(&self) -> Result<DeliveryStatus, DomainError> {
         DeliveryStatus::from_parts(
             DeliveryState::parse(&self.delivery_state)?,
             self.delivered_at.map(TimestampMs::new).transpose()?,
@@ -197,11 +131,7 @@ impl RawFullMessageRow {
         )
     }
 
-    fn into_record_with_status(
-        self,
-        from_session: SessionId,
-        status: DeliveryStatus,
-    ) -> Result<MessageRecord, StorageError> {
+    fn decode_fields(self, from_session: SessionId) -> Result<DecodedMessageFields, StorageError> {
         let metadata: BTreeMap<String, String> = serde_json::from_str(&self.metadata_json)?;
         let ack_state = AckState::parse(&self.ack_state)?;
         let ack_updated_at_ms = self.ack_updated_at_ms.map(TimestampMs::new).transpose()?;
@@ -219,7 +149,7 @@ impl RawFullMessageRow {
             .ack_expiry_alert_sent_at_ms
             .map(TimestampMs::new)
             .transpose()?;
-        Ok(MessageRecord {
+        Ok(DecodedMessageFields {
             id: MessageId::new(self.id)?,
             from_session,
             to_session: SessionId::parse(&self.to_session)?,
@@ -231,7 +161,6 @@ impl RawFullMessageRow {
                 .transpose()?,
             body: self.body,
             metadata,
-            status,
             created_at: TimestampMs::new(self.created_at)?,
             ack_state,
             ack_updated_at_ms,
@@ -240,17 +169,94 @@ impl RawFullMessageRow {
             ack_timeout_seconds,
             ack_deadline_at_ms,
             delivery_attempts,
-            ack_expired: false,
             unread_alert_at,
             unread_alert_sent_at,
             ack_expiry_alert_sent_at,
         })
     }
 
-    fn into_record(self) -> Result<MessageRecord, StorageError> {
+    pub(super) fn into_record_with_status(
+        self,
+        from_session: SessionId,
+        status: DeliveryStatus,
+    ) -> Result<MessageRecord, StorageError> {
+        let fields = self.decode_fields(from_session)?;
+        let body = fields.body.ok_or(DomainError::EmptyMessageBody)?;
+        Ok(MessageRecord {
+            id: fields.id,
+            from_session: fields.from_session,
+            to_session: fields.to_session,
+            thread_id: fields.thread_id,
+            idempotency_key: fields.idempotency_key,
+            body,
+            metadata: fields.metadata,
+            status,
+            created_at: fields.created_at,
+            ack_state: fields.ack_state,
+            ack_updated_at_ms: fields.ack_updated_at_ms,
+            ack_note: fields.ack_note,
+            require_ack: fields.require_ack,
+            ack_timeout_seconds: fields.ack_timeout_seconds,
+            ack_deadline_at_ms: fields.ack_deadline_at_ms,
+            delivery_attempts: fields.delivery_attempts,
+            ack_expired: false,
+            unread_alert_at: fields.unread_alert_at,
+            unread_alert_sent_at: fields.unread_alert_sent_at,
+            ack_expiry_alert_sent_at: fields.ack_expiry_alert_sent_at,
+        })
+    }
+
+    pub(super) fn into_record(self) -> Result<MessageRecord, StorageError> {
         let from_session = SessionId::parse(&self.from_session)?;
         let status = self.decode_status()?;
         self.into_record_with_status(from_session, status)
+    }
+
+    pub(super) fn into_query_row(
+        self,
+        now: TimestampMs,
+        sender_status: String,
+        recipient_status: String,
+    ) -> Result<MessageQueryRow, StorageError> {
+        let from_session = SessionId::parse(&self.from_session)?;
+        let status = self.decode_status()?;
+        let (state, delivered_at, revoked_at) = status.to_parts();
+        let fields = self.decode_fields(from_session)?;
+        let sender_status = Some(RecipientStatus::parse(&sender_status)?);
+        let recipient_status = Some(RecipientStatus::parse(&recipient_status)?);
+        Ok(MessageQueryRow {
+            id: fields.id,
+            from_session: fields.from_session,
+            to_session: fields.to_session,
+            thread_id: fields.thread_id,
+            idempotency_key: fields.idempotency_key,
+            body: fields.body,
+            metadata: fields.metadata,
+            state,
+            created_at: fields.created_at,
+            delivered_at,
+            revoked_at,
+            age_seconds: elapsed_ms_since(now, fields.created_at) / 1_000,
+            sender_status,
+            recipient_status,
+            ack_state: fields.ack_state,
+            ack_updated_at_ms: fields.ack_updated_at_ms,
+            ack_note: fields.ack_note,
+            require_ack: fields.require_ack,
+            ack_timeout_seconds: fields.ack_timeout_seconds,
+            ack_deadline_at_ms: fields.ack_deadline_at_ms,
+            delivery_attempts: fields.delivery_attempts,
+            ack_expired: is_ack_lease_expired(
+                state,
+                fields.require_ack,
+                fields.ack_state,
+                fields.ack_deadline_at_ms,
+                now,
+            ),
+            unread_alert_at: fields.unread_alert_at,
+            unread_alert_sent_at: fields.unread_alert_sent_at,
+            ack_expiry_alert_sent_at: fields.ack_expiry_alert_sent_at,
+        })
     }
 }
 
@@ -271,29 +277,22 @@ WHERE to_session = ?1
   AND ack_deadline_at_ms <= ?2
   AND delivery_attempts < ?3";
 
-pub(super) const SQL_SELECT_DUE_UNREAD_ALERTS: &str = "
-SELECT
-    id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note,
-    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-FROM messages
+pub(super) const SQL_SELECT_DUE_UNREAD_ALERTS: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
 WHERE delivery_state = 'pending'
   AND unread_alert_at_ms IS NOT NULL
   AND unread_alert_at_ms <= ?1
   AND unread_alert_sent_at_ms IS NULL
 ORDER BY unread_alert_at_ms ASC, id ASC
-LIMIT ?2";
+LIMIT ?2"
+);
 
-pub(super) const SQL_SELECT_DUE_ACK_EXPIRY_ALERTS: &str = "
-SELECT
-    id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note,
-    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-FROM messages
+pub(super) const SQL_SELECT_DUE_ACK_EXPIRY_ALERTS: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
 WHERE delivery_state = 'delivered'
   AND require_ack = 1
   AND ack_state = 'started'
@@ -301,24 +300,17 @@ WHERE delivery_state = 'delivered'
   AND ack_deadline_at_ms <= ?1
   AND ack_expiry_alert_sent_at_ms IS NULL
 ORDER BY ack_deadline_at_ms ASC, id ASC
-LIMIT ?2";
+LIMIT ?2"
+);
 
-pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = "
-SELECT
-    id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note,
-    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-FROM (
+pub(super) const SQL_LIST_HISTORY_CALLER_RECENT: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM (
     SELECT * FROM (
-        SELECT
-            id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note,
-            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-        FROM messages
+        SELECT ",
+    msg_cols!(),
+    " FROM messages
         WHERE from_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
         ORDER BY id DESC
@@ -326,13 +318,9 @@ FROM (
     )
     UNION
     SELECT * FROM (
-        SELECT
-            id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note,
-            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-        FROM messages
+        SELECT ",
+    msg_cols!(),
+    " FROM messages
         WHERE to_session = ?1
           AND (?2 IS NULL OR thread_id = ?2)
         ORDER BY id DESC
@@ -341,17 +329,14 @@ FROM (
     ORDER BY id DESC
     LIMIT ?3
 )
-ORDER BY id ASC";
+ORDER BY id ASC"
+);
 
-pub(super) const SQL_LIST_HISTORY_CALLER_SINCE: &str = "
-SELECT * FROM (
-    SELECT
-        id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note,
-        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-    FROM messages
+pub(super) const SQL_LIST_HISTORY_CALLER_SINCE: &str = concat!(
+    "SELECT * FROM (
+    SELECT ",
+    msg_cols!(),
+    " FROM messages
     WHERE from_session = ?1
       AND id > ?2
       AND (?3 IS NULL OR thread_id = ?3)
@@ -360,13 +345,9 @@ SELECT * FROM (
 )
 UNION
 SELECT * FROM (
-    SELECT
-        id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note,
-        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-    FROM messages
+    SELECT ",
+    msg_cols!(),
+    " FROM messages
     WHERE to_session = ?1
       AND id > ?2
       AND (?3 IS NULL OR thread_id = ?3)
@@ -374,24 +355,17 @@ SELECT * FROM (
     LIMIT ?4
 )
 ORDER BY id ASC
-LIMIT ?4";
+LIMIT ?4"
+);
 
-pub(super) const SQL_LIST_HISTORY_PEER_RECENT: &str = "
-SELECT
-    id, from_session, to_session, thread_id, idempotency_key,
-    body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-    ack_state, ack_updated_at_ms, ack_note,
-    require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-    unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-FROM (
+pub(super) const SQL_LIST_HISTORY_PEER_RECENT: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM (
     SELECT * FROM (
-        SELECT
-            id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note,
-            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-        FROM messages
+        SELECT ",
+    msg_cols!(),
+    " FROM messages
         WHERE from_session = ?1
           AND to_session = ?2
           AND (?3 IS NULL OR thread_id = ?3)
@@ -400,13 +374,9 @@ FROM (
     )
     UNION
     SELECT * FROM (
-        SELECT
-            id, from_session, to_session, thread_id, idempotency_key,
-            body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-            ack_state, ack_updated_at_ms, ack_note,
-            require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-            unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-        FROM messages
+        SELECT ",
+    msg_cols!(),
+    " FROM messages
         WHERE from_session = ?2
           AND to_session = ?1
           AND (?3 IS NULL OR thread_id = ?3)
@@ -416,17 +386,14 @@ FROM (
     ORDER BY id DESC
     LIMIT ?4
 )
-ORDER BY id ASC";
+ORDER BY id ASC"
+);
 
-pub(super) const SQL_LIST_HISTORY_PEER_SINCE: &str = "
-SELECT * FROM (
-    SELECT
-        id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note,
-        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-    FROM messages
+pub(super) const SQL_LIST_HISTORY_PEER_SINCE: &str = concat!(
+    "SELECT * FROM (
+    SELECT ",
+    msg_cols!(),
+    " FROM messages
     WHERE from_session = ?1
       AND to_session = ?2
       AND id > ?3
@@ -436,13 +403,9 @@ SELECT * FROM (
 )
 UNION
 SELECT * FROM (
-    SELECT
-        id, from_session, to_session, thread_id, idempotency_key,
-        body, metadata_json, delivery_state, created_at_ms, delivered_at_ms, revoked_at_ms,
-        ack_state, ack_updated_at_ms, ack_note,
-        require_ack, ack_timeout_seconds, ack_deadline_at_ms, delivery_attempts,
-        unread_alert_at_ms, unread_alert_sent_at_ms, ack_expiry_alert_sent_at_ms
-    FROM messages
+    SELECT ",
+    msg_cols!(),
+    " FROM messages
     WHERE from_session = ?2
       AND to_session = ?1
       AND id > ?3
@@ -451,7 +414,64 @@ SELECT * FROM (
     LIMIT ?5
 )
 ORDER BY id ASC
-LIMIT ?5";
+LIMIT ?5"
+);
+
+const SQL_SELECT_PENDING_FOR_SESSION: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
+WHERE to_session = ?1 AND delivery_state = 'pending'
+ORDER BY id ASC"
+);
+
+// Pin `idx_messages_target_state_id (to_session, delivery_state, id)` so SQLite deterministically
+// seeks pending rows for `to_session` in `id ASC` order with zero temp B-tree sort across builds
+// and ANALYZE statistics (avoiding ties with `idx_messages_state_to_created`).
+pub(super) const SQL_DRAIN_MATCHING_REPLY_PENDING: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages INDEXED BY idx_messages_target_state_id
+WHERE to_session = ?1
+  AND delivery_state = 'pending'
+  AND from_session = ?2
+  AND created_at_ms >= ?3
+  AND (?4 IS NULL OR thread_id = ?4)
+ORDER BY id ASC
+LIMIT 1"
+);
+
+pub(super) const SQL_DRAIN_MATCHING_REPLY_WITH_REDELIVERY: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
+WHERE to_session = ?1
+  AND from_session = ?2
+  AND created_at_ms >= ?3
+  AND (?4 IS NULL OR thread_id = ?4)
+  AND (
+      delivery_state = 'pending'
+      OR (
+          delivery_state = 'delivered'
+          AND require_ack = 1
+          AND ack_state IN ('unacked', 'accepted')
+          AND ack_deadline_at_ms IS NOT NULL
+          AND ack_deadline_at_ms <= ?5
+          AND delivery_attempts < ?6
+      )
+  )
+ORDER BY id ASC
+LIMIT 1"
+);
+
+const SQL_SELECT_MESSAGE_BY_ID: &str =
+    concat!("SELECT ", msg_cols!(), " FROM messages WHERE id = ?1");
+
+const SQL_SELECT_MESSAGE_BY_IDEMPOTENCY: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages WHERE from_session = ?1 AND idempotency_key = ?2 LIMIT 1"
+);
 
 struct RawConversationActivityRow {
     from_session: String,
@@ -676,12 +696,13 @@ impl SqliteStore {
             });
         }
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
 
         let conversations = if query.waiting_only {
             Vec::new()
         } else {
             let cutoff = query.cutoff(now);
-            let mut stmt = self.conn.prepare(SQL_ACTIVITY_CONVERSATIONS)?;
+            let mut stmt = tx.prepare(SQL_ACTIVITY_CONVERSATIONS)?;
             let mapped = stmt.query_map(
                 params![cutoff.as_i64(), limit_i64],
                 RawConversationActivityRow::from_row,
@@ -694,7 +715,7 @@ impl SqliteStore {
         };
 
         let waiting_requests = {
-            let mut stmt = self.conn.prepare(SQL_ACTIVITY_WAITING)?;
+            let mut stmt = tx.prepare(SQL_ACTIVITY_WAITING)?;
             let mapped = stmt.query_map(
                 params![now.as_i64(), limit_i64],
                 RawWaitingRequestRow::from_row,
@@ -705,6 +726,8 @@ impl SqliteStore {
                 .map(|row| row.into_row(now, session_ttl_seconds))
                 .collect::<Result<Vec<_>, _>>()?
         };
+
+        tx.commit()?;
 
         Ok(ActivitySnapshot {
             generated_at: now,
@@ -727,12 +750,12 @@ impl SqliteStore {
         let thread = query.normalized_thread_id();
         let caller = query.caller_session.as_str();
 
-        let rows: Vec<RawFullMessageRow> = match (&query.peer, query.since_id) {
+        let rows: Vec<RawMessageRow> = match (&query.peer, query.since_id) {
             (None, None) => {
                 let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_CALLER_RECENT)?;
                 let mapped = stmt.query_map(
                     params![caller, thread.as_deref(), limit_i64],
-                    RawFullMessageRow::from_row,
+                    RawMessageRow::from_row,
                 )?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             }
@@ -740,7 +763,7 @@ impl SqliteStore {
                 let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_CALLER_SINCE)?;
                 let mapped = stmt.query_map(
                     params![caller, since_id.as_i64(), thread.as_deref(), limit_i64],
-                    RawFullMessageRow::from_row,
+                    RawMessageRow::from_row,
                 )?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             }
@@ -748,7 +771,7 @@ impl SqliteStore {
                 let mut stmt = self.conn.prepare(SQL_LIST_HISTORY_PEER_RECENT)?;
                 let mapped = stmt.query_map(
                     params![caller, peer.as_str(), thread.as_deref(), limit_i64],
-                    RawFullMessageRow::from_row,
+                    RawMessageRow::from_row,
                 )?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             }
@@ -762,21 +785,72 @@ impl SqliteStore {
                         thread.as_deref(),
                         limit_i64
                     ],
-                    RawFullMessageRow::from_row,
+                    RawMessageRow::from_row,
                 )?;
                 mapped.collect::<Result<Vec<_>, _>>()?
             }
         };
 
-        rows.into_iter()
-            .map(RawFullMessageRow::into_record)
-            .collect()
+        rows.into_iter().map(RawMessageRow::into_record).collect()
     }
 
     pub(super) fn send_message_sql(
         &mut self,
         input: SendMessageInput,
     ) -> Result<StoredMessage, StorageError> {
+        if let Some(ref key) = input.idempotency_key {
+            let body = MessageBody::parse(&input.body)?;
+            let thread_id = normalize_optional_text(input.thread_id.as_deref());
+            let ack_timeout_seconds =
+                validate_send_ack_lease(input.require_ack, input.ack_timeout_seconds)?;
+
+            if let Some(existing_row) = self
+                .conn
+                .query_row(
+                    SQL_SELECT_MESSAGE_BY_IDEMPOTENCY,
+                    params![input.from_session.as_str(), key.as_str()],
+                    RawMessageRow::from_row,
+                )
+                .optional()?
+            {
+                let existing = existing_row.into_record()?;
+                if !existing.matches_idempotent_send(
+                    &input.to_session,
+                    &body,
+                    thread_id.as_deref(),
+                    input.require_ack,
+                    ack_timeout_seconds,
+                ) {
+                    return Err(StorageError::Domain(DomainError::IdempotencyConflict {
+                        idempotency_key: key.clone(),
+                        existing_message_id: existing.id,
+                    }));
+                }
+
+                let needs_touch: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sessions
+                         WHERE session_id = ?1
+                           AND (last_seen_at_ms < ?2 OR exited_at_ms IS NOT NULL)",
+                        params![input.from_session.as_str(), input.now.as_i64()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if needs_touch.is_some() {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    touch_session_activity_in_tx(&tx, &input.from_session, input.now)?;
+                    tx.commit()?;
+                }
+                return Ok(StoredMessage {
+                    message: existing,
+                    deduplicated: true,
+                });
+            }
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -824,37 +898,21 @@ impl SqliteStore {
             )?;
         }
 
-        let pending_rows: Vec<RawPendingRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    created_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE to_session = ?1 AND delivery_state = 'pending'
-                 ORDER BY id ASC",
-            )?;
-            let mapped = stmt.query_map(params![session_id.as_str()], RawPendingRow::from_row)?;
+        let pending_rows: Vec<RawMessageRow> = {
+            let mut stmt = tx.prepare(SQL_SELECT_PENDING_FOR_SESSION)?;
+            let mapped = stmt.query_map(params![session_id.as_str()], RawMessageRow::from_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
         let delivered: Vec<MessageRecord> = pending_rows
             .into_iter()
-            .map(|row| row.into_delivered_record(now))
+            .map(|row| {
+                row.into_record()?.deliver(now).map_err(|state| {
+                    StorageError::Domain(DomainError::InvalidDeliveryState {
+                        value: state.as_str().to_owned(),
+                    })
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         if !delivered.is_empty() {
@@ -893,69 +951,41 @@ impl SqliteStore {
         redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
         let expected_thread = normalize_optional_text(thread_id);
-        let redeliver_flag =
-            i64::from(redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0);
+        let redelivery_enabled =
+            redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0;
         let max_attempts = i64::from(redelivery.max_delivery_attempts);
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let matched_row: Option<RawFullMessageRow> = tx
-            .query_row(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    delivery_state,
-                    created_at_ms,
-                    delivered_at_ms,
-                    revoked_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    ack_deadline_at_ms,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE to_session = ?1
-                   AND from_session = ?2
-                   AND created_at_ms >= ?3
-                   AND (?4 IS NULL OR thread_id = ?4)
-                   AND (
-                       delivery_state = 'pending'
-                       OR (
-                           ?5 != 0
-                           AND delivery_state = 'delivered'
-                           AND require_ack = 1
-                           AND ack_state IN ('unacked', 'accepted')
-                           AND ack_deadline_at_ms IS NOT NULL
-                           AND ack_deadline_at_ms <= ?6
-                           AND delivery_attempts < ?7
-                       )
-                   )
-                 ORDER BY id ASC
-                 LIMIT 1",
+        let matched_row: Option<RawMessageRow> = if redelivery_enabled {
+            tx.query_row(
+                SQL_DRAIN_MATCHING_REPLY_WITH_REDELIVERY,
                 params![
                     to_session.as_str(),
                     from_session.as_str(),
                     since.as_i64(),
                     expected_thread.as_deref(),
-                    redeliver_flag,
                     now.as_i64(),
                     max_attempts,
                 ],
-                RawFullMessageRow::from_row,
+                RawMessageRow::from_row,
             )
-            .optional()?;
+            .optional()?
+        } else {
+            tx.query_row(
+                SQL_DRAIN_MATCHING_REPLY_PENDING,
+                params![
+                    to_session.as_str(),
+                    from_session.as_str(),
+                    since.as_i64(),
+                    expected_thread.as_deref(),
+                ],
+                RawMessageRow::from_row,
+            )
+            .optional()?
+        };
 
         let delivered = matched_row
             .map(|row| -> Result<MessageRecord, StorageError> {
@@ -1021,32 +1051,9 @@ impl SqliteStore {
 
         let row = tx
             .query_row(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    delivery_state,
-                    created_at_ms,
-                    delivered_at_ms,
-                    revoked_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    ack_deadline_at_ms,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE id = ?1",
+                SQL_SELECT_MESSAGE_BY_ID,
                 params![message_id.as_i64()],
-                RawFullMessageRow::from_row,
+                RawMessageRow::from_row,
             )
             .optional()?;
 
@@ -1093,32 +1100,9 @@ impl SqliteStore {
         let row = self
             .conn
             .query_row(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    delivery_state,
-                    created_at_ms,
-                    delivered_at_ms,
-                    revoked_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    ack_deadline_at_ms,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE id = ?1",
+                SQL_SELECT_MESSAGE_BY_ID,
                 params![message_id.as_i64()],
-                RawFullMessageRow::from_row,
+                RawMessageRow::from_row,
             )
             .optional()?;
 
@@ -1148,32 +1132,9 @@ impl SqliteStore {
 
         let row = tx
             .query_row(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    delivery_state,
-                    created_at_ms,
-                    delivered_at_ms,
-                    revoked_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    ack_deadline_at_ms,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE id = ?1",
+                SQL_SELECT_MESSAGE_BY_ID,
                 params![input.message_id.as_i64()],
-                RawFullMessageRow::from_row,
+                RawMessageRow::from_row,
             )
             .optional()?;
 
@@ -1370,12 +1331,9 @@ fn claim_due_alerts_in_tx(
         AlertSweepKind::AckExpiry => SQL_SELECT_DUE_ACK_EXPIRY_ALERTS,
     };
 
-    let due_rows: Vec<RawFullMessageRow> = {
+    let due_rows: Vec<RawMessageRow> = {
         let mut stmt = tx.prepare(select_sql)?;
-        let mapped = stmt.query_map(
-            params![now.as_i64(), limit_i64],
-            RawFullMessageRow::from_row,
-        )?;
+        let mapped = stmt.query_map(params![now.as_i64(), limit_i64], RawMessageRow::from_row)?;
         mapped.collect::<Result<Vec<_>, _>>()?
     };
 
@@ -1433,33 +1391,9 @@ fn insert_message_in_tx(
     if let Some(ref key) = input.idempotency_key
         && let Some(existing_row) = tx
             .query_row(
-                "SELECT
-                    id,
-                    from_session,
-                    to_session,
-                    thread_id,
-                    idempotency_key,
-                    body,
-                    metadata_json,
-                    delivery_state,
-                    created_at_ms,
-                    delivered_at_ms,
-                    revoked_at_ms,
-                    ack_state,
-                    ack_updated_at_ms,
-                    ack_note,
-                    require_ack,
-                    ack_timeout_seconds,
-                    ack_deadline_at_ms,
-                    delivery_attempts,
-                    unread_alert_at_ms,
-                    unread_alert_sent_at_ms,
-                    ack_expiry_alert_sent_at_ms
-                 FROM messages
-                 WHERE from_session = ?1 AND idempotency_key = ?2
-                 LIMIT 1",
+                SQL_SELECT_MESSAGE_BY_IDEMPOTENCY,
                 params![input.from_session.as_str(), key.as_str()],
-                RawFullMessageRow::from_row,
+                RawMessageRow::from_row,
             )
             .optional()?
     {
@@ -1567,7 +1501,8 @@ fn touch_session_activity_in_tx(
         "UPDATE sessions
          SET last_seen_at_ms = MAX(last_seen_at_ms, ?1),
              exited_at_ms = NULL
-         WHERE session_id = ?2",
+         WHERE session_id = ?2
+           AND (last_seen_at_ms < ?1 OR exited_at_ms IS NOT NULL)",
         params![now.as_i64(), session_id.as_str()],
     )?;
     Ok(())

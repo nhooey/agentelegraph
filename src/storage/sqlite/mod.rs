@@ -17,6 +17,7 @@ mod query_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use crate::storage::{
 /// WAL-mode SQLite implementation of `BrokerStore`.
 pub struct SqliteStore {
     pub(super) conn: Connection,
+    pub(super) protected_sessions: BTreeSet<SessionId>,
 }
 
 const DEFAULT_IN_MEMORY_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -87,12 +89,29 @@ impl SqliteStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", synchronous.as_pragma_value())?;
 
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            protected_sessions: BTreeSet::new(),
+        };
         store.migrate()?;
         if !is_memory {
             restrict_db_file_permissions(path)?;
         }
         Ok(store)
+    }
+
+    /// Configures session IDs (such as permanent static identities) that `prune_expired`
+    /// must never delete so their rows and `ON DELETE CASCADE` message history remain intact.
+    #[must_use]
+    pub fn with_protected_sessions(mut self, sessions: BTreeSet<SessionId>) -> Self {
+        self.protected_sessions.extend(sessions);
+        self
+    }
+
+    /// Returns the set of session IDs protected from `prune_expired`.
+    #[must_use]
+    pub const fn protected_sessions(&self) -> &BTreeSet<SessionId> {
+        &self.protected_sessions
     }
 }
 

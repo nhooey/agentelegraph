@@ -179,6 +179,10 @@ pub enum StorageError {
     Serialization(#[from] serde_json::Error),
     #[error("failed to create database directory {path}: {message}")]
     Io { path: String, message: String },
+    #[error(
+        "database schema version {found} is newer than supported version {supported}; upgrade agentelegraph before opening this database"
+    )]
+    SchemaVersionTooNew { found: i64, supported: i64 },
     #[error("unsupported storage operation: {0}")]
     Unsupported(&'static str),
 }

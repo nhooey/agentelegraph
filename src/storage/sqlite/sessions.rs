@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use sea_query::{Expr, ExprTrait, Query as SeaQuery, SqliteQueryBuilder};
+use sea_query_rusqlite::RusqliteBinder;
 
 use crate::core::{
     ClientVendor, DEFAULT_SESSION_EPOCH, ExistingSession, PeerSummary, RegisterInput, RegisterMode,
@@ -13,6 +15,7 @@ use crate::core::{
 use crate::storage::{StorageError, StoredRegistration};
 
 use super::SqliteStore;
+use super::query::schema::Sessions;
 
 struct RawSessionRow {
     session_id: String,
@@ -354,6 +357,10 @@ impl SqliteStore {
 
         tx.commit()?;
 
+        if input.static_identity.is_some() {
+            self.protected_sessions.insert(input.session_id.clone());
+        }
+
         Ok(StoredRegistration {
             session: SessionRecord {
                 session_id: input.session_id,
@@ -395,13 +402,24 @@ impl SqliteStore {
         ttl_seconds: u64,
     ) -> Result<usize, StorageError> {
         let cutoff = now.saturating_sub_secs(ttl_seconds).as_i64();
+        let mut stmt = SeaQuery::delete();
+        stmt.from_table(Sessions::Table)
+            .and_where(Expr::col(Sessions::LastSeenAtMs).lt(cutoff))
+            .and_where(Expr::col(Sessions::Vendor).ne("static"));
+        if !self.protected_sessions.is_empty() {
+            let protected: Vec<&str> = self
+                .protected_sessions
+                .iter()
+                .map(SessionId::as_str)
+                .collect();
+            stmt.and_where(Expr::col(Sessions::SessionId).is_not_in(protected));
+        }
+        let (sql, values) = stmt.build_rusqlite(SqliteQueryBuilder);
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx.execute(
-            "DELETE FROM sessions WHERE last_seen_at_ms < ?1",
-            params![cutoff],
-        )?;
+        let removed = tx.execute(&sql, &*values.as_params())?;
         tx.commit()?;
         Ok(removed)
     }

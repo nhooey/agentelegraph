@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::storage::StorageError;
 
@@ -77,9 +77,23 @@ impl SqliteStore {
             mapped.collect::<Result<BTreeSet<_>, _>>()?
         };
 
+        let latest_known = MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap_or(0);
+        if let Some(&max_applied) = applied.iter().next_back()
+            && max_applied > latest_known
+        {
+            return Err(StorageError::SchemaVersionTooNew {
+                found: max_applied,
+                supported: latest_known,
+            });
+        }
+
         for &(version, sql) in MIGRATIONS {
             if !applied.contains(&version) {
+                let prev_messages_seq = read_sqlite_sequence(&tx, "messages")?;
                 tx.execute_batch(sql)?;
+                if let Some(prev_seq) = prev_messages_seq {
+                    preserve_sqlite_sequence(&tx, "messages", prev_seq)?;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                     params![version, current_unix_ms()],
@@ -90,6 +104,47 @@ impl SqliteStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn read_sqlite_sequence(
+    tx: &Transaction<'_>,
+    table_name: &str,
+) -> Result<Option<i64>, StorageError> {
+    let has_seq_table: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_seq_table.is_none() {
+        return Ok(None);
+    }
+    Ok(tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            params![table_name],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn preserve_sqlite_sequence(
+    tx: &Transaction<'_>,
+    table_name: &str,
+    min_seq: i64,
+) -> Result<(), StorageError> {
+    let updated = tx.execute(
+        "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = ?2",
+        params![min_seq, table_name],
+    )?;
+    if updated == 0 {
+        tx.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+            params![table_name, min_seq],
+        )?;
+    }
+    Ok(())
 }
 
 fn current_unix_ms() -> i64 {

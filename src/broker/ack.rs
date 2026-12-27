@@ -28,17 +28,24 @@ impl BrokerService {
         let message_id = MessageId::new(params.message_id)?;
         let now = self.clock.now_ms()?;
 
-        let message = {
+        let (message, awareness) = {
             let mut store = self.store.lock().await;
-            store.ack_message(AckMessageInput {
+            let message = store.ack_message(AckMessageInput {
                 caller_session: caller_session.clone(),
                 message_id,
                 status: params.status,
                 note: params.note,
                 now,
-            })?
+            })?;
+            let active_listeners = self.active_listeners();
+            let awareness = self.compute_caller_awareness_locked(
+                &**store,
+                &caller_session,
+                now,
+                &active_listeners,
+            )?;
+            (message, awareness)
         };
-        let awareness = self.compute_caller_awareness(&caller_session, now).await?;
 
         Ok(CommandEnvelope::with_awareness(
             AckMessageResponse { message },

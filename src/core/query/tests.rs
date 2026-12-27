@@ -612,3 +612,108 @@ fn since_id_defaults_to_id_asc_rejects_incompatible_sorts_and_redacts_row_fields
         Some("private")
     );
 }
+
+#[test]
+fn query_validate_rejects_nul_bytes_oversized_patterns_and_oversized_facet_arrays() {
+    let nul_queries = [
+        Query::sessions(SessionSelector {
+            session_id: Some("alice\0bob".to_owned()),
+            ..SessionSelector::default()
+        }),
+        Query::sessions(SessionSelector {
+            conversation_id: Some("conv\0x".to_owned()),
+            ..SessionSelector::default()
+        }),
+        Query::sessions(SessionSelector {
+            workspace: Some("/repo/\0x".to_owned()),
+            ..SessionSelector::default()
+        }),
+        Query::sessions(SessionSelector {
+            exclude_sessions: vec!["bad\0peer".to_owned()],
+            ..SessionSelector::default()
+        }),
+        Query::messages(MessageFilter {
+            from_session: Some("a\0b".to_owned()),
+            ..MessageFilter::default()
+        }),
+        Query::messages(MessageFilter {
+            to_session: Some("a\0b".to_owned()),
+            ..MessageFilter::default()
+        }),
+        Query::messages(MessageFilter {
+            peer: Some("a\0b".to_owned()),
+            ..MessageFilter::default()
+        }),
+        Query::messages(MessageFilter {
+            thread_id: Some("t\0x".to_owned()),
+            ..MessageFilter::default()
+        }),
+    ];
+    for q in nul_queries {
+        assert!(
+            matches!(q.validate(), Err(DomainError::InvalidQueryFilter { .. })),
+            "expected NUL rejection for {q:?}"
+        );
+    }
+
+    let oversized = "a".repeat(MAX_QUERY_PATTERN_BYTES + 1);
+    let exact_max = "a".repeat(MAX_QUERY_PATTERN_BYTES);
+    assert!(
+        Query::messages(MessageFilter {
+            peer: Some(exact_max),
+            ..MessageFilter::default()
+        })
+        .validate()
+        .is_ok()
+    );
+    assert!(matches!(
+        Query::messages(MessageFilter {
+            peer: Some(oversized.clone()),
+            ..MessageFilter::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryFilter {
+            field: "messages.peer",
+            ..
+        })
+    ));
+    assert!(matches!(
+        Query::sessions(SessionSelector {
+            workspace: Some(oversized),
+            ..SessionSelector::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryFilter {
+            field: "sessions.workspace",
+            ..
+        })
+    ));
+
+    let too_many_exclusions: Vec<String> = (0..=MAX_QUERY_FACET_ITEMS)
+        .map(|i| format!("peer-{i}"))
+        .collect();
+    assert!(matches!(
+        Query::sessions(SessionSelector {
+            exclude_sessions: too_many_exclusions,
+            ..SessionSelector::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryFilter {
+            field: "sessions.exclude_sessions",
+            ..
+        })
+    ));
+
+    let too_many_states = vec![DeliveryState::Pending; MAX_QUERY_FACET_ITEMS + 1];
+    assert!(matches!(
+        Query::messages(MessageFilter {
+            state: too_many_states,
+            ..MessageFilter::default()
+        })
+        .validate(),
+        Err(DomainError::InvalidQueryFilter {
+            field: "messages.state",
+            ..
+        })
+    ));
+}

@@ -25,6 +25,7 @@ pub struct BrokerState {
     pub sessions: BTreeMap<SessionId, SessionRecord>,
     pub session_secrets: BTreeMap<SessionId, SessionSecret>,
     pub messages: BTreeMap<MessageId, MessageRecord>,
+    pub protected_sessions: BTreeSet<SessionId>,
     pub next_message_id: i64,
 }
 
@@ -108,6 +109,7 @@ impl BrokerState {
             sessions: BTreeMap::new(),
             session_secrets: BTreeMap::new(),
             messages: BTreeMap::new(),
+            protected_sessions: BTreeSet::new(),
             next_message_id: 1,
         }
     }
@@ -178,11 +180,22 @@ impl BrokerState {
             )))
             .collect();
 
+        let protected_sessions = if input.static_identity.is_some() {
+            self.protected_sessions
+                .iter()
+                .cloned()
+                .chain(std::iter::once(record.session_id.clone()))
+                .collect()
+        } else {
+            self.protected_sessions.clone()
+        };
+
         Ok(RegisterOutcome {
             state: Self {
                 sessions,
                 session_secrets,
                 messages: self.messages.clone(),
+                protected_sessions,
                 next_message_id: self.next_message_id,
             },
             session: record,
@@ -223,6 +236,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages: self.messages.clone(),
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             found,
@@ -285,6 +299,7 @@ impl BrokerState {
                         sessions,
                         session_secrets: self.session_secrets.clone(),
                         messages: self.messages.clone(),
+                        protected_sessions: self.protected_sessions.clone(),
                         next_message_id: self.next_message_id,
                     },
                     message: existing.clone(),
@@ -342,6 +357,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: id.as_i64().saturating_add(1),
             },
             message,
@@ -420,6 +436,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             delivered,
@@ -481,6 +498,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             reply: matched,
@@ -534,6 +552,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             message: revoked,
@@ -623,6 +642,7 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             message: updated_message,
@@ -689,6 +709,7 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             claimed,
@@ -763,6 +784,7 @@ impl BrokerState {
                 sessions: self.sessions.clone(),
                 session_secrets: self.session_secrets.clone(),
                 messages,
+                protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
             },
             claimed,
@@ -1095,13 +1117,18 @@ impl BrokerState {
             })
     }
 
-    /// Prunes sessions whose heartbeat is older than `ttl_seconds`, keeping active sessions and their messages intact.
+    /// Prunes ephemeral sessions whose heartbeat is older than `ttl_seconds`, keeping active
+    /// sessions, static identities, and their messages intact.
     pub fn prune_expired(&self, now: TimestampMs, ttl_seconds: u64) -> Self {
         let cutoff = now.saturating_sub_secs(ttl_seconds);
         let sessions: BTreeMap<SessionId, SessionRecord> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.last_seen_at >= cutoff)
+            .filter(|(id, session)| {
+                session.last_seen_at >= cutoff
+                    || session.vendor.as_label() == "static"
+                    || self.protected_sessions.contains(*id)
+            })
             .map(|(id, session)| (id.clone(), session.clone()))
             .collect();
 
@@ -1123,6 +1150,7 @@ impl BrokerState {
             sessions,
             session_secrets,
             messages,
+            protected_sessions: self.protected_sessions.clone(),
             next_message_id: self.next_message_id,
         }
     }

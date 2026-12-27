@@ -3,7 +3,7 @@
 
 mod awareness;
 mod messages;
-mod schema;
+pub(super) mod schema;
 mod sessions;
 mod summary;
 mod threads;
