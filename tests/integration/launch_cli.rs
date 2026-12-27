@@ -1110,7 +1110,7 @@ fn launch_cli_test_helper_scrubs_live_mux_env_and_disables_title_sync() {
     for key in SCRUBBED_MUX_ENV_VARS {
         assert!(
             env_ops.contains(&(OsStr::new(key), None)),
-            "agentelegraph_cmd() must scrub {key} so cargo test never mutates a live cmux/tmux session; env_ops={env_ops:?}"
+            "agentelegraph_cmd() must scrub {key} so cargo test never mutates a live tmux session; env_ops={env_ops:?}"
         );
     }
 
@@ -1119,7 +1119,7 @@ fn launch_cli_test_helper_scrubs_live_mux_env_and_disables_title_sync() {
             OsStr::new(ENV_LAUNCH_SYNC_MUX_TITLE),
             Some(OsStr::new("false"))
         )),
-        "agentelegraph_cmd() must disable launch.sync_mux_title so tests never write OSC 2 or invoke cmux/tmux; env_ops={env_ops:?}"
+        "agentelegraph_cmd() must disable launch.sync_mux_title so tests never write OSC 2 or invoke tmux; env_ops={env_ops:?}"
     );
 }
 
@@ -1132,11 +1132,11 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
     let ws_a = tempfile::tempdir().unwrap();
     let ws_b = tempfile::tempdir().unwrap();
 
-    // 1. Record surface mapping via `hook antigravity-session-start` for CMUX surface in ws_a.
+    // 1. Record surface mapping via `hook antigravity-session-start` for tmux pane in ws_a.
     let mut start_child = agentelegraph_cmd()
         .current_dir(ws_a.path())
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .env("TMUX_PANE", "%1")
         .env(ENV_LAUNCH_NAME, "agy-tab-1")
         .args(["hook", "antigravity-session-start"])
         .stdin(Stdio::piped())
@@ -1150,7 +1150,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         .unwrap()
         .write_all(
             serde_json::json!({
-                "conversationId": "conv-cmux-a",
+                "conversationId": "conv-tmux-a",
                 "cwd": ws_a.path().to_string_lossy(),
             })
             .to_string()
@@ -1165,14 +1165,14 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
     );
 
     // 2. Launching `agy -- -c` and `agy -- --continue` in same surface + ws_a rewrites to
-    //    `--conversation=conv-cmux-a` while preserving resumed title.
+    //    `--conversation=conv-tmux-a` while preserving resumed title.
     for flag in ["-c", "--continue"] {
         let out = agentelegraph_cmd()
             .current_dir(ws_a.path())
             .env_remove(ENV_LAUNCH_NAME)
             .env_remove(ENV_LAUNCH_MODE)
             .env("XDG_STATE_HOME", state_root.path())
-            .env("CMUX_SURFACE_ID", "surface:tab-1")
+            .env("TMUX_PANE", "%1")
             .args(["launch", "--dry-run", "agy", "--", flag])
             .output()
             .unwrap();
@@ -1183,8 +1183,8 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("--conversation=conv-cmux-a"),
-            "expected {flag} to rewrite to --conversation=conv-cmux-a, got: {stdout:?}"
+            stdout.contains("--conversation=conv-tmux-a"),
+            "expected {flag} to rewrite to --conversation=conv-tmux-a, got: {stdout:?}"
         );
         assert!(
             !stdout.contains(" -c ") && !stdout.contains(" --continue "),
@@ -1206,7 +1206,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .env("TMUX_PANE", "%1")
         .args(["launch", "--dry-run", "agy", "--", "-c"])
         .output()
         .unwrap();
@@ -1222,7 +1222,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:tab-2")
+        .env("TMUX_PANE", "%2")
         .args(["launch", "--dry-run", "agy", "--", "-c"])
         .output()
         .unwrap();
@@ -1232,7 +1232,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         "different surface must not match surface mapping: {diff_surface_stdout:?}"
     );
 
-    // 5. No CMUX_SURFACE_ID / TMUX_PANE -> `-c` passes through unchanged.
+    // 5. No TMUX_PANE -> `-c` passes through unchanged.
     let no_mux = agentelegraph_cmd()
         .current_dir(ws_a.path())
         .env_remove(ENV_LAUNCH_NAME)
@@ -1253,7 +1253,7 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .env("TMUX_PANE", "%1")
         .args([
             "launch",
             "--dry-run",
@@ -1269,14 +1269,14 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         explicit_conv_stdout.contains("-c '--conversation=explicit-other'"),
         "explicit --conversation must suppress rewrite: {explicit_conv_stdout:?}"
     );
-    assert!(!explicit_conv_stdout.contains("conv-cmux-a"));
+    assert!(!explicit_conv_stdout.contains("conv-tmux-a"));
 
     let explicit_resume = agentelegraph_cmd()
         .current_dir(ws_a.path())
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:tab-1")
+        .env("TMUX_PANE", "%1")
         .args([
             "launch",
             "--dry-run",
@@ -1293,9 +1293,9 @@ fn launch_agy_surface_aware_continue_rewrites_from_hooks_and_respects_scoping() 
         explicit_resume_stdout.contains("--continue --resume explicit-resume"),
         "explicit --resume must suppress rewrite: {explicit_resume_stdout:?}"
     );
-    assert!(!explicit_resume_stdout.contains("conv-cmux-a"));
+    assert!(!explicit_resume_stdout.contains("conv-tmux-a"));
 
-    // 7. `hook antigravity-post-register` records TMUX_PANE mapping when CMUX_SURFACE_ID is absent.
+    // 7. `hook antigravity-post-register` records TMUX_PANE mapping.
     let mut post_child = agentelegraph_cmd()
         .current_dir(ws_a.path())
         .env("XDG_STATE_HOME", state_root.path())
@@ -1470,7 +1470,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
             cmd.env_remove(ENV_LAUNCH_NAME);
             cmd.env_remove(ENV_LAUNCH_MODE);
             cmd.env("XDG_STATE_HOME", state_path);
-            cmd.env("CMUX_SURFACE_ID", "surface:pty-exit-1");
+            cmd.env("TMUX_PANE", "%pty-exit-1");
             cmd.env("MOCK_AGY_RELEASE_FILE", release_str);
             cmd.env("MOCK_AGY_CONVERSATION_ID", "conv-from-pty-exit");
             cmd.args([
@@ -1520,7 +1520,7 @@ async fn launch_agy_pty_exit_footer_records_surface_mapping_for_subsequent_conti
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:pty-exit-1")
+        .env("TMUX_PANE", "%pty-exit-1")
         .args(["launch", "--dry-run", "agy", "--", "-c"])
         .output()
         .unwrap();
@@ -2094,11 +2094,11 @@ fn launch_continue_surface_rewrite_applies_only_to_agy_and_execs_cleanly() {
         copy_executable_fixture(bin_dir.path(), "mock-cli", "launch/launch_target_ok.sh");
     let target_str = target_bin.to_string_lossy().into_owned();
 
-    // Seed a surface conversation mapping in XDG_STATE_HOME for CMUX_SURFACE_ID + ws.
+    // Seed a surface conversation mapping in XDG_STATE_HOME for TMUX_PANE + ws.
     let mut start_child = agentelegraph_cmd()
         .current_dir(ws.path())
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:continue-all")
+        .env("TMUX_PANE", "%continue-all")
         .env(ENV_LAUNCH_NAME, "resumed-peer")
         .args(["hook", "antigravity-session-start"])
         .stdin(Stdio::piped())
@@ -2132,7 +2132,7 @@ fn launch_continue_surface_rewrite_applies_only_to_agy_and_execs_cleanly() {
         .env_remove(ENV_LAUNCH_NAME)
         .env_remove(ENV_LAUNCH_MODE)
         .env("XDG_STATE_HOME", state_root.path())
-        .env("CMUX_SURFACE_ID", "surface:continue-all")
+        .env("TMUX_PANE", "%continue-all")
         .args(["launch", "agy", "--bin", &target_str, "--", "--continue"])
         .output()
         .unwrap();
@@ -2162,7 +2162,7 @@ fn launch_continue_surface_rewrite_applies_only_to_agy_and_execs_cleanly() {
             .env_remove(ENV_LAUNCH_NAME)
             .env_remove(ENV_LAUNCH_MODE)
             .env("XDG_STATE_HOME", state_root.path())
-            .env("CMUX_SURFACE_ID", "surface:continue-all")
+            .env("TMUX_PANE", "%continue-all")
             .args(["launch", harness, "--bin", &target_str, "--", "--continue"])
             .output()
             .unwrap();

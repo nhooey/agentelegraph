@@ -23,9 +23,6 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 fn is_wrapper_script(candidate: &Path) -> bool {
-    if candidate.to_string_lossy().contains("cmux") {
-        return true;
-    }
     let is_symlink = fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink());
     if is_symlink {
         return false;
@@ -34,7 +31,7 @@ fn is_wrapper_script(candidate: &Path) -> bool {
         && bytes.starts_with(b"#!")
     {
         let text = String::from_utf8_lossy(&bytes);
-        if text.contains("cmux") || text.contains("agentelegraph launch") {
+        if text.contains("agentelegraph launch") {
             return true;
         }
     }

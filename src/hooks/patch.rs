@@ -90,7 +90,7 @@ pub struct PreToolUsePatchContext<'a> {
     pub conversation_id: Option<&'a str>,
     /// Optional local transcript path merged into `register.metadata.transcript_path`.
     pub transcript_path: Option<&'a str>,
-    /// Additional safe local metadata entries (for example `cmux_pane`, `tmux_pane`, `cmux_workspace`).
+    /// Additional safe local metadata entries (for example `tmux_pane`).
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -245,7 +245,7 @@ mod tests {
             conversation_id: Some("conv-uuid-1"),
             transcript_path: Some("/tmp/transcript.jsonl"),
             metadata: BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:4".to_owned()),
+                ("tmux_pane".to_owned(), "%4".to_owned()),
                 ("session_secret".to_owned(), "sec-must-not-copy".to_owned()),
             ]),
         }
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(
             reg_patch.get("metadata"),
             Some(&json!({
-                "cmux_pane": "surface:4",
+                "tmux_pane": "%4",
                 "transcript_path": "/tmp/transcript.jsonl",
             }))
         );
@@ -528,7 +528,7 @@ mod tests {
             "session_secret": "sec-alice-123",
             "conversation_id": "conv-uuid-1",
             "metadata": {
-                "cmux_pane": "surface:explicit",
+                "tmux_pane": "%explicit",
                 "role": "reviewer",
             }
         }));
@@ -538,7 +538,7 @@ mod tests {
             BTreeMap::from([(
                 "metadata",
                 json!({
-                    "cmux_pane": "surface:explicit",
+                    "tmux_pane": "%explicit",
                     "role": "reviewer",
                     "transcript_path": "/tmp/transcript.jsonl",
                 }),
@@ -546,7 +546,7 @@ mod tests {
         );
 
         let applied = apply_tool_input_patch(&input, patch).unwrap();
-        assert_eq!(applied["metadata"]["cmux_pane"], "surface:explicit");
+        assert_eq!(applied["metadata"]["tmux_pane"], "%explicit");
         assert_eq!(
             applied["metadata"]["transcript_path"],
             "/tmp/transcript.jsonl"

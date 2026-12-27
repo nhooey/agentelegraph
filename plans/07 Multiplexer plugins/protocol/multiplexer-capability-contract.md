@@ -13,7 +13,7 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-Multiplexer interaction in `agentelegraph` is one-way and hardcoded: `src/launch/mux_title.rs` inspects `CMUX_SURFACE_ID` and `TMUX` directly to shell out to `cmux` or `tmux` for tab/window renaming, and `plugins/opencode/agentelegraph.ts` duplicates those invocations.
+Multiplexer interaction in `agentelegraph` is one-way and hardcoded: `src/launch/mux_title.rs` inspects `TMUX` and `TMUX_PANE` directly to shell out to `tmux` for window renaming, and `plugins/opencode/agentelegraph.ts` duplicates that invocation.
 No protocol exists for querying live multiplexer coordinates (`workspace`, `group`, `surface`, `title`, `metadata`) to enrich broker session metadata, nor for optional multiplexer notifications or status badges.
 
 ## Desired state

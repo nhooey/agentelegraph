@@ -143,7 +143,7 @@ where
         );
     }
 
-    // 2. Antigravity surface state via CMUX_SURFACE_ID / TMUX_PANE + cwd.
+    // 2. Antigravity surface state via TMUX_PANE + cwd.
     if (session_id.is_none() || session_secret.is_none())
         && let (Some(agy_dir), Some(cwd)) = (ctx.antigravity_state_dir, ctx.cwd)
         && let Some(surface_key) = resolve_surface_key_with(&env_lookup)
@@ -273,7 +273,7 @@ mod tests {
         record_registration_credentials(&agy_dir, "conv-42", "agy-main", "sec-agy", 1_000).unwrap();
         record_surface_conversation_state(
             &agy_dir,
-            &SurfaceKey::Cmux("surface-9".to_owned()),
+            &SurfaceKey::Tmux("%9".to_owned()),
             &cwd,
             "conv-42",
             Some("agy-main"),
@@ -293,8 +293,8 @@ mod tests {
         assert_eq!(from_conv.session_id.as_deref(), Some("agy-main"));
         assert_eq!(from_conv.session_secret.as_deref(), Some("sec-agy"));
 
-        // Via CMUX_SURFACE_ID + cwd
-        let surf_vars = BTreeMap::from([("CMUX_SURFACE_ID", "surface-9")]);
+        // Via TMUX_PANE + cwd
+        let surf_vars = BTreeMap::from([("TMUX_PANE", "%9")]);
         let from_surf = resolve_credentials_with(None, None, &ctx, map_lookup(&surf_vars));
         assert_eq!(from_surf.session_id.as_deref(), Some("agy-main"));
         assert_eq!(from_surf.session_secret.as_deref(), Some("sec-agy"));
@@ -382,7 +382,7 @@ mod tests {
             .unwrap();
         record_surface_conversation_state(
             &agy_dir,
-            &SurfaceKey::Cmux("surface-1".to_owned()),
+            &SurfaceKey::Tmux("%1".to_owned()),
             &cwd,
             "conv-own",
             Some("agy-own"),
@@ -413,7 +413,7 @@ mod tests {
         // Ambient Antigravity conversation, surface, and Claude session all belong to other IDs.
         let ambient_vars = BTreeMap::from([
             ("ANTIGRAVITY_CONVERSATION_ID", "conv-own"),
-            ("CMUX_SURFACE_ID", "surface-1"),
+            ("TMUX_PANE", "%1"),
             ("CLAUDE_SESSION_ID", "claude-own-uuid"),
         ]);
         let resolved =

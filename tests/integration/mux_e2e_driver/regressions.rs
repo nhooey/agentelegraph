@@ -150,7 +150,7 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     // Helper: run a shell command in a dedicated real tmux pane and wait for its exit code.
     let run_in_tmux_pane = |label: &str, cmd_str: &str, exit_file: &Path| {
         let wrapped = format!(
-            "unset CMUX_SURFACE_ID CMUX_WORKSPACE_ID CMUX_TAB_ID CMUX_SOCKET_PATH; export {ENV_LAUNCH_SYNC_MUX_TITLE}=false; {cmd_str}; printf '%s\\n' \"$?\" > {}",
+            "export {ENV_LAUNCH_SYNC_MUX_TITLE}=false; {cmd_str}; printf '%s\\n' \"$?\" > {}",
             exit_file.display()
         );
         let mut pane_cmd = Command::new("tmux");

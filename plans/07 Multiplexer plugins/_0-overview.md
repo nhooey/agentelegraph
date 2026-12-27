@@ -3,7 +3,7 @@ state: proposed
 needs:
   - 06 Plugin runtime and config/goal
   - multiplexer-capability-contract
-  - bundled-cmux-and-tmux-plugins
+  - bundled-tmux-plugin
   - multiplexer-conformance-and-verify
   - nix-module-multiplexer-plugins
 observed-commit: 9c9f6b6
@@ -13,7 +13,7 @@ observed-commit: 9c9f6b6
 
 ## Observed state
 
-Multiplexer integration in `agentelegraph` is hardcoded in two separate places: `src/launch/mux_title.rs` shells out directly to `cmux rename-tab`, `cmux rename-workspace`, and `tmux rename-window`, and `plugins/opencode/agentelegraph.ts` duplicates those `cmux` and `tmux` invocations.
+Multiplexer integration in `agentelegraph` is hardcoded in two separate places: `src/launch/mux_title.rs` shells out directly to `tmux rename-window`, and `plugins/opencode/agentelegraph.ts` duplicates that `tmux` invocation.
 Neither path can query live multiplexer coordinates (`workspace`, `group`, `surface`, `title`, `metadata`) to enrich broker session metadata, nor dispatch optional multiplexer notifications or status badges.
 
 ## Non-goals
@@ -28,7 +28,7 @@ Neither path can query live multiplexer coordinates (`workspace`, `group`, `surf
 > [!WARNING]
 > Do not block `agentelegraph launch`, `agentelegraph session-title`, or agent hooks when a multiplexer plugin is missing, slow, or fails; multiplexer calls stay strictly best-effort under tight one-shot timeouts with clean OSC 2 `/dev/tty` fallback.
 
-- Do not leave hardcoded `cmux` or `tmux` binary names, subcommands, or env-var checks (`CMUX_SURFACE_ID`, `TMUX`) in core Rust (`src/launch/`, `src/hooks/`, `src/cli/`, `src/config/`) or in `plugins/opencode/agentelegraph.ts` after extraction.
+- Do not leave hardcoded `tmux` binary names, subcommands, or env-var checks (`TMUX`, `TMUX_PANE`) in core Rust (`src/launch/`, `src/hooks/`, `src/cli/`, `src/config/`) or in `plugins/opencode/agentelegraph.ts` after extraction.
 - Do not let `multiplexer/set_title` rename a workspace unless `options.sync_workspace: true` or workspace scope is explicitly requested.
 
 ## Architecture and domain split
@@ -36,15 +36,15 @@ Neither path can query live multiplexer coordinates (`workspace`, `group`, `surf
 This plan depends solely on [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md):
 
 - **Protocol:** bidirectional `multiplexer/*` capability contract (`detect`, `set_title`, optional `notify` and `status_badge`) and `MultiplexerDispatcher` with built-in OSC 2 `/dev/tty` fallback in `src/plugins/multiplexer.rs`.
-- **Bundled plugins:** `plugins/multiplexers/cmux/` and `plugins/multiplexers/tmux/` packaged in `flake.nix`, removing hardcoded `cmux`/`tmux` invocations from `src/launch/mux_title.rs` and `plugins/opencode/agentelegraph.ts` and attaching detected coordinates to session metadata.
-- **Conformance:** reusable black-box conformance runner in `src/plugins/conformance.rs` and `agentelegraph plugin verify` CLI (`src/cli/config/plugin.rs`) covering core protocol and multiplexer checks against bundled `cmux`/`tmux` fixtures.
+- **Bundled plugin:** `plugins/multiplexers/tmux/` packaged in `flake.nix`, removing hardcoded `tmux` invocations from `src/launch/mux_title.rs` and `plugins/opencode/agentelegraph.ts` and attaching detected coordinates to session metadata.
+- **Conformance:** reusable black-box conformance runner in `src/plugins/conformance.rs` and `agentelegraph plugin verify` CLI (`src/cli/config/plugin.rs`) covering core protocol and multiplexer checks against bundled `tmux` fixtures.
 - **Packaging:** `services.agentelegraph.plugins.multiplexer.*` Nix module options, alias assertions, Darwin/Home Manager eval checks in `dev/checks/modules.nix`, and custom multiplexer plugin walkthrough in `README.md`.
 
 ```mermaid
 flowchart LR
   runtime["Plugin runtime and config"]
   contract["Protocol (multiplexer/* contract)"]
-  bundled["Bundled (cmux/tmux plugins and extraction)"]
+  bundled["Bundled (tmux plugin and extraction)"]
   conformance["Conformance (suite and plugin verify CLI)"]
   packaging["Packaging (Nix module and README guide)"]
 
@@ -56,14 +56,14 @@ flowchart LR
 
 ## Desired state
 
-- `cmux` and `tmux` integration lives in bundled multiplexer plugins (`plugins/multiplexers/cmux/` and `plugins/multiplexers/tmux/`) supporting bidirectional `detect` (`{ matched, mux, workspace, group, surface, title, metadata }`), `set_title`, and optional `notify` and `status_badge` capabilities, leaving only a minimal built-in OSC 2 `/dev/tty` fallback in core and zero hardcoded `cmux` or `tmux` commands in core Rust or OpenCode plugin code.
+- `tmux` integration lives in a bundled multiplexer plugin (`plugins/multiplexers/tmux/`) supporting bidirectional `detect` (`{ matched, mux, workspace, group, surface, title, metadata }`), `set_title`, and optional `notify` and `status_badge` capabilities, leaving only a minimal built-in OSC 2 `/dev/tty` fallback in core and zero hardcoded `tmux` commands in core Rust or OpenCode plugin code.
 - Session registration attaches non-empty `multiplexer/detect` coordinates (`mux`, `mux_workspace`, `mux_group`, `mux_surface`) into session metadata without core knowing any multiplexer specifics.
 - `agentelegraph plugin verify` validates standalone external or bundled `multiplexer` plugin executables against the black-box conformance suite.
 - `services.agentelegraph.plugins.multiplexer` in Darwin and Home Manager Nix modules wires bundled or external multiplexer plugin flake packages declaratively via `lib.getExe`.
 
 ### Check
 
-- `cargo test` passes `MultiplexerDispatcher` tests, fake-`cmux`/`tmux` fixture tests, and `tests/plugin_conformance.rs` against bundled `cmux` and `tmux` plugins.
+- `cargo test` passes `MultiplexerDispatcher` tests, fake-`tmux` fixture tests, and `tests/plugin_conformance.rs` against the bundled `tmux` plugin.
 - `agentelegraph plugin verify --domain multiplexer` verifies bundled and mock multiplexer plugin binaries end to end.
-- No hardcoded `cmux` or `tmux` CLI invocations remain in `src/launch/`, `src/hooks/`, `src/cli/`, or `plugins/opencode/agentelegraph.ts`.
+- No hardcoded `tmux` CLI invocations remain in `src/launch/`, `src/hooks/`, `src/cli/`, or `plugins/opencode/agentelegraph.ts`.
 - `nix flake check` passes all Rust tests, Clippy lints, formatting checks, and Darwin/Home Manager multiplexer module evaluation checks.

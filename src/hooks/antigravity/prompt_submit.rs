@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 
 use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment};
-use crate::core::env::ENV_CMUX_WORKSPACE_ID;
 use crate::core::{RegisterMode, SessionId};
 use crate::hooks::resolve_broker_base_url_from_config;
 use crate::hooks::timing::{
@@ -76,7 +75,6 @@ pub struct AntigravityPromptSubmitEnv {
     pub state_dir: Option<PathBuf>,
     pub timing_dir: Option<PathBuf>,
     pub surface_key: Option<SurfaceKey>,
-    pub cmux_workspace: Option<String>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub allow_terminate: bool,
@@ -98,7 +96,6 @@ impl AntigravityPromptSubmitEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
-        let cmux_workspace = clean(ENV_CMUX_WORKSPACE_ID);
         let agy_version = detect_agy_version_with(&lookup);
         let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
         let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
@@ -111,7 +108,6 @@ impl AntigravityPromptSubmitEnv {
             state_dir: None,
             timing_dir: None,
             surface_key,
-            cmux_workspace,
             cwd: None,
             broker_base_url: None,
             allow_terminate: false,
@@ -520,7 +516,6 @@ pub async fn handle_prompt_submit_at(
         cached_state.as_ref(),
         conv_id,
         env.surface_key.as_ref(),
-        env.cmux_workspace.as_deref(),
         payload.transcript_path.as_deref(),
     )
     .await
@@ -857,7 +852,7 @@ mod tests {
             conversation_id: None,
             state_dir: Some(state_dir.path().to_path_buf()),
             timing_dir: Some(timing_dir.path().to_path_buf()),
-            surface_key: Some(SurfaceKey::Cmux("surface:5".to_owned())),
+            surface_key: Some(SurfaceKey::Tmux("%5".to_owned())),
             cwd: None,
             broker_base_url: Some(format!("http://{broker_addr}")),
             allow_terminate: false,

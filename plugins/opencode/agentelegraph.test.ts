@@ -42,10 +42,6 @@ beforeEach(() => {
   delete process.env.AGENTELEGRAPH__LAUNCH__MODE;
   delete process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE;
   delete process.env.AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE;
-  delete process.env.AGENTELEGRAPH_LAUNCH_SYNC_CMUX_WORKSPACE;
-  delete process.env.AGENTELEGRAPH__LAUNCH__SYNC_CMUX_WORKSPACE;
-  delete process.env.CMUX_SURFACE_ID;
-  delete process.env.CMUX_WORKSPACE_ID;
   delete process.env.TMUX;
   delete process.env.TMUX_PANE;
 });
@@ -168,7 +164,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(resolveBrokerBaseUrl(), "http://[::1]:7555");
   });
 
-  it("plans tmux -t <TMUX_PANE> -- and cmux -- title commands safely and respects AGENTELEGRAPH__LAUNCH__* flags", () => {
+  it("plans tmux -t <TMUX_PANE> -- title commands safely and respects AGENTELEGRAPH__LAUNCH__* flags", () => {
     process.env.TMUX = "/tmp/tmux-1000/default,123,0";
     process.env.TMUX_PANE = "%42";
     assert.deepEqual(planMuxTitleCommands("-review"), [
@@ -180,16 +176,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
       { program: "tmux", args: ["rename-window", "--", "worker-a"] },
     ]);
 
-    process.env.CMUX_SURFACE_ID = "surface:9";
-    process.env.AGENTELEGRAPH__LAUNCH__SYNC_CMUX_WORKSPACE = "true";
-    assert.deepEqual(planMuxTitleCommands("-lead"), [
-      {
-        program: "cmux",
-        args: ["rename-tab", "--surface", "surface:9", "--", "-lead"],
-      },
-      { program: "cmux", args: ["rename-workspace", "--", "-lead"] },
-    ]);
-
     process.env.AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE = "false";
     assert.deepEqual(planMuxTitleCommands("-lead"), []);
   });
@@ -199,8 +185,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     process.env.AGENTELEGRAPH_LAUNCH_NAME = "oc-listen";
     process.env.AGENTELEGRAPH_LAUNCH_MODE = "listen";
     process.env.AGENTELEGRAPH_LAUNCH_SYNC_MUX_TITLE = "false";
-    process.env.CMUX_SURFACE_ID = "surface:12";
-    process.env.CMUX_WORKSPACE_ID = "ws-alpha";
     process.env.TMUX_PANE = "%7";
 
     const calls: RecordedFetch[] = [];
@@ -306,8 +290,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(regCall.body.mode, "listen");
     assert.equal(regCall.body.conversation_id, "oc-1");
     assert.deepEqual(regCall.body.metadata, {
-      cmux_pane: "surface:12",
-      cmux_workspace: "ws-alpha",
       tmux_pane: "%7",
     });
 
@@ -1112,8 +1094,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
   });
 
   it("populates missing conversation_id and mux metadata on register without overwriting explicit values and omits blank sessionIDs", async () => {
-    process.env.CMUX_SURFACE_ID = "surface:env";
-    process.env.CMUX_WORKSPACE_ID = "ws-env";
     process.env.TMUX_PANE = "%5";
 
     const mock = makeMockClient("oc-peer");
@@ -1132,8 +1112,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     assert.equal(missingOutput.args.session_id, "oc-peer");
     assert.equal(missingOutput.args.vendor, "opencode");
     assert.deepEqual(missingOutput.args.metadata, {
-      cmux_pane: "surface:env",
-      cmux_workspace: "ws-env",
       tmux_pane: "%5",
     });
 
@@ -1141,7 +1119,7 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     const partialMetaOutput = {
       args: {
         conversation_id: "   ",
-        metadata: { cmux_pane: "surface:explicit", tmux_pane: "   ", role: "worker" },
+        metadata: { tmux_pane: "   ", role: "worker" },
       } as Record<string, unknown>,
     };
     await plugin["tool.execute.before"](
@@ -1150,8 +1128,6 @@ describe("OpenCode agentelegraph plugin pre-registration and parity", () => {
     );
     assert.equal(partialMetaOutput.args.conversation_id, "oc-conv-42");
     assert.deepEqual(partialMetaOutput.args.metadata, {
-      cmux_pane: "surface:explicit",
-      cmux_workspace: "ws-env",
       tmux_pane: "%5",
       role: "worker",
     });

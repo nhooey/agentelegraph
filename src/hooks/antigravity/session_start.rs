@@ -13,7 +13,7 @@ use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::config::{FlagOverrides, load_from_environment, load_shipped_defaults};
 use crate::core::env::{
     ENV_ANTIGRAVITY_CONVERSATION_ID, ENV_ANTIGRAVITY_CSRF_TOKEN, ENV_ANTIGRAVITY_LS_ADDRESS,
-    ENV_CMUX_WORKSPACE_ID, ENV_LAUNCH_MODE, ENV_LAUNCH_NAME,
+    ENV_LAUNCH_MODE, ENV_LAUNCH_NAME,
 };
 use crate::core::{
     Harness, ProgrammaticRenderPolicy, RegisterMode, RenderTarget, SessionId,
@@ -67,7 +67,6 @@ pub struct AntigravitySessionStartEnv {
     pub conversation_id: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub surface_key: Option<SurfaceKey>,
-    pub cmux_workspace: Option<String>,
     pub cwd: Option<PathBuf>,
     pub broker_base_url: Option<String>,
     pub agy_version: Option<String>,
@@ -88,7 +87,6 @@ impl AntigravitySessionStartEnv {
         };
         let launch_mode = clean(ENV_LAUNCH_MODE).and_then(|raw| RegisterMode::parse(&raw).ok());
         let surface_key = resolve_surface_key_with(&lookup);
-        let cmux_workspace = clean(ENV_CMUX_WORKSPACE_ID);
         let agy_version = detect_agy_version_with(&lookup);
         let host_runtime = detect_antigravity_host_runtime_with(&lookup, None);
         let app_data_dir = clean(ENV_ANTIGRAVITY_APP_DATA_DIR);
@@ -100,7 +98,6 @@ impl AntigravitySessionStartEnv {
             conversation_id: clean(ENV_ANTIGRAVITY_CONVERSATION_ID),
             state_dir: None,
             surface_key,
-            cmux_workspace,
             cwd: None,
             broker_base_url: None,
             agy_version,
@@ -308,7 +305,6 @@ pub(super) async fn attempt_http_pre_register(
     cached_state: Option<&AntigravityConversationState>,
     conversation_id: Option<&str>,
     surface_key: Option<&SurfaceKey>,
-    cmux_workspace: Option<&str>,
     transcript_path: Option<&str>,
 ) -> Option<RegisterResponse> {
     let matching_secret = cached_state.and_then(|state| {
@@ -328,9 +324,6 @@ pub(super) async fn attempt_http_pre_register(
     });
     let mut raw_metadata: BTreeMap<String, String> =
         surface_key.map(SurfaceKey::to_metadata).unwrap_or_default();
-    if let Some(ws_id) = non_empty_trimmed(cmux_workspace) {
-        raw_metadata.insert("cmux_workspace".to_owned(), ws_id.to_owned());
-    }
     if let Some(path) = non_empty_trimmed(transcript_path) {
         raw_metadata.insert("transcript_path".to_owned(), path.to_owned());
     }
@@ -766,7 +759,6 @@ pub async fn handle_session_start_at(
         state.as_ref(),
         plan_conv_id,
         env.surface_key.as_ref(),
-        env.cmux_workspace.as_deref(),
         payload.transcript_path.as_deref(),
     )
     .await

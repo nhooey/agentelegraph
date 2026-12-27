@@ -50,7 +50,6 @@ storage:
   synchronous: normal
 launch:
   sync_mux_title: false
-  sync_cmux_workspace: true
 "#;
 
     let effective = load_config(
@@ -70,18 +69,6 @@ launch:
     assert_eq!(options.busy_timeout_ms, 9000);
     assert_eq!(options.synchronous, SqliteSynchronous::Normal);
     assert!(!effective.config.plugins.multiplexer.sync_title);
-    let cmux = effective
-        .config
-        .plugins
-        .multiplexer
-        .plugins
-        .get("cmux")
-        .unwrap()
-        .external();
-    assert_eq!(
-        cmux.options.get("sync_workspace"),
-        Some(&serde_json::Value::Bool(true))
-    );
 
     // Legacy struct fields stay synchronized for unmigrated callers.
     assert_eq!(effective.config.storage.db_path, "/tmp/legacy.sqlite3");
@@ -91,7 +78,6 @@ launch:
         SqliteSynchronous::Normal
     );
     assert!(!effective.config.launch.sync_mux_title);
-    assert!(effective.config.launch.sync_cmux_workspace);
 
     // Every legacy key emits a deprecation warning naming its canonical path and source.
     let expected = [
@@ -108,10 +94,6 @@ launch:
             "plugins.storage.backends.sqlite.options.synchronous",
         ),
         ("launch.sync_mux_title", "plugins.multiplexer.sync_title"),
-        (
-            "launch.sync_cmux_workspace",
-            "plugins.multiplexer.plugins.cmux.options.sync_workspace",
-        ),
     ];
     assert_eq!(effective.warnings.len(), expected.len());
     for (legacy_key, canonical_key) in expected {
@@ -158,15 +140,11 @@ plugins:
     assert_eq!(same_layer.warnings[0].legacy_key, "storage.db_path");
 
     // Higher layer canonical beats lower layer legacy.
-    let system_legacy = "launch:\n  sync_mux_title: false\n  sync_cmux_workspace: true\n";
+    let system_legacy = "launch:\n  sync_mux_title: false\n";
     let user_canonical = r#"
 plugins:
   multiplexer:
     sync_title: true
-    plugins:
-      cmux:
-        options:
-          sync_workspace: false
 "#;
     let cross_layer = load_config_layers(
         Some((Path::new("/etc/agentelegraph/config.yaml"), system_legacy)),
@@ -177,8 +155,7 @@ plugins:
     .unwrap();
     assert!(cross_layer.config.plugins.multiplexer.sync_title);
     assert!(cross_layer.config.launch.sync_mux_title);
-    assert!(!cross_layer.config.launch.sync_cmux_workspace);
-    assert_eq!(cross_layer.warnings.len(), 2);
+    assert_eq!(cross_layer.warnings.len(), 1);
     assert!(
         cross_layer
             .warnings
@@ -198,10 +175,6 @@ plugins:
           synchronous: normal
   multiplexer:
     sync_title: false
-    plugins:
-      cmux:
-        options:
-          sync_workspace: true
 "#;
     let canonical_only = load_config(
         Some((Path::new("/tmp/user.yaml"), canonical_only_yaml)),
@@ -217,7 +190,6 @@ plugins:
         SqliteSynchronous::Normal
     );
     assert!(!canonical_only.config.launch.sync_mux_title);
-    assert!(canonical_only.config.launch.sync_cmux_workspace);
 }
 
 #[test]

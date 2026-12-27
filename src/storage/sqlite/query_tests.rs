@@ -1502,7 +1502,7 @@ fn sessions_query_filters_conversation_id_exact_glob_and_returns_metadata() {
         "peer-alpha",
         Some("conv-alpha-[1]"),
         BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:1".to_owned()),
+            ("tmux_pane".to_owned(), "%1".to_owned()),
             ("transcript_path".to_owned(), "/tmp/alpha.jsonl".to_owned()),
         ]),
     );
@@ -1510,7 +1510,7 @@ fn sessions_query_filters_conversation_id_exact_glob_and_returns_metadata() {
         &mut store,
         "peer-beta",
         Some("conv-beta-2"),
-        BTreeMap::from([("cmux_pane".to_owned(), "surface:2".to_owned())]),
+        BTreeMap::from([("tmux_pane".to_owned(), "%2".to_owned())]),
     );
     register_with_meta(&mut store, "peer-none", None, BTreeMap::new());
     store.conn.execute_batch("ANALYZE;").unwrap();
@@ -1530,7 +1530,7 @@ fn sessions_query_filters_conversation_id_exact_glob_and_returns_metadata() {
     assert_eq!(
         alpha_row.metadata,
         BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:1".to_owned()),
+            ("tmux_pane".to_owned(), "%1".to_owned()),
             ("transcript_path".to_owned(), "/tmp/alpha.jsonl".to_owned()),
         ])
     );

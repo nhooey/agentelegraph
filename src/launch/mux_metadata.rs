@@ -1,24 +1,20 @@
 //! Safe multiplexer pane metadata extraction and launch environment propagation.
 //!
-//! Strictly allowlists non-sensitive `cmux` and `tmux` pane identifiers so hooks and
-//! launchers never copy control sockets (`CMUX_SOCKET_PATH`, `TMUX`), session secrets,
+//! Strictly allowlists non-sensitive `tmux` pane identifiers so hooks and
+//! launchers never copy control sockets (`TMUX`), session secrets,
 //! or auth tokens into session `metadata` or child process overrides.
 
 use std::collections::BTreeMap;
 
-use crate::core::env::{ENV_CMUX_SURFACE_ID, ENV_CMUX_WORKSPACE_ID, ENV_TMUX_PANE};
+use crate::core::env::ENV_TMUX_PANE;
 use crate::core::normalize_safe_metadata_value;
 
 /// Allowlisted multiplexer environment variables mapped to session `metadata` keys.
 ///
-/// Excludes control sockets (`CMUX_SOCKET_PATH`, `TMUX`) and any auth/API secrets.
-pub const MUX_PANE_METADATA_ENV_MAP: &[(&str, &str)] = &[
-    (ENV_CMUX_SURFACE_ID, "cmux_pane"),
-    (ENV_CMUX_WORKSPACE_ID, "cmux_workspace"),
-    (ENV_TMUX_PANE, "tmux_pane"),
-];
+/// Excludes control sockets (`TMUX`) and any auth/API secrets.
+pub const MUX_PANE_METADATA_ENV_MAP: &[(&str, &str)] = &[(ENV_TMUX_PANE, "tmux_pane")];
 
-/// Collects safe multiplexer pane metadata (`cmux_pane`, `cmux_workspace`, `tmux_pane`)
+/// Collects safe multiplexer pane metadata (`tmux_pane`)
 /// using an injectable environment lookup.
 ///
 /// Blank values, values with control characters, oversized values, and non-allowlisted
@@ -75,12 +71,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collects_allowlisted_cmux_and_tmux_pane_metadata_and_ignores_secrets() {
+    fn collects_allowlisted_tmux_pane_metadata_and_ignores_secrets() {
         let env = BTreeMap::from([
-            (ENV_CMUX_SURFACE_ID, "  surface:12  ".to_owned()),
-            (ENV_CMUX_WORKSPACE_ID, "ws-alpha".to_owned()),
-            (ENV_TMUX_PANE, "%4".to_owned()),
-            ("CMUX_SOCKET_PATH", "/tmp/cmux.sock".to_owned()),
+            (ENV_TMUX_PANE, "  %4  ".to_owned()),
             ("TMUX", "/tmp/tmux-1000/default,123,0".to_owned()),
             ("ANTIGRAVITY_CSRF_TOKEN", "csrf-secret-xyz".to_owned()),
             ("AGENTELEGRAPH_SESSION_SECRET", "sec-secret-123".to_owned()),
@@ -89,35 +82,21 @@ mod tests {
         let metadata = collect_mux_pane_metadata_with(|k| env.get(k).cloned());
         assert_eq!(
             metadata,
-            BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:12".to_owned()),
-                ("cmux_workspace".to_owned(), "ws-alpha".to_owned()),
-                ("tmux_pane".to_owned(), "%4".to_owned()),
-            ])
+            BTreeMap::from([("tmux_pane".to_owned(), "%4".to_owned())])
         );
 
         let overrides = mux_pane_env_overrides_with(|k| env.get(k).cloned());
-        assert_eq!(
-            overrides,
-            vec![
-                (ENV_CMUX_SURFACE_ID.to_owned(), "surface:12".to_owned()),
-                (ENV_CMUX_WORKSPACE_ID.to_owned(), "ws-alpha".to_owned()),
-                (ENV_TMUX_PANE.to_owned(), "%4".to_owned()),
-            ]
-        );
+        assert_eq!(overrides, vec![(ENV_TMUX_PANE.to_owned(), "%4".to_owned())]);
     }
 
     #[test]
     fn omits_blank_control_char_and_oversized_pane_values() {
         let oversized = "x".repeat(crate::core::MAX_SESSION_METADATA_VALUE_BYTES + 1);
-        let env = BTreeMap::from([
-            (ENV_CMUX_SURFACE_ID, "   ".to_owned()),
-            (ENV_CMUX_WORKSPACE_ID, "ws\ninjected".to_owned()),
-            (ENV_TMUX_PANE, oversized),
-        ]);
-
-        assert!(collect_mux_pane_metadata_with(|k| env.get(k).cloned()).is_empty());
-        assert!(mux_pane_env_overrides_with(|k| env.get(k).cloned()).is_empty());
+        for invalid in ["   ".to_owned(), "%4\ninjected".to_owned(), oversized] {
+            let env = BTreeMap::from([(ENV_TMUX_PANE, invalid)]);
+            assert!(collect_mux_pane_metadata_with(|k| env.get(k).cloned()).is_empty());
+            assert!(mux_pane_env_overrides_with(|k| env.get(k).cloned()).is_empty());
+        }
         assert!(collect_mux_pane_metadata_with(|_| None).is_empty());
     }
 }

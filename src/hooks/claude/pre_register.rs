@@ -199,7 +199,7 @@ pub struct RegisterPatchContext<'a> {
     pub conversation_id: Option<&'a str>,
     /// Local Claude Code JSONL transcript path mapped to `metadata.transcript_path`.
     pub transcript_path: Option<&'a str>,
-    /// Additional safe local metadata keys (for example `cmux_pane`, `tmux_pane`).
+    /// Additional safe local metadata keys (for example `tmux_pane`).
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -685,7 +685,7 @@ mod tests {
             conversation_id: Some("  claude-uuid-42  "),
             transcript_path: Some("  /tmp/claude/uuid-42.jsonl  "),
             metadata: BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:9".to_owned()),
+                ("tmux_pane".to_owned(), "%9".to_owned()),
                 // Secret-like keys must never be copied into session metadata.
                 ("session_secret".to_owned(), "sec-123".to_owned()),
                 (
@@ -720,7 +720,7 @@ mod tests {
                     "metadata",
                     serde_json::json!({
                         "role": "reviewer",
-                        "cmux_pane": "surface:9",
+                        "tmux_pane": "%9",
                         "transcript_path": "/tmp/claude/uuid-42.jsonl"
                     })
                 ),
@@ -736,7 +736,7 @@ mod tests {
             "session_secret": "sec-123",
             "conversation_id": "explicit-conv-id",
             "metadata": {
-                "cmux_pane": "surface:explicit",
+                "tmux_pane": "%explicit",
                 "transcript_path": "/explicit/transcript.jsonl"
             }
         })

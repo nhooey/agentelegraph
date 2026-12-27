@@ -95,7 +95,7 @@ fn rejects_invalid_env_types_and_value_invariants() {
     assert!(load_config(None, &bad_port_env, &FlagOverrides::default()).is_err());
 
     let bad_bool_env = BTreeMap::from([(
-        "AGENTELEGRAPH__LAUNCH__SYNC_CMUX_WORKSPACE".to_owned(),
+        "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE".to_owned(),
         "maybe".to_owned(),
     )]);
     assert!(load_config(None, &bad_bool_env, &FlagOverrides::default()).is_err());
@@ -154,7 +154,7 @@ fn rejects_invalid_env_types_and_value_invariants() {
     let empty_command = load_config(
         Some((
             Path::new("user.yaml"),
-            "plugins:\n  multiplexer:\n    plugins:\n      cmux:\n        command: \"   \"\n",
+            "plugins:\n  multiplexer:\n    plugins:\n      tmux:\n        command: \"   \"\n",
         )),
         &BTreeMap::new(),
         &FlagOverrides::default(),
@@ -162,7 +162,7 @@ fn rejects_invalid_env_types_and_value_invariants() {
     .unwrap_err();
     assert!(matches!(
         empty_command,
-        ConfigError::InvalidValue { ref key, .. } if key == "plugins.multiplexer.plugins.cmux.command"
+        ConfigError::InvalidValue { ref key, .. } if key == "plugins.multiplexer.plugins.tmux.command"
     ));
 
     let zero_timeout = load_config(
@@ -285,7 +285,7 @@ plugins:
 
 #[test]
 fn rejects_unknown_multiplexer_order_alias_listing_available_aliases() {
-    let user_yaml = "plugins:\n  multiplexer:\n    order: [cmux, zellij, tmux]\n";
+    let user_yaml = "plugins:\n  multiplexer:\n    order: [tmux, zellij]\n";
     let err = load_config(
         Some((Path::new("user.yaml"), user_yaml)),
         &BTreeMap::new(),
@@ -305,7 +305,7 @@ fn rejects_unknown_multiplexer_order_alias_listing_available_aliases() {
         "unexpected error: {msg}"
     );
     assert!(msg.contains("plugins.multiplexer.plugins"), "msg: {msg}");
-    assert!(msg.contains("cmux, tmux"), "msg: {msg}");
+    assert!(msg.contains("tmux"), "msg: {msg}");
 
     let empty_alias = load_config(
         Some((

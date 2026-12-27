@@ -21,7 +21,7 @@ Persistence in `agentelegraph` is limited to the in-process `SqliteStore` (`src/
 ## Non-goals
 
 - General stdio JSON-RPC 2.0 framing, `SupervisedPluginClient`, unified `plugins:` YAML config parsing, and base Nix module scaffolding belong to [Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md).
-- Multiplexer plugins and `cmux`/`tmux` extraction belong to [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md).
+- Multiplexer plugins and `tmux` extraction belong to [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md).
 - Multi-broker shared clustering or distributed `WakeupHub` synchronization across multiple `agentelegraph serve` processes remains out of scope because wakeups and `PushChannelRegistry` streams live in-process in `BrokerService`.
 - Embedding external database engines or non-Rust runtimes (JVM, GraalVM, Go, or SWI-Prolog) into the Rust `agentelegraph` binary or its `Cargo.toml` is out of scope; external storage backends run out of process over stdio NDJSON.
 

@@ -624,7 +624,7 @@ mod tests {
                 "rollout_path".to_owned(),
                 "/tmp/codex/rollout.jsonl".to_owned(),
             ),
-            ("cmux_pane".to_owned(), "surface:5".to_owned()),
+            ("tmux_pane".to_owned(), "%5".to_owned()),
             ("session_secret".to_owned(), "must-not-leak".to_owned()),
         ]);
         assert!(
@@ -666,11 +666,11 @@ mod tests {
         assert_eq!(
             codex_peer.metadata,
             BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:5".to_owned()),
                 (
                     "rollout_path".to_owned(),
                     "/tmp/codex/rollout.jsonl".to_owned(),
                 ),
+                ("tmux_pane".to_owned(), "%5".to_owned()),
             ])
         );
 

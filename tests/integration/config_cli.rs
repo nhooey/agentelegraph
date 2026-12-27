@@ -139,7 +139,7 @@ plugins:
           db_path: "/var/lib/agentelegraph/datalevin"
           map_size_mb: 256
   multiplexer:
-    order: [zellij, cmux]
+    order: [zellij, tmux]
     plugins:
       zellij:
         kind: external
@@ -160,7 +160,7 @@ plugins:
         options:
           db_path: "~/.local/share/agentelegraph/user-datalevin"
   multiplexer:
-    order: [cmux, zellij]
+    order: [tmux, zellij]
 "#,
     );
 
@@ -220,7 +220,7 @@ plugins:
     );
     assert_eq!(
         parsed.plugins.multiplexer.order,
-        vec!["cmux".to_owned(), "zellij".to_owned()]
+        vec!["tmux".to_owned(), "zellij".to_owned()]
     );
 }
 
@@ -287,7 +287,7 @@ fn config_check_rejects_unknown_plugin_aliases_with_available_names() {
     let bad_mux_path = dir.path().join("bad-mux.yaml");
     write_fixture(
         &bad_mux_path,
-        "plugins:\n  multiplexer:\n    order: [cmux, ghostmux]\n",
+        "plugins:\n  multiplexer:\n    order: [tmux, ghostmux]\n",
     );
     let bad_mux = isolated_cmd(dir.path())
         .args(["config", "check", "--config"])
@@ -299,7 +299,7 @@ fn config_check_rejects_unknown_plugin_aliases_with_available_names() {
     assert!(
         mux_stderr.contains("plugins.multiplexer.order[1]")
             && mux_stderr.contains("ghostmux")
-            && mux_stderr.contains("cmux, tmux"),
+            && mux_stderr.contains("tmux"),
         "stderr: {mux_stderr}"
     );
 }
@@ -317,7 +317,6 @@ storage:
   synchronous: normal
 launch:
   sync_mux_title: false
-  sync_cmux_workspace: true
 "#,
     );
 
@@ -337,18 +336,6 @@ launch:
     assert_eq!(options.busy_timeout_ms, 6500);
     assert_eq!(options.synchronous, SqliteSynchronous::Normal);
     assert!(!parsed.plugins.multiplexer.sync_title);
-    assert_eq!(
-        parsed
-            .plugins
-            .multiplexer
-            .plugins
-            .get("cmux")
-            .unwrap()
-            .external()
-            .options
-            .get("sync_workspace"),
-        Some(&serde_json::Value::Bool(true))
-    );
 
     let show_stderr = String::from_utf8_lossy(&show.stderr);
     for canonical in [
@@ -356,7 +343,6 @@ launch:
         "plugins.storage.backends.sqlite.options.busy_timeout_ms",
         "plugins.storage.backends.sqlite.options.synchronous",
         "plugins.multiplexer.sync_title",
-        "plugins.multiplexer.plugins.cmux.options.sync_workspace",
     ] {
         assert!(
             show_stderr.contains(canonical),

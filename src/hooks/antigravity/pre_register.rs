@@ -80,8 +80,8 @@ pub struct AntigravityPreRegisterContext<'a> {
     /// Optional fallback conversation ID from `ANTIGRAVITY_CONVERSATION_ID` /
     /// `ConversationServiceEnv` (used only when hook payload `conversationId` is absent).
     pub conversation_id: Option<&'a str>,
-    /// Optional safe local metadata keys (for example `cmux_pane`, `cmux_workspace`,
-    /// `tmux_pane`) merged into `register` `metadata` without overwriting explicit keys.
+    /// Optional safe local metadata keys (for example `tmux_pane`) merged into
+    /// `register` `metadata` without overwriting explicit keys.
     pub metadata: BTreeMap<String, String>,
 }
 

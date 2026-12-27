@@ -9,8 +9,8 @@
  *    OpenCode session is deleted.
  * 2. `tool.execute.before`: awaits in-flight pre-registration, enforces session-name parity
  *    before `register`, derives a default session title when unset or auto-generated,
- *    preserves cached `mode`, attaches allowlisted mux metadata (`cmux_pane`,
- *    `cmux_workspace`, `tmux_pane`), and injects cached `session_secret` across all six
+ *    preserves cached `mode`, attaches allowlisted mux metadata (`tmux_pane`),
+ *    and injects cached `session_secret` across all six
  *    broker tools strictly when the caller omits or matches the cached `session_id`.
  * 3. `tool.execute.after`: caches registration and `wait` credentials, runs a background
  *    secondary MCP `wait` listener in `listen` mode with `DELETE /mcp` teardown, and
@@ -219,8 +219,6 @@ const BROKER_TOOL_KINDS: readonly BrokerToolKind[] = [
 ];
 
 const MUX_PANE_METADATA_ENV_MAP: ReadonlyArray<readonly [string, string]> = [
-  ["CMUX_SURFACE_ID", "cmux_pane"],
-  ["CMUX_WORKSPACE_ID", "cmux_workspace"],
   ["TMUX_PANE", "tmux_pane"],
 ];
 
@@ -380,31 +378,6 @@ export function planMuxTitleCommands(title: string): PlannedMuxCommand[] {
     return [];
   }
 
-  const cmuxSurfaceId = readEnv("CMUX_SURFACE_ID");
-  if (cmuxSurfaceId) {
-    const commands: PlannedMuxCommand[] = [
-      {
-        program: "cmux",
-        args: ["rename-tab", "--surface", cmuxSurfaceId, "--", trimmed],
-      },
-    ];
-    if (
-      parseEnvBool(
-        [
-          "AGENTELEGRAPH_LAUNCH_SYNC_CMUX_WORKSPACE",
-          "AGENTELEGRAPH__LAUNCH__SYNC_CMUX_WORKSPACE",
-        ],
-        false,
-      )
-    ) {
-      commands.push({
-        program: "cmux",
-        args: ["rename-workspace", "--", trimmed],
-      });
-    }
-    return commands;
-  }
-
   if (readEnv("TMUX")) {
     const tmuxPane = readEnv("TMUX_PANE");
     const args = tmuxPane
@@ -472,7 +445,7 @@ async function runBestEffortCommand(
   }
 }
 
-async function syncMuxTitleBestEffort(title: string): Promise<void> {
+async function syncTerminalTitleBestEffort(title: string): Promise<void> {
   const commands = planMuxTitleCommands(title);
   for (const cmd of commands) {
     await runBestEffortCommand(cmd.program, cmd.args);
@@ -1716,7 +1689,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
             })
             .catch(() => undefined);
         }
-        await syncMuxTitleBestEffort(reg.session_id);
+        await syncTerminalTitleBestEffort(reg.session_id);
         const regEnvelope = unwrapEnvelopeMatching(
           body,
           (obj) => typeof obj.session_secret === "string" && typeof obj.session === "object",
@@ -1893,7 +1866,7 @@ export const AgentelegraphPlugin = async ({ client, directory }: PluginContext) 
           return;
         }
         saveRegistration(input.sessionID, reg);
-        await syncMuxTitleBestEffort(reg.session_id);
+        await syncTerminalTitleBestEffort(reg.session_id);
         const regEnvelope = unwrapEnvelopeMatching(
           output.output,
           (obj) => typeof obj.session_secret === "string" && typeof obj.session === "object",
