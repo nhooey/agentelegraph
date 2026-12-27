@@ -12,7 +12,6 @@ Each plan organizes work by domain rather than by task kind, keeping observed re
 | [08 Storage plugins](08%20Storage%20plugins/_0-overview.md) | `storage/*` capability contract aligned with the complete `BrokerStore` surface (`mcp_sessions`, uniform `query`/`caller_awareness`, unread alerts, session `conversation_id`/`metadata`, and multi-bot reliability/observability), async `StorageBackend` boundary with built-in SQLite, supervised `ExternalPluginStore`, storage conformance and differential property suite, Nix module wiring, and external plugin authoring guide. |
 | [09 Long-tail verification and formal methods](09%20Long-tail%20verification%20and%20formal%20methods/_0-overview.md) | Independent pick-and-choose deep verification investments placed intentionally last: adding `crates/agentelegraph-core` to the existing Cargo workspace, embedded `stateright` protocol models, seeded virtual-clock Deterministic Simulation Testing (reusing `src/broker/clock.rs`), and targeted `cargo-mutants` in `devshells.analysis` plus fixture-based skill/hook evals. |
 | [11 Programmatic and low-turn messaging](11%20Programmatic%20and%20low-turn%20messaging/_0-overview.md) | Programmatic hook pre-registration, race-free reconnect proxying (`agentelegraph mcp-proxy`), single-call synchronous replies (`wait_reply_seconds`) and CLI fast paths, zero-echo programmatic rendering, multi-driver `PushChannelRegistry` with App sidecar bridge, and upstream-gated `antigravity-native-push-delivery`. |
-| [14 Storage CLI packaging and verification](14%20Storage%20CLI%20packaging%20and%20verification/_0-overview.md) | Post-`v0.2.1` structural consolidation and parity: single SQLite message row decoder, query-plan/age/migration hardening, pure `BrokerState::query` retiring legacy shims under `store_differential` fuzzing, unified CLI response shell and MCP/HTTP/display parity, async pane-targeted mux titles and bounded transcript reads, typed Nix module options (including `plugins` and `sessions.identities` `wake_command`) with `serve.rs`/`setup`/`flake.nix` parity, shared integration test harness with sleep removal, live-broker CLI and alert E2E suites, and doc/schema/canary parity. |
 
 ## SQLite migration reservations
 
@@ -24,11 +23,10 @@ Every active plan reserves non-overlapping sequential migration numbers after la
 
 ## Portfolio dependency map
 
-Post-`v0.2.1` storage, CLI, packaging, and verification consolidation (`14`) stands ready as the next plan, while plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, `09 Long-tail verification and formal methods` holds independent deeper verification leaves, and `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise:
+Plugin infrastructure (`06`–`07`) converges on `08 Storage plugins`, `09 Long-tail verification and formal methods` holds independent deeper verification leaves, and `11 Programmatic and low-turn messaging` tracks the remaining upstream-gated native push delivery compromise:
 
 ```mermaid
 flowchart LR
-  p14["14 Storage CLI packaging and verification"]
   p06["06 Plugin runtime and config"]
   p07["07 Multiplexer plugins"]
   p08["08 Storage plugins"]
