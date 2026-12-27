@@ -51,6 +51,24 @@ pub(crate) struct LivePromptState {
     agy_retry_sent: bool,
 }
 
+pub(crate) fn agy_startup_retry_prompt(session_id: &str, resume: bool) -> String {
+    if resume {
+        "Check your MCP tools now and re-register with the agentelegraph broker preserving your existing session name in listen mode.".to_owned()
+    } else {
+        format!(
+            "Check your MCP tools now and register with the agentelegraph broker as \"{session_id}\" in listen mode."
+        )
+    }
+}
+
+pub(crate) fn should_send_agy_startup_retry(
+    needs_agy_retry: bool,
+    agy_retry_sent: bool,
+    screen: &str,
+) -> bool {
+    needs_agy_retry && !agy_retry_sent && matches_agy_thought_prompt(screen)
+}
+
 pub(crate) async fn maybe_handle_live_startup_prompts(
     cfg: &RunConfig,
     peer: &DesiredPeerSpec,
@@ -85,24 +103,13 @@ pub(crate) async fn maybe_handle_live_startup_prompts(
             state.handled_bypass = true;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-    } else if needs_agy_retry
-        && !resume
-        && !state.agy_retry_sent
-        && matches_agy_thought_prompt(&screen)
-    {
+    } else if should_send_agy_startup_retry(needs_agy_retry, state.agy_retry_sent, &screen) {
         cfg.log_info(&format!(
             "[apply] retrying agy registration in {} after startup MCP initialization",
             peer.role
         ));
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let retry_prompt = if resume {
-            "Check your MCP tools now and re-register with the agentelegraph broker preserving your existing session name in listen mode.".to_owned()
-        } else {
-            format!(
-                "Check your MCP tools now and register with the agentelegraph broker as \"{}\" in listen mode.",
-                peer.session_id
-            )
-        };
+        let retry_prompt = agy_startup_retry_prompt(&peer.session_id, resume);
         let _ = mux_send_line(cfg, &peer.role, &retry_prompt).await;
         state.agy_retry_sent = true;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -433,5 +440,36 @@ pub(crate) async fn op_ensure_pane_peer(
         }
         tokio::time::sleep(poll_delay).await;
         poll_delay = (poll_delay * 2).min(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agy_startup_retry_prompt, should_send_agy_startup_retry};
+
+    #[test]
+    fn agy_startup_retry_prompt_branches_for_fresh_and_resumed_sessions() {
+        let fresh = agy_startup_retry_prompt("agy-alpha", false);
+        assert!(
+            fresh.contains("as \"agy-alpha\" in listen mode"),
+            "unexpected fresh retry prompt: {fresh:?}"
+        );
+        assert!(!fresh.contains("preserving your existing session name"));
+
+        let resumed = agy_startup_retry_prompt("agy-alpha", true);
+        assert!(
+            resumed.contains("preserving your existing session name in listen mode"),
+            "unexpected resumed retry prompt: {resumed:?}"
+        );
+        assert!(!resumed.contains("agy-alpha"));
+    }
+
+    #[test]
+    fn should_send_agy_startup_retry_triggers_once_for_thought_prompt() {
+        let screen = "Thought for 2s\nAuto mode: off\n";
+        assert!(should_send_agy_startup_retry(true, false, screen));
+        assert!(!should_send_agy_startup_retry(true, true, screen));
+        assert!(!should_send_agy_startup_retry(false, false, screen));
+        assert!(!should_send_agy_startup_retry(true, false, "plain output"));
     }
 }

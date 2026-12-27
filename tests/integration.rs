@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "integration/common/mod.rs"]
+mod common;
 #[path = "integration/config_cli.rs"]
 mod config_cli;
 #[path = "integration/e2e_broker/mod.rs"]

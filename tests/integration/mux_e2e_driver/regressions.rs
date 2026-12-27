@@ -438,16 +438,16 @@ async fn tmux_regressions_cover_all_real_failure_modes() {
     );
 
     // Backdate last_seen_at_ms past TTL in SQLite -> challenger cleanly reclaims with rotated secret.
-    let sql_out = Command::new("sqlite3")
-        .arg(&db_path)
-        .arg("UPDATE sessions SET last_seen_at_ms = 1000 WHERE session_id = 'reclaim-peer';")
-        .output()
-        .expect("backdate session in sqlite3");
-    assert!(
-        sql_out.status.success(),
-        "sqlite3 backdate failed: {}",
-        String::from_utf8_lossy(&sql_out.stderr)
-    );
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open broker SQLite DB");
+        let updated = conn
+            .execute(
+                "UPDATE sessions SET last_seen_at_ms = 1000 WHERE session_id = ?1",
+                ["reclaim-peer"],
+            )
+            .expect("backdate session in SQLite");
+        assert_eq!(updated, 1, "expected reclaim-peer row to be backdated");
+    }
 
     let reclaim_payload = challenger_client
         .call_tool(

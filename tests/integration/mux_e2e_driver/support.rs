@@ -17,30 +17,7 @@ pub(crate) fn driver_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agentelegraph-mux-e2e"))
 }
 
-pub(crate) fn broker_bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_agentelegraph")
-}
-
-/// Multiplexer environment variables scrubbed from spawned test processes so
-/// running `cargo test` inside a live `cmux` or `tmux` session never renames
-/// or mutates the developer's active tab or window.
-const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
-    "CMUX_SURFACE_ID",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_TAB_ID",
-    "CMUX_SOCKET_PATH",
-    "TMUX",
-    "TMUX_PANE",
-];
-
-pub(crate) const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
-
-pub(crate) fn scrub_mux_env(cmd: &mut Command) -> &mut Command {
-    for key in SCRUBBED_MUX_ENV_VARS {
-        cmd.env_remove(key);
-    }
-    cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false")
-}
+pub(crate) use crate::common::{ENV_LAUNCH_SYNC_MUX_TITLE, broker_bin_path, scrub_mux_env};
 
 pub(crate) fn run_driver(args: &[&str]) -> Output {
     let mut cmd = Command::new(driver_path());

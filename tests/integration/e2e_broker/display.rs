@@ -1,33 +1,12 @@
-#[allow(unused_imports)]
 use std::collections::BTreeMap;
-#[allow(unused_imports)]
 use std::path::Path;
-#[allow(unused_imports)]
-use std::time::Duration;
 
-#[allow(unused_imports)]
-use futures_util::StreamExt;
-#[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
-use serde_json::{Value, json};
-#[allow(unused_imports)]
+use serde_json::json;
 use tempfile::tempdir;
-#[allow(unused_imports)]
-use tokio::net::TcpListener;
-#[allow(unused_imports)]
-use tokio::sync::oneshot;
 
-#[allow(unused_imports)]
-use agentelegraph::broker::BrokerService;
-#[allow(unused_imports)]
-use agentelegraph::client::mcp::{McpHttpClient as SharedMcpHttpClient, parse_mcp_envelope};
-#[allow(unused_imports)]
+use agentelegraph::broker::BrokerOptions;
 use agentelegraph::config::{FlagOverrides, load_config};
-#[allow(unused_imports)]
-use agentelegraph::server::{DEFAULT_SSE_KEEP_ALIVE, serve_with_sse_keep_alive};
-#[allow(unused_imports)]
-use agentelegraph::storage::sqlite::SqliteStore;
+use agentelegraph::server::DEFAULT_SSE_KEEP_ALIVE;
 
 use super::support::{McpHttpClient, TestServer};
 
@@ -50,33 +29,16 @@ display:
     )
     .unwrap();
     let config = effective.config;
-    let store = SqliteStore::open_in_memory().unwrap();
-    let broker = BrokerService::with_display_format(
-        Box::new(store),
-        config.sessions.clone(),
-        config.display.clone(),
-    );
+    let broker_options = BrokerOptions::new(config.sessions.clone(), config.display.clone());
+    let server = TestServer::start_in_memory_with_config(
+        config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        broker_options,
+    )
+    .await;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        serve_with_sse_keep_alive(
-            listener,
-            broker,
-            &config,
-            Some(DEFAULT_SSE_KEEP_ALIVE),
-            async {
-                let _ = shutdown_rx.await;
-            },
-        )
-        .await
-        .unwrap();
-    });
-
-    let base_url = format!("http://{addr}");
-    let mut sender = McpHttpClient::connect(&base_url, "codex-sender").await;
-    let mut receiver = McpHttpClient::connect(&base_url, "agy-receiver").await;
+    let mut sender = McpHttpClient::connect(&server.base_url, "codex-sender").await;
+    let mut receiver = McpHttpClient::connect(&server.base_url, "agy-receiver").await;
 
     let listed_tools = sender.list_tools().await;
     let tools = listed_tools["tools"].as_array().unwrap();
@@ -148,8 +110,7 @@ display:
         "expected inner divider inside blockquote, got: {recv_rendered:?}"
     );
 
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -352,25 +313,16 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     )
     .unwrap()
     .config;
-    let never_store = SqliteStore::open_in_memory().unwrap();
-    let never_broker = BrokerService::with_display_format(
-        Box::new(never_store),
-        never_config.sessions.clone(),
-        never_config.display.clone(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let app = agentelegraph::server::build_router(never_broker, &never_config);
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let never_options =
+        BrokerOptions::new(never_config.sessions.clone(), never_config.display.clone());
+    let never_server = TestServer::start_in_memory_with_config(
+        never_config,
+        Some(DEFAULT_SSE_KEEP_ALIVE),
+        never_options,
+    )
+    .await;
 
-    let mut agy_never = McpHttpClient::connect(&format!("http://{addr}"), "agy-never").await;
+    let mut agy_never = McpHttpClient::connect(&never_server.base_url, "agy-never").await;
     let reg_never = agy_never
         .call_tool(
             "register",
@@ -384,6 +336,5 @@ async fn e2e_zero_echo_programmatic_display_contract_across_harnesses_and_polici
     assert_eq!(reg_never["echo_rendered"], true);
     assert!(reg_never["rendered"].as_str().is_some());
 
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    never_server.stop().await;
 }
