@@ -489,14 +489,14 @@ async fn session_start_records_surface_mapping_for_fresh_and_resumed_sessions() 
     let state_dir = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    let cmux_11 = SurfaceKey::Cmux("surface:11".to_owned());
+    let tmux_11 = SurfaceKey::Tmux("%11".to_owned());
     let tmux_22 = SurfaceKey::Tmux("%22".to_owned());
 
-    // Fresh launch with payload cwd and CMUX surface key.
+    // Fresh launch with payload cwd and TMUX surface key.
     let fresh_env = AntigravitySessionStartEnv {
         launch_name: Some("agy-tab-1".to_owned()),
         state_dir: Some(state_dir.path().to_path_buf()),
-        surface_key: Some(cmux_11.clone()),
+        surface_key: Some(tmux_11.clone()),
         ..Default::default()
     };
     let fresh_stdin = json!({
@@ -506,7 +506,7 @@ async fn session_start_records_surface_mapping_for_fresh_and_resumed_sessions() 
     .to_string();
     let _ = handle_session_start_at(&fresh_stdin, &fresh_env, 10_000).await;
     let fresh_surface =
-        load_surface_conversation_state(state_dir.path(), &cmux_11, ws.path()).unwrap();
+        load_surface_conversation_state(state_dir.path(), &tmux_11, ws.path()).unwrap();
     assert_eq!(fresh_surface.conversation_id, "conv-fresh-11");
     assert_eq!(
         fresh_surface.session_id.as_ref().map(SessionId::as_str),
@@ -602,7 +602,7 @@ async fn session_start_pre_registers_fresh_resumed_and_degrades_when_broker_down
         launch_name: Some("agy-pre-1".to_owned()),
         launch_mode: Some(RegisterMode::OnDemand),
         state_dir: Some(state_dir.path().to_path_buf()),
-        surface_key: Some(SurfaceKey::Cmux("surface:99".to_owned())),
+        surface_key: Some(SurfaceKey::Tmux("%99".to_owned())),
         broker_base_url: Some(format!("http://{broker_addr}")),
         agy_version: Some("cli-1.5.29".to_owned()),
         ..Default::default()
@@ -808,7 +808,7 @@ fn plan_session_start_classifies_modes_and_title_plans_purely() {
 }
 
 #[tokio::test]
-async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_and_mode() {
+async fn session_start_pre_register_propagates_tmux_pane_transcript_path_and_mode() {
     use crate::broker::BrokerService;
     use crate::config::load_config;
     use crate::server::build_router;
@@ -835,8 +835,7 @@ async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_an
         launch_name: Some("agy-meta-peer".to_owned()),
         launch_mode: Some(RegisterMode::OnDemand),
         state_dir: Some(state_dir.path().to_path_buf()),
-        surface_key: Some(SurfaceKey::Cmux("surface:7".to_owned())),
-        cmux_workspace: Some("ws-alpha".to_owned()),
+        surface_key: Some(SurfaceKey::Tmux("%7".to_owned())),
         cwd: Some(ws.path().to_path_buf()),
         broker_base_url: Some(format!("http://{addr}")),
         ..AntigravitySessionStartEnv::default()
@@ -865,12 +864,8 @@ async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_an
         .unwrap();
     assert_eq!(peer.mode, RegisterMode::OnDemand);
     assert_eq!(
-        peer.metadata.get("cmux_pane").map(String::as_str),
-        Some("surface:7")
-    );
-    assert_eq!(
-        peer.metadata.get("cmux_workspace").map(String::as_str),
-        Some("ws-alpha")
+        peer.metadata.get("tmux_pane").map(String::as_str),
+        Some("%7")
     );
     assert_eq!(
         peer.metadata.get("transcript_path").map(String::as_str),

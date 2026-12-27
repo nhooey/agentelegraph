@@ -805,7 +805,7 @@ fn sqlite_migration_v11_to_v13_backfills_session_metadata_creates_index_and_pers
                 conversation_id: Some("  conv-v13-uuid  ".to_owned()),
                 metadata: BTreeMap::from([
                     ("transcript_path".to_owned(), "/tmp/v13.jsonl".to_owned()),
-                    ("cmux_pane".to_owned(), "surface:7".to_owned()),
+                    ("tmux_pane".to_owned(), "%7".to_owned()),
                 ]),
                 supports_claude_channel: true,
                 mode: RegisterMode::Listen,
@@ -832,7 +832,7 @@ fn sqlite_migration_v11_to_v13_backfills_session_metadata_creates_index_and_pers
     assert_eq!(
         modern.metadata,
         BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:7".to_owned()),
+            ("tmux_pane".to_owned(), "%7".to_owned()),
             ("transcript_path".to_owned(), "/tmp/v13.jsonl".to_owned()),
         ])
     );

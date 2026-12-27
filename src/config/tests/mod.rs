@@ -27,7 +27,6 @@ fn shipped_defaults_parse_cleanly() {
     );
     assert!(effective.config.launch.name_shorthand);
     assert!(effective.config.launch.sync_mux_title);
-    assert!(!effective.config.launch.sync_cmux_workspace);
     assert!(effective.config.launch.hook_pre_register);
     assert!(!effective.config.hooks.antigravity_pre_invocation_terminate);
     assert_eq!(effective.config.proxy.reconnect_timeout_seconds, 30);
@@ -36,7 +35,7 @@ fn shipped_defaults_parse_cleanly() {
     assert_eq!(effective.config.plugins.storage.backend, "sqlite");
     assert_eq!(
         effective.config.plugins.multiplexer.order,
-        vec!["cmux".to_owned(), "tmux".to_owned()]
+        vec!["tmux".to_owned()]
     );
     assert!(!effective.config.policy.enforce);
     assert!(effective.config.policy.grants.is_empty());

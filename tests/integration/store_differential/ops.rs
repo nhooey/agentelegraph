@@ -414,7 +414,7 @@ fn arb_conversation_id() -> impl Strategy<Value = Option<String>> {
 fn arb_session_metadata() -> impl Strategy<Value = BTreeMap<String, String>> {
     let valid_key = prop_oneof![
         Just("transcript_path".to_owned()),
-        Just("cmux_pane".to_owned()),
+        Just("tmux_pane".to_owned()),
         Just("model".to_owned()),
         Just("k_unicode_日本語".to_owned()),
     ];

@@ -77,14 +77,6 @@ pub const ENV_OPENCODE: &str = "OPENCODE";
 pub const ENV_TMUX: &str = "TMUX";
 /// Environment variable identifying the active `tmux` pane (e.g. `%0`).
 pub const ENV_TMUX_PANE: &str = "TMUX_PANE";
-/// Environment variable identifying the active `cmux` workspace.
-pub const ENV_CMUX_WORKSPACE_ID: &str = "CMUX_WORKSPACE_ID";
-/// Environment variable identifying the active `cmux` surface (tab/pane).
-pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
-/// Environment variable identifying the active `cmux` tab.
-pub const ENV_CMUX_TAB_ID: &str = "CMUX_TAB_ID";
-/// Environment variable overriding the `cmux` control socket path.
-pub const ENV_CMUX_SOCKET_PATH: &str = "CMUX_SOCKET_PATH";
 
 /// Parent-agent, multiplexer, and `agentelegraph` environment variables scrubbed
 /// before launching isolated role processes in multiplexer integration runs.
@@ -100,10 +92,6 @@ pub const SCRUBBED_ROLE_ENV_VARS: &[&str] = &[
     ENV_OPENCODE,
     ENV_TMUX,
     ENV_TMUX_PANE,
-    ENV_CMUX_WORKSPACE_ID,
-    ENV_CMUX_SURFACE_ID,
-    ENV_CMUX_TAB_ID,
-    ENV_CMUX_SOCKET_PATH,
     ENV_LAUNCH_MODE,
     ENV_LAUNCH_NAME,
     ENV_LAUNCH_RESUME_TOKEN,
@@ -144,7 +132,6 @@ mod tests {
             ENV_LAUNCH_RESUME_TOKEN,
             ENV_TMUX,
             ENV_TMUX_PANE,
-            ENV_CMUX_SURFACE_ID,
             ENV_URL,
             ENV_SERVER_PORT_OVERRIDE,
         ] {

@@ -124,7 +124,7 @@ The auto-generated JSON Schema serialized in YAML (`config/schema.yaml`, also pr
 ### Multi-bot reliability, policy, and networking sections
 
 - **`server`:** Configures `server.host` (loopback or private VPN IPv4/IPv6 address), `server.port`, `server.mcp_path`, `server.allowed_hosts` (additional allowed HTTP `Host` headers such as Tailscale MagicDNS hostnames), `server.allowed_origins` (fail-closed when empty), and opt-in `server.admin_token_env` / `server.admin_token_file` for `POST /waiters/cancel` with `all: true`; see [Networking](networking.md) for Tailscale and WireGuard topologies.
-- **`plugins`:** Configures canonical storage backends under `plugins.storage.backend` and `plugins.storage.backends.sqlite.options.{db_path,busy_timeout_ms,synchronous}`, plus multiplexer title synchronization under `plugins.multiplexer.{sync_title,fallback,order}` and `plugins.multiplexer.plugins.cmux.options.sync_workspace` (legacy `storage.*` and `launch.sync_*` keys remain deprecated compatibility bridges).
+- **`plugins`:** Configures canonical storage backends under `plugins.storage.backend` and `plugins.storage.backends.sqlite.options.{db_path,busy_timeout_ms,synchronous}`, plus multiplexer title synchronization under `plugins.multiplexer.{sync_title,fallback,order}` (legacy `storage.*` and `launch.sync_mux_title` keys remain deprecated compatibility bridges).
 - **`sessions.identities`:** Declares permanent named bot identities backed by `secret_env` or `secret_file` (never inline plaintext), optional `description`, `allow_takeover` (default `true`), `roles`, and operator-only idle wake settings (`wake_command` `argv` array, `wake_cooldown_seconds` default `30`, `wake_timeout_seconds` default `300`, and optional `wake_working_dir`).
 - **`messages`:** Configures `default_ack_timeout_seconds` (default `60`), opt-in `redeliver_on_ack_timeout` (default `false`), `max_delivery_attempts` (default `3`), `default_unread_alert_after_seconds` (default `300`, `0` disables broker-wide), and `unread_alert_poll_interval_ms` (default `1000`, which also polls expired `started` ack leases even when `default_unread_alert_after_seconds` is `0`); `query` and `messages` return up to `100` rows by default and allow `--limit` up to `1000`.
 - **`launch` and `hooks`:** Configure `launch.prompt_name` (`on-collision`), `launch.name_shorthand` (`true`), `launch.hook_pre_register` (`true`), `hooks.antigravity_pre_invocation_terminate` (`false`), and `hooks.antigravity_stop_repark` (`false`).
@@ -190,16 +190,16 @@ Default `agentelegraph query` terminal tables omit long conversation IDs to stay
 
 ### Automatic harness injection and fallback
 
-Harness hooks, plugins, and `agentelegraph launch` inject native conversation IDs and safe local multiplexer pane keys (`cmux_pane` from `CMUX_SURFACE_ID`, `cmux_workspace` from `CMUX_WORKSPACE_ID`, and `tmux_pane` from `TMUX_PANE`) without overwriting explicit non-empty values:
+Harness hooks, plugins, and `agentelegraph launch` inject native conversation IDs and safe local multiplexer pane keys (`tmux_pane` from `TMUX_PANE`) without overwriting explicit non-empty values:
 
 | Harness | `conversation_id` source | Auto-injected `metadata` keys | Mechanism |
 | --- | --- | --- | --- |
-| Antigravity CLI | `ANTIGRAVITY_CONVERSATION_ID` (fallback: hook payload `conversationId`) | `cmux_pane`, `cmux_workspace`, `tmux_pane` | `PreToolUse` `"overwrite"` and HTTP pre-registration |
-| Claude Code | Hook payload `session_id` | `transcript_path`, `cmux_pane`, `cmux_workspace`, `tmux_pane` | `PreToolUse` `"updatedInput"` and HTTP pre-registration |
-| OpenCode | `input.sessionID` | — | `tool.execute.before` and `session.created` plugin hooks |
-| Codex | `CODEX_THREAD_ID` (fallback: rollout session ID under `$CODEX_HOME/sessions/`) | `rollout_path`, `cmux_pane`, `cmux_workspace`, `tmux_pane` | Rollout extraction wired through `agentelegraph launch` |
+| Antigravity CLI | `ANTIGRAVITY_CONVERSATION_ID` (fallback: hook payload `conversationId`) | `tmux_pane` | `PreToolUse` `"overwrite"` and HTTP pre-registration |
+| Claude Code | Hook payload `session_id` | `transcript_path`, `tmux_pane` | `PreToolUse` `"updatedInput"` and HTTP pre-registration |
+| OpenCode | `input.sessionID` | `tmux_pane` | `tool.execute.before` and `session.created` plugin hooks |
+| Codex | `CODEX_THREAD_ID` (fallback: rollout session ID under `$CODEX_HOME/sessions/`) | `rollout_path`, `tmux_pane` | Rollout extraction wired through `agentelegraph launch` |
 
-Hook metadata sanitization strips control sockets (`CMUX_SOCKET_PATH`, `TMUX`) and secret-like keys (`secret`, `token`, `password`, `credential`, `api_key`, `auth`, `bearer`, `cookie`, `csrf`).
+Hook metadata sanitization strips control sockets (`TMUX`) and secret-like keys (`secret`, `token`, `password`, `credential`, `api_key`, `auth`, `bearer`, `cookie`, `csrf`).
 When hooks are inactive or harness environment variables are absent, `conversation_id` and `metadata` remain optional and `register` succeeds cleanly without them.
 
 ### Coordinator transcript resolution and status-line joins
@@ -209,7 +209,7 @@ Local coordinators and status-line tools inspect peers via `query` (`view: "sess
 - **Antigravity CLI:** Resolve the peer transcript read-only at `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (relative to `$HOME` or the configured Antigravity app-data directory) without granting `--mode auto`, and render local clickable `conversation://<conversation_id>` links in coordinator summaries.
 - **Claude Code:** Open the local JSONL transcript path reported in `metadata.transcript_path` when present.
 - **Codex:** Open the local rollout JSONL path reported in `metadata.rollout_path` when present.
-- **Multiplexer and status-line join keys:** Join `cmux` pane inventories and status-line rows onto live broker sessions using `conversation_id` as the primary key and `(workspace, session_id)` as the fallback when `conversation_id` is absent.
+- **Multiplexer and status-line join keys:** Join `tmux` pane inventories and status-line rows onto live broker sessions using `conversation_id` as the primary key and `(workspace, session_id)` as the fallback when `conversation_id` is absent.
 
 ### Local privacy guardrails
 

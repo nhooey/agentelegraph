@@ -1001,7 +1001,7 @@ fn coordinator_join_key(peer: &Value) -> String {
 
 #[tokio::test]
 async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation() {
-    use agentelegraph::core::env::{ENV_CMUX_SURFACE_ID, ENV_CMUX_WORKSPACE_ID, ENV_TMUX_PANE};
+    use agentelegraph::core::env::ENV_TMUX_PANE;
     use agentelegraph::hooks::HookDecision;
     use agentelegraph::hooks::antigravity::{
         AntigravityPreRegisterContext, evaluate_pre_register_with_context,
@@ -1027,10 +1027,8 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
 
     // 2. Collect safe multiplexer pane metadata while verifying secrets and sockets are excluded.
     let worker_env = BTreeMap::from([
-        (ENV_CMUX_SURFACE_ID, "surface:42".to_owned()),
-        (ENV_CMUX_WORKSPACE_ID, "ws-coord".to_owned()),
         (ENV_TMUX_PANE, "%7".to_owned()),
-        ("CMUX_SOCKET_PATH", "/tmp/cmux-private.sock".to_owned()),
+        ("TMUX", "/tmp/tmux-private.sock,123,0".to_owned()),
         ("ANTIGRAVITY_CSRF_TOKEN", "csrf-must-not-leak".to_owned()),
         (
             "AGENTELEGRAPH_SESSION_SECRET",
@@ -1040,11 +1038,7 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
     let mux_metadata = collect_mux_pane_metadata_with(|key| worker_env.get(key).cloned());
     assert_eq!(
         mux_metadata,
-        BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:42".to_owned()),
-            ("cmux_workspace".to_owned(), "ws-coord".to_owned()),
-            ("tmux_pane".to_owned(), "%7".to_owned()),
-        ])
+        BTreeMap::from([("tmux_pane".to_owned(), "%7".to_owned())])
     );
 
     // 3. Run the Antigravity PreToolUse hook with injected ANTIGRAVITY_CONVERSATION_ID and mux
@@ -1086,8 +1080,6 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
     assert_eq!(
         patched_register_args["metadata"],
         json!({
-            "cmux_pane": "surface:42",
-            "cmux_workspace": "ws-coord",
             "tmux_pane": "%7"
         })
     );
@@ -1107,10 +1099,7 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
     let agy_reg_body: Value = agy_reg_resp.json().await.unwrap();
     assert_eq!(agy_reg_body["session"]["session_id"], "worker-agy");
     assert_eq!(agy_reg_body["session"]["conversation_id"], agy_conv_id);
-    assert_eq!(
-        agy_reg_body["session"]["metadata"]["cmux_pane"],
-        "surface:42"
-    );
+    assert_eq!(agy_reg_body["session"]["metadata"]["tmux_pane"], "%7");
 
     let mut claude_worker = McpHttpClient::connect(&server.base_url, "claude-code").await;
     claude_worker
@@ -1123,7 +1112,7 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
                 "conversation_id": "conv-claude-7b12",
                 "metadata": {
                     "transcript_path": claude_transcript.to_string_lossy().as_ref(),
-                    "cmux_pane": "surface:43"
+                    "tmux_pane": "%43"
                 }
             }),
         )
@@ -1175,8 +1164,6 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
     assert_eq!(
         exact_items[0]["metadata"],
         json!({
-            "cmux_pane": "surface:42",
-            "cmux_workspace": "ws-coord",
             "tmux_pane": "%7"
         })
     );
@@ -1212,7 +1199,7 @@ async fn e2e_antigravity_hook_injection_and_coordinator_transcript_correlation()
     assert_eq!(mcp_exact_items.len(), 1);
     let agy_row = &mcp_exact_items[0];
     assert_eq!(agy_row["session_id"], "worker-agy");
-    assert_eq!(agy_row["metadata"]["cmux_pane"], "surface:42");
+    assert_eq!(agy_row["metadata"]["tmux_pane"], "%7");
     assert_eq!(coordinator_join_key(agy_row), agy_conv_id);
 
     let resolved_path = resolve_antigravity_transcript_path(

@@ -22,7 +22,7 @@ However, `load_config` (`src/config/mod.rs`) merges only shipped defaults, a sin
 - Configuration layers merge in deterministic precedence order via `cli-plugin-config`: shipped defaults, optional system configuration (`--system-config`, `AGENTELEGRAPH_SYSTEM_CONFIG`, or `/etc/agentelegraph/config.yaml`), sparse user configuration (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`), `AGENTELEGRAPH__*` environment variables, and CLI flags.
 - `validate_config` (`src/config/validate.rs`) verifies that `plugins.storage.backend` resolves to an alias present in `plugins.storage.backends` and that every alias in `plugins.multiplexer.order` resolves to an alias present in `plugins.multiplexer.plugins`, failing with a clear diagnostic naming available aliases.
 - `FlagOverrides` (`src/config/model.rs`), `src/cli/mod.rs`, and `src/cli/config/manage.rs` accept `--system-config <path>` and `--storage-backend <alias>`, with `--db-path` updating `plugins.storage.backends.sqlite.options.db_path`.
-- Legacy user YAML keys (`storage.db_path`, `storage.busy_timeout_ms`, `storage.synchronous`, `launch.sync_mux_title`, `launch.sync_cmux_workspace`) map cleanly onto their canonical `plugins.*` paths while emitting a clear deprecation warning naming the canonical path.
+- Legacy user YAML keys (`storage.db_path`, `storage.busy_timeout_ms`, `storage.synchronous`, `launch.sync_mux_title`) map cleanly onto their canonical `plugins.*` paths while emitting a clear deprecation warning naming the canonical path.
 
 ## Transition
 

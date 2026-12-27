@@ -98,7 +98,7 @@ Restart Claude Desktop after running setup so it picks up the `agentelegraph_bro
 
 ## Launching pre-named sessions
 
-Start any supported CLI from your existing `PATH` (preserving `cmux`, Nix, or Homebrew wrappers) pre-named and registered via `/agentelegraph register` in the chosen mode (defaults to `--mode listen` and `<cwd-basename>` as the session name):
+Start any supported CLI from your existing `PATH` (preserving `tmux`, Nix, or Homebrew wrappers) pre-named and registered via `/agentelegraph register` in the chosen mode (defaults to `--mode listen` and `<cwd-basename>` as the session name):
 
 ```bash
 agentelegraph launch agy --name my-agy
@@ -138,8 +138,7 @@ When `launch.name_shorthand` is `true` (default), prompt input expands predictab
 ### Three-layer title synchronization
 
 Every resolved session name is synchronized across three layers—broker `session_id`, harness native conversation title, and multiplexer/terminal tab title—both on launch and after `/rename` + `/agentelegraph register` (or `agentelegraph session-title --set <name>`).
-Multiplexer title synchronization (`plugins.multiplexer.sync_title: true` by default) tries configured plugins in `plugins.multiplexer.order` (`[cmux, tmux]` by default, preferring `cmux rename-tab --surface "$CMUX_SURFACE_ID"` then `tmux rename-window`) and falls back to `plugins.multiplexer.fallback` (`osc2` by default, or `none`).
-`plugins.multiplexer.plugins.cmux.options.sync_workspace` defaults to `false` so multi-tab `cmux` workspaces are never clobbered unless explicitly opted in.
+Multiplexer title synchronization (`plugins.multiplexer.sync_title: true` by default) tries configured plugins in `plugins.multiplexer.order` (`[tmux]` by default, running `tmux rename-window`) and falls back to `plugins.multiplexer.fallback` (`osc2` by default, or `none`).
 
 | Config key | Default | Purpose |
 | --- | --- | --- |
@@ -148,9 +147,8 @@ Multiplexer title synchronization (`plugins.multiplexer.sync_title: true` by def
 | `launch.hook_pre_register` | `true` | Skip startup `/agentelegraph register` prompt injection for Antigravity `on-demand` / `send-only` launches when `SessionStart` HTTP pre-registration is active |
 | `hooks.antigravity_pre_invocation_terminate` | `false` | Opt-in `PreInvocation` `terminationBehavior: "terminate"` for completed Antigravity `on-demand` / `send-only` `/agentelegraph register` prompts (`agy >= 1.5.29`) |
 | `hooks.antigravity_stop_repark` | `false` | Opt-in Antigravity `Stop` guardrail emitting a single continuation prompt when a `listen`-mode session finishes a turn without an active listener |
-| `plugins.multiplexer.sync_title` | `true` | Sync `cmux` tab, `tmux` window, or OSC 2 terminal title with the session name |
+| `plugins.multiplexer.sync_title` | `true` | Sync `tmux` window or OSC 2 terminal title with the session name |
 | `plugins.multiplexer.fallback` | `osc2` | Fallback terminal title mechanism when no configured multiplexer plugin matches (`osc2` \| `none`) |
-| `plugins.multiplexer.plugins.cmux.options.sync_workspace` | `false` | Opt-in `cmux rename-workspace` in addition to `cmux rename-tab` |
 
 Example canonical launch, hook, and multiplexer configuration (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`):
 
@@ -166,11 +164,10 @@ plugins:
   multiplexer:
     sync_title: true
     fallback: osc2
-    order: [cmux, tmux]
+    order: [tmux]
     plugins:
-      cmux:
+      tmux:
         kind: external
-        command: "agentelegraph-mux-cmux"
-        options:
-          sync_workspace: false
+        command: "agentelegraph-mux-tmux"
+        options: {}
 ```

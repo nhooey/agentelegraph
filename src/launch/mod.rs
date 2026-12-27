@@ -31,8 +31,8 @@ pub use mux_metadata::{
     mux_pane_env_overrides_from_env, mux_pane_env_overrides_with,
 };
 pub use mux_title::{
-    DEFAULT_MUX_COMMAND_TIMEOUT, ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv,
-    MuxTitleAction, MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
+    DEFAULT_MUX_COMMAND_TIMEOUT, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv, MuxTitleAction,
+    MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
     apply_mux_title_action_async, format_osc2_sequence, plan_mux_title_sync, sync_mux_title,
     sync_mux_title_async, sync_mux_title_from_env, sync_mux_title_from_env_async,
     sync_mux_title_with,
@@ -127,8 +127,8 @@ impl LaunchSpec {
         Some((stripped, prompt))
     }
 
-    /// Appends safe multiplexer pane environment overrides (`CMUX_SURFACE_ID`,
-    /// `CMUX_WORKSPACE_ID`, `TMUX_PANE`) that are not already present in `self.env`.
+    /// Appends safe multiplexer pane environment overrides (`TMUX_PANE`)
+    /// that are not already present in `self.env`.
     pub fn propagate_mux_pane_env(&mut self, overrides: &[(String, String)]) {
         for (key, value) in overrides {
             if !self.env.iter().any(|(existing, _)| existing == key) {

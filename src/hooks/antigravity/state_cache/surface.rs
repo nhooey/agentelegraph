@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::SessionId;
-use crate::core::env::{ENV_CMUX_SURFACE_ID, ENV_TMUX_PANE};
+use crate::core::env::ENV_TMUX_PANE;
 use crate::util::xdg::{non_empty_trimmed, sanitize_filename_component};
 
 use super::conversation::ConversationId;
@@ -16,24 +16,17 @@ use super::{deserialize_optional_session_id, fnv1a_128, write_owner_only_json};
 const SURFACE_STATE_SUBDIR: &str = "surfaces";
 const MAX_SURFACE_PREFIX_LEN: usize = 64;
 
-/// Typed multiplexer surface identifier persisted as `"cmux:<id>"` or `"tmux:<pane>"`.
+/// Typed multiplexer surface identifier persisted as `"tmux:<pane>"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SurfaceKey {
-    Cmux(String),
     Tmux(String),
 }
 
 impl SurfaceKey {
-    /// Parses a canonical `"cmux:<id>"` or `"tmux:<pane>"` surface key.
+    /// Parses a canonical `"tmux:<pane>"` surface key.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = non_empty_trimmed(Some(raw))?;
-        if let Some(id) = trimmed
-            .strip_prefix("cmux:")
-            .and_then(|v| non_empty_trimmed(Some(v)))
-        {
-            return Some(Self::Cmux(id.to_owned()));
-        }
         if let Some(pane) = trimmed
             .strip_prefix("tmux:")
             .and_then(|v| non_empty_trimmed(Some(v)))
@@ -47,17 +40,14 @@ impl SurfaceKey {
     #[must_use]
     pub fn to_wire_string(&self) -> String {
         match self {
-            Self::Cmux(id) => format!("cmux:{id}"),
             Self::Tmux(pane) => format!("tmux:{pane}"),
         }
     }
 
-    /// Maps this surface key to its safe session `metadata` `(key, value)` pair
-    /// (`cmux_pane` or `tmux_pane`).
+    /// Maps this surface key to its safe session `metadata` `(key, value)` pair (`tmux_pane`).
     #[must_use]
     pub fn metadata_entry(&self) -> (&'static str, &str) {
         match self {
-            Self::Cmux(id) => ("cmux_pane", id.as_str()),
             Self::Tmux(pane) => ("tmux_pane", pane.as_str()),
         }
     }
@@ -73,7 +63,6 @@ impl SurfaceKey {
 impl fmt::Display for SurfaceKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cmux(id) => write!(f, "cmux:{id}"),
             Self::Tmux(pane) => write!(f, "tmux:{pane}"),
         }
     }
@@ -96,7 +85,7 @@ impl<'de> Deserialize<'de> for SurfaceKey {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "invalid surface_key {raw:?}: expected `cmux:<id>` or `tmux:<pane>`"
+                "invalid surface_key {raw:?}: expected `tmux:<pane>`"
             ))
         })
     }
@@ -119,20 +108,13 @@ pub struct AntigravitySurfaceState {
 }
 
 /// Resolves a typed multiplexer surface key via an injectable env lookup:
-/// - `SurfaceKey::Cmux(<CMUX_SURFACE_ID>)` when `CMUX_SURFACE_ID` is non-empty
-/// - else `SurfaceKey::Tmux(<TMUX_PANE>)` when `TMUX_PANE` is non-empty
+/// - `SurfaceKey::Tmux(<TMUX_PANE>)` when `TMUX_PANE` is non-empty
 /// - else `None`
 #[must_use]
 pub fn resolve_surface_key_with<F>(lookup: F) -> Option<SurfaceKey>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(surface_id) = lookup(ENV_CMUX_SURFACE_ID)
-        .as_deref()
-        .and_then(|v| non_empty_trimmed(Some(v)))
-    {
-        return Some(SurfaceKey::Cmux(surface_id.to_owned()));
-    }
     if let Some(pane) = lookup(ENV_TMUX_PANE)
         .as_deref()
         .and_then(|v| non_empty_trimmed(Some(v)))

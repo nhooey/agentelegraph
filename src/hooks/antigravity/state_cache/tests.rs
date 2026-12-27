@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::core::env::{ENV_CMUX_SURFACE_ID, ENV_TMUX_PANE};
+use crate::core::env::ENV_TMUX_PANE;
 
 use super::*;
 
@@ -164,24 +164,15 @@ fn conversation_state_concurrent_updates_preserve_distinct_fields_under_file_loc
 }
 
 #[test]
-fn resolve_surface_key_prefers_cmux_over_tmux_and_ignores_blank_values() {
-    let both = BTreeMap::from([
-        (ENV_CMUX_SURFACE_ID, "  surface:7  ".to_owned()),
-        (ENV_TMUX_PANE, "%42".to_owned()),
-    ]);
+fn resolve_surface_key_resolves_tmux_pane_and_ignores_blank_values() {
+    let tmux = BTreeMap::from([(ENV_TMUX_PANE, " %42 ".to_owned())]);
     assert_eq!(
-        resolve_surface_key_with(|k| both.get(k).cloned()),
-        Some(SurfaceKey::Cmux("surface:7".to_owned()))
-    );
-
-    let tmux_only = BTreeMap::from([
-        (ENV_CMUX_SURFACE_ID, "   ".to_owned()),
-        (ENV_TMUX_PANE, " %42 ".to_owned()),
-    ]);
-    assert_eq!(
-        resolve_surface_key_with(|k| tmux_only.get(k).cloned()),
+        resolve_surface_key_with(|k| tmux.get(k).cloned()),
         Some(SurfaceKey::Tmux("%42".to_owned()))
     );
+
+    let blank = BTreeMap::from([(ENV_TMUX_PANE, "   ".to_owned())]);
+    assert_eq!(resolve_surface_key_with(|k| blank.get(k).cloned()), None);
 
     let none: BTreeMap<&str, String> = BTreeMap::new();
     assert_eq!(resolve_surface_key_with(|k| none.get(k).cloned()), None);
@@ -193,12 +184,12 @@ fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_
     let state_dir = dir.path().join("antigravity");
     let ws_a = tempfile::tempdir().unwrap();
     let ws_b = tempfile::tempdir().unwrap();
-    let cmux_1 = SurfaceKey::Cmux("surface:1".to_owned());
     let tmux_1 = SurfaceKey::Tmux("%1".to_owned());
+    let tmux_2 = SurfaceKey::Tmux("%2".to_owned());
 
     let rec_a = record_surface_conversation_state(
         &state_dir,
-        &cmux_1,
+        &tmux_1,
         ws_a.path(),
         "conv-a-1",
         Some("sess-a"),
@@ -211,7 +202,7 @@ fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_
         rec_a.session_id.as_ref().map(SessionId::as_str),
         Some("sess-a")
     );
-    assert_eq!(rec_a.surface_key, cmux_1);
+    assert_eq!(rec_a.surface_key, tmux_1);
     assert_eq!(
         rec_a.cwd,
         std::fs::canonicalize(ws_a.path())
@@ -223,22 +214,22 @@ fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_
     // Same surface + same cwd loads back; different cwd in same surface does NOT match;
     // different surface in same cwd does NOT match.
     assert_eq!(
-        load_surface_conversation_state(&state_dir, &cmux_1, ws_a.path()),
+        load_surface_conversation_state(&state_dir, &tmux_1, ws_a.path()),
         Some(rec_a.clone())
     );
     assert_eq!(
-        load_surface_conversation_state(&state_dir, &cmux_1, ws_b.path()),
+        load_surface_conversation_state(&state_dir, &tmux_1, ws_b.path()),
         None
     );
     assert_eq!(
-        load_surface_conversation_state(&state_dir, &tmux_1, ws_a.path()),
+        load_surface_conversation_state(&state_dir, &tmux_2, ws_a.path()),
         None
     );
 
     // Updating the same conversation without a session_id preserves the previous session_id.
     let updated_same = record_surface_conversation_state(
         &state_dir,
-        &cmux_1,
+        &tmux_1,
         ws_a.path(),
         "conv-a-1",
         None,
@@ -255,7 +246,7 @@ fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_
     // Switching to a new conversation clears stale session_id when none is provided.
     let switched = record_surface_conversation_state(
         &state_dir,
-        &cmux_1,
+        &tmux_1,
         ws_a.path(),
         "conv-a-2",
         None,
@@ -275,7 +266,7 @@ fn surface_state_persists_with_owner_only_permissions_and_scopes_by_surface_and_
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries.len(), 1);
-    assert!(entries[0].starts_with("cmux_surface_1-"));
+    assert!(entries[0].starts_with("tmux__1-"));
     assert!(entries[0].ends_with(".json"));
 
     #[cfg(unix)]
@@ -416,22 +407,22 @@ fn conversation_and_surface_state_preserve_legacy_json_compatibility() {
     assert_eq!(parsed_blank.session_id, None);
     assert_eq!(parsed_blank.session_secret, None);
 
-    // SurfaceKey preserves exact "cmux:..." / "tmux:..." wire representation.
+    // SurfaceKey preserves exact "tmux:..." wire representation.
     let legacy_surface_json = r#"{
         "conversation_id": "conv-surf-1",
         "session_id": "agy-surf",
         "cwd": "/repo",
-        "surface_key": "cmux:surface:42",
+        "surface_key": "tmux:%42",
         "updated_at_ms": 5000
     }"#;
     let parsed_surface: AntigravitySurfaceState =
         serde_json::from_str(legacy_surface_json).unwrap();
     assert_eq!(
         parsed_surface.surface_key,
-        SurfaceKey::Cmux("surface:42".to_owned())
+        SurfaceKey::Tmux("%42".to_owned())
     );
     let serialized_surface: serde_json::Value = serde_json::to_value(&parsed_surface).unwrap();
-    assert_eq!(serialized_surface["surface_key"], "cmux:surface:42");
+    assert_eq!(serialized_surface["surface_key"], "tmux:%42");
 
     let tmux_key = SurfaceKey::Tmux("%7".to_owned());
     assert_eq!(serde_json::to_string(&tmux_key).unwrap(), "\"tmux:%7\"");
@@ -440,7 +431,7 @@ fn conversation_and_surface_state_preserve_legacy_json_compatibility() {
         tmux_key
     );
     assert!(serde_json::from_str::<SurfaceKey>("\"unknown:1\"").is_err());
-    assert!(serde_json::from_str::<SurfaceKey>("\"cmux:   \"").is_err());
+    assert!(serde_json::from_str::<SurfaceKey>("\"tmux:   \"").is_err());
 }
 
 #[test]
@@ -586,13 +577,6 @@ fn transcript_tail_and_step_dedupe_suppress_non_user_wakeups_and_allow_new_user_
 
 #[test]
 fn surface_key_maps_to_safe_pane_metadata_entries() {
-    let cmux = SurfaceKey::Cmux("surface:42".to_owned());
-    assert_eq!(cmux.metadata_entry(), ("cmux_pane", "surface:42"));
-    assert_eq!(
-        cmux.to_metadata(),
-        BTreeMap::from([("cmux_pane".to_owned(), "surface:42".to_owned())])
-    );
-
     let tmux = SurfaceKey::Tmux("%7".to_owned());
     assert_eq!(tmux.metadata_entry(), ("tmux_pane", "%7"));
     assert_eq!(

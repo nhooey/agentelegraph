@@ -3,16 +3,9 @@ use std::process::Command;
 use tokio::process::Command as TokioCommand;
 
 /// Multiplexer environment variables scrubbed from spawned `agentelegraph` test
-/// processes so running `cargo test` inside a live `cmux` or `tmux` session never
-/// renames or mutates the developer's active tab or window via `sync_mux_title`.
-pub(crate) const SCRUBBED_MUX_ENV_VARS: [&str; 6] = [
-    "CMUX_SURFACE_ID",
-    "CMUX_WORKSPACE_ID",
-    "CMUX_TAB_ID",
-    "CMUX_SOCKET_PATH",
-    "TMUX",
-    "TMUX_PANE",
-];
+/// processes so running `cargo test` inside a live `tmux` session never
+/// renames or mutates the developer's active window via `sync_mux_title`.
+pub(crate) const SCRUBBED_MUX_ENV_VARS: [&str; 2] = ["TMUX", "TMUX_PANE"];
 
 pub(crate) const ENV_LAUNCH_SYNC_MUX_TITLE: &str = "AGENTELEGRAPH__LAUNCH__SYNC_MUX_TITLE";
 
@@ -20,7 +13,7 @@ pub(crate) fn broker_bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agentelegraph")
 }
 
-/// Scrubs live multiplexer environment variables (`CMUX_*`, `TMUX*`) and disables
+/// Scrubs live multiplexer environment variables (`TMUX*`) and disables
 /// `launch.sync_mux_title` on a synchronous [`Command`].
 pub(crate) fn scrub_mux_env(cmd: &mut Command) -> &mut Command {
     for key in SCRUBBED_MUX_ENV_VARS {
@@ -29,7 +22,7 @@ pub(crate) fn scrub_mux_env(cmd: &mut Command) -> &mut Command {
     cmd.env(ENV_LAUNCH_SYNC_MUX_TITLE, "false")
 }
 
-/// Scrubs live multiplexer environment variables (`CMUX_*`, `TMUX*`) and disables
+/// Scrubs live multiplexer environment variables (`TMUX*`) and disables
 /// `launch.sync_mux_title` on an async [`TokioCommand`].
 pub(crate) fn scrub_mux_env_tokio(cmd: &mut TokioCommand) -> &mut TokioCommand {
     for key in SCRUBBED_MUX_ENV_VARS {

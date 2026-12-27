@@ -17,7 +17,7 @@ All out-of-process plugins communicate with the host over **newline-delimited JS
 
 - **Memory safety and ABI stability:** `agentelegraph` enforces `#![forbid(unsafe_code)]` and avoids coupling plugins to a specific Rust compiler ABI.
 - **Multi-language portability:** plugins can be implemented in Rust, Clojure, Babashka, TypeScript, Go, or POSIX `sh`, and external plugins survive any host rewrite between Rust, Clojure, and Babashka without modification.
-- **Local resource access:** plugins retain direct access to local CLIs (`cmux`, `tmux`), Unix domain sockets, and embedded database files (such as LMDB, Datalevin, or Datahike) without custom sandbox escape hatches.
+- **Local resource access:** plugins retain direct access to local CLIs (`tmux`), Unix domain sockets, and embedded database files (such as LMDB, Datalevin, or Datahike) without custom sandbox escape hatches.
 - **Process isolation:** plugin crashes are isolated from the host process and pipe lifetimes bind child processes naturally to their parent.
 
 ## Wire conventions
@@ -89,8 +89,8 @@ If the host receives a `protocol_version` that does not match its expected versi
 **Example:**
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"host_version":"0.1.0","mode":"one-shot","options":{"sync_workspace":false}}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"cmux-plugin","version":"0.1.0","capabilities":{"multiplexer":{"detect":true,"set_title":true,"notify":false,"status_badge":false}}}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"host_version":"0.1.0","mode":"one-shot","options":{}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"tmux-plugin","version":"0.1.0","capabilities":{"multiplexer":{"detect":true,"set_title":true,"notify":false,"status_badge":false}}}}
 ```
 
 ### `health_check`
@@ -219,7 +219,7 @@ Every structured plugin error uses `error.data.kind` so hosts can preserve exact
 ```json
 {"jsonrpc":"2.0","id":4,"error":{"code":-32010,"message":"target session \"peer-missing\" is not registered","data":{"kind":"domain","variant":"UnknownTargetSession","target":"peer-missing"}}}
 {"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"database is locked","data":{"kind":"storage","retryable":true,"message":"database is locked"}}}
-{"jsonrpc":"2.0","id":6,"error":{"code":-32030,"message":"cmux binary not found","data":{"kind":"multiplexer","retryable":false,"message":"cmux binary not found"}}}
+{"jsonrpc":"2.0","id":6,"error":{"code":-32030,"message":"tmux binary not found","data":{"kind":"multiplexer","retryable":false,"message":"tmux binary not found"}}}
 {"jsonrpc":"2.0","id":7,"error":{"code":-32040,"message":"invalid option: sync_workspace","data":{"kind":"plugin","retryable":false,"message":"invalid option: sync_workspace","code":"INVALID_OPTIONS"}}}
 ```
 
@@ -227,7 +227,7 @@ Every structured plugin error uses `error.data.kind` so hosts can preserve exact
 
 ### Environment inheritance and `stderr` forwarding
 
-- Spawned plugins inherit the host environment (including `HOME`, `XDG_DATA_HOME`, `CMUX_SURFACE_ID`, and `TMUX`) overlaid with any plugin-specific `env` entries.
+- Spawned plugins inherit the host environment (including `HOME`, `XDG_DATA_HOME`, `TMUX`, and `TMUX_PANE`) overlaid with any plugin-specific `env` entries.
 - The host continuously drains child `stderr` asynchronously and logs non-empty lines under tracing target `agentelegraph::plugin` tagged with the plugin alias and capability domain without blocking `stdout` NDJSON parsing.
 
 ### Request timeouts and framing corruption recovery

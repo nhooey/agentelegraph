@@ -927,19 +927,15 @@ fn propagate_mux_pane_env_appends_missing_safe_keys_without_duplicating_existing
         &[],
         None,
     );
-    let overrides = vec![
-        (ENV_CMUX_SURFACE_ID.to_owned(), "surface:9".to_owned()),
-        (ENV_TMUX_PANE.to_owned(), "%2".to_owned()),
-    ];
+    let overrides = vec![(ENV_TMUX_PANE.to_owned(), "%2".to_owned())];
     spec.propagate_mux_pane_env(&overrides);
-    spec.propagate_mux_pane_env(&[(ENV_CMUX_SURFACE_ID.to_owned(), "surface:other".to_owned())]);
+    spec.propagate_mux_pane_env(&[(ENV_TMUX_PANE.to_owned(), "%9".to_owned())]);
 
     assert_eq!(
         spec.env,
         vec![
             (ENV_LAUNCH_MODE.to_owned(), "on-demand".to_owned()),
             (ENV_LAUNCH_NAME.to_owned(), "mux-peer".to_owned()),
-            (ENV_CMUX_SURFACE_ID.to_owned(), "surface:9".to_owned()),
             (ENV_TMUX_PANE.to_owned(), "%2".to_owned()),
         ]
     );

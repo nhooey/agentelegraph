@@ -80,7 +80,6 @@ let
               syncTitle = false;
               order = [
                 "demo"
-                "cmux"
                 "tmux"
               ];
               plugins.demo = {

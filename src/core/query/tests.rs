@@ -402,7 +402,7 @@ fn session_selector_conversation_id_exact_and_glob_matching_excludes_none() {
         95_000,
     );
     with_conv.conversation_id = Some("conv-alpha-[1]".to_owned());
-    with_conv.metadata = BTreeMap::from([("cmux_pane".to_owned(), "surface:1".to_owned())]);
+    with_conv.metadata = BTreeMap::from([("tmux_pane".to_owned(), "%1".to_owned())]);
 
     let mut other_conv = peer(
         "peer-b",
@@ -458,8 +458,8 @@ fn session_selector_conversation_id_exact_and_glob_matching_excludes_none() {
     let row_none = SessionQueryRow::from_peer(no_conv.clone(), RecipientStatus::Listening);
     assert_eq!(row_with.conversation_id.as_deref(), Some("conv-alpha-[1]"));
     assert_eq!(
-        row_with.metadata.get("cmux_pane").map(String::as_str),
-        Some("surface:1")
+        row_with.metadata.get("tmux_pane").map(String::as_str),
+        Some("%1")
     );
     assert!(exact.matches_row(&row_with, Some(now), None, false));
     assert!(!star.matches_row(&row_none, Some(now), None, false));
@@ -470,7 +470,7 @@ fn session_selector_conversation_id_exact_and_glob_matching_excludes_none() {
     assert!(none_json.get("metadata").is_none());
     let with_json = serde_json::to_value(&row_with).unwrap();
     assert_eq!(with_json["conversation_id"], "conv-alpha-[1]");
-    assert_eq!(with_json["metadata"]["cmux_pane"], "surface:1");
+    assert_eq!(with_json["metadata"]["tmux_pane"], "%1");
 }
 
 #[test]

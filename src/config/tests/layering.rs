@@ -5,8 +5,7 @@ use super::super::*;
 
 #[test]
 fn sparse_user_env_and_flags_merge_with_precedence() {
-    let user_yaml =
-        "server:\n  host: \"::1\"\n  port: 8111\nlaunch:\n  sync_cmux_workspace: true\n";
+    let user_yaml = "server:\n  host: \"::1\"\n  port: 8111\nlaunch:\n  hook_pre_register: false\n";
     let env = BTreeMap::from([
         (
             "AGENTELEGRAPH__LOGGING__LEVEL".to_owned(),
@@ -51,7 +50,7 @@ fn sparse_user_env_and_flags_merge_with_precedence() {
     assert!(!effective.config.launch.sync_mux_title);
     assert!(!effective.config.plugins.multiplexer.sync_title);
     // User beats defaults.
-    assert!(effective.config.launch.sync_cmux_workspace);
+    assert!(!effective.config.launch.hook_pre_register);
     // Unset keys keep defaults.
     assert_eq!(effective.config.sessions.ttl_seconds, 3600);
 }
@@ -176,7 +175,7 @@ plugins:
             sync_mode: "safe"
             retries: 3
   multiplexer:
-    order: [zellij, cmux, tmux]
+    order: [zellij, tmux]
     plugins:
       zellij:
         kind: external
@@ -200,7 +199,7 @@ plugins:
           tuning:
             retries: 5
   multiplexer:
-    order: [cmux, zellij]
+    order: [tmux, zellij]
     plugins:
       zellij:
         options:
@@ -267,7 +266,7 @@ plugins:
     // List `order` is replaced whole by user config while bundled + system plugins remain.
     assert_eq!(
         effective.config.plugins.multiplexer.order,
-        vec!["cmux".to_owned(), "zellij".to_owned()]
+        vec!["tmux".to_owned(), "zellij".to_owned()]
     );
     assert!(
         effective

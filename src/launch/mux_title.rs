@@ -1,33 +1,25 @@
 //! Best-effort multiplexer and terminal tab-title synchronization.
 //!
 //! Priority order:
-//! 1. `cmux` (`$CMUX_SURFACE_ID` set): `cmux rename-tab --surface <id> -- <title>`, plus
-//!    `cmux rename-workspace -- <title>` only when `sync_cmux_workspace` is explicitly enabled.
-//! 2. `tmux` (`$TMUX` set, no `$CMUX_SURFACE_ID`): `tmux rename-window -t <TMUX_PANE> -- <title>`
+//! 1. `tmux` (`$TMUX` set): `tmux rename-window -t <TMUX_PANE> -- <title>`
 //!    when `$TMUX_PANE` is set, or `tmux rename-window -- <title>` otherwise.
-//! 3. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
+//! 2. Standalone terminal fallback: OSC 2 (`\x1b]2;<title>\x07`) written to `/dev/tty`.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::config::{FlagOverrides, LaunchConfig, load_from_environment};
 
-/// Environment variable identifying the active `cmux` surface (tab/pane).
-pub const ENV_CMUX_SURFACE_ID: &str = "CMUX_SURFACE_ID";
-/// Environment variable overriding the `cmux` control socket path.
-pub const ENV_CMUX_SOCKET_PATH: &str = "CMUX_SOCKET_PATH";
 /// Environment variable set inside a `tmux` session.
 pub const ENV_TMUX: &str = "TMUX";
 /// Environment variable identifying the active `tmux` pane (e.g. `%0`).
 pub const ENV_TMUX_PANE: &str = "TMUX_PANE";
-/// Default wall-clock budget for each best-effort `cmux`/`tmux` title-sync subprocess.
+/// Default wall-clock budget for each best-effort `tmux` title-sync subprocess.
 pub const DEFAULT_MUX_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 const MUX_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Snapshot of multiplexer environment variables used to choose a title-sync target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MuxEnv {
-    pub cmux_surface_id: Option<String>,
     pub tmux: Option<String>,
     pub tmux_pane: Option<String>,
 }
@@ -45,7 +37,6 @@ impl MuxEnv {
                 .filter(|value| !value.is_empty())
         };
         Self {
-            cmux_surface_id: read(ENV_CMUX_SURFACE_ID),
             tmux: read(ENV_TMUX),
             tmux_pane: read(ENV_TMUX_PANE),
         }
@@ -62,14 +53,12 @@ impl MuxEnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxTitleOptions {
     pub sync_mux_title: bool,
-    pub sync_cmux_workspace: bool,
 }
 
 impl Default for MuxTitleOptions {
     fn default() -> Self {
         Self {
             sync_mux_title: true,
-            sync_cmux_workspace: false,
         }
     }
 }
@@ -78,7 +67,6 @@ impl From<&LaunchConfig> for MuxTitleOptions {
     fn from(config: &LaunchConfig) -> Self {
         Self {
             sync_mux_title: config.sync_mux_title,
-            sync_cmux_workspace: config.sync_cmux_workspace,
         }
     }
 }
@@ -122,40 +110,6 @@ pub fn plan_mux_title_sync(
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return None;
-    }
-
-    if let Some(surface_id) = env
-        .cmux_surface_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let rename_tab = MuxCommand {
-            program: "cmux".to_owned(),
-            args: vec![
-                "rename-tab".to_owned(),
-                "--surface".to_owned(),
-                surface_id.to_owned(),
-                "--".to_owned(),
-                trimmed.to_owned(),
-            ],
-        };
-        let commands = if options.sync_cmux_workspace {
-            vec![
-                rename_tab,
-                MuxCommand {
-                    program: "cmux".to_owned(),
-                    args: vec![
-                        "rename-workspace".to_owned(),
-                        "--".to_owned(),
-                        trimmed.to_owned(),
-                    ],
-                },
-            ]
-        } else {
-            vec![rename_tab]
-        };
-        return Some(MuxTitleAction::RunCommands(commands));
     }
 
     if env
@@ -238,7 +192,7 @@ pub fn apply_mux_title_action<S: MuxTitleSink>(action: &MuxTitleAction, sink: &m
     }
 }
 
-/// Production [`MuxTitleSink`] that runs `cmux`/`tmux` with null stdio under a bounded
+/// Production [`MuxTitleSink`] that runs `tmux` with null stdio under a bounded
 /// wall-clock timeout or writes OSC 2 sequences to `/dev/tty`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemMuxTitleSink {
@@ -267,39 +221,8 @@ impl SystemMuxTitleSink {
     }
 }
 
-/// Resolves the `cmux` Unix socket path from `CMUX_SOCKET_PATH`, falling back to
-/// `$XDG_STATE_HOME/cmux/cmux.sock` and then `$HOME/.local/state/cmux/cmux.sock`.
-#[must_use]
-pub fn resolve_cmux_socket_path<F>(lookup: F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let non_empty = |key: &str| {
-        lookup(key)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
-    if let Some(explicit) = non_empty(ENV_CMUX_SOCKET_PATH) {
-        return Some(PathBuf::from(explicit));
-    }
-    if let Some(xdg_state) = non_empty("XDG_STATE_HOME") {
-        return Some(PathBuf::from(xdg_state).join("cmux/cmux.sock"));
-    }
-    non_empty("HOME").map(|home| PathBuf::from(home).join(".local/state/cmux/cmux.sock"))
-}
-
 impl MuxTitleSink for SystemMuxTitleSink {
     fn run_command(&mut self, command: &MuxCommand) -> Result<(), std::io::Error> {
-        if command.program == "cmux"
-            && let Some(socket_path) = resolve_cmux_socket_path(|key| std::env::var(key).ok())
-            && !socket_path.exists()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("cmux socket not found at {}", socket_path.display()),
-            ));
-        }
-
         let mut child = std::process::Command::new(&command.program)
             .args(&command.args)
             .stdin(std::process::Stdio::null())
@@ -392,16 +315,6 @@ async fn run_command_async(
     command: &MuxCommand,
     command_timeout: Duration,
 ) -> Result<(), std::io::Error> {
-    if command.program == "cmux"
-        && let Some(socket_path) = resolve_cmux_socket_path(|key| std::env::var(key).ok())
-        && !tokio::fs::try_exists(&socket_path).await.unwrap_or(false)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("cmux socket not found at {}", socket_path.display()),
-        ));
-    }
-
     let mut child = tokio::process::Command::new(&command.program)
         .args(&command.args)
         .stdin(std::process::Stdio::null())
@@ -550,30 +463,10 @@ mod tests {
     }
 
     #[test]
-    fn precedence_prefers_cmux_over_tmux_over_osc2() {
-        let both_env = MuxEnv {
-            cmux_surface_id: Some("surface-42".to_owned()),
-            tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
-            tmux_pane: Some("%7".to_owned()),
-        };
-        assert_eq!(
-            plan_mux_title_sync("agentelegraph: ux", &both_env, MuxTitleOptions::default()),
-            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
-                program: "cmux".to_owned(),
-                args: vec![
-                    "rename-tab".to_owned(),
-                    "--surface".to_owned(),
-                    "surface-42".to_owned(),
-                    "--".to_owned(),
-                    "agentelegraph: ux".to_owned(),
-                ],
-            }]))
-        );
-
+    fn precedence_prefers_tmux_over_osc2() {
         let tmux_with_pane = MuxEnv {
             tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
             tmux_pane: Some("%7".to_owned()),
-            ..MuxEnv::default()
         };
         assert_eq!(
             plan_mux_title_sync(
@@ -626,18 +519,11 @@ mod tests {
     fn sync_mux_title_false_is_a_noop_across_all_environments() {
         let disabled = MuxTitleOptions {
             sync_mux_title: false,
-            sync_cmux_workspace: true,
         };
         for env in [
             MuxEnv {
-                cmux_surface_id: Some("surface-1".to_owned()),
-                tmux: Some("/tmp/tmux".to_owned()),
-                ..MuxEnv::default()
-            },
-            MuxEnv {
                 tmux: Some("/tmp/tmux".to_owned()),
                 tmux_pane: Some("%1".to_owned()),
-                ..MuxEnv::default()
             },
             MuxEnv::default(),
         ] {
@@ -649,110 +535,12 @@ mod tests {
     }
 
     #[test]
-    fn cmux_workspace_rename_is_only_emitted_when_opted_in() {
-        let cmux_env = MuxEnv {
-            cmux_surface_id: Some("surf-7".to_owned()),
-            ..MuxEnv::default()
-        };
-
-        let safe_default = plan_mux_title_sync(
-            "agentelegraph: naming",
-            &cmux_env,
-            MuxTitleOptions {
-                sync_mux_title: true,
-                sync_cmux_workspace: false,
-            },
-        );
-        assert_eq!(
-            safe_default,
-            Some(MuxTitleAction::RunCommands(vec![MuxCommand {
-                program: "cmux".to_owned(),
-                args: vec![
-                    "rename-tab".to_owned(),
-                    "--surface".to_owned(),
-                    "surf-7".to_owned(),
-                    "--".to_owned(),
-                    "agentelegraph: naming".to_owned(),
-                ],
-            }]))
-        );
-
-        let opted_in = plan_mux_title_sync(
-            "agentelegraph: naming",
-            &cmux_env,
-            MuxTitleOptions {
-                sync_mux_title: true,
-                sync_cmux_workspace: true,
-            },
-        );
-        assert_eq!(
-            opted_in,
-            Some(MuxTitleAction::RunCommands(vec![
-                MuxCommand {
-                    program: "cmux".to_owned(),
-                    args: vec![
-                        "rename-tab".to_owned(),
-                        "--surface".to_owned(),
-                        "surf-7".to_owned(),
-                        "--".to_owned(),
-                        "agentelegraph: naming".to_owned(),
-                    ],
-                },
-                MuxCommand {
-                    program: "cmux".to_owned(),
-                    args: vec![
-                        "rename-workspace".to_owned(),
-                        "--".to_owned(),
-                        "agentelegraph: naming".to_owned(),
-                    ],
-                },
-            ]))
-        );
-    }
-
-    #[test]
-    fn leading_dash_titles_are_separated_by_double_dash_for_tmux_and_cmux() {
+    fn leading_dash_titles_are_separated_by_double_dash_for_tmux() {
         let title = "-t injected --flag";
-
-        let cmux_env = MuxEnv {
-            cmux_surface_id: Some("surf-dash".to_owned()),
-            ..MuxEnv::default()
-        };
-        assert_eq!(
-            plan_mux_title_sync(
-                title,
-                &cmux_env,
-                MuxTitleOptions {
-                    sync_mux_title: true,
-                    sync_cmux_workspace: true,
-                },
-            ),
-            Some(MuxTitleAction::RunCommands(vec![
-                MuxCommand {
-                    program: "cmux".to_owned(),
-                    args: vec![
-                        "rename-tab".to_owned(),
-                        "--surface".to_owned(),
-                        "surf-dash".to_owned(),
-                        "--".to_owned(),
-                        title.to_owned(),
-                    ],
-                },
-                MuxCommand {
-                    program: "cmux".to_owned(),
-                    args: vec![
-                        "rename-workspace".to_owned(),
-                        "--".to_owned(),
-                        title.to_owned(),
-                    ],
-                },
-            ]))
-        );
 
         let tmux_pane_env = MuxEnv {
             tmux: Some("/tmp/tmux-1000/default,123,0".to_owned()),
             tmux_pane: Some("%42".to_owned()),
-            ..MuxEnv::default()
         };
         assert_eq!(
             plan_mux_title_sync(title, &tmux_pane_env, MuxTitleOptions::default()),
@@ -771,23 +559,29 @@ mod tests {
 
     #[test]
     fn best_effort_execution_ignores_command_and_tty_errors_and_continues_remaining_commands() {
-        let cmux_env = MuxEnv {
-            cmux_surface_id: Some("surf-9".to_owned()),
-            ..MuxEnv::default()
-        };
         let mut failing_cmd_sink = RecordingSink {
             fail_commands: true,
             ..RecordingSink::default()
         };
-        sync_mux_title_with(
-            "peer-a",
-            &cmux_env,
-            MuxTitleOptions {
-                sync_mux_title: true,
-                sync_cmux_workspace: true,
+        let multi_cmd = MuxTitleAction::RunCommands(vec![
+            MuxCommand {
+                program: "tmux".to_owned(),
+                args: vec![
+                    "rename-window".to_owned(),
+                    "--".to_owned(),
+                    "peer-a".to_owned(),
+                ],
             },
-            &mut failing_cmd_sink,
-        );
+            MuxCommand {
+                program: "tmux".to_owned(),
+                args: vec![
+                    "rename-window".to_owned(),
+                    "--".to_owned(),
+                    "peer-b".to_owned(),
+                ],
+            },
+        ]);
+        apply_mux_title_action(&multi_cmd, &mut failing_cmd_sink);
         assert_eq!(failing_cmd_sink.commands.len(), 2);
 
         let mut failing_osc_sink = RecordingSink {
@@ -819,7 +613,6 @@ mod tests {
     #[test]
     fn mux_env_from_lookup_trims_and_ignores_blank_values() {
         let vars = BTreeMap::from([
-            (ENV_CMUX_SURFACE_ID, "  surface-5  ".to_owned()),
             (ENV_TMUX, "   ".to_owned()),
             (ENV_TMUX_PANE, "  %12  ".to_owned()),
         ]);
@@ -827,7 +620,6 @@ mod tests {
         assert_eq!(
             env,
             MuxEnv {
-                cmux_surface_id: Some("surface-5".to_owned()),
                 tmux: None,
                 tmux_pane: Some("%12".to_owned()),
             }
@@ -911,35 +703,5 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "expected bounded timeout, took {elapsed:?}"
         );
-    }
-
-    #[test]
-    fn resolve_cmux_socket_path_follows_explicit_xdg_and_home_precedence() {
-        let explicit = BTreeMap::from([
-            (ENV_CMUX_SOCKET_PATH, " /tmp/custom-cmux.sock ".to_owned()),
-            ("XDG_STATE_HOME", "/tmp/state".to_owned()),
-            ("HOME", "/tmp/home".to_owned()),
-        ]);
-        assert_eq!(
-            resolve_cmux_socket_path(|k| explicit.get(k).cloned()),
-            Some(PathBuf::from("/tmp/custom-cmux.sock"))
-        );
-
-        let xdg = BTreeMap::from([
-            ("XDG_STATE_HOME", "/tmp/state".to_owned()),
-            ("HOME", "/tmp/home".to_owned()),
-        ]);
-        assert_eq!(
-            resolve_cmux_socket_path(|k| xdg.get(k).cloned()),
-            Some(PathBuf::from("/tmp/state/cmux/cmux.sock"))
-        );
-
-        let home_only = BTreeMap::from([("HOME", "/tmp/home".to_owned())]);
-        assert_eq!(
-            resolve_cmux_socket_path(|k| home_only.get(k).cloned()),
-            Some(PathBuf::from("/tmp/home/.local/state/cmux/cmux.sock"))
-        );
-
-        assert_eq!(resolve_cmux_socket_path(|_| None), None);
     }
 }

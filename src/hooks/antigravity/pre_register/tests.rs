@@ -1191,9 +1191,8 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
         launch_mode: Some("listen"),
         conversation_id: Some("conv-env-preferred"),
         metadata: BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:11".to_owned()),
-            ("cmux_workspace".to_owned(), "ws-main".to_owned()),
             ("tmux_pane".to_owned(), "%3".to_owned()),
+            ("window_name".to_owned(), "ws-main".to_owned()),
             // Secret-like keys must NEVER leak into session metadata.
             ("session_secret".to_owned(), "sec-leak".to_owned()),
             ("ANTIGRAVITY_CSRF_TOKEN".to_owned(), "csrf-leak".to_owned()),
@@ -1208,7 +1207,7 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
         "tool_input": {
             "session_id": "agy-meta",
             "metadata": {
-                "cmux_pane": "surface:explicit",
+                "tmux_pane": "%explicit",
                 "role": "worker"
             }
         }
@@ -1227,9 +1226,8 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
                 "mode": "listen",
                 "conversation_id": "conv-payload-preferred",
                 "metadata": {
-                    "cmux_pane": "surface:explicit",
-                    "cmux_workspace": "ws-main",
-                    "tmux_pane": "%3",
+                    "tmux_pane": "%explicit",
+                    "window_name": "ws-main",
                     "role": "worker"
                 }
             }
@@ -1259,7 +1257,7 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
         launch_mode: None,
         conversation_id: Some("   "),
         metadata: BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:22".to_owned()),
+            ("tmux_pane".to_owned(), "%22".to_owned()),
             (
                 "ANTIGRAVITY_CSRF_TOKEN".to_owned(),
                 "csrf-secret".to_owned(),
@@ -1300,7 +1298,7 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
                     "vendor": "antigravity",
                     "conversation_id": "conv-from-payload",
                     "metadata": {
-                        "cmux_pane": "surface:22"
+                        "tmux_pane": "%22"
                     }
                 }
             }
@@ -1320,7 +1318,7 @@ fn decide_pre_register_injects_conversation_id_and_safe_mux_metadata_across_both
                     "vendor": "antigravity",
                     "conversation_id": "conv-user-supplied",
                     "metadata": {
-                        "cmux_pane": "surface:user"
+                        "tmux_pane": "%user"
                     }
                 }
             }

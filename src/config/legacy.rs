@@ -6,9 +6,7 @@
 
 use cli_plugin_config::Loaded;
 
-use super::model::{
-    AppConfig, ConfigWarning, FlagOverrides, MultiplexerPluginConfig, StorageBackendConfig,
-};
+use super::model::{AppConfig, ConfigWarning, FlagOverrides, StorageBackendConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LayerRank {
@@ -24,8 +22,7 @@ enum LegacyField {
     StorageDbPath,
     StorageBusyTimeoutMs,
     StorageSynchronous,
-    LaunchSyncMuxTitle,
-    LaunchSyncCmuxWorkspace,
+    LaunchSyncTitle,
 }
 
 impl LegacyField {
@@ -61,14 +58,9 @@ const LEGACY_KEY_MAPPINGS: &[LegacyKeyMapping] = &[
         canonical_path: "plugins.storage.backends.sqlite.options.synchronous",
     },
     LegacyKeyMapping {
-        field: LegacyField::LaunchSyncMuxTitle,
+        field: LegacyField::LaunchSyncTitle,
         legacy_path: "launch.sync_mux_title",
         canonical_path: "plugins.multiplexer.sync_title",
-    },
-    LegacyKeyMapping {
-        field: LegacyField::LaunchSyncCmuxWorkspace,
-        legacy_path: "launch.sync_cmux_workspace",
-        canonical_path: "plugins.multiplexer.plugins.cmux.options.sync_workspace",
     },
 ];
 
@@ -210,19 +202,8 @@ fn apply_legacy_to_canonical(config: &mut AppConfig, field: LegacyField) -> Opti
                 ),
             }
         }
-        LegacyField::LaunchSyncMuxTitle => {
+        LegacyField::LaunchSyncTitle => {
             config.plugins.multiplexer.sync_title = config.launch.sync_mux_title;
-            None
-        }
-        LegacyField::LaunchSyncCmuxWorkspace => {
-            if let Some(MultiplexerPluginConfig::External(ext)) =
-                config.plugins.multiplexer.plugins.get_mut("cmux")
-            {
-                ext.options.insert(
-                    "sync_workspace".to_owned(),
-                    serde_json::Value::Bool(config.launch.sync_cmux_workspace),
-                );
-            }
             None
         }
     }
@@ -266,17 +247,8 @@ fn apply_canonical_to_legacy(config: &mut AppConfig, field: LegacyField, flags: 
                 config.storage.synchronous = options.synchronous;
             }
         }
-        LegacyField::LaunchSyncMuxTitle => {
+        LegacyField::LaunchSyncTitle => {
             config.launch.sync_mux_title = config.plugins.multiplexer.sync_title;
-        }
-        LegacyField::LaunchSyncCmuxWorkspace => {
-            if let Some(MultiplexerPluginConfig::External(ext)) =
-                config.plugins.multiplexer.plugins.get("cmux")
-                && let Some(serde_json::Value::Bool(sync_workspace)) =
-                    ext.options.get("sync_workspace")
-            {
-                config.launch.sync_cmux_workspace = *sync_workspace;
-            }
         }
     }
 }

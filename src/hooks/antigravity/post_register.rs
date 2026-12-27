@@ -387,7 +387,7 @@ mod tests {
         })
         .to_string();
 
-        let surface_key = SurfaceKey::Cmux("surface:99".to_owned());
+        let surface_key = SurfaceKey::Tmux("%99".to_owned());
         let outcome = evaluate_post_register_with_surface(
             &payload,
             Some(state_dir.path()),

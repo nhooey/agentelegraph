@@ -1244,7 +1244,7 @@ mod prop_tests {
     fn resolve_session_attributes_handles_create_refresh_merge_and_reclaim_reset() {
         let existing_meta = BTreeMap::from([
             ("transcript_path".to_owned(), "/tmp/a.jsonl".to_owned()),
-            ("cmux_pane".to_owned(), "pane-1".to_owned()),
+            ("tmux_pane".to_owned(), "%1".to_owned()),
         ]);
 
         // Created / reclaimed strictly uses incoming values even when existing state is present.
@@ -1284,7 +1284,7 @@ mod prop_tests {
 
         // Refresh supplying conversation_id and partial metadata updates + merges cleanly.
         let update_meta = BTreeMap::from([
-            ("cmux_pane".to_owned(), "pane-2".to_owned()),
+            ("tmux_pane".to_owned(), "%2".to_owned()),
             ("model".to_owned(), "claude".to_owned()),
         ]);
         assert_eq!(
@@ -1298,8 +1298,8 @@ mod prop_tests {
             Ok((
                 Some("conv-updated".to_owned()),
                 BTreeMap::from([
-                    ("cmux_pane".to_owned(), "pane-2".to_owned()),
                     ("model".to_owned(), "claude".to_owned()),
+                    ("tmux_pane".to_owned(), "%2".to_owned()),
                     ("transcript_path".to_owned(), "/tmp/a.jsonl".to_owned()),
                 ]),
             ))
@@ -1353,7 +1353,7 @@ mod prop_tests {
             workspace: "/repo".to_owned(),
             description: Some("worker".to_owned()),
             conversation_id: Some("conv-42".to_owned()),
-            metadata: BTreeMap::from([("cmux_pane".to_owned(), "surface:9".to_owned())]),
+            metadata: BTreeMap::from([("tmux_pane".to_owned(), "%9".to_owned())]),
             supports_claude_channel: false,
             mode: RegisterMode::OnDemand,
             registered_at: now,
@@ -1362,7 +1362,7 @@ mod prop_tests {
         };
         let pop_json = serde_json::to_value(&populated_peer).unwrap();
         assert_eq!(pop_json["conversation_id"], "conv-42");
-        assert_eq!(pop_json["metadata"]["cmux_pane"], "surface:9");
+        assert_eq!(pop_json["metadata"]["tmux_pane"], "%9");
         assert_eq!(
             serde_json::from_value::<PeerSummary>(pop_json).unwrap(),
             populated_peer

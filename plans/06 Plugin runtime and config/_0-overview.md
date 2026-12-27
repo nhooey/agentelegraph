@@ -17,7 +17,7 @@ Persistence in `agentelegraph` stays in-process (`SqliteStore` and test `InMemor
 
 ## Non-goals
 
-- Multiplexer-specific `multiplexer/*` RPCs, bundled `cmux`/`tmux` extraction, and multiplexer conformance checks belong to [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md).
+- Multiplexer-specific `multiplexer/*` RPCs, bundled `tmux` extraction, and multiplexer conformance checks belong to [Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md).
 - Storage-specific `storage/*` RPCs, async `StorageBackend` refactoring, `ExternalPluginStore`, storage conformance checks, and the external storage plugin authoring guide belong to [Storage plugins](../08%20Storage%20plugins/_0-overview.md).
 - Rewriting `agentelegraph` itself from Rust into Clojure or Babashka is out of scope, although the wire protocol, configuration schema, and Nix module foundation stay strictly host-language-agnostic (see [_1-decisions.md](_1-decisions.md)).
 - In-process Rust `cdylib` FFI loading (`dlopen`) and Wasm/Extism sandboxes are excluded because `agentelegraph` enforces `#![forbid(unsafe_code)]`, avoids Rust ABI coupling, requires multi-language plugins (Rust, Clojure, Babashka, TypeScript, shell), and needs local CLI, Unix-socket, and LMDB filesystem access (see [_1-decisions.md](_1-decisions.md)).

@@ -1,7 +1,7 @@
 ---
 state: proposed
 needs:
-  - bundled-cmux-and-tmux-plugins
+  - bundled-tmux-plugin
 touches:
   - src/plugins/conformance.rs
   - src/plugins/mod.rs
@@ -30,10 +30,10 @@ External multiplexer plugin authors have no standalone `agentelegraph` command t
   - `--env <KEY=VALUE>`: repeatable environment variable override for the spawned plugin process.
   - `--json`: machine-readable report listing plugin identity, negotiated capabilities, each check name, pass/fail/skip status, duration, and failure diagnostic.
 - Exit status is `0` when all applicable checks pass and non-zero when startup, `initialize`, any contract assertion, or clean shutdown fails.
-- `tests/plugin_conformance.rs` executes the suite in `cargo test` against the bundled `cmux` and `tmux` multiplexer plugins (under fake fixtures) and intentionally failing mock plugins.
+- `tests/plugin_conformance.rs` executes the suite in `cargo test` against the bundled `tmux` multiplexer plugin (under fake fixtures) and intentionally failing mock plugins.
 
 ## Transition
 
 - Create `src/plugins/conformance.rs` implementing the shared black-box conformance runner (core protocol checks plus multiplexer capability checks) and export `pub mod conformance;` from `src/plugins/mod.rs`.
 - Add `Command::Plugin` with `PluginSubcommand::Verify(PluginVerifyArgs)` to `src/cli/mod.rs` and implement `src/cli/config/plugin.rs` printing progressive human summaries or `--json` reports.
-- Create `tests/plugin_conformance.rs` running conformance and CLI verification tests against bundled `cmux`/`tmux` fixtures and mock multiplexer scripts.
+- Create `tests/plugin_conformance.rs` running conformance and CLI verification tests against bundled `tmux` fixtures and mock multiplexer scripts.

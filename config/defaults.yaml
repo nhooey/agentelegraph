@@ -99,10 +99,8 @@ launch:
   prompt_name: on-collision
   # Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.
   name_shorthand: true
-  # Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+  # Synchronizes `tmux` window title or OSC 2 terminal title with the resolved session name.
   sync_mux_title: true
-  # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
-  sync_cmux_workspace: false
   # Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
   hook_pre_register: true
 
@@ -146,29 +144,9 @@ plugins:
     # Fallback title mechanism when no configured multiplexer plugin matches (`osc2` or `none`).
     fallback: osc2
     # Ordered priority list of multiplexer plugin aliases tried during `detect`.
-    order: [cmux, tmux]
+    order: [tmux]
     # Named multiplexer plugin definitions keyed by alias.
     plugins:
-      # Bundled `cmux` multiplexer plugin.
-      cmux:
-        # Multiplexer plugin kind (`external` for stdio JSON-RPC plugins).
-        kind: external
-        # Executable name or path for the bundled `cmux` multiplexer plugin.
-        command: "agentelegraph-mux-cmux"
-        # Additional command-line arguments passed to the `cmux` plugin.
-        args: []
-        # Extra environment variables merged into the `cmux` plugin subprocess environment.
-        env: {}
-        # Per-invocation RPC timeout in milliseconds for one-shot `cmux` calls.
-        timeout_ms: 1000
-        # Startup policy (`eager` or `lazy`).
-        startup: lazy
-        # Restart policy (`on-failure` or `never`).
-        restart_policy: never
-        # Opaque plugin-specific options forwarded verbatim to `cmux` during `initialize`.
-        options:
-          # Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
-          sync_workspace: false
       # Bundled `tmux` multiplexer plugin.
       tmux:
         # Multiplexer plugin kind (`external` for stdio JSON-RPC plugins).

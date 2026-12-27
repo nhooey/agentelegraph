@@ -301,17 +301,17 @@ fn record_pty_exit_surface_mapping_persists_with_cached_or_fallback_session_id()
         1_000,
     ));
 
-    let cmux_77 = SurfaceKey::Cmux("surface:77".to_owned());
+    let tmux_77 = SurfaceKey::Tmux("%77".to_owned());
 
     // 2. With surface_key and no conversation cache, falls back to ctx.session_name.
     assert!(record_pty_exit_surface_mapping_with_state_dir(
         &ctx_named,
         "conv-exit-1",
-        Some(&cmux_77),
+        Some(&tmux_77),
         Some(state_dir.path()),
         2_000,
     ));
-    let rec = load_surface_conversation_state(state_dir.path(), &cmux_77, ws.path()).unwrap();
+    let rec = load_surface_conversation_state(state_dir.path(), &tmux_77, ws.path()).unwrap();
     assert_eq!(rec.conversation_id, "conv-exit-1");
     assert_eq!(
         rec.session_id.as_ref().map(SessionId::as_str),
@@ -330,11 +330,11 @@ fn record_pty_exit_surface_mapping_persists_with_cached_or_fallback_session_id()
     assert!(record_pty_exit_surface_mapping_with_state_dir(
         &ctx_named,
         "conv-exit-2",
-        Some(&cmux_77),
+        Some(&tmux_77),
         Some(state_dir.path()),
         3_000,
     ));
-    let rec2 = load_surface_conversation_state(state_dir.path(), &cmux_77, ws.path()).unwrap();
+    let rec2 = load_surface_conversation_state(state_dir.path(), &tmux_77, ws.path()).unwrap();
     assert_eq!(rec2.conversation_id, "conv-exit-2");
     assert_eq!(
         rec2.session_id.as_ref().map(SessionId::as_str),
@@ -507,7 +507,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     banner_tx.send("conv-resumed-title".to_owned()).unwrap();
     reader_done_tx.send(()).unwrap();
 
-    let drain_surface = SurfaceKey::Cmux("surface:drain-1".to_owned());
+    let drain_surface = SurfaceKey::Tmux("%drain-1".to_owned());
     let cancelled = drain_post_exit_banner(
         reader_done_rx,
         &mut banner_rx,
@@ -568,7 +568,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
 
     // When a named session already cancelled on SIGTERM before the banner arrived,
     // post-exit drain still records the surface mapping without re-cancelling waiters.
-    let drain_surface_2 = SurfaceKey::Cmux("surface:drain-2".to_owned());
+    let drain_surface_2 = SurfaceKey::Tmux("%drain-2".to_owned());
     let (banner_tx3, mut banner_rx3) = oneshot::channel::<String>();
     let (reader_done_tx3, reader_done_rx3) = oneshot::channel::<()>();
     banner_tx3.send("conv-resumed-title".to_owned()).unwrap();
@@ -614,7 +614,7 @@ async fn cancel_and_post_exit_drain_cancel_resumed_session_via_title_fallback() 
     while broker.active_waiter_count() < 2 {
         tokio::task::yield_now().await;
     }
-    let drain_surface_3 = SurfaceKey::Cmux("surface:drain-3".to_owned());
+    let drain_surface_3 = SurfaceKey::Tmux("%drain-3".to_owned());
     let (banner_tx4, mut banner_rx4) = oneshot::channel::<String>();
     let (reader_done_tx4, reader_done_rx4) = oneshot::channel::<()>();
     banner_tx4.send("conv-resumed-sigterm".to_owned()).unwrap();

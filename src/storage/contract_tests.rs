@@ -2812,7 +2812,7 @@ fn contract_session_conversation_id_and_metadata_parity<S: BrokerStore>(make_sto
     // 2. Fresh registration trims conversation_id, persists metadata, and returns both in get/list.
     let initial_meta = BTreeMap::from([
         ("transcript_path".to_owned(), "/tmp/t1.jsonl".to_owned()),
-        ("cmux_pane".to_owned(), "surface:10".to_owned()),
+        ("tmux_pane".to_owned(), "%10".to_owned()),
     ]);
     let created = store
         .register(RegisterInput {
@@ -2857,7 +2857,7 @@ fn contract_session_conversation_id_and_metadata_parity<S: BrokerStore>(make_sto
         .register(RegisterInput {
             conversation_id: Some("conv-updated-2".to_owned()),
             metadata: BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:20".to_owned()),
+                ("tmux_pane".to_owned(), "%20".to_owned()),
                 ("model".to_owned(), "gemini".to_owned()),
             ]),
             provided_secret: Some(sec("sec-meta")),
@@ -2865,8 +2865,8 @@ fn contract_session_conversation_id_and_metadata_parity<S: BrokerStore>(make_sto
         })
         .unwrap();
     let expected_merged = BTreeMap::from([
-        ("cmux_pane".to_owned(), "surface:20".to_owned()),
         ("model".to_owned(), "gemini".to_owned()),
+        ("tmux_pane".to_owned(), "%20".to_owned()),
         ("transcript_path".to_owned(), "/tmp/t1.jsonl".to_owned()),
     ]);
     assert_eq!(

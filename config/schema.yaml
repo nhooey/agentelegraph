@@ -145,11 +145,8 @@ $defs:
       prompt_name:
         description: Controls when `agentelegraph launch` prompts on `/dev/tty` for a session name.
         $ref: '#/$defs/PromptNamePolicy'
-      sync_cmux_workspace:
-        description: Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
-        type: boolean
       sync_mux_title:
-        description: Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+        description: Synchronizes `tmux` window title or OSC 2 terminal title with the resolved session name.
         type: boolean
     additionalProperties: false
   LogLevel:

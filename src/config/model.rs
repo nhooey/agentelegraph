@@ -306,10 +306,8 @@ pub struct LaunchConfig {
     pub prompt_name: PromptNamePolicy,
     /// Expands bare prompt input `<topic>` into `<cwd-basename>: <topic>` unless prefixed with `=`, containing `:`, or already starting with `<cwd-basename>`.
     pub name_shorthand: bool,
-    /// Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
+    /// Synchronizes `tmux` window title or OSC 2 terminal title with the resolved session name.
     pub sync_mux_title: bool,
-    /// Opt-in flag allowing `cmux rename-workspace` in addition to `cmux rename-tab`; disabled by default so multi-tab workspaces are never clobbered.
-    pub sync_cmux_workspace: bool,
     /// Skips startup `/agentelegraph register` prompt injection for Antigravity `on-demand` and `send-only` launches when `SessionStart` HTTP pre-registration is active.
     pub hook_pre_register: bool,
 }

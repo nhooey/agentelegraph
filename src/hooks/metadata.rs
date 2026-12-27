@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn sanitize_safe_metadata_strips_secrets_and_invalid_entries() {
         let raw = BTreeMap::from([
-            ("cmux_pane".to_owned(), "  surface:7  ".to_owned()),
+            ("tmux_pane".to_owned(), "  %7  ".to_owned()),
             (
                 "transcript_path".to_owned(),
                 "/tmp/claude/session.jsonl".to_owned(),
@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(
             sanitize_safe_metadata(&raw),
             BTreeMap::from([
-                ("cmux_pane".to_owned(), "surface:7".to_owned()),
+                ("tmux_pane".to_owned(), "%7".to_owned()),
                 (
                     "transcript_path".to_owned(),
                     "/tmp/claude/session.jsonl".to_owned(),
@@ -149,8 +149,8 @@ mod tests {
     fn merge_missing_metadata_preserves_explicit_keys_and_fills_missing_or_blank() {
         let existing = json!({
             "metadata": {
-                "cmux_pane": "surface:explicit",
-                "tmux_pane": "   ",
+                "tmux_pane": "%explicit",
+                "window_name": "   ",
                 "role": "worker"
             }
         })
@@ -159,18 +159,18 @@ mod tests {
         .clone();
 
         let candidates = BTreeMap::from([
-            ("cmux_pane".to_owned(), "surface:env".to_owned()),
-            ("tmux_pane".to_owned(), "%5".to_owned()),
-            ("cmux_workspace".to_owned(), "ws-1".to_owned()),
+            ("tmux_pane".to_owned(), "%env".to_owned()),
+            ("window_name".to_owned(), "dev".to_owned()),
+            ("session_group".to_owned(), "ws-1".to_owned()),
             ("session_secret".to_owned(), "sec-hidden".to_owned()),
         ]);
 
         assert_eq!(
             merge_missing_metadata(&existing, &candidates),
             Some(json!({
-                "cmux_pane": "surface:explicit",
-                "tmux_pane": "%5",
-                "cmux_workspace": "ws-1",
+                "tmux_pane": "%explicit",
+                "window_name": "dev",
+                "session_group": "ws-1",
                 "role": "worker"
             }))
         );
@@ -178,9 +178,9 @@ mod tests {
         // No change returns None so callers can emit plain HookDecision::Allow.
         let complete = json!({
             "metadata": {
-                "cmux_pane": "surface:explicit",
-                "tmux_pane": "%5",
-                "cmux_workspace": "ws-1"
+                "tmux_pane": "%explicit",
+                "window_name": "dev",
+                "session_group": "ws-1"
             }
         })
         .as_object()
@@ -195,7 +195,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let candidates = BTreeMap::from([("cmux_pane".to_owned(), "surface:1".to_owned())]);
+        let candidates = BTreeMap::from([("tmux_pane".to_owned(), "%1".to_owned())]);
         assert_eq!(merge_missing_metadata(&malformed, &candidates), None);
     }
 }
