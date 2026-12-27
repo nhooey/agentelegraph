@@ -37,18 +37,6 @@ properties:
     description: SQLite persistence settings.
     $ref: '#/$defs/StorageConfig'
 additionalProperties: false
-required:
-- server
-- storage
-- sessions
-- messages
-- logging
-- display
-- launch
-- hooks
-- proxy
-- plugins
-- policy
 $defs:
   DisplayFormat:
     description: Message and session list display formatting configuration.
@@ -133,28 +121,6 @@ $defs:
         type: string
         minLength: 1
     additionalProperties: false
-    required:
-    - register_prefix
-    - inbound_prefix
-    - outbound_prefix
-    - sessions_prefix
-    - unread_alert_prefix
-    - session_emoji
-    - thread_emoji
-    - sequence_emoji
-    - field_connector
-    - group_separator
-    - quote_thread
-    - underline_headers
-    - underline_char
-    - frame_body
-    - rule_max_width
-    - rule_fallback_width
-    - programmatic_render
-    - outbound_unread_footer
-    - outbound_unread_min_age_seconds
-    - outbound_unread_max_items
-    - inbound_unread_footer
   HooksConfig:
     description: Harness hook behavior configuration.
     type: object
@@ -166,9 +132,6 @@ $defs:
         description: Opt-in guardrail allowing the Antigravity `Stop` hook to emit a single continuation prompt when a `listen`-mode session finishes a turn without an active listener on the broker.
         type: boolean
     additionalProperties: false
-    required:
-    - antigravity_pre_invocation_terminate
-    - antigravity_stop_repark
   LaunchConfig:
     description: Launch UX and multiplexer title synchronization configuration.
     type: object
@@ -189,12 +152,6 @@ $defs:
         description: Synchronizes `cmux` tab title, `tmux` window title, or OSC 2 terminal title with the resolved session name.
         type: boolean
     additionalProperties: false
-    required:
-    - prompt_name
-    - name_shorthand
-    - sync_mux_title
-    - sync_cmux_workspace
-    - hook_pre_register
   LogLevel:
     description: Tracing filter level for broker logs written to stderr.
     oneOf:
@@ -221,16 +178,15 @@ $defs:
         description: Tracing filter level for broker logs written to stderr.
         $ref: '#/$defs/LogLevel'
     additionalProperties: false
-    required:
-    - level
   MessagesConfig:
     description: Message delivery, acknowledgment lease, redelivery, and unread-alert configuration under `messages`.
     type: object
     properties:
       default_ack_timeout_seconds:
-        description: 'Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (>= 1).'
+        description: 'Default acknowledgment lease timeout in seconds applied when `require_ack: true` and `ack_timeout_seconds` is omitted (1..=86400).'
         type: integer
         format: uint64
+        maximum: 86400
         minimum: 1
       default_unread_alert_after_seconds:
         description: Default unread-timeout alert delay in seconds applied when `notify_if_unread_after_seconds` is omitted (`0` disables default unread timeout alerts broker-wide).
@@ -251,12 +207,6 @@ $defs:
         format: uint64
         minimum: 100
     additionalProperties: false
-    required:
-    - default_ack_timeout_seconds
-    - redeliver_on_ack_timeout
-    - max_delivery_attempts
-    - default_unread_alert_after_seconds
-    - unread_alert_poll_interval_ms
   MultiplexerFallback:
     description: Fallback terminal title mechanism used when no multiplexer plugin matches `detect`.
     oneOf:
@@ -268,7 +218,7 @@ $defs:
       const: none
   MultiplexerPluginConfig:
     description: Named multiplexer plugin definition under `plugins.multiplexer.plugins.<alias>`.
-    oneOf:
+    anyOf:
     - description: Out-of-process stdio JSON-RPC 2.0 multiplexer plugin.
       type: object
       properties:
@@ -312,9 +262,6 @@ $defs:
           format: uint64
           minimum: 1
       additionalProperties: false
-      required:
-      - kind
-      - command
   MultiplexerPluginDomainConfig:
     description: Multiplexer plugin domain configuration under `plugins.multiplexer`.
     type: object
@@ -336,11 +283,6 @@ $defs:
         description: Synchronizes the terminal or multiplexer title with the resolved session name.
         type: boolean
     additionalProperties: false
-    required:
-    - sync_title
-    - fallback
-    - order
-    - plugins
   PluginsConfig:
     description: Unified plugin configuration across all plugin capability domains.
     type: object
@@ -352,9 +294,6 @@ $defs:
         description: Storage backend selection and named backend definitions.
         $ref: '#/$defs/StoragePluginDomainConfig'
     additionalProperties: false
-    required:
-    - storage
-    - multiplexer
   PolicyConfig:
     description: |-
       Declarative additive-only messaging policy configuration under `policy`.
@@ -450,10 +389,6 @@ $defs:
         format: uint64
         minimum: 1
     additionalProperties: false
-    required:
-    - reconnect_timeout_seconds
-    - initial_backoff_ms
-    - max_backoff_ms
   RestartPolicy:
     description: Crash-recovery policy for long-lived supervised external plugins.
     oneOf:
@@ -504,10 +439,6 @@ $defs:
         maximum: 65535
         minimum: 1
     additionalProperties: false
-    required:
-    - host
-    - port
-    - mcp_path
   SessionsConfig:
     description: Session liveness, `wait`, and permanent bot identity configuration.
     type: object
@@ -529,9 +460,6 @@ $defs:
         format: uint64
         minimum: 1
     additionalProperties: false
-    required:
-    - ttl_seconds
-    - max_wait_seconds
   SqliteBackendOptions:
     description: Built-in SQLite storage backend options under `plugins.storage.backends.<alias>.options`.
     type: object
@@ -550,9 +478,6 @@ $defs:
         $ref: '#/$defs/SqliteSynchronous'
         default: full
     additionalProperties: false
-    required:
-    - db_path
-    - busy_timeout_ms
   SqliteSynchronous:
     description: SQLite `PRAGMA synchronous` durability mode for WAL-mode persistence.
     oneOf:
@@ -626,9 +551,26 @@ $defs:
         - string
         - 'null'
     additionalProperties: false
+    oneOf:
+    - properties:
+        secret_env:
+          type: string
+          minLength: 1
+        secret_file:
+          type: 'null'
+      required:
+      - secret_env
+    - properties:
+        secret_env:
+          type: 'null'
+        secret_file:
+          type: string
+          minLength: 1
+      required:
+      - secret_file
   StorageBackendConfig:
     description: Named storage backend definition under `plugins.storage.backends.<alias>`.
-    oneOf:
+    anyOf:
     - description: Built-in zero-IPC SQLite persistence backend.
       type: object
       properties:
@@ -639,9 +581,6 @@ $defs:
           description: Built-in SQLite backend options.
           $ref: '#/$defs/SqliteBackendOptions'
       additionalProperties: false
-      required:
-      - kind
-      - options
     - description: Out-of-process stdio JSON-RPC 2.0 storage plugin.
       type: object
       properties:
@@ -685,9 +624,6 @@ $defs:
           format: uint64
           minimum: 1
       additionalProperties: false
-      required:
-      - kind
-      - command
   StorageConfig:
     description: SQLite persistence configuration.
     type: object
@@ -705,10 +641,6 @@ $defs:
         description: SQLite `PRAGMA synchronous` durability mode (`full` or `normal`).
         $ref: '#/$defs/SqliteSynchronous'
     additionalProperties: false
-    required:
-    - db_path
-    - busy_timeout_ms
-    - synchronous
   StoragePluginDomainConfig:
     description: Storage plugin domain configuration under `plugins.storage`.
     type: object
@@ -723,6 +655,3 @@ $defs:
         additionalProperties:
           $ref: '#/$defs/StorageBackendConfig'
     additionalProperties: false
-    required:
-    - backend
-    - backends

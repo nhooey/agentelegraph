@@ -83,6 +83,7 @@ pub fn run(
         xdg_config_home: xdg_config_home.as_deref(),
         bin_path: &bin_path,
         broker_url: &broker_url,
+        config_path: broker.config.as_deref(),
         transport,
     }) {
         Ok(files) => files,

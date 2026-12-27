@@ -284,3 +284,72 @@ fn cli_db_path_flag_beats_legacy_storage_db_path_without_extra_warning() {
     assert!(cli_only.warnings.is_empty());
     assert_eq!(cli_only.config.storage.db_path, "/tmp/cli.sqlite3");
 }
+
+#[test]
+fn overridden_external_storage_backend_emits_diagnostic_instead_of_silent_drop() {
+    let external_sqlite_yaml = r#"
+storage:
+  db_path: "/tmp/ignored-legacy.sqlite3"
+  busy_timeout_ms: 9000
+plugins:
+  storage:
+    backend: sqlite
+    backends:
+      sqlite:
+        kind: external
+        command: "agentelegraph-storage-custom"
+"#;
+
+    let effective = load_config(
+        Some((Path::new("/tmp/user.yaml"), external_sqlite_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(effective.warnings.len(), 2);
+    for key in ["storage.db_path", "storage.busy_timeout_ms"] {
+        let warning = effective
+            .warnings
+            .iter()
+            .find(|w| w.legacy_key == key)
+            .unwrap_or_else(|| panic!("missing warning for {key}"));
+        let detail = warning
+            .detail
+            .as_deref()
+            .expect("expected diagnostic detail when sqlite is overridden to external");
+        assert!(detail.contains("kind: external"), "detail: {detail}");
+        assert!(
+            warning.to_string().contains("kind: external"),
+            "rendered: {warning}"
+        );
+    }
+
+    // Passing `--db-path` when `sqlite` itself is overridden to `kind: external` emits a clear warning.
+    let with_flag = load_config(
+        Some((
+            Path::new("/tmp/user.yaml"),
+            r#"
+plugins:
+  storage:
+    backend: sqlite
+    backends:
+      sqlite:
+        kind: external
+        command: "agentelegraph-storage-custom"
+"#,
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides {
+            db_path: Some("/tmp/unused.sqlite3".to_owned()),
+            ..FlagOverrides::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(with_flag.warnings.len(), 1);
+    assert_eq!(with_flag.warnings[0].legacy_key, "--db-path");
+    assert!(
+        with_flag.warnings[0].to_string().contains("kind: external"),
+        "warning: {}",
+        with_flag.warnings[0]
+    );
+}

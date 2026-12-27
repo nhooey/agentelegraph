@@ -45,24 +45,26 @@ pub const SHARED_SKILL_MD: EmbeddedAsset = EmbeddedAsset {
     contents: include_str!("../../../skills/agentelegraph/SKILL.md"),
 };
 
-/// Embedded plugin, MCP config, hook config, and script assets owned by a harness.
+/// Embedded plugin, MCP config, hook config, sidecar config, and script assets owned by a harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessPluginAssets {
     pub plugin_manifest: Option<EmbeddedAsset>,
     pub mcp_config: Option<EmbeddedAsset>,
     pub hooks_config: Option<EmbeddedAsset>,
+    pub sidecar_config: Option<EmbeddedAsset>,
     pub plugin_script: Option<EmbeddedAsset>,
 }
 
 /// Declarative file-layout specification consumed by `agentelegraph setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessSetupKind {
-    /// Plugin directory containing manifest, rendered MCP config, optional hooks, and `SKILL.md`.
+    /// Plugin directory containing manifest, rendered MCP config, optional hooks/sidecar, and `SKILL.md`.
     PluginBundle {
         root_rel: &'static [&'static str],
         manifest_rel: &'static [&'static str],
         mcp_rel: &'static [&'static str],
         hooks_rel: Option<&'static [&'static str]>,
+        sidecar_rel: Option<&'static [&'static str]>,
     },
     /// OpenCode config directory merging `opencode.json`, TypeScript plugin, and `SKILL.md`.
     OpenCodeConfig {

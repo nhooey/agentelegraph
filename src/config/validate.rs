@@ -28,13 +28,7 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
             "must be in 1..=65535",
         ));
     }
-    if !config.server.mcp_path.starts_with('/') || config.server.mcp_path.len() < 2 {
-        return Err(invalid_value(
-            "server.mcp_path",
-            config.server.mcp_path.clone(),
-            "must start with \"/\" and be non-empty",
-        ));
-    }
+    validate_mcp_path(&config.server.mcp_path)?;
     validate_server_security_config(&config.server)?;
     if config.storage.db_path.trim().is_empty() {
         return Err(invalid_value(
@@ -153,6 +147,76 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     }
     validate_plugins_config(config)?;
     validate_policy_config(&config.policy)?;
+    Ok(())
+}
+
+/// Reserved top-level HTTP route prefixes mounted on the broker Axum router.
+const RESERVED_MCP_PATH_PREFIXES: &[&str] =
+    &["healthz", "query", "sessions", "messages", "waiters"];
+
+fn validate_mcp_path(mcp_path: &str) -> Result<(), ConfigError> {
+    if !mcp_path.starts_with('/') || mcp_path.len() < 2 {
+        return Err(invalid_value(
+            "server.mcp_path",
+            mcp_path.to_owned(),
+            "must start with \"/\" and be non-empty",
+        ));
+    }
+    if mcp_path.ends_with('/') {
+        return Err(invalid_value(
+            "server.mcp_path",
+            mcp_path.to_owned(),
+            "must not end with \"/\"",
+        ));
+    }
+
+    let mut segments = mcp_path[1..].split('/');
+    let Some(first_segment) = segments.next() else {
+        return Err(invalid_value(
+            "server.mcp_path",
+            mcp_path.to_owned(),
+            "must contain at least one non-empty path segment",
+        ));
+    };
+
+    for segment in std::iter::once(first_segment).chain(segments) {
+        if segment.is_empty() {
+            return Err(invalid_value(
+                "server.mcp_path",
+                mcp_path.to_owned(),
+                "must not contain empty path segments",
+            ));
+        }
+        if segment == "." || segment == ".." {
+            return Err(invalid_value(
+                "server.mcp_path",
+                mcp_path.to_owned(),
+                "must not contain relative dot path segments",
+            ));
+        }
+        if !segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        {
+            return Err(invalid_value(
+                "server.mcp_path",
+                mcp_path.to_owned(),
+                "path segments must contain only ASCII alphanumeric characters, '-', '_', or '.' (no Axum path-capture syntax or reserved URL characters)",
+            ));
+        }
+    }
+
+    if RESERVED_MCP_PATH_PREFIXES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(first_segment))
+    {
+        return Err(invalid_value(
+            "server.mcp_path",
+            mcp_path.to_owned(),
+            format!("must not conflict with reserved broker route prefix \"/{first_segment}\""),
+        ));
+    }
+
     Ok(())
 }
 

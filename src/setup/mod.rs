@@ -55,6 +55,8 @@ pub enum SetupError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to merge existing JSON config {path}: {reason}")]
+    InvalidExistingConfig { path: String, reason: String },
     #[error("failed to write {path}: {message}")]
     Io { path: String, message: String },
 }
@@ -68,6 +70,7 @@ pub struct SetupPlanInput<'a> {
     pub xdg_config_home: Option<&'a Path>,
     pub bin_path: &'a Path,
     pub broker_url: &'a str,
+    pub config_path: Option<&'a Path>,
     pub transport: McpTransportMode,
 }
 
@@ -77,12 +80,11 @@ pub struct SetupPlanInput<'a> {
 /// Callers pass any existing `opencode.json` and `claude_desktop_config.json` contents
 /// via `existing_opencode_json` and `existing_claude_desktop_json` (or use
 /// [`plan_setup_from_disk`] as the thin filesystem shell).
-#[must_use]
 pub fn plan_setup(
     input: &SetupPlanInput<'_>,
     existing_opencode_json: Option<&str>,
     existing_claude_desktop_json: Option<&str>,
-) -> Vec<PlannedFile> {
+) -> Result<Vec<PlannedFile>, SetupError> {
     let bin_str = input.bin_path.display().to_string();
     let mut files = Vec::new();
 
@@ -95,34 +97,36 @@ pub fn plan_setup(
                     &bin_str,
                     existing_opencode_json,
                     &mut files,
-                );
+                )?;
             }
             SetupClient::ClaudeDesktop => {
                 let config_path = claude_desktop_config_path(input.home_dir, input.xdg_config_home);
-                if let Some(contents) = merge_claude_desktop_mcp_config(
+                let contents = merge_claude_desktop_mcp_config(
+                    &config_path,
                     existing_claude_desktop_json,
                     &bin_str,
                     input.broker_url,
-                ) {
-                    files.push(PlannedFile {
-                        path: config_path,
-                        contents,
-                    });
-                }
+                )?;
+                files.push(PlannedFile {
+                    path: config_path,
+                    contents,
+                });
             }
         }
     }
 
     if input.install_service {
         let log_dir = input.home_dir.join("Library").join("Logs");
-        let plist = render_launchd_plist(&bin_str, &log_dir.display().to_string());
+        let extra_args = serve_extra_args(input.broker_url, input.config_path);
+        let plist =
+            render_launchd_plist_with_args(&bin_str, &log_dir.display().to_string(), &extra_args);
         files.push(PlannedFile {
             path: launchd_plist_path(input.home_dir),
             contents: plist,
         });
     }
 
-    files
+    Ok(files)
 }
 
 fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
@@ -137,7 +141,7 @@ fn plan_harness_setup(
     bin_str: &str,
     existing_opencode_json: Option<&str>,
     files: &mut Vec<PlannedFile>,
-) {
+) -> Result<(), SetupError> {
     let assets = adapter.plugin_assets();
     match adapter.setup_kind() {
         HarnessSetupKind::PluginBundle {
@@ -145,6 +149,7 @@ fn plan_harness_setup(
             manifest_rel,
             mcp_rel,
             hooks_rel,
+            sidecar_rel,
         } => {
             let root = join_segments(input.home_dir, root_rel);
             if let Some(manifest) = assets.plugin_manifest {
@@ -170,25 +175,35 @@ fn plan_harness_setup(
                     contents: render_hooks_config(hooks.contents, bin_str),
                 });
             }
+            if let (Some(rel), Some(sidecar)) = (sidecar_rel, assets.sidecar_config) {
+                files.push(PlannedFile {
+                    path: join_segments(&root, rel),
+                    contents: render_sidecar_config(sidecar.contents, bin_str),
+                });
+            }
             files.push(PlannedFile {
                 path: root.join("skills").join("agentelegraph").join("SKILL.md"),
                 contents: SHARED_SKILL_MD.contents.to_owned(),
             });
         }
         HarnessSetupKind::OpenCodeConfig {
-            config_dir_rel,
+            config_dir_rel: _,
             config_file_name,
             plugin_script_rel,
         } => {
-            let config_dir = join_segments(input.home_dir, config_dir_rel);
-            if let Some(contents) =
-                merge_opencode_mcp_config(existing_opencode_json, input.broker_url)
-            {
-                files.push(PlannedFile {
-                    path: config_dir.join(config_file_name),
-                    contents,
-                });
-            }
+            let config_dir = opencode_config_dir(input.home_dir, input.xdg_config_home);
+            let config_path = config_dir.join(config_file_name);
+            let contents = merge_opencode_mcp_config(
+                &config_path,
+                existing_opencode_json,
+                bin_str,
+                input.broker_url,
+                input.transport,
+            )?;
+            files.push(PlannedFile {
+                path: config_path,
+                contents,
+            });
             if let Some(script) = assets.plugin_script {
                 files.push(PlannedFile {
                     path: join_segments(&config_dir, plugin_script_rel),
@@ -204,6 +219,7 @@ fn plan_harness_setup(
             });
         }
     }
+    Ok(())
 }
 
 /// Thin filesystem shell around [`plan_setup`]: reads existing OpenCode and Claude Desktop
@@ -213,7 +229,7 @@ pub fn plan_setup_from_disk(input: &SetupPlanInput<'_>) -> Result<Vec<PlannedFil
         .clients
         .contains(&SetupClient::Harness(Harness::OpenCode))
     {
-        read_optional_config(&opencode_config_path(input.home_dir))?
+        read_optional_config(&opencode_config_path(input.home_dir, input.xdg_config_home))?
     } else {
         None
     };
@@ -225,20 +241,26 @@ pub fn plan_setup_from_disk(input: &SetupPlanInput<'_>) -> Result<Vec<PlannedFil
     } else {
         None
     };
-    Ok(plan_setup(
+    plan_setup(
         input,
         existing_opencode.as_deref(),
         existing_claude_desktop.as_deref(),
-    ))
+    )
 }
 
-/// Returns the OpenCode configuration file path under `home_dir`.
+/// Returns the OpenCode configuration directory, honoring `xdg_config_home` when set.
 #[must_use]
-pub fn opencode_config_path(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".config")
-        .join("opencode")
-        .join("opencode.json")
+pub fn opencode_config_dir(home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    let base = xdg_config_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| home_dir.join(".config"), Path::to_path_buf);
+    base.join("opencode")
+}
+
+/// Returns the OpenCode configuration file path, honoring `xdg_config_home` when set.
+#[must_use]
+pub fn opencode_config_path(home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    opencode_config_dir(home_dir, xdg_config_home).join("opencode.json")
 }
 
 fn read_optional_config(path: &Path) -> Result<Option<String>, SetupError> {
@@ -303,12 +325,34 @@ pub fn is_temporary_build_path(path: &Path) -> bool {
     parts.windows(2).any(|w| w == ["target", "debug"])
 }
 
-fn merge_opencode_mcp_config(existing: Option<&str>, broker_url: &str) -> Option<String> {
+fn parse_existing_json_object(
+    config_path: &Path,
+    raw: &str,
+) -> Result<serde_json::Map<String, Value>, SetupError> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: "expected a top-level JSON object".to_owned(),
+        }),
+        Err(err) => Err(SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: format!(
+                "invalid JSON (JSONC comments or trailing commas are not supported): {err}"
+            ),
+        }),
+    }
+}
+
+fn merge_opencode_mcp_config(
+    config_path: &Path,
+    existing: Option<&str>,
+    bin_path: &str,
+    broker_url: &str,
+    transport: McpTransportMode,
+) -> Result<String, SetupError> {
     let mut root = match existing {
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(Value::Object(map)) => map,
-            _ => return None,
-        },
+        Some(raw) => parse_existing_json_object(config_path, raw)?,
         None => {
             let mut map = serde_json::Map::new();
             map.insert(
@@ -322,38 +366,61 @@ fn merge_opencode_mcp_config(existing: Option<&str>, broker_url: &str) -> Option
     let mcp_entry = root
         .entry("mcp")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let mcp_obj = mcp_entry.as_object_mut()?;
-    mcp_obj.insert(
-        "agentelegraph".to_owned(),
-        serde_json::json!({
-            "type": "remote",
-            "url": broker_url,
-            "enabled": true,
-        }),
-    );
+    let Some(mcp_obj) = mcp_entry.as_object_mut() else {
+        return Err(SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: "expected `mcp` to be a JSON object".to_owned(),
+        });
+    };
+    let server_entry = match transport {
+        McpTransportMode::StdioProxy => {
+            let command: Vec<String> = std::iter::once(bin_path.to_owned())
+                .chain(proxy_args_for_broker_url(broker_url))
+                .collect();
+            serde_json::json!({
+                "type": "local",
+                "command": command,
+                "enabled": true,
+            })
+        }
+        McpTransportMode::DirectHttp => {
+            serde_json::json!({
+                "type": "remote",
+                "url": broker_url,
+                "enabled": true,
+            })
+        }
+    };
+    mcp_obj.insert("agentelegraph".to_owned(), server_entry);
 
     serde_json::to_string_pretty(&Value::Object(root))
-        .ok()
         .map(|s| format!("{s}\n"))
+        .map_err(|err| SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: format!("failed to serialize JSON: {err}"),
+        })
 }
 
 fn merge_claude_desktop_mcp_config(
+    config_path: &Path,
     existing: Option<&str>,
     bin_path: &str,
     broker_url: &str,
-) -> Option<String> {
+) -> Result<String, SetupError> {
     let mut root = match existing {
-        Some(raw) => match serde_json::from_str::<Value>(raw) {
-            Ok(Value::Object(map)) => map,
-            _ => return None,
-        },
+        Some(raw) => parse_existing_json_object(config_path, raw)?,
         None => serde_json::Map::new(),
     };
 
     let servers_entry = root
         .entry("mcpServers")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let servers_obj = servers_entry.as_object_mut()?;
+    let Some(servers_obj) = servers_entry.as_object_mut() else {
+        return Err(SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: "expected `mcpServers` to be a JSON object".to_owned(),
+        });
+    };
     servers_obj.insert(
         "agentelegraph_broker".to_owned(),
         serde_json::json!({
@@ -363,8 +430,37 @@ fn merge_claude_desktop_mcp_config(
     );
 
     serde_json::to_string_pretty(&Value::Object(root))
-        .ok()
         .map(|s| format!("{s}\n"))
+        .map_err(|err| SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: format!("failed to serialize JSON: {err}"),
+        })
+}
+
+/// Builds extra `agentelegraph serve` CLI arguments for custom `--config`, `--host`,
+/// `--port`, and `--mcp-path` overrides when generating a `launchd` plist.
+#[must_use]
+pub fn serve_extra_args(broker_url: &str, config_path: Option<&Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(config) = config_path {
+        args.push("--config".to_owned());
+        args.push(config.display().to_string());
+    }
+    if let Some((host, port, mcp_path)) = parse_broker_url(broker_url) {
+        if host != DEFAULT_BROKER_HOST {
+            args.push("--host".to_owned());
+            args.push(host);
+        }
+        if port != DEFAULT_BROKER_PORT {
+            args.push("--port".to_owned());
+            args.push(port.to_string());
+        }
+        if mcp_path != DEFAULT_BROKER_MCP_PATH {
+            args.push("--mcp-path".to_owned());
+            args.push(mcp_path);
+        }
+    }
+    args
 }
 
 /// Builds the `agentelegraph mcp-proxy` argument vector for `broker_url`,
@@ -504,6 +600,21 @@ fn rewrite_hook_commands(value: &mut Value, quoted_bin: &str) {
     }
 }
 
+fn render_sidecar_config(template: &str, bin_path: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(template) else {
+        return template.to_owned();
+    };
+    if let Some(map) = value.as_object_mut()
+        && let Some(Value::String(cmd)) = map.get_mut("command")
+        && cmd == "agentelegraph"
+    {
+        *cmd = bin_path.to_owned();
+    }
+    serde_json::to_string_pretty(&value)
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| template.to_owned())
+}
+
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -514,12 +625,35 @@ fn xml_escape(raw: &str) -> String {
 
 /// Renders the standalone `launchd` plist template with the concrete binary and log paths.
 pub fn render_launchd_plist(bin_path: &str, log_dir: &str) -> String {
-    LAUNCHD_PLIST_IN
-        .replace("@AGENTELEGRAPH_BIN@", &xml_escape(bin_path))
-        .replace("@LOG_DIR@", &xml_escape(log_dir))
+    render_launchd_plist_with_args(bin_path, log_dir, &[])
 }
 
-/// Checks every target for `/nix/store` symlinks and writes planned files unless `dry_run` is true.
+/// Renders the standalone `launchd` plist template with concrete binary, log paths, and
+/// optional extra `agentelegraph serve` arguments.
+pub fn render_launchd_plist_with_args(
+    bin_path: &str,
+    log_dir: &str,
+    extra_args: &[String],
+) -> String {
+    let base = LAUNCHD_PLIST_IN
+        .replace("@AGENTELEGRAPH_BIN@", &xml_escape(bin_path))
+        .replace("@LOG_DIR@", &xml_escape(log_dir));
+    if extra_args.is_empty() {
+        return base;
+    }
+    let extra_xml: String = extra_args
+        .iter()
+        .map(|arg| format!("\n        <string>{}</string>", xml_escape(arg)))
+        .collect();
+    base.replacen(
+        "        <string>serve</string>",
+        &format!("        <string>serve</string>{extra_xml}"),
+        1,
+    )
+}
+
+/// Checks every target and its ancestor directories for `/nix/store` symlinks and writes
+/// planned files unless `dry_run` is true.
 pub fn apply_plan(files: &[PlannedFile], dry_run: bool) -> Result<(), SetupError> {
     for file in files {
         check_not_nix_managed(&file.path)?;
@@ -545,40 +679,38 @@ pub fn apply_plan(files: &[PlannedFile], dry_run: bool) -> Result<(), SetupError
 }
 
 fn check_not_nix_managed(path: &Path) -> Result<(), SetupError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-        && let Ok(target) = std::fs::read_link(path)
-        && target.starts_with("/nix/store")
-    {
-        return Err(SetupError::NixManagedPath {
-            path: path.display().to_string(),
-            target: target.display().to_string(),
-        });
+    for ancestor in path.ancestors() {
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(ancestor)
+            && (target.starts_with("/nix/store")
+                || std::fs::canonicalize(ancestor)
+                    .is_ok_and(|resolved| resolved.starts_with("/nix/store")))
+        {
+            return Err(SetupError::NixManagedPath {
+                path: ancestor.display().to_string(),
+                target: target.display().to_string(),
+            });
+        }
     }
     Ok(())
 }
 
-/// Detects which supported CLI harnesses are currently present on `PATH`, plus
-/// Claude Desktop when its configuration directory already exists.
+/// Detects which supported CLI harnesses are currently present as executables on `PATH`,
+/// plus Claude Desktop when its configuration directory already exists.
 pub fn detect_installed_clients(
     path_env: Option<&std::ffi::OsStr>,
     home_dir: &Path,
     xdg_config_home: Option<&Path>,
 ) -> Vec<SetupClient> {
-    let mut detected: Vec<SetupClient> = match path_env {
-        Some(raw) => {
-            let dirs: Vec<PathBuf> = std::env::split_paths(raw).collect();
-            Harness::ALL
-                .into_iter()
-                .filter(|client| {
-                    dirs.iter()
-                        .any(|dir| dir.join(client.adapter().binary_name()).is_file())
-                })
-                .map(SetupClient::Harness)
-                .collect()
-        }
-        None => Vec::new(),
-    };
+    let mut detected: Vec<SetupClient> = Harness::ALL
+        .into_iter()
+        .filter(|client| {
+            crate::util::path::find_on_path_in(client.adapter().binary_name(), path_env, home_dir)
+                .is_some()
+        })
+        .map(SetupClient::Harness)
+        .collect();
 
     if claude_desktop_config_dir(home_dir, xdg_config_home).is_dir() {
         detected.push(SetupClient::ClaudeDesktop);
@@ -594,10 +726,28 @@ mod tests {
 
     use super::*;
 
+    fn test_plan_input<'a>(
+        clients: &'a [SetupClient],
+        home_dir: &'a Path,
+        bin_path: &'a Path,
+    ) -> SetupPlanInput<'a> {
+        SetupPlanInput {
+            clients,
+            install_service: false,
+            home_dir,
+            xdg_config_home: None,
+            bin_path,
+            broker_url: "http://127.0.0.1:7337/mcp",
+            config_path: None,
+            transport: McpTransportMode::StdioProxy,
+        }
+    }
+
     #[test]
-    fn dry_run_does_not_write_files_and_plist_substitutes_paths() {
+    fn dry_run_does_not_write_files_and_plist_substitutes_paths_and_custom_flags() {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
+        let custom_cfg = Path::new("/etc/agentelegraph/custom.yaml");
         let files = plan_setup_from_disk(&SetupPlanInput {
             clients: &[
                 SetupClient::Harness(Harness::ClaudeCode),
@@ -607,7 +757,8 @@ mod tests {
             home_dir: home.path(),
             xdg_config_home: None,
             bin_path: bin,
-            broker_url: "http://127.0.0.1:8444/custom-mcp",
+            broker_url: "http://[::1]:8444/custom-mcp",
+            config_path: Some(custom_cfg),
             transport: McpTransportMode::StdioProxy,
         })
         .unwrap();
@@ -618,6 +769,18 @@ mod tests {
             .unwrap();
         assert!(plist.contents.contains("/opt/local/bin/agentelegraph"));
         assert!(!plist.contents.contains("@AGENTELEGRAPH_BIN@"));
+        assert!(plist.contents.contains("<string>--config</string>"));
+        assert!(
+            plist
+                .contents
+                .contains("<string>/etc/agentelegraph/custom.yaml</string>")
+        );
+        assert!(plist.contents.contains("<string>--host</string>"));
+        assert!(plist.contents.contains("<string>::1</string>"));
+        assert!(plist.contents.contains("<string>--port</string>"));
+        assert!(plist.contents.contains("<string>8444</string>"));
+        assert!(plist.contents.contains("<string>--mcp-path</string>"));
+        assert!(plist.contents.contains("<string>/custom-mcp</string>"));
 
         let claude_mcp = files
             .iter()
@@ -630,7 +793,15 @@ mod tests {
         );
         assert_eq!(
             parsed_mcp["mcpServers"]["agentelegraph"]["args"],
-            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+            serde_json::json!([
+                "mcp-proxy",
+                "--host",
+                "::1",
+                "--port",
+                "8444",
+                "--mcp-path",
+                "/custom-mcp"
+            ])
         );
         assert!(
             parsed_mcp["mcpServers"]["agentelegraph"]
@@ -646,24 +817,20 @@ mod tests {
     }
 
     #[test]
-    fn agy_mcp_config_preserves_timeout_and_tool_options_in_stdio_and_direct_http_modes() {
+    fn agy_setup_installs_sidecar_and_preserves_mcp_options_in_stdio_and_direct_http_modes() {
         let home = Path::new("/virtual/home");
         let bin = Path::new("/opt/local/bin/agentelegraph");
 
         // Default stdio proxy mode with custom port and path.
         let stdio_files = plan_setup(
             &SetupPlanInput {
-                clients: &[SetupClient::Harness(Harness::Antigravity)],
-                install_service: false,
-                home_dir: home,
-                xdg_config_home: None,
-                bin_path: bin,
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
-                transport: McpTransportMode::StdioProxy,
+                ..test_plan_input(&[SetupClient::Harness(Harness::Antigravity)], home, bin)
             },
             None,
             None,
-        );
+        )
+        .unwrap();
         let agy_stdio = stdio_files
             .iter()
             .find(|f| f.path.ends_with("mcp_config.json"))
@@ -683,6 +850,18 @@ mod tests {
         }
         assert_eq!(stdio_server["tools"]["wait"]["background"], "always");
 
+        // Antigravity sidecar manifest is installed with concrete binary path.
+        let agy_sidecar = stdio_files
+            .iter()
+            .find(|f| f.path.ends_with("sidecars/agentelegraph-push/sidecar.json"))
+            .expect("Antigravity setup must install sidecars/agentelegraph-push/sidecar.json");
+        let parsed_sidecar: Value = serde_json::from_str(&agy_sidecar.contents).unwrap();
+        assert_eq!(parsed_sidecar["command"], "/opt/local/bin/agentelegraph");
+        assert_eq!(
+            parsed_sidecar["args"],
+            serde_json::json!(["push-bridge", "--harness", "antigravity-app"])
+        );
+
         // Explicit --direct-http escape hatch preserves hints and emits Streamable HTTP URL.
         let http_files = plan_setup(
             &SetupPlanInput {
@@ -691,16 +870,14 @@ mod tests {
                     SetupClient::Harness(Harness::ClaudeCode),
                     SetupClient::Harness(Harness::Codex),
                 ],
-                install_service: false,
-                home_dir: home,
-                xdg_config_home: None,
-                bin_path: bin,
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
                 transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[], home, bin)
             },
             None,
             None,
-        );
+        )
+        .unwrap();
         let agy_http = http_files
             .iter()
             .find(|f| f.path.ends_with("mcp_config.json"))
@@ -756,21 +933,18 @@ mod tests {
         let home = Path::new("/virtual/home");
         let bin = Path::new(r#"/opt/my "dir"/bin/agentelegraph"#);
         let files = plan_setup(
-            &SetupPlanInput {
-                clients: &[
+            &test_plan_input(
+                &[
                     SetupClient::Harness(Harness::ClaudeCode),
                     SetupClient::Harness(Harness::Antigravity),
                 ],
-                install_service: false,
-                home_dir: home,
-                xdg_config_home: None,
-                bin_path: bin,
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
+                home,
+                bin,
+            ),
             None,
             None,
-        );
+        )
+        .unwrap();
 
         for name in ["hooks.json"] {
             for file in files.iter().filter(|f| f.path.ends_with(name)) {
@@ -820,7 +994,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn refuses_to_overwrite_nix_store_symlink() {
+    fn refuses_to_overwrite_nix_store_symlink_and_symlinked_ancestor_dirs() {
         let home = tempdir().unwrap();
         let target = home
             .path()
@@ -836,53 +1010,124 @@ mod tests {
         .unwrap();
 
         let files = plan_setup(
-            &SetupPlanInput {
-                clients: &[SetupClient::Harness(Harness::OpenCode)],
-                install_service: false,
-                home_dir: home.path(),
-                xdg_config_home: None,
-                bin_path: Path::new("/usr/local/bin/agentelegraph"),
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
+            &test_plan_input(
+                &[SetupClient::Harness(Harness::OpenCode)],
+                home.path(),
+                Path::new("/usr/local/bin/agentelegraph"),
+            ),
             None,
             None,
-        );
+        )
+        .unwrap();
         let err = apply_plan(&files, false).unwrap_err();
         assert!(matches!(err, SetupError::NixManagedPath { .. }));
+
+        // Symlinked plugin root directory pointing into /nix/store must also be caught
+        // via path.ancestors() before create_dir_all / write_atomic hits EROFS.
+        let agy_plugin_dir = home
+            .path()
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("agentelegraph");
+        std::fs::create_dir_all(agy_plugin_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/nix/store/fake-hash-antigravity-plugin", &agy_plugin_dir)
+            .unwrap();
+
+        let agy_files = plan_setup(
+            &test_plan_input(
+                &[SetupClient::Harness(Harness::Antigravity)],
+                home.path(),
+                Path::new("/usr/local/bin/agentelegraph"),
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        let ancestor_err = apply_plan(&agy_files, false).unwrap_err();
+        match ancestor_err {
+            SetupError::NixManagedPath { path, target } => {
+                assert_eq!(path, agy_plugin_dir.display().to_string());
+                assert_eq!(target, "/nix/store/fake-hash-antigravity-plugin");
+            }
+            SetupError::ReadIo { .. }
+            | SetupError::InvalidExistingConfig { .. }
+            | SetupError::Io { .. } => {
+                panic!("expected NixManagedPath for symlinked parent dir, got {ancestor_err:?}");
+            }
+        }
     }
 
     #[test]
-    fn opencode_setup_creates_and_merges_mcp_config_purely_without_filesystem_io() {
+    fn opencode_setup_honors_xdg_config_home_stdio_proxy_and_surfaces_malformed_json() {
         let home = Path::new("/nonexistent/virtual/home");
+        let xdg = Path::new("/virtual/xdg-config");
         let bin = Path::new("/usr/local/bin/agentelegraph");
 
-        // Fresh install creates ~/.config/opencode/opencode.json with remote MCP entry.
+        // Fresh install honors XDG_CONFIG_HOME and writes local stdio mcp-proxy by default.
         let fresh_files = plan_setup(
             &SetupPlanInput {
-                clients: &[SetupClient::Harness(Harness::OpenCode)],
-                install_service: false,
-                home_dir: home,
-                xdg_config_home: None,
-                bin_path: bin,
+                xdg_config_home: Some(xdg),
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
-                transport: McpTransportMode::StdioProxy,
+                ..test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin)
             },
             None,
             None,
-        );
+        )
+        .unwrap();
         let config_file = fresh_files
             .iter()
             .find(|f| f.path.ends_with("opencode.json"))
             .unwrap();
+        assert_eq!(config_file.path, xdg.join("opencode").join("opencode.json"));
+        assert!(
+            fresh_files
+                .iter()
+                .any(|f| f.path == xdg.join("opencode/plugins/agentelegraph.ts"))
+        );
+        assert!(
+            fresh_files
+                .iter()
+                .any(|f| f.path == xdg.join("opencode/skills/agentelegraph/SKILL.md"))
+        );
         let parsed: Value = serde_json::from_str(&config_file.contents).unwrap();
         assert_eq!(parsed["$schema"], "https://opencode.ai/config.json");
-        assert_eq!(parsed["mcp"]["agentelegraph"]["type"], "remote");
+        assert_eq!(parsed["mcp"]["agentelegraph"]["type"], "local");
         assert_eq!(
-            parsed["mcp"]["agentelegraph"]["url"],
-            "http://127.0.0.1:8444/custom-mcp"
+            parsed["mcp"]["agentelegraph"]["command"],
+            serde_json::json!([
+                "/usr/local/bin/agentelegraph",
+                "mcp-proxy",
+                "--port",
+                "8444",
+                "--mcp-path",
+                "/custom-mcp"
+            ])
         );
         assert_eq!(parsed["mcp"]["agentelegraph"]["enabled"], true);
+
+        // Explicit DirectHttp writes remote MCP entry.
+        let direct_files = plan_setup(
+            &SetupPlanInput {
+                broker_url: "http://127.0.0.1:8444/custom-mcp",
+                transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin)
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let direct_cfg = direct_files
+            .iter()
+            .find(|f| f.path.ends_with("opencode.json"))
+            .unwrap();
+        let parsed_direct: Value = serde_json::from_str(&direct_cfg.contents).unwrap();
+        assert_eq!(parsed_direct["mcp"]["agentelegraph"]["type"], "remote");
+        assert_eq!(
+            parsed_direct["mcp"]["agentelegraph"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+        assert_eq!(parsed_direct["mcp"]["agentelegraph"]["enabled"], true);
 
         // Existing opencode.json with other settings and MCP servers is merged non-destructively.
         let existing_json = r#"{
@@ -892,18 +1137,11 @@ mod tests {
   }
 }"#;
         let merged_files = plan_setup(
-            &SetupPlanInput {
-                clients: &[SetupClient::Harness(Harness::OpenCode)],
-                install_service: false,
-                home_dir: home,
-                xdg_config_home: None,
-                bin_path: bin,
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
+            &test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin),
             Some(existing_json),
             None,
-        );
+        )
+        .unwrap();
         let merged = merged_files
             .iter()
             .find(|f| f.path.ends_with("opencode.json"))
@@ -911,34 +1149,27 @@ mod tests {
         let merged_json: Value = serde_json::from_str(&merged.contents).unwrap();
         assert_eq!(merged_json["model"], "anthropic/claude-sonnet-4");
         assert_eq!(merged_json["mcp"]["other"]["type"], "local");
+        assert_eq!(merged_json["mcp"]["agentelegraph"]["type"], "local");
         assert_eq!(
-            merged_json["mcp"]["agentelegraph"]["url"],
-            "http://127.0.0.1:7337/mcp"
+            merged_json["mcp"]["agentelegraph"]["command"],
+            serde_json::json!(["/usr/local/bin/agentelegraph", "mcp-proxy"])
         );
 
-        // Invalid JSON or non-object `mcp` in existing opencode.json is not clobbered.
+        // Invalid JSON / JSONC or non-object `mcp` returns SetupError::InvalidExistingConfig.
         for bad_json in [
             "{ // jsonc comment not valid json",
             r#"{"mcp": "not-an-object"}"#,
+            "[]",
         ] {
-            let skipped_files = plan_setup(
-                &SetupPlanInput {
-                    clients: &[SetupClient::Harness(Harness::OpenCode)],
-                    install_service: false,
-                    home_dir: home,
-                    xdg_config_home: None,
-                    bin_path: bin,
-                    broker_url: "http://127.0.0.1:7337/mcp",
-                    transport: McpTransportMode::StdioProxy,
-                },
+            let err = plan_setup(
+                &test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin),
                 Some(bad_json),
                 None,
-            );
+            )
+            .unwrap_err();
             assert!(
-                !skipped_files
-                    .iter()
-                    .any(|f| f.path.ends_with("opencode.json")),
-                "expected opencode.json to be skipped for {bad_json:?}"
+                matches!(err, SetupError::InvalidExistingConfig { .. }),
+                "expected InvalidExistingConfig for {bad_json:?}, got {err:?}"
             );
         }
     }
@@ -947,27 +1178,25 @@ mod tests {
     fn opencode_setup_propagates_non_not_found_read_errors() {
         let home = tempdir().unwrap();
         let bin = Path::new("/usr/local/bin/agentelegraph");
-        let config_path = opencode_config_path(home.path());
+        let config_path = opencode_config_path(home.path(), None);
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
 
         // Invalid UTF-8 bytes must return SetupError::ReadIo instead of clobbering the file.
         crate::util::fs::write_atomic(&config_path, &[0xff_u8, 0xfe, 0xfd]).unwrap();
-        let err = plan_setup_from_disk(&SetupPlanInput {
-            clients: &[SetupClient::Harness(Harness::OpenCode)],
-            install_service: false,
-            home_dir: home.path(),
-            xdg_config_home: None,
-            bin_path: bin,
-            broker_url: "http://127.0.0.1:7337/mcp",
-            transport: McpTransportMode::StdioProxy,
-        })
+        let err = plan_setup_from_disk(&test_plan_input(
+            &[SetupClient::Harness(Harness::OpenCode)],
+            home.path(),
+            bin,
+        ))
         .unwrap_err();
         match &err {
             SetupError::ReadIo { path, source } => {
                 assert!(path.ends_with("opencode.json"));
                 assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
             }
-            SetupError::NixManagedPath { .. } | SetupError::Io { .. } => {
+            SetupError::NixManagedPath { .. }
+            | SetupError::InvalidExistingConfig { .. }
+            | SetupError::Io { .. } => {
                 panic!("expected SetupError::ReadIo, got {err:?}");
             }
         }
@@ -976,15 +1205,11 @@ mod tests {
         // A directory at opencode.json also fails with SetupError::ReadIo instead of NotFound.
         std::fs::remove_file(&config_path).unwrap();
         std::fs::create_dir(&config_path).unwrap();
-        let dir_err = plan_setup_from_disk(&SetupPlanInput {
-            clients: &[SetupClient::Harness(Harness::OpenCode)],
-            install_service: false,
-            home_dir: home.path(),
-            xdg_config_home: None,
-            bin_path: bin,
-            broker_url: "http://127.0.0.1:7337/mcp",
-            transport: McpTransportMode::StdioProxy,
-        })
+        let dir_err = plan_setup_from_disk(&test_plan_input(
+            &[SetupClient::Harness(Harness::OpenCode)],
+            home.path(),
+            bin,
+        ))
         .unwrap_err();
         assert!(matches!(dir_err, SetupError::ReadIo { .. }));
     }
@@ -1015,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_desktop_setup_creates_merges_and_always_uses_mcp_proxy() {
+    fn claude_desktop_setup_creates_merges_and_surfaces_malformed_json() {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
 
@@ -1023,17 +1248,14 @@ mod tests {
         // even when DirectHttp is requested because Claude Desktop only supports stdio MCP.
         let fresh_files = plan_setup(
             &SetupPlanInput {
-                clients: &[SetupClient::ClaudeDesktop],
-                install_service: false,
-                home_dir: home.path(),
-                xdg_config_home: None,
-                bin_path: bin,
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
                 transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin)
             },
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(fresh_files.len(), 1);
         let config_file = &fresh_files[0];
         assert_eq!(
@@ -1070,18 +1292,11 @@ mod tests {
   }
 }"#;
         let merged_files = plan_setup(
-            &SetupPlanInput {
-                clients: &[SetupClient::ClaudeDesktop],
-                install_service: false,
-                home_dir: home.path(),
-                xdg_config_home: None,
-                bin_path: bin,
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
+            &test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin),
             None,
             Some(existing_desktop),
-        );
+        )
+        .unwrap();
         let merged = &merged_files[0];
         let merged_json: Value = serde_json::from_str(&merged.contents).unwrap();
         assert_eq!(merged_json["globalShortcut"], "Alt+Space");
@@ -1095,36 +1310,19 @@ mod tests {
             serde_json::json!(["mcp-proxy"])
         );
 
-        // Invalid JSON or non-object mcpServers is not clobbered.
-        let skipped = plan_setup(
-            &SetupPlanInput {
-                clients: &[SetupClient::ClaudeDesktop],
-                install_service: false,
-                home_dir: home.path(),
-                xdg_config_home: None,
-                bin_path: bin,
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
-            None,
-            Some("{ invalid json"),
-        );
-        assert!(skipped.is_empty());
-
-        let skipped_non_obj = plan_setup(
-            &SetupPlanInput {
-                clients: &[SetupClient::ClaudeDesktop],
-                install_service: false,
-                home_dir: home.path(),
-                xdg_config_home: None,
-                bin_path: bin,
-                broker_url: "http://127.0.0.1:7337/mcp",
-                transport: McpTransportMode::StdioProxy,
-            },
-            None,
-            Some(r#"{"mcpServers": "not-an-object"}"#),
-        );
-        assert!(skipped_non_obj.is_empty());
+        // Invalid JSON or non-object mcpServers returns SetupError::InvalidExistingConfig.
+        for bad_json in ["{ invalid json", r#"{"mcpServers": "not-an-object"}"#, "[]"] {
+            let err = plan_setup(
+                &test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin),
+                None,
+                Some(bad_json),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SetupError::InvalidExistingConfig { .. }),
+                "expected InvalidExistingConfig for {bad_json:?}, got {err:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1137,15 +1335,11 @@ mod tests {
 
         // Invalid UTF-8 bytes propagate SetupError::ReadIo.
         crate::util::fs::write_atomic(&config_path, &[0xff_u8, 0xfe, 0xfd]).unwrap();
-        let read_err = plan_setup_from_disk(&SetupPlanInput {
-            clients: &[SetupClient::ClaudeDesktop],
-            install_service: false,
-            home_dir: home.path(),
-            xdg_config_home: None,
-            bin_path: bin,
-            broker_url: "http://127.0.0.1:7337/mcp",
-            transport: McpTransportMode::StdioProxy,
-        })
+        let read_err = plan_setup_from_disk(&test_plan_input(
+            &[SetupClient::ClaudeDesktop],
+            home.path(),
+            bin,
+        ))
         .unwrap_err();
         assert!(matches!(read_err, SetupError::ReadIo { .. }));
 
@@ -1167,12 +1361,35 @@ mod tests {
     }
 
     #[test]
-    fn detect_installed_clients_auto_includes_claude_desktop_only_when_config_dir_exists() {
+    fn detect_installed_clients_requires_executable_binaries_and_detects_claude_desktop_dir() {
         let home = tempdir().unwrap();
+        let bin_dir = home.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
 
-        // Without the Claude Desktop config directory, ClaudeDesktop is not detected.
-        let before = detect_installed_clients(None, home.path(), None);
-        assert!(!before.contains(&SetupClient::ClaudeDesktop));
+        // Non-executable file and directory must not be detected as installed harnesses.
+        let claude_path = bin_dir.join("claude");
+        let agy_path = bin_dir.join("agy");
+        crate::util::fs::write_atomic(&claude_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::create_dir(bin_dir.join("codex")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        crate::util::fs::write_atomic(&agy_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&agy_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_env = std::env::join_paths([&bin_dir]).unwrap();
+        let detected = detect_installed_clients(Some(path_env.as_os_str()), home.path(), None);
+        assert!(detected.contains(&SetupClient::Harness(Harness::Antigravity)));
+        assert!(!detected.contains(&SetupClient::Harness(Harness::Codex)));
+        #[cfg(unix)]
+        assert!(!detected.contains(&SetupClient::Harness(Harness::ClaudeCode)));
+        assert!(!detected.contains(&SetupClient::ClaudeDesktop));
 
         // Creating the Claude Desktop config directory causes auto-detection to include it.
         std::fs::create_dir_all(claude_desktop_config_dir(home.path(), None)).unwrap();

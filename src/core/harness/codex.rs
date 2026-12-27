@@ -50,6 +50,7 @@ impl HarnessAdapter for CodexAdapter {
             plugin_manifest: Some(CODEX_PLUGIN_JSON),
             mcp_config: Some(CODEX_MCP_JSON),
             hooks_config: None,
+            sidecar_config: None,
             plugin_script: None,
         }
     }
@@ -60,6 +61,7 @@ impl HarnessAdapter for CodexAdapter {
             manifest_rel: &[".codex-plugin", "plugin.json"],
             mcp_rel: &[".mcp.json"],
             hooks_rel: None,
+            sidecar_rel: None,
         }
     }
 

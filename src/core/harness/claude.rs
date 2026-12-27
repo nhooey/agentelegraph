@@ -60,6 +60,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             plugin_manifest: Some(CLAUDE_PLUGIN_JSON),
             mcp_config: Some(CLAUDE_MCP_JSON),
             hooks_config: Some(CLAUDE_HOOKS_JSON),
+            sidecar_config: None,
             plugin_script: None,
         }
     }
@@ -70,6 +71,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             manifest_rel: &[".claude-plugin", "plugin.json"],
             mcp_rel: &[".mcp.json"],
             hooks_rel: Some(&["hooks", "hooks.json"]),
+            sidecar_rel: None,
         }
     }
 

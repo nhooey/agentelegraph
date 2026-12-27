@@ -10,11 +10,6 @@ let
 
   dummyPlugin = pkgs.writeShellScriptBin "agentelegraph-mux-demo" "exit 0";
 
-  common = import ../../nix/modules/common-options.nix {
-    inherit lib pkgs;
-    defaultPackage = dummyPlugin;
-  };
-
   userOverrideFile = yamlFormat.generate "agentelegraph-user-override.yaml" {
     plugins.multiplexer.plugins.demo.timeout_ms = 4000;
   };
@@ -29,45 +24,6 @@ let
       }
     );
     default = [ ];
-  };
-
-  testPluginDomainsModule = {
-    options.services.agentelegraph.plugins = lib.mkOption {
-      type = lib.types.submodule {
-        options = {
-          multiplexer = {
-            syncTitle = lib.mkOption {
-              type = lib.types.nullOr lib.types.bool;
-              default = null;
-            };
-            order = lib.mkOption {
-              type = lib.types.nullOr (lib.types.listOf lib.types.str);
-              default = null;
-            };
-            plugins = lib.mkOption {
-              type = lib.types.attrsOf (common.mkExternalPluginSubmodule { });
-              default = { };
-            };
-          };
-          storage = {
-            backends = lib.mkOption {
-              type = lib.types.attrsOf (
-                common.mkExternalPluginSubmodule {
-                  extraOptions.kind = lib.mkOption {
-                    type = lib.types.enum [
-                      "sqlite"
-                      "external"
-                    ];
-                    default = "external";
-                  };
-                }
-              );
-              default = { };
-            };
-          };
-        };
-      };
-    };
   };
 
   indexOf =
@@ -114,7 +70,6 @@ let
       ];
 
       pluginEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
@@ -138,12 +93,58 @@ let
                 options.customCamel = true;
               };
             };
+            sessions = {
+              ttlSeconds = 600;
+              maxWaitSeconds = 0;
+              identities = {
+                hank = {
+                  secretEnv = "HANK_SECRET";
+                  description = "Coordinator bot";
+                  roles = [ "coordinator" ];
+                  allowTakeover = true;
+                  wakeCommand = [
+                    "codex"
+                    "exec"
+                    "Check agentelegraph inbox"
+                  ];
+                  wakeCooldownSeconds = 45;
+                  wakeTimeoutSeconds = 180;
+                  wakeWorkingDir = "~/repos/app";
+                };
+                agnes = {
+                  secretFile = "/run/secrets/agnes";
+                  roles = [ "worker" ];
+                  allowTakeover = false;
+                };
+              };
+            };
+            messages = {
+              defaultAckTimeoutSeconds = 90;
+              redeliverOnAckTimeout = true;
+              maxDeliveryAttempts = 4;
+              defaultUnreadAlertAfterSeconds = 120;
+              unreadAlertPollIntervalMs = 500;
+            };
+            policy = {
+              enforce = true;
+              grants = [
+                {
+                  from = [ "role:coordinator" ];
+                  to = [ "role:worker" ];
+                  broadcast = true;
+                }
+              ];
+            };
+            display = {
+              quoteThread = false;
+              outboundUnreadFooter = true;
+              outboundUnreadMaxItems = 3;
+            };
           };
         }
       ];
 
       explicitCommandEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
@@ -153,7 +154,6 @@ let
       ];
 
       missingCommandEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
@@ -163,7 +163,6 @@ let
       ];
 
       blankCommandEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
@@ -173,7 +172,6 @@ let
       ];
 
       conflictingCommandEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
@@ -186,13 +184,35 @@ let
       ];
 
       invalidSqliteEval = evalWith module stubOption [
-        testPluginDomainsModule
         {
           services.agentelegraph = {
             enable = true;
             plugins.storage.backends.sqlite = {
               kind = "sqlite";
               package = dummyPlugin;
+            };
+          };
+        }
+      ];
+
+      bothIdentitySecretsEval = evalWith module stubOption [
+        {
+          services.agentelegraph = {
+            enable = true;
+            sessions.identities.conflict = {
+              secretEnv = "CONFLICT_SECRET";
+              secretFile = "/run/secrets/conflict";
+            };
+          };
+        }
+      ];
+
+      missingIdentitySecretEval = evalWith module stubOption [
+        {
+          services.agentelegraph = {
+            enable = true;
+            sessions.identities.missing = {
+              description = "Missing secret source";
             };
           };
         }
@@ -217,19 +237,18 @@ let
       "${name} must include services.agentelegraph.package in its packages list";
     assert lib.assertMsg (
       baseEval.config.assertions == [ ]
-    ) "${name} base evaluation must not emit assertions when no plugins are configured";
+    ) "${name} base evaluation must not emit assertions when no plugins or identities are configured";
     assert lib.assertMsg (
       indexOf "--system-config" baseArgs == null
-    ) "${name} must omit --system-config when services.agentelegraph.plugins is empty";
+    ) "${name} must omit --system-config when structured config sections are empty";
     assert lib.assertMsg (
       resolvedDemoCommand == lib.getExe dummyPlugin
     ) "${name} must auto-resolve external plugin command via lib.getExe when package is set";
     assert lib.assertMsg (
       builtins.elem expectedPackage pluginPackages && builtins.elem dummyPlugin pluginPackages
     ) "${name} must include both services.agentelegraph.package and declared plugin packages";
-    assert lib.assertMsg (builtins.all (a: a.assertion)
-      pluginEval.config.assertions
-    ) "${name} valid external plugin configuration must satisfy all assertions";
+    assert lib.assertMsg (builtins.all (a: a.assertion) pluginEval.config.assertions)
+      "${name} valid plugin, identity, messages, policy, and display config must satisfy all assertions";
     assert lib.assertMsg (
       systemConfigIdx != null && configIdx != null && systemConfigIdx < configIdx
     ) "${name} must thread --system-config before --config in ProgramArguments";
@@ -255,6 +274,12 @@ let
     assert lib.assertMsg (builtins.any (a: !a.assertion)
       invalidSqliteEval.config.assertions
     ) "${name} must fail assertion when a non-external backend sets external plugin fields";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      bothIdentitySecretsEval.config.assertions
+    ) "${name} must fail assertion when a static identity sets both secretEnv and secretFile";
+    assert lib.assertMsg (builtins.any (a: !a.assertion)
+      missingIdentitySecretEval.config.assertions
+    ) "${name} must fail assertion when a static identity sets neither secretEnv nor secretFile";
     pkgs.runCommand "check-${name}" { } ''
       printf '%s\n' ${lib.escapeShellArg serialized} > "$out"
       grep --quiet "io.github.nhooey.agentelegraph" "$out"
@@ -265,9 +290,20 @@ let
       grep --quiet "restart_policy: never" ${lib.escapeShellArg systemConfigArg}
       grep --quiet "kind: external" ${lib.escapeShellArg systemConfigArg}
       grep --quiet "customCamel: true" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "secret_env: HANK_SECRET" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "secret_file: /run/secrets/agnes" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "wake_command:" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "wake_cooldown_seconds: 45" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "wake_timeout_seconds: 180" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "wake_working_dir: ~/repos/app" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "default_ack_timeout_seconds: 90" ${lib.escapeShellArg systemConfigArg}
+      grep --quiet "outbound_unread_max_items: 3" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "syncTitle" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "timeoutMs" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "restartPolicy" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "secretEnv" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "secretFile" ${lib.escapeShellArg systemConfigArg}
+      ! grep --quiet "wakeCommand" ${lib.escapeShellArg systemConfigArg}
       ! grep --quiet "_isExternalPlugin" ${lib.escapeShellArg systemConfigArg}
 
       HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR/xdg" \

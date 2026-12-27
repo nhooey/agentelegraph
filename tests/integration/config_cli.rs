@@ -1103,3 +1103,110 @@ sessions:
         );
     }
 }
+
+#[test]
+fn serve_rejects_external_storage_backend_with_clear_diagnostic_and_config_check_rejects_bad_mcp_path()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("external-store.yaml");
+    write_fixture(
+        &cfg_path,
+        r#"
+plugins:
+  storage:
+    backends:
+      datalevin:
+        kind: external
+        command: "agentelegraph-storage-datalevin"
+"#,
+    );
+
+    let serve_out = isolated_cmd(dir.path())
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--storage-backend",
+            "datalevin",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !serve_out.status.success(),
+        "serve should fail for unimplemented external storage backend"
+    );
+    let stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(
+        stderr.contains("datalevin") && stderr.contains("kind: external"),
+        "expected external backend diagnostic in stderr:\n{stderr}"
+    );
+
+    for bad_path in ["/mcp/{bad", "/healthz", "/messages/send"] {
+        let bad_out = isolated_cmd(dir.path())
+            .args(["config", "check", "--mcp-path", bad_path])
+            .output()
+            .unwrap();
+        assert_eq!(bad_out.status.code(), Some(2), "bad_path={bad_path}");
+        let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            bad_stderr.contains("server.mcp_path"),
+            "expected server.mcp_path error for {bad_path}, got:\n{bad_stderr}"
+        );
+    }
+}
+
+#[test]
+fn setup_cli_installs_agy_sidecar_and_exits_nonzero_on_malformed_opencode_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+
+    // Antigravity setup installs sidecars/agentelegraph-push/sidecar.json.
+    let agy_out = isolated_cmd(dir.path())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["setup", "--clients", "agy"])
+        .output()
+        .unwrap();
+    assert!(
+        agy_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&agy_out.stderr)
+    );
+    let sidecar_path =
+        home.join(".gemini/config/plugins/agentelegraph/sidecars/agentelegraph-push/sidecar.json");
+    assert!(
+        sidecar_path.is_file(),
+        "expected Antigravity sidecar manifest at {}",
+        sidecar_path.display()
+    );
+
+    // Malformed JSONC opencode.json under XDG_CONFIG_HOME surfaces non-zero exit without clobbering.
+    let opencode_cfg = xdg.join("opencode/opencode.json");
+    std::fs::create_dir_all(opencode_cfg.parent().unwrap()).unwrap();
+    let original_jsonc = "{ // jsonc comment\n  \"model\": \"test\"\n}\n";
+    write_fixture(&opencode_cfg, original_jsonc);
+
+    let bad_out = isolated_cmd(dir.path())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["setup", "--clients", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "setup must fail on malformed existing opencode.json"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("opencode.json"),
+        "expected opencode.json in stderr:\n{bad_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opencode_cfg).unwrap(),
+        original_jsonc,
+        "malformed opencode.json must not be clobbered"
+    );
+}
