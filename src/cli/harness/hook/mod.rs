@@ -38,35 +38,46 @@ pub async fn run(action: HookCommand) -> ExitCode {
     match action {
         HookCommand::AntigravitySessionStart => antigravity::run_session_start().await,
         HookCommand::AntigravityPreRegister => antigravity::run_pre_register().await,
-        HookCommand::AntigravityPostRegister => run_sync(SyncHookAction::AntigravityPostRegister),
+        HookCommand::AntigravityPostRegister => {
+            run_sync(SyncHookAction::AntigravityPostRegister).await
+        }
         HookCommand::AntigravityPostInvocation => {
-            run_sync(SyncHookAction::AntigravityPostInvocation)
+            run_sync(SyncHookAction::AntigravityPostInvocation).await
         }
         HookCommand::AntigravityStop => antigravity::run_stop().await,
         HookCommand::ClaudeSessionStart => claude::run_session_start().await,
         HookCommand::ClaudePromptSubmit => claude::run_prompt_submit().await,
-        HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister),
-        HookCommand::ClaudePostRegister => run_sync(SyncHookAction::ClaudePostRegister),
-        HookCommand::ClaudePostWaitForMessage => run_sync(SyncHookAction::ClaudePostWaitForMessage),
+        HookCommand::ClaudePreRegister => run_sync(SyncHookAction::ClaudePreRegister).await,
+        HookCommand::ClaudePostRegister => run_sync(SyncHookAction::ClaudePostRegister).await,
+        HookCommand::ClaudePostWaitForMessage => {
+            run_sync(SyncHookAction::ClaudePostWaitForMessage).await
+        }
         HookCommand::AntigravityPromptSubmit => antigravity::run_prompt_submit().await,
         HookCommand::CodexCheckSession {
             rollout,
             session_id,
-        } => run_sync(SyncHookAction::CodexCheckSession {
-            rollout,
-            session_id,
-        }),
+        } => {
+            run_sync(SyncHookAction::CodexCheckSession {
+                rollout,
+                session_id,
+            })
+            .await
+        }
     }
 }
 
-fn run_sync(action: SyncHookAction) -> ExitCode {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let mut reader = stdin.lock();
-    let mut out = stdout.lock();
-    let mut err = stderr.lock();
-    run_sync_with_io(action, &mut reader, &mut out, &mut err)
+async fn run_sync(action: SyncHookAction) -> ExitCode {
+    tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let stderr = std::io::stderr();
+        let mut reader = stdin.lock();
+        let mut out = stdout.lock();
+        let mut err = stderr.lock();
+        run_sync_with_io(action, &mut reader, &mut out, &mut err)
+    })
+    .await
+    .unwrap_or(ExitCode::FAILURE)
 }
 
 fn run_sync_with_io(

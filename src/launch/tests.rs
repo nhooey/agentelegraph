@@ -790,6 +790,7 @@ fn take_agy_interactive_prompt_strips_all_forms_and_positions_before_double_dash
         program: "agy".to_owned(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),
         env: vec![(ENV_LAUNCH_MODE.to_owned(), "listen".to_owned())],
+        ..LaunchSpec::default()
     };
 
     // Non-trailing `--prompt-interactive <val>`, `--prompt-interactive=<val>`, `-i <val>`, `-i=<val>`.

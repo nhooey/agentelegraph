@@ -81,8 +81,9 @@ pub fn parse_transcript_tail_lines(
     })
 }
 
-/// Reads the tail of an Antigravity `transcript.jsonl` file using bounded backward
-/// seeks (up to 1 MiB) and extracts [`TranscriptTail`] metadata.
+/// Reads the tail of an Antigravity `transcript.jsonl` file using progressive bounded
+/// backward seeks (`64 KiB -> 256 KiB -> 1 MiB`), expanding whenever `last_user_step_index`
+/// is not yet found, and extracts [`TranscriptTail`] metadata.
 #[must_use]
 pub fn inspect_transcript_tail(path: &Path) -> Option<TranscriptTail> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -91,23 +92,27 @@ pub fn inspect_transcript_tail(path: &Path) -> Option<TranscriptTail> {
         return None;
     }
 
+    let mut best: Option<TranscriptTail> = None;
     for window in TRANSCRIPT_TAIL_WINDOWS {
         let offset = file_len.saturating_sub(window);
         if file.seek(SeekFrom::Start(offset)).is_err() {
-            return None;
+            return best;
         }
         let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return None;
+        if file.by_ref().take(window).read_to_end(&mut buf).is_err() {
+            return best;
         }
         if let Some(tail) = parse_transcript_tail_lines(&buf, offset == 0) {
-            return Some(tail);
-        }
-        if offset == 0 {
+            let found_user_step = tail.last_user_step_index.is_some();
+            best = Some(tail);
+            if found_user_step || offset == 0 {
+                return best;
+            }
+        } else if offset == 0 {
             break;
         }
     }
-    None
+    best
 }
 
 /// Returns `true` when `tail` proves the current `PreInvocation` turn was woken by a
@@ -216,4 +221,71 @@ pub fn is_duplicate_pre_invocation_with_step_and_record(
         handled_at_ms: now_ms,
     });
     false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    fn write_large_transcript_with_user_step_at_tail_distance(
+        trailing_filler_bytes: usize,
+    ) -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "{{\"step_index\":7,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\"}}"
+        )
+        .unwrap();
+
+        let payload = "a".repeat(1000);
+        let mut written = 0usize;
+        let mut step = 8u64;
+        while written < trailing_filler_bytes {
+            let line = format!(
+                "{{\"step_index\":{step},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"payload\":\"{payload}\"}}\n"
+            );
+            file.write_all(line.as_bytes()).unwrap();
+            written += line.len();
+            step += 1;
+        }
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn inspect_transcript_tail_expands_64k_to_256k_to_1m_until_user_step_found() {
+        // 1. USER_INPUT ~100 KiB from EOF (> 64 KiB, < 256 KiB): expands to 256 KiB window.
+        let file_256k = write_large_transcript_with_user_step_at_tail_distance(100 * 1024);
+        let tail_256k = inspect_transcript_tail(file_256k.path()).unwrap();
+        assert_eq!(tail_256k.last_user_step_index, Some(7));
+        assert_eq!(
+            tail_256k.last_non_sdk_type.as_deref(),
+            Some("PLANNER_RESPONSE")
+        );
+
+        // 2. USER_INPUT ~400 KiB from EOF (> 256 KiB, < 1 MiB): expands to 1 MiB window.
+        let file_1m = write_large_transcript_with_user_step_at_tail_distance(400 * 1024);
+        let tail_1m = inspect_transcript_tail(file_1m.path()).unwrap();
+        assert_eq!(tail_1m.last_user_step_index, Some(7));
+        assert_eq!(
+            tail_1m.last_non_sdk_type.as_deref(),
+            Some("PLANNER_RESPONSE")
+        );
+
+        // 3. USER_INPUT > 1.2 MiB from EOF (> 1 MiB cap): stays bounded, returns latest
+        //    step metadata with last_user_step_index = None.
+        let file_over_1m = write_large_transcript_with_user_step_at_tail_distance(1_200 * 1024);
+        let tail_over_1m = inspect_transcript_tail(file_over_1m.path()).unwrap();
+        assert_eq!(tail_over_1m.last_user_step_index, None);
+        assert_eq!(
+            tail_over_1m.last_non_sdk_type.as_deref(),
+            Some("PLANNER_RESPONSE")
+        );
+        assert!(tail_over_1m.last_step_index > 100);
+    }
 }

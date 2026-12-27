@@ -33,7 +33,8 @@ pub use mux_metadata::{
 pub use mux_title::{
     DEFAULT_MUX_COMMAND_TIMEOUT, ENV_CMUX_SURFACE_ID, ENV_TMUX, ENV_TMUX_PANE, MuxCommand, MuxEnv,
     MuxTitleAction, MuxTitleOptions, MuxTitleSink, SystemMuxTitleSink, apply_mux_title_action,
-    format_osc2_sequence, plan_mux_title_sync, sync_mux_title, sync_mux_title_from_env,
+    apply_mux_title_action_async, format_osc2_sequence, plan_mux_title_sync, sync_mux_title,
+    sync_mux_title_async, sync_mux_title_from_env, sync_mux_title_from_env_async,
     sync_mux_title_with,
 };
 pub use prompt::{
@@ -67,11 +68,20 @@ pub const ENV_LAUNCH_RESUME_TOKEN: &str = "AGENTELEGRAPH_LAUNCH_RESUME_TOKEN";
 
 /// Concrete command line and environment overrides computed for launching a harness
 /// (either from `PATH` or an explicit `--bin` path).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Inherited environment variable names to remove before spawning or execing the child.
+    pub env_remove: Vec<String>,
+}
+
+/// Returns `true` when launching `harness` should scrub an inherited `CODEX_THREAD_ID`
+/// so a fresh nested Codex session cannot hijack the parent session's thread or rollout path.
+#[must_use]
+pub const fn should_scrub_codex_thread_id(harness: Harness, is_resuming: bool) -> bool {
+    matches!(harness, Harness::Codex) && !is_resuming
 }
 
 impl LaunchSpec {
@@ -316,8 +326,18 @@ pub fn build_launch_spec_from_inputs_with_options(
         });
 
     let program = resolve_launch_program(inputs.harness, bin_override);
+    let env_remove = if should_scrub_codex_thread_id(inputs.harness, inputs.is_resuming) {
+        vec![crate::core::env::ENV_CODEX_THREAD_ID.to_owned()]
+    } else {
+        Vec::new()
+    };
 
-    LaunchSpec { program, args, env }
+    LaunchSpec {
+        program,
+        args,
+        env,
+        env_remove,
+    }
 }
 
 fn resolve_launch_program(harness: Harness, bin_override: Option<&Path>) -> String {
@@ -341,10 +361,16 @@ pub fn build_direct_launch_spec(
 ) -> LaunchSpec {
     let (_, without_bypass) = extract_no_agentelegraph_from_extra_args(extra_args);
     let filtered_args = strip_universal_session_title_from_extra_args(&without_bypass);
+    let env_remove = if should_scrub_codex_thread_id(harness, is_resuming_session(&filtered_args)) {
+        vec![crate::core::env::ENV_CODEX_THREAD_ID.to_owned()]
+    } else {
+        Vec::new()
+    };
     LaunchSpec {
         program: resolve_launch_program(harness, bin_override),
         args: filtered_args,
         env: vec![(ENV_DISABLE.to_owned(), "1".to_owned())],
+        env_remove,
     }
 }
 
@@ -387,10 +413,10 @@ pub fn exec_direct_launch(spec: &LaunchSpec) -> Result<std::process::ExitCode, s
     exec_launch_with_scrub(spec, true)
 }
 
-fn exec_launch_with_scrub(
-    spec: &LaunchSpec,
-    scrub_launch_env: bool,
-) -> Result<std::process::ExitCode, std::io::Error> {
+/// Builds the `std::process::Command` for `spec`, applying `env_remove` (and optional
+/// `AGENTELEGRAPH_LAUNCH_*` scrubbing) before explicit `spec.env` overrides.
+#[must_use]
+pub fn build_launch_command(spec: &LaunchSpec, scrub_launch_env: bool) -> std::process::Command {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
     if scrub_launch_env {
@@ -398,9 +424,20 @@ fn exec_launch_with_scrub(
         cmd.env_remove(ENV_LAUNCH_NAME);
         cmd.env_remove(ENV_LAUNCH_RESUME_TOKEN);
     }
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
+    cmd
+}
+
+fn exec_launch_with_scrub(
+    spec: &LaunchSpec,
+    scrub_launch_env: bool,
+) -> Result<std::process::ExitCode, std::io::Error> {
+    let mut cmd = build_launch_command(spec, scrub_launch_env);
 
     #[cfg(unix)]
     {

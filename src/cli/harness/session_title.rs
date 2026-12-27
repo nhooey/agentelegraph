@@ -11,7 +11,7 @@ use agentelegraph::hooks::antigravity::{
     conversation_service_client, default_state_dir, detect_antigravity_host_runtime_from_env,
     get_conversation_title, update_conversation_state, update_conversation_title,
 };
-use agentelegraph::launch::sync_mux_title_from_env;
+use agentelegraph::launch::sync_mux_title_from_env_async;
 use agentelegraph::util::now_unix_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +153,7 @@ pub async fn run(set: Option<&str>, ensure: Option<&str>, json_output: bool) -> 
         && let Some(title) = result.title.as_deref()
     {
         let mux_started = Instant::now();
-        sync_mux_title_from_env(title);
+        sync_mux_title_from_env_async(title).await;
         tracing::debug!(
             elapsed_ms = mux_started.elapsed().as_millis(),
             "mux title sync completed"

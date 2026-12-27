@@ -8,6 +8,7 @@ use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::hooks::{HookDecision, antigravity};
 use agentelegraph::launch::{
     ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env, sync_mux_title_from_env,
+    sync_mux_title_from_env_async,
 };
 use agentelegraph::util::now_unix_ms;
 use agentelegraph::util::xdg::read_non_empty_env;
@@ -26,7 +27,7 @@ pub(super) async fn run_session_start() -> ExitCode {
     let env = antigravity::AntigravitySessionStartEnv::from_env();
     let outcome = antigravity::handle_session_start(&input, &env).await;
     if let Some(title) = outcome.mux_title.as_deref() {
-        sync_mux_title_from_env(title);
+        sync_mux_title_from_env_async(title).await;
     }
     println!("{}", outcome.hook_output);
     ExitCode::SUCCESS
@@ -69,7 +70,7 @@ pub(super) async fn run_pre_register() -> ExitCode {
     {
         Ok(outcome) => {
             if let Some(title) = outcome.resolved_title.as_deref() {
-                sync_mux_title_from_env(title);
+                sync_mux_title_from_env_async(title).await;
             }
             println!("{}", outcome.decision.to_antigravity_pre_tool_use_json());
             ExitCode::SUCCESS
@@ -92,7 +93,7 @@ pub(super) async fn run_prompt_submit() -> ExitCode {
     let env = antigravity::AntigravityPromptSubmitEnv::from_env();
     let outcome = antigravity::handle_prompt_submit(&input, &env).await;
     if let Some(title) = outcome.mux_title.as_deref() {
-        sync_mux_title_from_env(title);
+        sync_mux_title_from_env_async(title).await;
     }
     println!("{}", outcome.hook_output);
     ExitCode::SUCCESS

@@ -1,6 +1,7 @@
 //! Claude Code `PreToolUse` register and `wait` hook handler.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -229,18 +230,58 @@ fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
         .is_none_or(str::is_empty)
 }
 
+const TRANSCRIPT_TAIL_WINDOWS: [u64; 3] = [65_536, 262_144, 1_048_576];
+const TRANSCRIPT_HEAD_FALLBACK_WINDOW: u64 = 65_536;
+
 pub(super) fn read_transcript_title(path: &Path) -> Result<Option<String>, std::io::Error> {
-    let contents = std::fs::read_to_string(path)?;
-    Ok(extract_latest_custom_title(&contents))
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+
+    for window in TRANSCRIPT_TAIL_WINDOWS {
+        let offset = file_len.saturating_sub(window);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = Vec::new();
+        file.by_ref().take(window).read_to_end(&mut buf)?;
+        if let Some(title) = extract_latest_custom_title_from_bytes(&buf, offset == 0) {
+            return Ok(Some(title));
+        }
+        if offset == 0 {
+            return Ok(None);
+        }
+    }
+
+    // For transcripts larger than the maximum tail window whose initial `--name` was
+    // recorded once at session start, check a bounded head window without reading the full file.
+    file.seek(SeekFrom::Start(0))?;
+    let mut head_buf = Vec::new();
+    file.by_ref()
+        .take(TRANSCRIPT_HEAD_FALLBACK_WINDOW)
+        .read_to_end(&mut head_buf)?;
+    let complete_head = match head_buf.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => &head_buf[..last_nl],
+        None => &head_buf[..],
+    };
+    Ok(extract_latest_custom_title_from_bytes(complete_head, true))
 }
 
-/// Extracts the most recent `custom-title` entry from a Claude Code JSONL transcript.
-pub fn extract_latest_custom_title(jsonl: &str) -> Option<String> {
-    jsonl
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+fn extract_latest_custom_title_from_bytes(bytes: &[u8], started_at_bof: bool) -> Option<String> {
+    let slice = if started_at_bof {
+        bytes
+    } else {
+        let first_nl = bytes.iter().position(|&b| b == b'\n')?;
+        bytes.get(first_nl + 1..)?
+    };
+
+    slice
+        .rsplit(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom-title"))
-        .filter_map(|entry| {
+        .find_map(|entry| {
             entry
                 .get("customTitle")
                 .or_else(|| entry.get("custom_title"))
@@ -249,7 +290,11 @@ pub fn extract_latest_custom_title(jsonl: &str) -> Option<String> {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
-        .next_back()
+}
+
+/// Extracts the most recent `custom-title` entry from a Claude Code JSONL transcript.
+pub fn extract_latest_custom_title(jsonl: &str) -> Option<String> {
+    extract_latest_custom_title_from_bytes(jsonl.as_bytes(), true)
 }
 
 #[cfg(test)]
@@ -827,5 +872,65 @@ mod tests {
                 "must not leak secret on mismatched {tool_name}"
             );
         }
+    }
+
+    #[test]
+    fn read_transcript_title_uses_bounded_tail_reads_on_large_transcripts() {
+        use std::io::Write;
+
+        let filler_line = format!(
+            "{{\"type\":\"assistant\",\"message\":\"{}\"}}\n",
+            "x".repeat(1000)
+        );
+
+        // 1. Large (> 1.2 MiB) transcript with an earlier title at BOF and a newer title in the
+        //    256 KiB tail window (beyond 64 KiB from EOF) returns the latest tail title.
+        let mut large_tail = NamedTempFile::new().unwrap();
+        writeln!(
+            large_tail,
+            "{{\"type\":\"custom-title\",\"customTitle\":\"initial-head-title\"}}"
+        )
+        .unwrap();
+        for _ in 0..1200 {
+            large_tail.write_all(filler_line.as_bytes()).unwrap();
+        }
+        writeln!(
+            large_tail,
+            "{{\"type\":\"custom-title\",\"customTitle\":\"renamed-in-256k-tail\"}}"
+        )
+        .unwrap();
+        for _ in 0..100 {
+            large_tail.write_all(filler_line.as_bytes()).unwrap();
+        }
+        large_tail.flush().unwrap();
+        assert!(large_tail.as_file().metadata().unwrap().len() > 1_200_000);
+        assert_eq!(
+            read_transcript_title(large_tail.path()).unwrap().as_deref(),
+            Some("renamed-in-256k-tail")
+        );
+
+        // 2. Large (> 1.2 MiB) transcript whose only custom-title was recorded at session start
+        //    still resolves via the bounded head fallback without reading the full file.
+        let mut large_head_only = NamedTempFile::new().unwrap();
+        writeln!(
+            large_head_only,
+            "{{\"type\":\"custom-title\",\"customTitle\":\"session-start-title\"}}"
+        )
+        .unwrap();
+        for _ in 0..1300 {
+            large_head_only.write_all(filler_line.as_bytes()).unwrap();
+        }
+        large_head_only.flush().unwrap();
+        assert!(large_head_only.as_file().metadata().unwrap().len() > 1_200_000);
+        assert_eq!(
+            read_transcript_title(large_head_only.path())
+                .unwrap()
+                .as_deref(),
+            Some("session-start-title")
+        );
+
+        // 3. Empty file returns Ok(None).
+        let empty = NamedTempFile::new().unwrap();
+        assert_eq!(read_transcript_title(empty.path()).unwrap(), None);
     }
 }
