@@ -15,11 +15,10 @@ use crate::config::{MessagesConfig, PolicyConfig, PolicyGrant, SessionsConfig, S
 use crate::core::{
     ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
     ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
-    ALERT_META_WAITED_SECONDS_KEY, AckMessageInput, ActivityQuery, ActivitySnapshot,
-    AlertSweepKind, AlertSweepOutcome, BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId,
-    MessageRecord, PeerSummary, RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode,
-    SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta,
-    is_unread_timeout_alert,
+    ALERT_META_WAITED_SECONDS_KEY, AckMessageInput, AlertSweepKind, AlertSweepOutcome,
+    BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
+    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta, is_unread_timeout_alert,
 };
 use crate::protocol::mcp::{
     RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
@@ -145,25 +144,17 @@ async fn drain_inbox(broker: &BrokerService, session: &str, secret: &str) -> Vec
         .await
         .unwrap();
 
-    // Fetch full records via list_messages for complete field assertions.
+    // Fetch full records via get_message for complete field assertions.
     let ids: Vec<MessageId> = envelope.data.messages.iter().map(|m| m.id).collect();
-    if ids.is_empty() {
-        return Vec::new();
+    let mut records = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resp = broker
+            .get_message(Some(session), Some(secret), id.as_i64(), None)
+            .await
+            .unwrap();
+        records.push(resp.message);
     }
-    let history = broker
-        .list_messages(
-            Some(session),
-            Some(secret),
-            &crate::protocol::http::ListMessagesQueryParams::default(),
-            None,
-        )
-        .await
-        .unwrap();
-    history
-        .messages
-        .into_iter()
-        .filter(|m| ids.contains(&m.id))
-        .collect()
+    records
 }
 
 #[test]
@@ -1227,14 +1218,19 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.get_message(caller_session, message_id)
     }
 
-    fn activity_snapshot(
+    fn query(
         &self,
-        query: &ActivityQuery,
-        now: TimestampMs,
-        session_ttl_seconds: u64,
-    ) -> Result<ActivitySnapshot, StorageError> {
-        self.inner
-            .activity_snapshot(query, now, session_ttl_seconds)
+        query: &crate::core::Query,
+        ctx: &crate::storage::StorageQueryContext<'_>,
+    ) -> Result<crate::core::QueryResponse, StorageError> {
+        self.inner.query(query, ctx)
+    }
+
+    fn caller_awareness(
+        &self,
+        request: &crate::storage::CallerAwarenessRequest<'_>,
+    ) -> Result<crate::storage::RawCallerAwareness, StorageError> {
+        self.inner.caller_awareness(request)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

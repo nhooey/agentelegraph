@@ -851,11 +851,14 @@ async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_an
     let outcome = handle_session_start_at(&payload, &env, 10_000).await;
     assert_eq!(outcome.mux_title.as_deref(), Some("agy-meta-peer"));
 
-    let sessions = broker
-        .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(sessions) = broker
+        .query(crate::core::Query::default(), None)
         .await
         .unwrap()
-        .sessions;
+        .data
+    else {
+        panic!("expected sessions response");
+    };
     let peer = sessions
         .iter()
         .find(|s| s.session_id.as_str() == "agy-meta-peer")
@@ -887,11 +890,14 @@ async fn session_start_pre_register_propagates_cmux_workspace_transcript_path_an
         ..AntigravitySessionStartEnv::default()
     };
     let _ = handle_session_start_at(&payload, &resumed_env, 11_000).await;
-    let sessions_after = broker
-        .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(sessions_after) = broker
+        .query(crate::core::Query::default(), None)
         .await
         .unwrap()
-        .sessions;
+        .data
+    else {
+        panic!("expected sessions response");
+    };
     let peer_after = sessions_after
         .iter()
         .find(|s| s.session_id.as_str() == "agy-meta-peer")

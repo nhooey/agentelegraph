@@ -1351,27 +1351,29 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
 }
 
 #[test]
-fn in_memory_store_returns_typed_unsupported_errors_for_relational_methods() {
+fn in_memory_store_supports_query_and_caller_awareness() {
     let store = InMemoryStore::new();
     let now = ts(100_000);
     let ctx = StorageQueryContext::new(now, 300);
     let caller = sid("caller");
 
-    assert!(matches!(
-        store.query(&Query::default(), &ctx),
-        Err(StorageError::Unsupported(_))
-    ));
-    assert!(matches!(
-        store.caller_awareness(&CallerAwarenessRequest {
-            session_id: &caller,
-            now,
-            session_ttl_seconds: 300,
-            min_age_seconds: 0,
-            max_items: 5,
-            order: CallerAwarenessOrder::OldestFirst,
-        }),
-        Err(StorageError::Unsupported(_))
-    ));
+    assert_eq!(
+        store.query(&Query::default(), &ctx).unwrap(),
+        QueryResponse::Sessions(Vec::new())
+    );
+    assert!(
+        store
+            .caller_awareness(&CallerAwarenessRequest {
+                session_id: &caller,
+                now,
+                session_ttl_seconds: 300,
+                min_age_seconds: 0,
+                max_items: 5,
+                order: CallerAwarenessOrder::OldestFirst,
+            })
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -9,8 +9,7 @@ use crate::core::{
     RegisterMode, SessionFilter, SessionId,
 };
 use crate::protocol::mcp::{
-    ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
-    WaitForMessageParams,
+    RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
 };
 use crate::storage::InMemoryStore;
 
@@ -76,13 +75,17 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         .unwrap()
         .data;
 
-    let listed = broker
-        .list_sessions(ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(listed) = broker
+        .query(crate::core::Query::default(), None)
         .await
-        .unwrap();
-    let listed_rendered = listed.rendered.as_deref().unwrap();
-    assert!(listed_rendered.starts_with("PEERS ❯ 🤖·`2`\n\n| Session |"));
-    assert!(listed_rendered.contains("| `sender-1` | `codex` | 0 | `repo-a` |"));
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].session_id.as_str(), "receiver-1");
+    assert_eq!(listed[1].session_id.as_str(), "sender-1");
 
     let sent = broker
         .send_message(
@@ -112,9 +115,16 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
     );
     let sent_id = sent_msg.id.as_i64();
     assert!(sent.echo_rendered);
-    assert_eq!(
-        sent.rendered.as_deref(),
-        Some(format!("OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\n{warning}").as_str())
+    let rendered = sent
+        .rendered
+        .as_deref()
+        .expect("echo_rendered must include rendered markdown");
+    let expected_prefix = format!(
+        "OUT ❯ 🤖·`receiver-1`  🧵·`CI check`  🔖·`{sent_id}`\n\n{warning}\n\n⏳ Unread outbound (1): #{sent_id} → receiver-1: CI check (idle,"
+    );
+    assert!(
+        rendered.starts_with(&expected_prefix),
+        "unexpected rendered outbound confirmation: {rendered}"
     );
 
     let (_, received) = broker
@@ -393,40 +403,41 @@ async fn list_sessions_and_send_message_support_faceted_filters_and_count_guards
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // 1. list_sessions with faceted filter (workspace glob + status + exclude_self default false).
-    let listed_listening = broker
-        .list_sessions(
-            ListSessionsParams {
-                ttl_seconds: None,
-                filter: Some(SessionFilter {
-                    workspace: Some("*/agentelegraph".to_owned()),
-                    status: vec![RecipientStatus::Listening],
-                    ..SessionFilter::default()
-                }),
-            },
+    // 1. query(Sessions) with faceted filter (workspace glob + status + exclude_self default false).
+    let crate::core::QueryResponse::Sessions(listed_listening) = broker
+        .query(
+            crate::core::Query::sessions(SessionFilter {
+                workspace: Some("*/agentelegraph".to_owned()),
+                status: vec![RecipientStatus::Listening],
+                ..SessionFilter::default()
+            }),
             Some(&coord.session.session_id),
         )
         .await
-        .unwrap();
-    assert_eq!(listed_listening.sessions.len(), 1);
-    assert_eq!(listed_listening.sessions[0].session_id.as_str(), "worker-1");
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
+    assert_eq!(listed_listening.len(), 1);
+    assert_eq!(listed_listening[0].session_id.as_str(), "worker-1");
 
-    // list_sessions includes self by default when not excluded.
-    let listed_all_repo = broker
-        .list_sessions(
-            ListSessionsParams {
-                ttl_seconds: None,
-                filter: Some(SessionFilter {
-                    workspace: Some("*/agentelegraph".to_owned()),
-                    ..SessionFilter::default()
-                }),
-            },
+    // query(Sessions) includes self by default when not excluded.
+    let crate::core::QueryResponse::Sessions(listed_all_repo) = broker
+        .query(
+            crate::core::Query::sessions(SessionFilter {
+                workspace: Some("*/agentelegraph".to_owned()),
+                ..SessionFilter::default()
+            }),
             Some(&coord.session.session_id),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
     let repo_ids: Vec<&str> = listed_all_repo
-        .sessions
         .iter()
         .map(|s| s.session_id.as_str())
         .collect();

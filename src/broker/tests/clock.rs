@@ -10,8 +10,7 @@ use crate::broker::{BrokerError, BrokerOptions, BrokerService, Clock, ManualCloc
 use crate::config::SessionsConfig;
 use crate::core::{DeliveryStatus, DomainError, ProgrammaticRenderPolicy, TimestampMs};
 use crate::protocol::mcp::{
-    ListSessionsParams, RegisterParams, RevokeMessageParams, SendMessageParams,
-    WaitForMessageParams,
+    RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
 };
 use crate::storage::InMemoryStore;
 
@@ -137,12 +136,16 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
 
     // At exact TTL boundary (t = 70_000), alpha is still active and cannot be hijacked.
     clock.advance_secs(60);
-    let listed_at_boundary = broker
-        .list_sessions(ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(listed_at_boundary) = broker
+        .query(crate::core::Query::default(), None)
         .await
-        .unwrap();
-    assert_eq!(listed_at_boundary.sessions.len(), 1);
-    assert_eq!(listed_at_boundary.sessions[0].session_id.as_str(), "alpha");
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
+    assert_eq!(listed_at_boundary.len(), 1);
+    assert_eq!(listed_at_boundary[0].session_id.as_str(), "alpha");
 
     let hijack = broker
         .register(
@@ -170,11 +173,15 @@ async fn broker_with_options_and_manual_clock_drives_deterministic_lifecycle() {
 
     // Advance 1ms past TTL (t = 70_001): alpha expires deterministically without sleeping.
     clock.advance_ms(1);
-    let listed_past_ttl = broker
-        .list_sessions(ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(listed_past_ttl) = broker
+        .query(crate::core::Query::default(), None)
         .await
-        .unwrap();
-    assert!(listed_past_ttl.sessions.is_empty());
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
+    assert!(listed_past_ttl.is_empty());
 
     // Reclaim alpha at t = 70_001 and register sender beta at t = 70_100.
     let reclaimed = broker

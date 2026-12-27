@@ -7,9 +7,7 @@ use crate::broker::wait::wait_heartbeat_interval;
 use crate::broker::{BrokerError, BrokerOptions, BrokerService, ManualClock};
 use crate::config::SessionsConfig;
 use crate::core::{DomainError, RegisterMode, TimestampMs};
-use crate::protocol::mcp::{
-    ListSessionsParams, RegisterParams, SendMessageParams, WaitForMessageParams,
-};
+use crate::protocol::mcp::{RegisterParams, SendMessageParams, WaitForMessageParams};
 use crate::storage::{InMemoryStore, StoredMcpSession};
 
 use super::{shipped_display_format, test_broker};
@@ -556,17 +554,21 @@ async fn parked_wait_for_message_refreshes_last_seen_past_session_ttl() {
         tokio::task::yield_now().await;
     }
 
-    let listed = broker
-        .list_sessions(ListSessionsParams::default(), None)
+    let crate::core::QueryResponse::Sessions(listed) = broker
+        .query(crate::core::Query::default(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
     assert_eq!(
-        listed.sessions.len(),
+        listed.len(),
         1,
         "parked waiter must remain listed past ttl_seconds"
     );
     assert!(
-        listed.sessions[0].last_seen_at > initial_last_seen,
+        listed[0].last_seen_at > initial_last_seen,
         "parked waiter must advance last_seen_at while idle"
     );
 

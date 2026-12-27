@@ -40,25 +40,6 @@ pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
 /// HTTP header carrying the operator admin token for `POST /waiters/cancel` with `all: true`.
 pub const HEADER_ADMIN_TOKEN: &str = "x-agentelegraph-admin-token";
 
-/// Internal filter payload for `BrokerService::list_messages`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListMessagesQueryParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-}
-
-/// Response payload for `GET /messages`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageHistoryResponse {
-    pub messages: Vec<MessageRecord>,
-}
-
 /// Request payload for `POST /messages/{id}/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMessageStatusRequest {
@@ -472,26 +453,29 @@ mod tests {
     }
 
     #[test]
-    fn message_history_dtos_round_trip_json() {
+    fn update_message_status_request_round_trips_json() {
         use std::collections::BTreeMap;
 
         use crate::core::{AckState, DeliveryStatus, MessageId, TimestampMs};
 
-        let query = ListMessagesQueryParams {
-            peer: Some("agnes".to_owned()),
-            thread_id: Some("Deploy".to_owned()),
-            since_id: Some(7),
-            limit: Some(25),
+        let update_req = UpdateMessageStatusRequest {
+            status: AckStatus::Started,
+            note: Some("running checks".to_owned()),
+            session_id: Some("agnes".to_owned()),
+            session_secret: None,
         };
-        let query_json = serde_json::to_value(&query).unwrap();
+        let update_json = serde_json::to_value(&update_req).unwrap();
+        assert_eq!(update_json["status"], "started");
+        assert_eq!(update_json["note"], "running checks");
+        assert!(update_json.get("session_secret").is_none());
         assert_eq!(
-            serde_json::from_value::<ListMessagesQueryParams>(query_json).unwrap(),
-            query
+            serde_json::from_value::<UpdateMessageStatusRequest>(update_json).unwrap(),
+            update_req
         );
 
         let now = TimestampMs::new(1_700_000_000_000).unwrap();
-        let response = MessageHistoryResponse {
-            messages: vec![MessageRecord {
+        let status_resp = MessageStatusResponse {
+            message: MessageRecord {
                 id: MessageId::new(8).unwrap(),
                 from_session: SessionId::parse("agnes").unwrap(),
                 to_session: SessionId::parse("hank").unwrap(),
@@ -512,31 +496,7 @@ mod tests {
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
                 ack_expiry_alert_sent_at: None,
-            }],
-        };
-        let resp_json = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            serde_json::from_value::<MessageHistoryResponse>(resp_json).unwrap(),
-            response
-        );
-
-        let update_req = UpdateMessageStatusRequest {
-            status: AckStatus::Started,
-            note: Some("running checks".to_owned()),
-            session_id: Some("agnes".to_owned()),
-            session_secret: None,
-        };
-        let update_json = serde_json::to_value(&update_req).unwrap();
-        assert_eq!(update_json["status"], "started");
-        assert_eq!(update_json["note"], "running checks");
-        assert!(update_json.get("session_secret").is_none());
-        assert_eq!(
-            serde_json::from_value::<UpdateMessageStatusRequest>(update_json).unwrap(),
-            update_req
-        );
-
-        let status_resp = MessageStatusResponse {
-            message: response.messages[0].clone(),
+            },
         };
         let status_json = serde_json::to_value(&status_resp).unwrap();
         assert_eq!(

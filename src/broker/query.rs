@@ -8,7 +8,7 @@ use crate::core::{
     compute_unread_alert_in_seconds,
 };
 use crate::storage::{
-    BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, StorageError,
+    BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness,
     StorageQueryContext,
 };
 
@@ -72,7 +72,7 @@ impl BrokerService {
     }
 
     /// Computes piggybacked [`CallerAwareness`] against an already-locked [`BrokerStore`],
-    /// short-circuiting cleanly when awareness is disabled or unsupported by the backend.
+    /// short-circuiting cleanly when awareness is disabled.
     pub(super) fn compute_caller_awareness_locked(
         &self,
         store: &dyn BrokerStore,
@@ -95,11 +95,7 @@ impl BrokerService {
             },
             order: CallerAwarenessOrder::OldestFirst,
         };
-        let raw = match store.caller_awareness(&request) {
-            Ok(raw) => raw,
-            Err(StorageError::Unsupported(_)) => return Ok(None),
-            Err(err) => return Err(BrokerError::Storage(err)),
-        };
+        let raw = store.caller_awareness(&request)?;
         Ok(project_caller_awareness(
             raw,
             now,

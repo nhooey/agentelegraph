@@ -378,9 +378,6 @@ fn params_deserialize_wire_compatible_with_valid_null_omitted_and_invalid_modes(
     assert_eq!(revoke_min.message_id, 42);
     assert_eq!(revoke_min.from_session, None);
 
-    let list_empty: ListSessionsParams = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(list_empty.ttl_seconds, None);
-
     let ack_min: AckMessageParams = serde_json::from_value(json!({
         "message_id": 17,
         "status": "accepted",

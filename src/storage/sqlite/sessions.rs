@@ -203,6 +203,7 @@ impl SqliteStore {
         &mut self,
         input: RegisterInput,
     ) -> Result<StoredRegistration, StorageError> {
+        let vendor = ClientVendor::parse(input.vendor.as_label())?;
         let workspace = Workspace::parse(&input.workspace)?;
         let description = normalize_optional_text(input.description.as_deref());
         let incoming_conversation_id = validate_conversation_id(input.conversation_id.as_deref())?;
@@ -334,7 +335,7 @@ impl SqliteStore {
                 session_epoch = excluded.session_epoch",
             params![
                 input.session_id.as_str(),
-                input.vendor.as_label(),
+                vendor.as_label(),
                 workspace.as_str(),
                 description.as_deref(),
                 conversation_id.as_deref(),
@@ -364,7 +365,7 @@ impl SqliteStore {
         Ok(StoredRegistration {
             session: SessionRecord {
                 session_id: input.session_id,
-                vendor: input.vendor,
+                vendor,
                 workspace: workspace.into_inner(),
                 description,
                 conversation_id,

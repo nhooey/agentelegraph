@@ -6,7 +6,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerOptions, BrokerService, ManualClock};
 use crate::config::SessionsConfig;
-use crate::core::{ActivityQuery, DeliveryState, RecipientStatus, TimestampMs};
+use crate::core::{
+    DeliveryState, MessageFilter, Query, QueryResponse, QuerySort, RecipientStatus, TimestampMs,
+};
 use crate::protocol::mcp::{RegisterParams, SendMessageParams, WaitForMessageParams};
 use crate::storage::InMemoryStore;
 
@@ -129,43 +131,52 @@ async fn broker_activity_joins_live_listener_status_and_uses_manual_clock() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // At t0 + 22s: `ops` is Listening (waiting 22s), `agnes` is Idle (waiting 12s).
+    // At t0 + 22s: `ops` is Listening (age 22s), `agnes` is Idle (age 12s).
     clock.advance_ms(12_000);
-    let snap_idle = broker.activity(&ActivityQuery::default()).await.unwrap();
-    assert_eq!(snap_idle.waiting_requests.len(), 2);
-    assert_eq!(snap_idle.waiting_requests[0].message_id, msg_ops_id);
-    assert_eq!(snap_idle.waiting_requests[0].waiting_ms, 22_000);
+    let metadata_query = Query {
+        view: crate::core::QueryView::Messages,
+        messages: Some(MessageFilter::default()),
+        sort: Some(QuerySort::AgeDesc),
+        include_body: false,
+        ..Query::default()
+    };
+    let QueryResponse::Messages(rows_idle) = broker
+        .query(metadata_query.clone(), None)
+        .await
+        .unwrap()
+        .data
+    else {
+        panic!("expected messages response");
+    };
+    assert_eq!(rows_idle.len(), 2);
+    assert_eq!(rows_idle[0].id, msg_ops_id);
+    assert_eq!(rows_idle[0].age_seconds, 22);
     assert_eq!(
-        snap_idle.waiting_requests[0].recipient_status,
-        RecipientStatus::Listening
+        rows_idle[0].recipient_status,
+        Some(RecipientStatus::Listening)
     );
-    assert_eq!(snap_idle.waiting_requests[1].message_id, msg_agnes_id);
-    assert_eq!(snap_idle.waiting_requests[1].waiting_ms, 12_000);
-    assert_eq!(
-        snap_idle.waiting_requests[1].delivery_state,
-        DeliveryState::Pending
-    );
-    assert_eq!(
-        snap_idle.waiting_requests[1].recipient_status,
-        RecipientStatus::Idle
-    );
+    assert_eq!(rows_idle[1].id, msg_agnes_id);
+    assert_eq!(rows_idle[1].age_seconds, 12);
+    assert_eq!(rows_idle[1].state, DeliveryState::Pending);
+    assert_eq!(rows_idle[1].recipient_status, Some(RecipientStatus::Idle));
 
     // Advance past agnes's 60s TTL (to t0 + 70s): `ops` still Listening, `agnes` now Stale!
     clock.advance_ms(48_000);
-    let snap_stale = broker.activity(&ActivityQuery::default()).await.unwrap();
+    let QueryResponse::Messages(rows_stale) =
+        broker.query(metadata_query, None).await.unwrap().data
+    else {
+        panic!("expected messages response");
+    };
     assert_eq!(
-        snap_stale.waiting_requests[0].recipient_status,
-        RecipientStatus::Listening
+        rows_stale[0].recipient_status,
+        Some(RecipientStatus::Listening)
     );
-    assert_eq!(snap_stale.waiting_requests[0].waiting_ms, 70_000);
-    assert_eq!(
-        snap_stale.waiting_requests[1].recipient_status,
-        RecipientStatus::Stale
-    );
-    assert_eq!(snap_stale.waiting_requests[1].waiting_ms, 60_000);
+    assert_eq!(rows_stale[0].age_seconds, 70);
+    assert_eq!(rows_stale[1].recipient_status, Some(RecipientStatus::Stale));
+    assert_eq!(rows_stale[1].age_seconds, 60);
 
     // Verify zero body leakage in JSON.
-    let raw = serde_json::to_string(&snap_stale).unwrap();
+    let raw = serde_json::to_string(&rows_stale).unwrap();
     assert!(!raw.contains("BROKER_UNIT_SECRET_"));
 
     cancel.cancel();

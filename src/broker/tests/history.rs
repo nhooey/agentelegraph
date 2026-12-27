@@ -9,10 +9,9 @@ use crate::broker::{
 };
 use crate::config::SessionsConfig;
 use crate::core::{
-    DeliveryState, DomainError, MAX_REGISTER_RECENT_MESSAGES, RegisterMode, SessionId,
-    SessionSecret,
+    DeliveryState, DomainError, MAX_REGISTER_RECENT_MESSAGES, MessageFilter, Query, QueryResponse,
+    QueryView, RegisterMode, SessionId, SessionSecret,
 };
-use crate::protocol::http::ListMessagesQueryParams;
 use crate::protocol::mcp::{RegisterParams, SendMessageParams, WaitForMessageParams};
 use crate::storage::{InMemoryStore, StorageError};
 
@@ -247,48 +246,31 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
     );
     assert!(recent.iter().all(|m| !m.body.starts_with("eve-msg")));
 
-    // 5. BrokerService::list_messages rejects missing/wrong secret and isolates third parties.
-    let missing_err = broker
-        .list_messages(
-            Some("hank"),
-            None,
-            &ListMessagesQueryParams::default(),
-            None,
-        )
+    // 5. BrokerService::query(include_body: true) rejects unbound callers and isolates third parties.
+    let unbound_err = broker
+        .query(Query::messages(MessageFilter::default()), None)
         .await
         .unwrap_err();
     assert!(matches!(
-        missing_err,
+        unbound_err,
         BrokerError::Domain(DomainError::SessionNotBound)
     ));
 
-    let wrong_err = broker
-        .list_messages(
-            Some("hank"),
-            Some("wrong-secret"),
-            &ListMessagesQueryParams::default(),
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        wrong_err,
-        BrokerError::Domain(DomainError::UnauthorizedSession { .. })
-    ));
-
-    let eve_view = broker
-        .list_messages(
-            Some("eve"),
-            Some(&eve.session_secret),
-            &ListMessagesQueryParams {
+    let QueryResponse::Messages(eve_view) = broker
+        .query(
+            Query::messages(MessageFilter {
                 peer: Some("hank".to_owned()),
-                ..ListMessagesQueryParams::default()
-            },
-            None,
+                ..MessageFilter::default()
+            }),
+            Some(&eve.session.session_id),
         )
         .await
-        .unwrap();
-    assert!(eve_view.messages.is_empty());
+        .unwrap()
+        .data
+    else {
+        panic!("expected messages response");
+    };
+    assert!(eve_view.is_empty());
 
     // 6. Reading history does NOT wake a parked listener or mutate pending delivery_state.
     let waiter_broker = broker.clone();
@@ -337,21 +319,28 @@ async fn register_include_recent_messages_and_list_messages_enforce_auth_caps_an
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(broker.has_active_listener(&hank_id));
 
-    let hist = broker
-        .list_messages(
-            Some("hank"),
-            Some(hank_secret.as_str()),
-            &ListMessagesQueryParams {
-                peer: Some("agnes".to_owned()),
-                thread_id: Some("Recent".to_owned()),
-                since_id: None,
+    let QueryResponse::Messages(hist) = broker
+        .query(
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    peer: Some("agnes".to_owned()),
+                    thread_id: Some("Recent".to_owned()),
+                    ..MessageFilter::default()
+                }),
                 limit: Some(10),
+                include_body: true,
+                ..Query::default()
             },
-            None,
+            Some(&hank_id),
         )
         .await
-        .unwrap();
-    assert_eq!(hist.messages.len(), 6);
+        .unwrap()
+        .data
+    else {
+        panic!("expected messages response");
+    };
+    assert_eq!(hist.len(), 6);
     assert!(broker.has_active_listener(&hank_id));
 
     let (_, wait_done) = tokio::time::timeout(Duration::from_secs(3), parked_wait)

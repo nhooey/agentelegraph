@@ -282,8 +282,9 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
     use agentelegraph::config::{FlagOverrides, load_config};
     use agentelegraph::core::filter::SessionFilter;
     use agentelegraph::core::model::RecipientStatus;
+    use agentelegraph::core::{Query, QueryResponse};
     use agentelegraph::hooks::antigravity::{ConversationStateUpdate, update_conversation_state};
-    use agentelegraph::protocol::mcp::{ListSessionsParams, RegisterParams, WaitForMessageParams};
+    use agentelegraph::protocol::mcp::{RegisterParams, WaitForMessageParams};
     use agentelegraph::server::build_router;
     use agentelegraph::storage::sqlite::SqliteStore;
 
@@ -413,26 +414,27 @@ async fn launch_agy_pty_proxy_cancels_parked_waiter_on_exit_banner_and_propagate
 
     let park_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let listed = broker
-            .list_sessions(
-                ListSessionsParams {
-                    ttl_seconds: None,
-                    filter: Some(SessionFilter {
-                        status: vec![RecipientStatus::Listening],
-                        ..SessionFilter::default()
-                    }),
-                },
+        let QueryResponse::Sessions(listed) = broker
+            .query(
+                Query::sessions(SessionFilter {
+                    status: vec![RecipientStatus::Listening],
+                    ..SessionFilter::default()
+                }),
                 None,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .data
+        else {
+            panic!("expected sessions response");
+        };
         let all_listening = [
             "agy-pty-named",
             "agy-resumed-renamed",
             "agy-sibling-untouched",
         ]
         .iter()
-        .all(|id| listed.sessions.iter().any(|s| s.session_id.as_str() == *id));
+        .all(|id| listed.iter().any(|s| s.session_id.as_str() == *id));
         if all_listening {
             break;
         }
@@ -1933,7 +1935,7 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
 
     use agentelegraph::broker::BrokerService;
     use agentelegraph::config::{FlagOverrides, load_config};
-    use agentelegraph::protocol::mcp::ListSessionsParams;
+    use agentelegraph::core::{Query, QueryResponse};
     use agentelegraph::server::build_router;
     use agentelegraph::storage::sqlite::SqliteStore;
 
@@ -1997,11 +1999,11 @@ async fn launch_codex_pre_registers_before_exec_and_degrades_when_unreachable() 
     let file_mode = std::fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(file_mode, 0o600);
 
-    let sessions = broker
-        .list_sessions(ListSessionsParams::default(), None)
-        .await
-        .unwrap()
-        .sessions;
+    let QueryResponse::Sessions(sessions) =
+        broker.query(Query::default(), None).await.unwrap().data
+    else {
+        panic!("expected sessions response");
+    };
     assert!(
         sessions
             .iter()
@@ -2396,17 +2398,18 @@ async fn launch_disable_and_no_agentelegraph_continue_skip_pre_registration_and_
     }
 
     // Broker must have zero registered sessions because everything was disabled.
-    let listed = broker
-        .list_sessions(
-            agentelegraph::protocol::mcp::ListSessionsParams::default(),
-            None,
-        )
+    let agentelegraph::core::QueryResponse::Sessions(listed) = broker
+        .query(agentelegraph::core::Query::default(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
     assert!(
-        listed.sessions.is_empty(),
+        listed.is_empty(),
         "expected zero sessions registered under AGENTELEGRAPH_DISABLE=1, got: {:?}",
-        listed.sessions
+        listed
     );
 
     server.abort();

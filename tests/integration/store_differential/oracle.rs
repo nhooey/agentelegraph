@@ -1,28 +1,29 @@
 //! Lockstep differential execution oracle comparing a reference [`RestartableStore`]
 //! against any candidate [`RestartableStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::PathBuf;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
-    DeliveryStatus, DomainError, MAX_ACTIVITY_LIMIT, MAX_HISTORY_LIMIT, MessageHistoryQuery,
-    MessageId, MessageRecord, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
-    SessionSecret, TimestampMs,
+    AckMessageInput, AlertSweepKind, AlertSweepOutcome, DeliveryStatus, DomainError,
+    MAX_HISTORY_LIMIT, MessageFilter, MessageHistoryQuery, MessageId, MessageRecord, Query,
+    QueryResponse, QueryView, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
+    SessionSecret, SummaryGroupBy, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{
-    AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage,
+    AlertSweepContext, BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, InMemoryStore,
+    RawCallerAwareness, StorageError, StorageQueryContext, StoredMcpSession, StoredMessage,
 };
 use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
 use super::ops::{
-    ACTIVITY_WINDOW_BUCKETS_SECS, ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget,
-    RecipientChoice, SecretChoice, StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION,
-    parse_idempotency_key, parse_secret, parse_session_id, static_policy_for,
+    ALL_SESSIONS, MCP_INIT_PAYLOADS, MCP_SESSIONS, MessageTarget, RecipientChoice, SecretChoice,
+    StoreOp, TTL_BUCKETS_SECS, UNKNOWN_TARGET_SESSION, parse_idempotency_key, parse_secret,
+    parse_session_id, static_policy_for,
 };
 
 /// Extension of [`BrokerStore`] supporting simulated process restarts.
@@ -91,13 +92,19 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.get_message(caller_session, message_id)
     }
 
-    fn activity_snapshot(
+    fn query(
         &self,
-        query: &ActivityQuery,
-        now: TimestampMs,
-        session_ttl_seconds: u64,
-    ) -> Result<ActivitySnapshot, StorageError> {
-        self.0.activity_snapshot(query, now, session_ttl_seconds)
+        query: &Query,
+        ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        self.0.query(query, ctx)
+    }
+
+    fn caller_awareness(
+        &self,
+        request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        self.0.caller_awareness(request)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -319,14 +326,19 @@ impl BrokerStore for TempSqliteStore {
         self.inner().get_message(caller_session, message_id)
     }
 
-    fn activity_snapshot(
+    fn query(
         &self,
-        query: &ActivityQuery,
-        now: TimestampMs,
-        session_ttl_seconds: u64,
-    ) -> Result<ActivitySnapshot, StorageError> {
-        self.inner()
-            .activity_snapshot(query, now, session_ttl_seconds)
+        query: &Query,
+        ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        self.inner().query(query, ctx)
+    }
+
+    fn caller_awareness(
+        &self,
+        request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        self.inner().caller_awareness(request)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -652,7 +664,7 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
 ) -> Result<(), TestCaseError> {
     match op {
         StoreOp::AdvanceClock { delta_ms } => {
-            tracker.now_ms = tracker.now_ms.saturating_add(*delta_ms);
+            tracker.now_ms = tracker.now_ms.saturating_add(*delta_ms).max(0);
         }
         StoreOp::Register {
             session_idx,
@@ -904,24 +916,76 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let cand_res = candidate.list_sessions(now, *ttl_seconds);
             compare_results("list_sessions", step, &ref_res, &cand_res)?;
         }
-        StoreOp::ActivitySnapshot {
-            window_seconds,
-            waiting_only,
+        StoreOp::Query {
+            view,
+            sessions,
+            messages,
+            since_target,
+            created_after_back_ms,
+            created_before_back_ms,
+            delivered_after_back_ms,
+            delivered_before_back_ms,
+            group_by,
+            sort,
             limit,
-            ttl_seconds,
+            include_body,
+            caller_idx,
+            default_ttl_seconds,
+            default_exclude_self,
+            active_listener_mask,
         } => {
             let now = tracker.now();
-            let query = ActivityQuery {
-                window_seconds: *window_seconds,
-                waiting_only: *waiting_only,
+            let caller = caller_idx.map(|idx| parse_session_id(ALL_SESSIONS[idx]));
+            let active_listeners = active_listeners_from_mask(*active_listener_mask);
+            let resolved_messages = messages.as_deref().cloned().map(|mut filter| {
+                filter.since_id = since_target.map(|t| tracker.resolve_message_target(t));
+                filter.created_after_ms =
+                    created_after_back_ms.map(|back| tracker.timestamp_minus(back));
+                filter.created_before_ms =
+                    created_before_back_ms.map(|back| tracker.timestamp_minus(back));
+                filter.delivered_after_ms =
+                    delivered_after_back_ms.map(|back| tracker.timestamp_minus(back));
+                filter.delivered_before_ms =
+                    delivered_before_back_ms.map(|back| tracker.timestamp_minus(back));
+                filter
+            });
+            let query = Query {
+                view: *view,
+                sessions: sessions.as_deref().cloned(),
+                messages: resolved_messages,
+                group_by: *group_by,
+                sort: *sort,
                 limit: *limit,
+                include_body: *include_body,
             };
-            let ref_res = reference.activity_snapshot(&query, now, *ttl_seconds);
-            let cand_res = candidate.activity_snapshot(&query, now, *ttl_seconds);
-            compare_results("activity_snapshot", step, &ref_res, &cand_res)?;
-            if let Ok(ref snap) = ref_res {
-                assert_activity_invariants(step, &query, now, snap)?;
-            }
+            let ctx = StorageQueryContext::new(now, *default_ttl_seconds)
+                .with_caller(caller.as_ref())
+                .with_default_exclude_self(*default_exclude_self)
+                .with_active_listeners(&active_listeners);
+            let ref_res = reference.query(&query, &ctx);
+            let cand_res = candidate.query(&query, &ctx);
+            compare_results("query", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::CallerAwareness {
+            session_idx,
+            session_ttl_seconds,
+            min_age_seconds,
+            max_items,
+            order,
+        } => {
+            let now = tracker.now();
+            let session_id = parse_session_id(ALL_SESSIONS[*session_idx]);
+            let request = CallerAwarenessRequest {
+                session_id: &session_id,
+                now,
+                session_ttl_seconds: *session_ttl_seconds,
+                min_age_seconds: *min_age_seconds,
+                max_items: *max_items,
+                order: *order,
+            };
+            let ref_res = reference.caller_awareness(&request);
+            let cand_res = candidate.caller_awareness(&request);
+            compare_results("caller_awareness", step, &ref_res, &cand_res)?;
         }
         StoreOp::RevokeMessage { caller_idx, target } => {
             let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
@@ -1205,68 +1269,18 @@ fn assert_history_invariants(
     Ok(())
 }
 
-fn assert_activity_invariants(
-    step: usize,
-    query: &ActivityQuery,
-    now: TimestampMs,
-    snapshot: &ActivitySnapshot,
-) -> Result<(), TestCaseError> {
-    let effective_limit = query.effective_limit();
-    if snapshot.generated_at != now {
-        return Err(TestCaseError::fail(format!(
-            "step {step} (activity_snapshot): generated_at {:?} != now {now:?}",
-            snapshot.generated_at
-        )));
-    }
-    if query.waiting_only && !snapshot.conversations.is_empty() {
-        return Err(TestCaseError::fail(format!(
-            "step {step} (activity_snapshot): waiting_only=true must return empty conversations, got {}",
-            snapshot.conversations.len()
-        )));
-    }
-    if snapshot.conversations.len() > effective_limit {
-        return Err(TestCaseError::fail(format!(
-            "step {step} (activity_snapshot): returned {} conversations exceeding effective_limit {effective_limit}",
-            snapshot.conversations.len()
-        )));
-    }
-    if snapshot.waiting_requests.len() > effective_limit {
-        return Err(TestCaseError::fail(format!(
-            "step {step} (activity_snapshot): returned {} waiting_requests exceeding effective_limit {effective_limit}",
-            snapshot.waiting_requests.len()
-        )));
-    }
-    for pair in snapshot.conversations.windows(2) {
-        let ord = pair[1]
-            .last_activity_at
-            .cmp(&pair[0].last_activity_at)
-            .then_with(|| pair[0].from_session.cmp(&pair[1].from_session))
-            .then_with(|| pair[0].to_session.cmp(&pair[1].to_session))
-            .then_with(|| pair[0].thread_id.cmp(&pair[1].thread_id));
-        if ord.is_gt() {
-            return Err(TestCaseError::fail(format!(
-                "step {step} (activity_snapshot): conversations out of deterministic order: {:?} before {:?}",
-                pair[0], pair[1]
-            )));
-        }
-    }
-    for pair in snapshot.waiting_requests.windows(2) {
-        let ord = pair[1]
-            .waiting_ms
-            .cmp(&pair[0].waiting_ms)
-            .then_with(|| pair[0].message_id.cmp(&pair[1].message_id));
-        if ord.is_gt() {
-            return Err(TestCaseError::fail(format!(
-                "step {step} (activity_snapshot): waiting_requests out of deterministic order: {:?} before {:?}",
-                pair[0], pair[1]
-            )));
-        }
-    }
-    Ok(())
+fn active_listeners_from_mask(mask: u8) -> BTreeSet<SessionId> {
+    ALL_SESSIONS
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| (mask & (1_u8 << idx)) != 0)
+        .map(|(_, name)| parse_session_id(name))
+        .collect()
 }
 
 /// Verifies full observable state equivalence across health, sessions, secrets,
-/// non-destructive message history, and persisted MCP sessions.
+/// non-destructive message history, older+latest `get_message`, uniform `query`,
+/// `caller_awareness`, and persisted MCP sessions.
 fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
     step: usize,
     tracker: &OracleTracker,
@@ -1334,27 +1348,79 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
             &candidate.list_messages(&history_query),
         )?;
 
+        // Exercise both oldest, middle, and latest seen message IDs on `get_message`.
+        if let Some(&first_id) = tracker.seen_message_ids.first() {
+            compare_results(
+                "state.get_message.oldest",
+                step,
+                &reference.get_message(&sid, first_id),
+                &candidate.get_message(&sid, first_id),
+            )?;
+        }
+        if tracker.seen_message_ids.len() >= 3 {
+            let mid_id = tracker.seen_message_ids[tracker.seen_message_ids.len() / 2];
+            compare_results(
+                "state.get_message.middle",
+                step,
+                &reference.get_message(&sid, mid_id),
+                &candidate.get_message(&sid, mid_id),
+            )?;
+        }
         if let Some(&latest_id) = tracker.seen_message_ids.last() {
             compare_results(
-                "state.get_message",
+                "state.get_message.latest",
                 step,
                 &reference.get_message(&sid, latest_id),
                 &candidate.get_message(&sid, latest_id),
             )?;
         }
-    }
 
-    for &window_seconds in ACTIVITY_WINDOW_BUCKETS_SECS {
-        let query = ActivityQuery {
-            window_seconds,
-            waiting_only: false,
-            limit: MAX_ACTIVITY_LIMIT,
+        let awareness_req = CallerAwarenessRequest {
+            session_id: &sid,
+            now,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: CallerAwarenessOrder::OldestFirst,
         };
         compare_results(
-            "state.activity_snapshot",
+            "state.caller_awareness",
             step,
-            &reference.activity_snapshot(&query, now, 60),
-            &candidate.activity_snapshot(&query, now, 60),
+            &reference.caller_awareness(&awareness_req),
+            &candidate.caller_awareness(&awareness_req),
+        )?;
+    }
+
+    let query_ctx = StorageQueryContext::new(now, 60);
+    for (label, query) in [
+        ("state.query.sessions", Query::default()),
+        (
+            "state.query.messages_redacted",
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter::default()),
+                include_body: false,
+                ..Query::default()
+            },
+        ),
+        (
+            "state.query.threads",
+            Query::threads(MessageFilter::default()),
+        ),
+        (
+            "state.query.summary_state",
+            Query::summary(SummaryGroupBy::CountsByState),
+        ),
+        (
+            "state.query.summary_vendor",
+            Query::summary(SummaryGroupBy::CountsByVendor),
+        ),
+    ] {
+        compare_results(
+            label,
+            step,
+            &reference.query(&query, &query_ctx),
+            &candidate.query(&query, &query_ctx),
         )?;
     }
 
