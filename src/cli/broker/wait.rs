@@ -13,7 +13,7 @@ use agentelegraph::protocol::http::{WaitForMessageParams, WaitForMessageResponse
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{BrokerCliContext, emit_broker_envelope, open_broker_client, report_client_error};
 
 /// Renders a [`WaitForMessageResponse`] for human terminal output using `display` and `target`.
 pub fn format_wait_response(
@@ -114,46 +114,24 @@ pub async fn run(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (json_output, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("wait error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("wait error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
+    emit_broker_envelope(
+        &resp,
+        "wait",
+        json_output,
+        &effective.config.display,
+        None,
+        |payload| {
             let target = detect_cli_render_target();
             let now = TimestampMs::new(now_unix_ms()).ok();
-            println!(
-                "{}",
-                format_wait_response(
-                    payload,
-                    timeout_seconds,
-                    &effective.config.display,
-                    target,
-                    now
-                )
-            );
-        }
-        (false, Err(api_err)) => {
-            eprintln!("wait error (HTTP {}): {}", resp.status_code, api_err.error);
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+            format_wait_response(
+                payload,
+                timeout_seconds,
+                &effective.config.display,
+                target,
+                now,
+            )
+        },
+    )
 }
 
 #[cfg(test)]

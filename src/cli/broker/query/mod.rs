@@ -13,14 +13,16 @@ use std::process::ExitCode;
 
 use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
-    AckState, ClientVendor, CommandEnvelope, DeliveryState, DisplayFormat, MessageFilter,
-    MessageId, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, RegisterMode,
-    SessionSelector, SummaryGroupBy, TimestampMs, append_awareness_footer, normalize_optional_text,
+    AckState, ClientVendor, DeliveryState, MessageFilter, MessageId, Query, QuerySort, QueryView,
+    RecipientStatus, RegisterMode, SessionSelector, SummaryGroupBy, TimestampMs,
+    normalize_optional_text,
 };
+#[cfg(test)]
+use agentelegraph::core::{CommandEnvelope, DisplayFormat, QueryResponse};
 use agentelegraph::util::StdoutTerminalEnv;
 
-use super::credentials::resolve_credentials_from_env;
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::credentials::{ResolvedCredentials, resolve_credentials_from_env};
+use super::{BrokerCliContext, emit_broker_envelope, open_broker_client, report_client_error};
 
 use self::table::{build_query_table, render_query_table};
 
@@ -213,22 +215,39 @@ pub fn build_query(args: &QueryCliArgs) -> Result<Query, String> {
 
 /// Formats a [`CommandEnvelope<QueryResponse>`] as an aligned terminal table with optional
 /// piggybacked caller awareness footer, exposing extended session columns when `verbose` is `true`.
+#[cfg(test)]
 #[must_use]
 pub fn format_query_envelope(
-    envelope: &CommandEnvelope<QueryResponse>,
-    display: &DisplayFormat,
+    envelope: &agentelegraph::core::CommandEnvelope<agentelegraph::core::QueryResponse>,
+    display: &agentelegraph::core::DisplayFormat,
     color: bool,
     verbose: bool,
 ) -> String {
     let table = render_query_table(&build_query_table(&envelope.data, verbose), color);
-    append_awareness_footer(&table, envelope.caller_awareness.as_ref(), display)
+    agentelegraph::core::append_awareness_footer(
+        &table,
+        envelope.caller_awareness.as_ref(),
+        display,
+    )
 }
 
 /// Formats a [`CommandEnvelope<QueryResponse>`] as pretty-printed JSON.
+#[cfg(test)]
 pub fn format_query_json(
-    envelope: &CommandEnvelope<QueryResponse>,
+    envelope: &agentelegraph::core::CommandEnvelope<agentelegraph::core::QueryResponse>,
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(envelope)
+}
+
+/// Validates caller credentials for flags that strictly require an authenticated caller
+/// identity (such as `--exclude-self`).
+pub fn validate_query_auth(args: &QueryCliArgs, creds: &ResolvedCredentials) -> Result<(), String> {
+    if args.exclude_self && (creds.session_id.is_none() || creds.session_secret.is_none()) {
+        return Err(
+            "--exclude-self requires caller session credentials (pass --session-id and --session-secret, or run inside an active agentelegraph session)".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -244,18 +263,22 @@ pub async fn run(
         }
     };
 
-    let BrokerCliContext { effective, client } = match open_broker_client(config_path, flags) {
-        Ok(ctx) => ctx,
-        Err(code) => return code,
-    };
-
     let explicit_auth = args.session_id.is_some() || args.session_secret.is_some();
     let requires_auth = query.effective_include_body();
     let wants_caller = requires_auth || explicit_auth || args.exclude_self;
     let creds =
         resolve_credentials_from_env(args.session_id.as_deref(), args.session_secret.as_deref());
+    if let Err(err) = validate_query_auth(args, &creds) {
+        eprintln!("query error: {err}");
+        return ExitCode::FAILURE;
+    }
 
-    let resp = if explicit_auth || requires_auth {
+    let BrokerCliContext { effective, client } = match open_broker_client(config_path, flags) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
+    };
+
+    let resp = if explicit_auth || requires_auth || args.exclude_self {
         client
             .query_with_auth(
                 &query,
@@ -288,42 +311,18 @@ pub async fn run(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(payload)) => match format_query_json(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("query error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("query error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
+    let error_hint = (requires_auth && matches!(resp.status_code, 401 | 403)).then_some(
+        "hint: pass --no-body for metadata-only queries, or pass --session-id and --session-secret",
+    );
+    emit_broker_envelope(
+        &resp,
+        "query",
+        args.json,
+        &effective.config.display,
+        error_hint,
+        |data| {
             let color = StdoutTerminalEnv::detect().table_color();
-            println!(
-                "{}",
-                format_query_envelope(payload, &effective.config.display, color, args.verbose)
-            );
-        }
-        (false, Err(api_err)) => {
-            eprintln!("query error (HTTP {}): {}", resp.status_code, api_err.error);
-            if requires_auth && matches!(resp.status_code, 401 | 403) {
-                eprintln!(
-                    "hint: pass --no-body for metadata-only queries, or pass --session-id and --session-secret"
-                );
-            }
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+            render_query_table(&build_query_table(data, args.verbose), color)
+        },
+    )
 }

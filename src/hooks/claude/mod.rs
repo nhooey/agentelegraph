@@ -166,7 +166,7 @@ pub(super) async fn pre_register_claude_session(
     if !resp.is_success() {
         return None;
     }
-    let reg = resp.body.ok()?;
+    let reg = resp.body.ok()?.data;
 
     if let (Some(secrets_dir), Some(claude_sid)) = (
         env.secrets_dir.as_deref(),

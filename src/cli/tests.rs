@@ -724,3 +724,90 @@ fn query_subcommand_defaults_to_sessions_view_and_clap_spec_is_valid() {
     assert_eq!(args.view, QueryViewArg::Sessions);
     assert!(args.auth.json);
 }
+
+#[test]
+fn top_level_serve_overrides_are_rejected_on_subcommands() {
+    let bare_serve = Cli::try_parse_from(["agentelegraph", "--port", "9090"]).unwrap();
+    assert!(validate_top_level_overrides(&bare_serve).is_ok());
+
+    let explicit_serve = Cli::try_parse_from(["agentelegraph", "serve", "--port", "9090"]).unwrap();
+    assert!(validate_top_level_overrides(&explicit_serve).is_ok());
+
+    let subcommand_clean =
+        Cli::try_parse_from(["agentelegraph", "status", "--port", "9090"]).unwrap();
+    assert!(validate_top_level_overrides(&subcommand_clean).is_ok());
+
+    let bad_port = Cli::try_parse_from(["agentelegraph", "--port", "9090", "status"]).unwrap();
+    let err = validate_top_level_overrides(&bad_port).unwrap_err();
+    assert!(err.contains("--port"), "unexpected error: {err}");
+
+    let bad_multi = Cli::try_parse_from([
+        "agentelegraph",
+        "--host",
+        "127.0.0.1",
+        "--config",
+        "/tmp/c.yaml",
+        "query",
+    ])
+    .unwrap();
+    let err = validate_top_level_overrides(&bad_multi).unwrap_err();
+    assert!(err.contains("--host") && err.contains("--config"), "{err}");
+}
+
+#[test]
+fn system_config_flag_is_accepted_on_client_and_daemon_subcommands() {
+    for argv in [
+        vec!["agentelegraph", "status", "--system-config", "/etc/a.yaml"],
+        vec!["agentelegraph", "query", "--system-config", "/etc/a.yaml"],
+        vec!["agentelegraph", "unread", "--system-config", "/etc/a.yaml"],
+        vec![
+            "agentelegraph",
+            "activity",
+            "--system-config",
+            "/etc/a.yaml",
+        ],
+        vec![
+            "agentelegraph",
+            "mcp-proxy",
+            "--system-config",
+            "/etc/a.yaml",
+        ],
+        vec![
+            "agentelegraph",
+            "push-bridge",
+            "--system-config",
+            "/etc/a.yaml",
+        ],
+        vec!["agentelegraph", "setup", "--system-config", "/etc/a.yaml"],
+        vec!["agentelegraph", "preview", "--system-config", "/etc/a.yaml"],
+    ] {
+        let parsed = Cli::try_parse_from(&argv);
+        assert!(parsed.is_ok(), "failed to parse {argv:?}: {parsed:?}");
+    }
+}
+
+#[test]
+fn unread_defaults_to_metadata_only_with_opt_in_include_body() {
+    let default_unread = Cli::try_parse_from(["agentelegraph", "unread"]).unwrap();
+    let Some(Command::Unread(args)) = default_unread.command else {
+        panic!("expected Command::Unread");
+    };
+    assert!(!args.include_body);
+
+    let with_body = Cli::try_parse_from(["agentelegraph", "unread", "--include-body"]).unwrap();
+    let Some(Command::Unread(args)) = with_body.command else {
+        panic!("expected Command::Unread");
+    };
+    assert!(args.include_body);
+
+    // --include-body conflicts with --no-body.
+    assert!(
+        Cli::try_parse_from(["agentelegraph", "unread", "--include-body", "--no-body"]).is_err()
+    );
+}
+
+#[test]
+fn activity_rejects_zero_limit_at_cli_parse() {
+    assert!(Cli::try_parse_from(["agentelegraph", "activity", "--limit", "0"]).is_err());
+    assert!(Cli::try_parse_from(["agentelegraph", "activity", "--limit", "1"]).is_ok());
+}

@@ -32,7 +32,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::broker::{BrokerError, BrokerService};
 use crate::config::{AppConfig, ServerConfig};
-use crate::core::{DomainError, SessionId, SessionSecret, TimestampMs, glob_match};
+use crate::core::{DomainError, SessionSecret, TimestampMs};
 use crate::protocol::http::{
     AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
     HEADER_ADMIN_TOKEN, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
@@ -1025,9 +1025,9 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
                 StatusCode::UNAUTHORIZED
             }
         }
-        DomainError::PolicyDenied { .. } | DomainError::UnauthorizedAck { .. } => {
-            StatusCode::FORBIDDEN
-        }
+        DomainError::PolicyDenied { .. }
+        | DomainError::UnauthorizedAck { .. }
+        | DomainError::ForbiddenMessageBodyScope { .. } => StatusCode::FORBIDDEN,
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
         DomainError::UnknownTargetSession { .. } | DomainError::UnknownMessage { .. } => {
             StatusCode::NOT_FOUND
@@ -1159,31 +1159,8 @@ fn extract_auth_header<'a>(
     }
 }
 
-fn query_error_status(err: &BrokerError) -> StatusCode {
-    message_error_status(err, false)
-}
-
-fn validate_message_body_scope(query: &BrokerQuery, caller: &SessionId) -> Result<(), String> {
-    if !query.effective_include_body() {
-        return Ok(());
-    }
-    let Some(filter) = query.messages.as_ref() else {
-        return Ok(());
-    };
-    let from_allows_caller = filter
-        .from_session
-        .as_deref()
-        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
-    let to_allows_caller = filter
-        .to_session
-        .as_deref()
-        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
-    if !from_allows_caller && !to_allows_caller {
-        return Err(format!(
-            "session \"{caller}\" is not a participant in the requested message filter and cannot read its bodies"
-        ));
-    }
-    Ok(())
+fn query_error_status(err: &BrokerError, provided_secret: bool) -> StatusCode {
+    message_error_status(err, provided_secret)
 }
 
 struct ApiError(StatusCode, String);
@@ -1268,6 +1245,7 @@ async fn query_handler(
         Err(err) => return err.into_response(),
     };
 
+    let provided_secret = header_creds.is_some();
     let caller = match header_creds {
         Some((session_id, session_secret)) => {
             match broker
@@ -1276,7 +1254,7 @@ async fn query_handler(
             {
                 Ok(caller) => Some(caller),
                 Err(err) => {
-                    let status = query_error_status(&err);
+                    let status = query_error_status(&err, provided_secret);
                     return (status, Json(ApiErrorResponse::new(err.to_string()))).into_response();
                 }
             }
@@ -1284,22 +1262,10 @@ async fn query_handler(
         None => None,
     };
 
-    if let Err(err) = query.validate() {
-        let broker_err = BrokerError::Domain(err);
-        let status = query_error_status(&broker_err);
-        return (status, Json(ApiErrorResponse::new(broker_err.to_string()))).into_response();
-    }
-
-    if let Some(ref caller_id) = caller
-        && let Err(msg) = validate_message_body_scope(&query, caller_id)
-    {
-        return (StatusCode::FORBIDDEN, Json(ApiErrorResponse::new(msg))).into_response();
-    }
-
     match broker.query(query, caller.as_ref()).await {
         Ok(envelope) => (StatusCode::OK, Json(envelope)).into_response(),
         Err(err) => {
-            let status = query_error_status(&err);
+            let status = query_error_status(&err, provided_secret);
             (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
         }
     }
@@ -1399,7 +1365,7 @@ async fn send_message_handler(
     let cancel = CancellationToken::new();
     let _drop_guard = CancelOnDrop(cancel.clone());
 
-    match broker.send_message_with_cancel(params, None, cancel).await {
+    match broker.send_message_http(params, cancel).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = message_error_status(&err, provided_secret);
@@ -1416,7 +1382,7 @@ async fn wait_for_message_handler(
     let cancel = CancellationToken::new();
     let _drop_guard = CancelOnDrop(cancel.clone());
 
-    match broker.wait_for_message(params, None, None, cancel).await {
+    match broker.wait_for_message_http(params, cancel).await {
         Ok((_session_id, resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let status = message_error_status(&err, provided_secret);
@@ -1738,60 +1704,91 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn query_error_status_maps_auth_validation_and_storage_errors() {
+        use crate::core::SessionId;
         use crate::storage::StorageError;
 
         let unauth = BrokerError::Domain(DomainError::UnauthorizedSession {
             session_id: SessionId::parse("hank").unwrap(),
         });
-        assert_eq!(query_error_status(&unauth), StatusCode::UNAUTHORIZED);
+        assert_eq!(query_error_status(&unauth, false), StatusCode::UNAUTHORIZED);
+        assert_eq!(query_error_status(&unauth, true), StatusCode::FORBIDDEN);
+
+        let forbidden_scope = BrokerError::Domain(DomainError::ForbiddenMessageBodyScope {
+            session_id: SessionId::parse("eve").unwrap(),
+        });
+        assert_eq!(
+            query_error_status(&forbidden_scope, true),
+            StatusCode::FORBIDDEN
+        );
 
         let unbound = BrokerError::Domain(DomainError::SessionNotBound);
-        assert_eq!(query_error_status(&unbound), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            query_error_status(&unbound, false),
+            StatusCode::UNAUTHORIZED
+        );
 
         let bad_limit = BrokerError::Domain(DomainError::InvalidQueryLimit {
             limit: 0,
             max_limit: 1_000,
         });
-        assert_eq!(query_error_status(&bad_limit), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_limit, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let bad_time = BrokerError::Domain(DomainError::InvalidQueryTimeBounds {
             field: "created",
             after_ms: TimestampMs::new(200).unwrap(),
             before_ms: TimestampMs::new(100).unwrap(),
         });
-        assert_eq!(query_error_status(&bad_time), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_time, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let bad_group = BrokerError::Domain(DomainError::InvalidQueryGroupBy { view: "sessions" });
-        assert_eq!(query_error_status(&bad_group), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_group, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let bad_filter = BrokerError::Domain(DomainError::InvalidQueryFilter {
             field: "messages.peer",
             reason: "must not contain NUL bytes".to_owned(),
         });
-        assert_eq!(query_error_status(&bad_filter), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_filter, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let bad_conv = BrokerError::Domain(DomainError::InvalidConversationId {
             reason: "exceeds limit".to_owned(),
         });
-        assert_eq!(query_error_status(&bad_conv), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_conv, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let bad_meta = BrokerError::Domain(DomainError::InvalidSessionMetadata {
             reason: "too many entries".to_owned(),
         });
-        assert_eq!(query_error_status(&bad_meta), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            query_error_status(&bad_meta, false),
+            StatusCode::BAD_REQUEST
+        );
 
         let storage_io = BrokerError::Storage(StorageError::Io {
             path: "broker.db".to_owned(),
             message: "disk full".to_owned(),
         });
         assert_eq!(
-            query_error_status(&storage_io),
+            query_error_status(&storage_io, false),
             StatusCode::SERVICE_UNAVAILABLE
         );
 
         let unsupported = BrokerError::Storage(StorageError::Unsupported("not relational"));
         assert_eq!(
-            query_error_status(&unsupported),
+            query_error_status(&unsupported, false),
             StatusCode::NOT_IMPLEMENTED
         );
     }
@@ -1799,7 +1796,8 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn validate_message_body_scope_rejects_foreign_pairs_and_allows_participants() {
-        use crate::core::{MessageFilter, QueryView};
+        use crate::broker::validate_message_body_scope;
+        use crate::core::{MessageFilter, QueryView, SessionId};
 
         let hank = SessionId::parse("hank").unwrap();
         let agnes = SessionId::parse("agnes").unwrap();

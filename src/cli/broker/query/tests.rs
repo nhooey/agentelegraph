@@ -570,3 +570,29 @@ fn sessions_table_ir_keeps_default_compact_and_surfaces_conversation_and_metadat
     assert!(parsed["items"][1].get("conversation_id").is_none());
     assert!(parsed["items"][1].get("metadata").is_none());
 }
+
+#[test]
+fn validate_query_auth_rejects_exclude_self_without_credentials() {
+    use super::super::credentials::ResolvedCredentials;
+
+    let exclude_args = QueryCliArgs {
+        exclude_self: true,
+        ..QueryCliArgs::default()
+    };
+    let empty_creds = ResolvedCredentials::default();
+    let err = validate_query_auth(&exclude_args, &empty_creds).unwrap_err();
+    assert!(err.contains("--exclude-self"), "unexpected error: {err}");
+
+    let partial_creds = ResolvedCredentials {
+        session_id: Some("hank".to_owned()),
+        session_secret: None,
+    };
+    assert!(validate_query_auth(&exclude_args, &partial_creds).is_err());
+
+    let full_creds = ResolvedCredentials {
+        session_id: Some("hank".to_owned()),
+        session_secret: Some("sec-hank".to_owned()),
+    };
+    assert!(validate_query_auth(&exclude_args, &full_creds).is_ok());
+    assert!(validate_query_auth(&QueryCliArgs::default(), &empty_creds).is_ok());
+}

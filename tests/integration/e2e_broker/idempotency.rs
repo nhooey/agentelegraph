@@ -38,7 +38,8 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     let sender_b = http
         .register_session(&RegisterParams {
             session_id: Some("sender-b".to_owned()),
@@ -54,7 +55,8 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
 
     let mut recv1 = McpHttpClient::connect(&server.base_url, "recv-1").await;
     let recv1_reg = recv1
@@ -97,7 +99,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap();
     assert_eq!(first_resp.status_code, 200);
-    let first_body = first_resp.body.unwrap();
+    let first_body = first_resp.body.unwrap().data;
     assert!(!first_body.deduplicated);
     let first_msg = first_body.message.as_ref().unwrap();
     assert_eq!(
@@ -145,7 +147,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap();
     assert_eq!(retry_resp.status_code, 200);
-    let retry_body = retry_resp.body.unwrap();
+    let retry_body = retry_resp.body.unwrap().data;
     assert!(retry_body.deduplicated);
     assert_eq!(retry_body.message.as_ref().unwrap().id, original_id);
 
@@ -196,7 +198,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap();
     assert_eq!(isolated_resp.status_code, 200);
-    let isolated_body = isolated_resp.body.unwrap();
+    let isolated_body = isolated_resp.body.unwrap().data;
     assert!(!isolated_body.deduplicated);
     assert_ne!(isolated_body.message.as_ref().unwrap().id, original_id);
 
@@ -359,7 +361,7 @@ async fn e2e_idempotency_keys_across_http_mcp_wal_sqlite_and_cli() {
         .await
         .unwrap();
     assert_eq!(after_restart.status_code, 200);
-    let after_restart_body = after_restart.body.unwrap();
+    let after_restart_body = after_restart.body.unwrap().data;
     assert!(after_restart_body.deduplicated);
     assert_eq!(after_restart_body.message.as_ref().unwrap().id, original_id);
 

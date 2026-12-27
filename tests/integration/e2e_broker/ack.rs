@@ -106,6 +106,7 @@ async fn e2e_explicit_ack_lifecycle_over_mcp_http_cli_and_sqlite_restart() {
             .unwrap()
             .body
             .unwrap()
+            .data
             .message
             .unwrap()
         }

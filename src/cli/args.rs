@@ -14,6 +14,16 @@ use agentelegraph::setup::SetupClient;
 
 use super::{broker, daemon};
 
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|err| format!("invalid integer `{raw}`: {err}"))?;
+    if value == 0 {
+        return Err("value must be at least 1".to_owned());
+    }
+    Ok(value)
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "agentelegraph", version, about)]
 pub struct Cli {
@@ -63,6 +73,42 @@ pub struct ServeOverrides {
     pub log_level: Option<String>,
 }
 
+impl ServeOverrides {
+    /// Returns the CLI flag names of any non-default top-level serve overrides that were supplied.
+    #[must_use]
+    pub fn provided_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.system_config.is_some() {
+            flags.push("--system-config");
+        }
+        if self.config.is_some() {
+            flags.push("--config");
+        }
+        if self.host.is_some() {
+            flags.push("--host");
+        }
+        if self.port.is_some() {
+            flags.push("--port");
+        }
+        if self.mcp_path.is_some() {
+            flags.push("--mcp-path");
+        }
+        if self.storage_backend.is_some() {
+            flags.push("--storage-backend");
+        }
+        if self.db_path.is_some() {
+            flags.push("--db-path");
+        }
+        if self.ttl_seconds.is_some() {
+            flags.push("--ttl-seconds");
+        }
+        if self.log_level.is_some() {
+            flags.push("--log-level");
+        }
+        flags
+    }
+}
+
 impl From<&ServeOverrides> for FlagOverrides {
     fn from(value: &ServeOverrides) -> Self {
         Self {
@@ -81,6 +127,10 @@ impl From<&ServeOverrides> for FlagOverrides {
 
 #[derive(Debug, Args, Default)]
 pub struct BrokerEndpointArgs {
+    /// Path to an optional system YAML config file (defaults to $AGENTELEGRAPH_SYSTEM_CONFIG or /etc/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub system_config: Option<PathBuf>,
+
     /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -97,6 +147,7 @@ pub struct BrokerEndpointArgs {
 impl From<&BrokerEndpointArgs> for FlagOverrides {
     fn from(value: &BrokerEndpointArgs) -> Self {
         Self {
+            system_config: value.system_config.clone(),
             host: value.host.clone(),
             port: value.port,
             ..Self::default()
@@ -106,6 +157,10 @@ impl From<&BrokerEndpointArgs> for FlagOverrides {
 
 #[derive(Debug, Args, Default)]
 pub struct BrokerUrlArgs {
+    /// Path to an optional system YAML config file (defaults to $AGENTELEGRAPH_SYSTEM_CONFIG or /etc/agentelegraph/config.yaml).
+    #[arg(long)]
+    pub system_config: Option<PathBuf>,
+
     /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -126,6 +181,7 @@ pub struct BrokerUrlArgs {
 impl From<&BrokerUrlArgs> for FlagOverrides {
     fn from(value: &BrokerUrlArgs) -> Self {
         Self {
+            system_config: value.system_config.clone(),
             host: value.host.clone(),
             port: value.port,
             mcp_path: value.mcp_path.clone(),
@@ -305,6 +361,9 @@ pub struct UnreadCommandArgs {
     /// Filter pending messages by sender session ID or `*`/`?` glob.
     #[arg(long, value_name = "GLOB")]
     pub(super) from: Option<String>,
+    /// Include message bodies (requires caller session credentials; defaults to metadata-only).
+    #[arg(long = "include-body", conflicts_with = "no_body")]
+    pub(super) include_body: bool,
     #[command(flatten)]
     pub(super) filter: MessageFilterArgs,
     #[command(flatten)]
@@ -506,8 +565,8 @@ pub enum Command {
         /// Show only waiting requests and omit the active conversations table.
         #[arg(long = "waiting-only")]
         waiting_only: bool,
-        /// Maximum number of rows returned per section (default 50, capped at 200).
-        #[arg(long, value_name = "N")]
+        /// Maximum number of rows returned per section (default 50, capped at 200; must be >= 1).
+        #[arg(long, value_parser = parse_positive_usize, value_name = "N")]
         limit: Option<usize>,
         /// Output pretty-formatted `ActivitySnapshot` JSON projected from `POST /query`.
         #[arg(long)]
@@ -684,6 +743,9 @@ pub enum Command {
     },
     /// Render a sample peer exchange using the effective `display` configuration.
     Preview {
+        /// Path to an optional system YAML config file (defaults to $AGENTELEGRAPH_SYSTEM_CONFIG or /etc/agentelegraph/config.yaml).
+        #[arg(long)]
+        system_config: Option<PathBuf>,
         /// Path to a sparse user YAML config file (defaults to $XDG_CONFIG_HOME/agentelegraph/config.yaml).
         #[arg(long)]
         config: Option<PathBuf>,

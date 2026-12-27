@@ -15,7 +15,7 @@ use agentelegraph::protocol::http::{SendMessageParams, SendMessageResponse};
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{BrokerCliContext, emit_broker_envelope, open_broker_client, report_client_error};
 
 /// Parsed CLI options for `agentelegraph send`.
 #[derive(Debug, Clone, Default)]
@@ -310,47 +310,25 @@ pub async fn run(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("send error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("send error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
+    emit_broker_envelope(
+        &resp,
+        "send",
+        args.json,
+        &effective.config.display,
+        None,
+        |payload| {
             let target = detect_cli_render_target();
             let now = TimestampMs::new(now_unix_ms()).ok();
-            println!(
-                "{}",
-                format_send_response(
-                    payload,
-                    &params.body,
-                    params.thread_id.as_deref(),
-                    &effective.config.display,
-                    target,
-                    now
-                )
-            );
-        }
-        (false, Err(api_err)) => {
-            eprintln!("send error (HTTP {}): {}", resp.status_code, api_err.error);
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+            format_send_response(
+                payload,
+                &params.body,
+                params.thread_id.as_deref(),
+                &effective.config.display,
+                target,
+                now,
+            )
+        },
+    )
 }
 
 #[cfg(test)]

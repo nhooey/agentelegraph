@@ -5,16 +5,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
+use agentelegraph::client::BrokerResponse;
 use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
-    ActivityQuery, ActivitySnapshot, ConversationActivityRow, DEFAULT_ACTIVITY_LIMIT,
-    DEFAULT_ACTIVITY_WINDOW_SECONDS, DeliveryState, MAX_ACTIVITY_LIMIT, MAX_QUERY_LIMIT, MessageId,
-    MessageQueryRow, Query, QueryResponse, QuerySort, QueryView, RecipientStatus, SessionId,
-    TimestampMs, WaitingRequestRow, elapsed_ms_since, format_activity_snapshot,
+    AckState, ActivityQuery, ActivitySnapshot, ConversationActivityRow, DEFAULT_ACTIVITY_LIMIT,
+    DEFAULT_ACTIVITY_WINDOW_SECONDS, DeliveryState, MAX_ACTIVITY_LIMIT, MAX_QUERY_LIMIT,
+    MessageFilter, MessageId, MessageQueryRow, Query, QueryResponse, QuerySort, QueryView,
+    RecipientStatus, SessionId, TimestampMs, WaitingRequestRow, elapsed_ms_since,
+    format_activity_snapshot,
 };
 use agentelegraph::util::{StdoutTerminalEnv, now_unix_ms};
 
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{
+    BrokerCliContext, EmitOptions, emit_broker_response, open_broker_client, report_client_error,
+};
 
 /// Parsed arguments for `agentelegraph activity`.
 #[derive(Debug, Clone, Default)]
@@ -25,7 +29,26 @@ pub struct ActivityCliArgs {
     pub json: bool,
 }
 
-/// Builds the metadata-only `POST /query` request backing `agentelegraph activity`.
+/// Validates [`ActivityCliArgs`] and builds the bounded [`ActivityQuery`].
+///
+/// Rejects `--limit 0` cleanly rather than returning empty sections silently.
+pub fn resolve_activity_query(args: &ActivityCliArgs) -> Result<ActivityQuery, String> {
+    if args.limit == Some(0) {
+        return Err("invalid --limit: must be at least 1".to_owned());
+    }
+    Ok(ActivityQuery {
+        window_seconds: args
+            .window_seconds
+            .unwrap_or(DEFAULT_ACTIVITY_WINDOW_SECONDS),
+        waiting_only: args.waiting_only,
+        limit: args
+            .limit
+            .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
+            .min(MAX_ACTIVITY_LIMIT),
+    })
+}
+
+/// Builds the metadata-only `POST /query` request backing active conversation projection.
 ///
 /// Sorts by [`QuerySort::LastSeenDesc`] so the 1,000 most recently active messages are always
 /// returned even on long-lived brokers with more than `MAX_QUERY_LIMIT` historical rows.
@@ -40,6 +63,42 @@ pub fn build_activity_broker_query() -> Query {
         limit: Some(MAX_QUERY_LIMIT),
         include_body: false,
     }
+}
+
+/// Builds the dedicated metadata-only `POST /query` request backing waiting-request projection.
+///
+/// Filters to non-revoked, non-terminal-ack messages sorted oldest-first (`QuerySort::AgeDesc`)
+/// so the oldest stuck pending/unacked requests are never evicted by newer traffic above 1,000
+/// messages.
+#[must_use]
+pub fn build_activity_waiting_query() -> Query {
+    Query {
+        view: QueryView::Messages,
+        sessions: None,
+        messages: Some(MessageFilter {
+            state: vec![DeliveryState::Pending, DeliveryState::Delivered],
+            ack_state: vec![AckState::Unacked, AckState::Accepted, AckState::Started],
+            ..MessageFilter::default()
+        }),
+        group_by: None,
+        sort: Some(QuerySort::AgeDesc),
+        limit: Some(MAX_QUERY_LIMIT),
+        include_body: false,
+    }
+}
+
+/// Merges and deduplicates rows from the recent-activity and oldest-waiting queries by
+/// [`MessageId`] so both active conversations and oldest stuck requests are preserved.
+#[must_use]
+pub fn merge_activity_rows(
+    recent_rows: Vec<MessageQueryRow>,
+    waiting_rows: Vec<MessageQueryRow>,
+) -> Vec<MessageQueryRow> {
+    let mut by_id: BTreeMap<MessageId, MessageQueryRow> = BTreeMap::new();
+    for row in recent_rows.into_iter().chain(waiting_rows) {
+        by_id.entry(row.id).or_insert(row);
+    }
+    by_id.into_values().collect()
 }
 
 fn row_activity_at(row: &MessageQueryRow) -> TimestampMs {
@@ -235,24 +294,29 @@ pub async fn run(
     flags: &FlagOverrides,
     args: &ActivityCliArgs,
 ) -> ExitCode {
+    let activity_query = match resolve_activity_query(args) {
+        Ok(query) => query,
+        Err(err) => {
+            eprintln!("activity error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let BrokerCliContext { client, .. } = match open_broker_client(config_path, flags) {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
 
-    let activity_query = ActivityQuery {
-        window_seconds: args
-            .window_seconds
-            .unwrap_or(DEFAULT_ACTIVITY_WINDOW_SECONDS),
-        waiting_only: args.waiting_only,
-        limit: args
-            .limit
-            .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
-            .min(MAX_ACTIVITY_LIMIT),
-    };
-    let broker_query = build_activity_broker_query();
+    let recent_query = build_activity_broker_query();
+    let waiting_query = build_activity_waiting_query();
 
-    let resp = match client.query(&broker_query).await {
+    let (recent_res, waiting_res) =
+        tokio::join!(client.query(&recent_query), client.query(&waiting_query));
+    let recent_resp = match recent_res {
+        Ok(resp) => resp,
+        Err(err) => return report_client_error(&err),
+    };
+    let waiting_resp = match waiting_res {
         Ok(resp) => resp,
         Err(err) => return report_client_error(&err),
     };
@@ -265,57 +329,57 @@ pub async fn run(
         }
     };
 
-    let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(envelope)) => {
-            let QueryResponse::Messages(rows) = &envelope.data else {
-                eprintln!(
-                    "activity error: unexpected query response view `{}`",
-                    envelope.data.view()
-                );
-                return ExitCode::FAILURE;
-            };
-            let snapshot = project_activity_snapshot(rows, &activity_query, fallback_now);
-            match serde_json::to_string_pretty(&snapshot) {
-                Ok(rendered) => println!("{rendered}"),
-                Err(err) => {
-                    eprintln!("activity error: failed to format JSON: {err}");
+    let projected_resp: BrokerResponse<ActivitySnapshot> =
+        match (recent_resp.body, waiting_resp.body) {
+            (Ok(recent_env), Ok(waiting_env)) => {
+                let QueryResponse::Messages(recent_rows) = recent_env.data else {
+                    eprintln!(
+                        "activity error: unexpected query response view `{}`",
+                        recent_env.data.view()
+                    );
                     return ExitCode::FAILURE;
+                };
+                let QueryResponse::Messages(waiting_rows) = waiting_env.data else {
+                    eprintln!(
+                        "activity error: unexpected query response view `{}`",
+                        waiting_env.data.view()
+                    );
+                    return ExitCode::FAILURE;
+                };
+                let merged = merge_activity_rows(recent_rows, waiting_rows);
+                let snapshot = project_activity_snapshot(&merged, &activity_query, fallback_now);
+                BrokerResponse {
+                    url: recent_resp.url,
+                    status_code: recent_resp.status_code,
+                    body: Ok(snapshot),
                 }
             }
-        }
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("activity error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(envelope)) => {
-            let QueryResponse::Messages(rows) = &envelope.data else {
-                eprintln!(
-                    "activity error: unexpected query response view `{}`",
-                    envelope.data.view()
-                );
-                return ExitCode::FAILURE;
-            };
-            let snapshot = project_activity_snapshot(rows, &activity_query, fallback_now);
-            let target = StdoutTerminalEnv::detect().terminal_table_target();
-            println!("{}", format_activity_snapshot(&snapshot, target));
-        }
-        (false, Err(api_err)) => {
-            eprintln!(
-                "activity error (HTTP {}): {}",
-                resp.status_code, api_err.error
-            );
-        }
-    }
+            (Err(api_err), _) => BrokerResponse {
+                url: recent_resp.url,
+                status_code: recent_resp.status_code,
+                body: Err(api_err),
+            },
+            (_, Err(api_err)) => BrokerResponse {
+                url: waiting_resp.url,
+                status_code: waiting_resp.status_code,
+                body: Err(api_err),
+            },
+        };
 
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    emit_broker_response(
+        &projected_resp,
+        &EmitOptions {
+            command: "activity",
+            json: args.json,
+            display: None,
+            awareness: None,
+            error_hint: None,
+        },
+        |snapshot| {
+            let target = StdoutTerminalEnv::detect().terminal_table_target();
+            format_activity_snapshot(snapshot, target)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -517,5 +581,82 @@ mod tests {
         desc_rows.reverse();
         let desc_snap = project_activity_snapshot(&desc_rows, &ActivityQuery::default(), ts(0));
         assert_eq!(desc_snap, snap);
+    }
+
+    #[test]
+    fn activity_waiting_query_uses_age_desc_merges_without_eviction_and_rejects_zero_limit() {
+        let waiting_q = build_activity_waiting_query();
+        assert_eq!(waiting_q.view, QueryView::Messages);
+        assert_eq!(waiting_q.sort, Some(QuerySort::AgeDesc));
+        assert_eq!(waiting_q.limit, Some(MAX_QUERY_LIMIT));
+        assert!(!waiting_q.include_body);
+        let filter = waiting_q.messages.unwrap();
+        assert_eq!(
+            filter.state,
+            vec![DeliveryState::Pending, DeliveryState::Delivered]
+        );
+        assert_eq!(
+            filter.ack_state,
+            vec![AckState::Unacked, AckState::Accepted, AckState::Started]
+        );
+
+        // Zero limit is rejected cleanly.
+        assert!(
+            resolve_activity_query(&ActivityCliArgs {
+                limit: Some(0),
+                ..ActivityCliArgs::default()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            resolve_activity_query(&ActivityCliArgs {
+                limit: Some(10),
+                ..ActivityCliArgs::default()
+            })
+            .unwrap()
+            .limit,
+            10
+        );
+
+        // Merging recent + oldest-waiting rows deduplicates by MessageId and preserves oldest stuck row.
+        let now = 1_700_004_000_000_i64;
+        let oldest_stuck = msg_row(
+            1,
+            "hank",
+            "agnes",
+            Some("OldStuck"),
+            DeliveryState::Pending,
+            now - 7_200_000,
+            None,
+            7_200,
+            AckState::Unacked,
+            false,
+            false,
+            RecipientStatus::Stale,
+        );
+        let recent_msg = msg_row(
+            1_500,
+            "ops",
+            "hank",
+            Some("Recent"),
+            DeliveryState::Delivered,
+            now - 5_000,
+            Some(now - 4_000),
+            5,
+            AckState::Finished,
+            false,
+            false,
+            RecipientStatus::Listening,
+        );
+        let merged = merge_activity_rows(
+            vec![recent_msg.clone()],
+            vec![oldest_stuck.clone(), recent_msg],
+        );
+        assert_eq!(merged.len(), 2);
+        let snap = project_activity_snapshot(&merged, &ActivityQuery::default(), ts(now));
+        assert_eq!(snap.waiting_requests.len(), 1);
+        assert_eq!(snap.waiting_requests[0].message_id, mid(1));
+        assert_eq!(snap.conversations.len(), 1);
+        assert_eq!(snap.conversations[0].thread_id.as_deref(), Some("Recent"));
     }
 }

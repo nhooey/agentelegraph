@@ -1,10 +1,12 @@
 //! Flat wire parameters and domain translation for the unified `query` MCP tool.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    AckState, ClientVendor, DeliveryState, DomainError, MessageFilter, Query, QuerySort, QueryView,
-    RecipientStatus, RegisterMode, SessionSelector, SummaryGroupBy, TimestampMs,
+    AckState, ClientVendor, DeliveryState, DomainError, MessageFilter, MessageId, Query, QuerySort,
+    QueryView, RecipientStatus, RegisterMode, SessionSelector, SummaryGroupBy, TimestampMs,
     normalize_optional_text,
 };
 
@@ -28,7 +30,7 @@ pub enum QueryParamsError {
 }
 
 /// Flat wire parameter payload accepted by the `query` MCP tool.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
@@ -73,7 +75,11 @@ pub struct QueryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<i64>,
     #[serde(
         default,
         deserialize_with = "deserialize_null_as_default",
@@ -126,6 +132,49 @@ pub struct QueryParams {
     pub session_secret: Option<String>,
 }
 
+impl fmt::Debug for QueryParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryParams")
+            .field("view", &self.view)
+            .field("session_id", &self.session_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("vendor", &self.vendor)
+            .field("workspace", &self.workspace)
+            .field("mode", &self.mode)
+            .field("status", &self.status)
+            .field("exclude_self", &self.exclude_self)
+            .field("exclude_sessions", &self.exclude_sessions)
+            .field("ttl_seconds", &self.ttl_seconds)
+            .field("last_seen_within_seconds", &self.last_seen_within_seconds)
+            .field("from_session", &self.from_session)
+            .field("to_session", &self.to_session)
+            .field("peer", &self.peer)
+            .field("thread_id", &self.thread_id)
+            .field("since_id", &self.since_id)
+            .field("state", &self.state)
+            .field("sender_status", &self.sender_status)
+            .field("recipient_status", &self.recipient_status)
+            .field("ack_state", &self.ack_state)
+            .field("ack_expired", &self.ack_expired)
+            .field("min_age_seconds", &self.min_age_seconds)
+            .field("max_age_seconds", &self.max_age_seconds)
+            .field("created_after_ms", &self.created_after_ms)
+            .field("created_before_ms", &self.created_before_ms)
+            .field("delivered_after_ms", &self.delivered_after_ms)
+            .field("delivered_before_ms", &self.delivered_before_ms)
+            .field("group_by", &self.group_by)
+            .field("sort", &self.sort)
+            .field("limit", &self.limit)
+            .field("include_body", &self.include_body)
+            .field("caller_session", &self.caller_session)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl QueryParams {
     /// Converts these flat wire query parameters into a validated [`Query`].
     pub fn try_into_query(&self) -> Result<Query, QueryParamsError> {
@@ -154,6 +203,15 @@ impl QueryParams {
             })
             .transpose()?;
 
+        let status_targets_sessions = match view {
+            QueryView::Sessions => true,
+            QueryView::Messages | QueryView::Threads => false,
+            QueryView::Summary => matches!(
+                group_by.unwrap_or(SummaryGroupBy::CountsByState),
+                SummaryGroupBy::CountsByVendor
+            ),
+        };
+
         let session_id = normalize_optional_text(self.session_id.as_deref());
         let conversation_id = normalize_optional_text(self.conversation_id.as_deref());
         let workspace = normalize_optional_text(self.workspace.as_deref());
@@ -167,11 +225,16 @@ impl QueryParams {
             .iter()
             .map(|raw| RegisterMode::parse(raw))
             .collect::<Result<_, _>>()?;
-        let status: Vec<RecipientStatus> = self
+        let parsed_status: Vec<RecipientStatus> = self
             .status
             .iter()
             .map(|raw| RecipientStatus::parse(raw))
             .collect::<Result<_, _>>()?;
+        let session_status = if status_targets_sessions {
+            parsed_status.clone()
+        } else {
+            Vec::new()
+        };
         let exclude_sessions: Vec<String> = self
             .exclude_sessions
             .iter()
@@ -183,7 +246,7 @@ impl QueryParams {
             || !vendor.is_empty()
             || workspace.is_some()
             || !mode.is_empty()
-            || !status.is_empty()
+            || !session_status.is_empty()
             || self.exclude_self.is_some()
             || !exclude_sessions.is_empty()
             || self.ttl_seconds.is_some()
@@ -194,7 +257,7 @@ impl QueryParams {
             vendor,
             workspace,
             mode,
-            status,
+            status: session_status,
             exclude_self: self.exclude_self,
             exclude_sessions,
             ttl_seconds: self.ttl_seconds,
@@ -204,7 +267,9 @@ impl QueryParams {
 
         let from_session = normalize_optional_text(self.from_session.as_deref());
         let to_session = normalize_optional_text(self.to_session.as_deref());
+        let peer = normalize_optional_text(self.peer.as_deref());
         let thread_id = normalize_optional_text(self.thread_id.as_deref());
+        let since_id = self.since_id.map(MessageId::new).transpose()?;
         let state: Vec<DeliveryState> = self
             .state
             .iter()
@@ -215,11 +280,18 @@ impl QueryParams {
             .iter()
             .map(|raw| RecipientStatus::parse(raw))
             .collect::<Result<_, _>>()?;
-        let recipient_status: Vec<RecipientStatus> = self
+        let mut recipient_status: Vec<RecipientStatus> = self
             .recipient_status
             .iter()
             .map(|raw| RecipientStatus::parse(raw))
             .collect::<Result<_, _>>()?;
+        if !status_targets_sessions {
+            for s in parsed_status {
+                if !recipient_status.contains(&s) {
+                    recipient_status.push(s);
+                }
+            }
+        }
         let ack_state: Vec<AckState> = self
             .ack_state
             .iter()
@@ -232,7 +304,9 @@ impl QueryParams {
 
         let has_message_filter = from_session.is_some()
             || to_session.is_some()
+            || peer.is_some()
             || thread_id.is_some()
+            || since_id.is_some()
             || !state.is_empty()
             || created_after_ms.is_some()
             || created_before_ms.is_some()
@@ -248,9 +322,9 @@ impl QueryParams {
         let messages = has_message_filter.then_some(MessageFilter {
             from_session,
             to_session,
-            peer: None,
+            peer,
             thread_id,
-            since_id: None,
+            since_id,
             state,
             created_after_ms,
             created_before_ms,

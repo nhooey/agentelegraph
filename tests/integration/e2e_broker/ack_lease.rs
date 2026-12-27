@@ -315,7 +315,8 @@ async fn e2e_ack_lease_crash_visibility_default_no_redelivery_and_cli_surfaces()
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(redrain.messages.is_empty());
 
     for id in [m_default_id, m_cli_id] {
@@ -499,7 +500,8 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(d2.messages.len(), 1);
     assert_eq!(d2.messages[0].id.as_i64(), m_crash_id);
     assert_eq!(d2.messages[0].delivery_attempts, 2);
@@ -532,7 +534,8 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(d3.messages.len(), 1);
     assert_eq!(d3.messages[0].id.as_i64(), m_crash_id);
     assert_eq!(d3.messages[0].delivery_attempts, 3);
@@ -553,7 +556,8 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(d4.messages.is_empty());
 
     let exhausted = http
@@ -588,7 +592,8 @@ async fn e2e_ack_lease_opt_in_bounded_redelivery_and_early_ack_prevents_expiry()
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(d5.messages.is_empty());
 
     let reloaded = http2
@@ -785,7 +790,8 @@ async fn e2e_ack_lease_renewal_pre_start_requeue_and_started_lapse_sender_alert(
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(d2.messages.len(), 1);
     assert_eq!(d2.messages[0].id.as_i64(), m_accepted_id);
     assert_eq!(d2.messages[0].delivery_attempts, 2);
@@ -813,7 +819,8 @@ async fn e2e_ack_lease_renewal_pre_start_requeue_and_started_lapse_sender_alert(
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert!(
         d3.messages.iter().all(|m| m.id.as_i64() != m_started_id),
         "started message must never be auto-requeued"
@@ -841,7 +848,8 @@ async fn e2e_ack_lease_renewal_pre_start_requeue_and_started_lapse_sender_alert(
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(hank_inbox.messages.len(), 1);
     let alert = &hank_inbox.messages[0];
     assert_eq!(alert.from_session.as_str(), BROKER_SYSTEM_SESSION_ID);

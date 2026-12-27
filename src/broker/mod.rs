@@ -27,6 +27,7 @@ pub use identities::{
     resolve_static_identities_with,
 };
 pub use options::BrokerOptions;
+pub use query::validate_message_body_scope;
 pub use service::{BrokerError, BrokerService, HealthMetrics};
 pub use wait::WaitOutcome;
 pub use wake::{

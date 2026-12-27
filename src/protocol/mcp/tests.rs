@@ -99,21 +99,30 @@ fn tool_schemas_are_flat_draft_2020_12_without_defs_or_polymorphic_refs() {
         "mode",
         "status",
         "exclude_self",
+        "exclude_sessions",
         "ttl_seconds",
+        "last_seen_within_seconds",
         "from_session",
         "to_session",
+        "peer",
         "thread_id",
+        "since_id",
         "state",
+        "sender_status",
+        "recipient_status",
         "ack_state",
         "ack_expired",
         "min_age_seconds",
         "max_age_seconds",
         "created_after_ms",
         "created_before_ms",
+        "delivered_after_ms",
+        "delivered_before_ms",
         "group_by",
         "sort",
         "limit",
         "include_body",
+        "caller_session",
         "session_secret",
     ] {
         assert!(
@@ -740,7 +749,7 @@ fn serialized_tool_catalog_stays_within_compact_byte_caps() {
         sizes["register"]
     );
     assert!(
-        sizes["query"] <= 1_170,
+        sizes["query"] <= 1_600,
         "query={} all={sizes:?} total={total}",
         sizes["query"]
     );
@@ -764,9 +773,10 @@ fn serialized_tool_catalog_stays_within_compact_byte_caps() {
         "ack={} all={sizes:?} total={total}",
         sizes["ack"]
     );
+    // Baseline was 4,438 B before exposing the 9 missing QueryParams fields (+394 B = 4,832 B).
     assert!(
-        total <= 4_500 && serialized_catalog <= 4_500,
-        "catalog must stay <= 4500B: serialized_catalog={serialized_catalog} total={total} all={sizes:?}"
+        total <= 4_900 && serialized_catalog <= 4_900,
+        "catalog must stay <= 4900B: serialized_catalog={serialized_catalog} total={total} all={sizes:?}"
     );
 }
 
@@ -808,4 +818,182 @@ fn tool_descriptions_reflect_custom_display_prefixes_and_quoted_summaries() {
         by_name["ack"]
             .contains("agentelegraph: Acknowledging message \"<message_id>\" (\"<status>\")")
     );
+}
+
+#[test]
+fn query_params_routes_status_by_view_and_maps_peer_and_since_id() {
+    // On messages view, `status` routes to `messages.recipient_status` and does not create a SessionSelector.
+    let msg_params: QueryParams = serde_json::from_value(json!({
+        "view": "messages",
+        "status": ["idle", "stale"],
+        "peer": "agnes",
+        "since_id": 42,
+        "include_body": false,
+    }))
+    .unwrap();
+    let msg_query = msg_params.try_into_query().unwrap();
+    assert!(msg_query.sessions.is_none());
+    let mf = msg_query.messages.unwrap();
+    assert_eq!(
+        mf.recipient_status,
+        vec![RecipientStatus::Idle, RecipientStatus::Stale]
+    );
+    assert_eq!(mf.peer.as_deref(), Some("agnes"));
+    assert_eq!(mf.since_id, Some(MessageId::new(42).unwrap()));
+
+    // On threads view, `status` merges cleanly with explicit `recipient_status` without duplicates.
+    let thread_params: QueryParams = serde_json::from_value(json!({
+        "view": "threads",
+        "status": ["idle", "stale"],
+        "recipient_status": ["stale", "listening"],
+    }))
+    .unwrap();
+    let thread_query = thread_params.try_into_query().unwrap();
+    assert!(thread_query.sessions.is_none());
+    assert_eq!(
+        thread_query.messages.unwrap().recipient_status,
+        vec![
+            RecipientStatus::Stale,
+            RecipientStatus::Listening,
+            RecipientStatus::Idle
+        ]
+    );
+
+    // On summary(counts_by_vendor), `status` targets sessions; on summary(counts_by_state), it targets recipient_status.
+    let vendor_summary: QueryParams = serde_json::from_value(json!({
+        "view": "summary",
+        "group_by": "counts_by_vendor",
+        "status": ["listening"],
+    }))
+    .unwrap();
+    let vendor_query = vendor_summary.try_into_query().unwrap();
+    assert_eq!(
+        vendor_query.sessions.unwrap().status,
+        vec![RecipientStatus::Listening]
+    );
+    assert!(vendor_query.messages.is_none());
+
+    let state_summary: QueryParams = serde_json::from_value(json!({
+        "view": "summary",
+        "group_by": "counts_by_state",
+        "status": ["stale"],
+    }))
+    .unwrap();
+    let state_query = state_summary.try_into_query().unwrap();
+    assert!(state_query.sessions.is_none());
+    assert_eq!(
+        state_query.messages.unwrap().recipient_status,
+        vec![RecipientStatus::Stale]
+    );
+}
+
+#[test]
+fn mcp_wire_dtos_redact_session_secret_in_debug_output() {
+    let secret = "super-secret-token-xyz-999";
+    let now = TimestampMs::new(1_700_000_000_000).unwrap();
+    let session = SessionRecord {
+        session_id: SessionId::parse("hank").unwrap(),
+        vendor: crate::core::ClientVendor::parse("codex").unwrap(),
+        workspace: "/repo".to_owned(),
+        description: None,
+        conversation_id: None,
+        metadata: BTreeMap::new(),
+        supports_claude_channel: false,
+        mode: RegisterMode::Listen,
+        registered_at: now,
+        last_seen_at: now,
+        exited_at: None,
+        session_epoch: 1,
+    };
+
+    let outputs = [
+        format!(
+            "{:?}",
+            RegisterParams {
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                session_secret: Some(secret.to_owned()),
+                ..RegisterParams::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            RegisterResponse {
+                session,
+                session_secret: secret.to_owned(),
+                created: true,
+                mode: RegisterMode::Listen,
+                echo_rendered: false,
+                rendered: None,
+                echo_inbound_rendered: false,
+                unread_count: 0,
+                active_peers: Vec::new(),
+                duration_ms: None,
+                recent_messages: None,
+            }
+        ),
+        format!(
+            "{:?}",
+            SendMessageParams {
+                body: "hi".to_owned(),
+                session_secret: Some(secret.to_owned()),
+                ..SendMessageParams::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            RevokeMessageParams {
+                message_id: 1,
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(secret.to_owned()),
+            }
+        ),
+        format!(
+            "{:?}",
+            AckMessageParams {
+                message_id: 1,
+                status: AckStatus::Accepted,
+                note: None,
+                session_id: Some("hank".to_owned()),
+                session_secret: Some(secret.to_owned()),
+            }
+        ),
+        format!(
+            "{:?}",
+            WaitForMessageParams {
+                session_secret: Some(secret.to_owned()),
+                ..WaitForMessageParams::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            WaitForMessageResponse {
+                messages: Vec::new(),
+                timed_out: true,
+                cancelled: false,
+                broker_restarting: false,
+                echo_rendered: false,
+                rendered: None,
+                session_secret: Some(secret.to_owned()),
+            }
+        ),
+        format!(
+            "{:?}",
+            QueryParams {
+                session_secret: Some(secret.to_owned()),
+                ..QueryParams::default()
+            }
+        ),
+    ];
+
+    for rendered in outputs {
+        assert!(
+            !rendered.contains(secret),
+            "Debug output leaked session_secret: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "Debug output should mark secret redacted: {rendered}"
+        );
+    }
 }

@@ -32,10 +32,15 @@ pub enum WaitOutcome {
 impl WaitOutcome {
     /// Converts this outcome into the wire [`WaitForMessageResponse`], rendering delivered
     /// messages with `display`.
-    pub fn into_response(
+    ///
+    /// When `preserve_body` is `true` (used by HTTP `/messages/wait`), each delivered
+    /// [`WaitMessageItem`] keeps its structured `body` even when `echo_rendered` is `true`
+    /// so CLI callers can render native terminal cards instead of dumping raw Markdown.
+    pub fn into_response_with_body_mode(
         self,
         display: &DisplayFormat,
         echo_rendered: bool,
+        preserve_body: bool,
         session_secret: Option<String>,
         now: TimestampMs,
     ) -> WaitForMessageResponse {
@@ -57,7 +62,13 @@ impl WaitOutcome {
                         .join("\n\n");
                     let messages = records
                         .into_iter()
-                        .map(WaitMessageItem::metadata_only)
+                        .map(|record| {
+                            if preserve_body {
+                                WaitMessageItem::with_body(record)
+                            } else {
+                                WaitMessageItem::metadata_only(record)
+                            }
+                        })
                         .collect();
                     WaitForMessageResponse {
                         messages,
@@ -113,6 +124,18 @@ impl WaitOutcome {
             },
         }
     }
+
+    /// Converts this outcome into the wire [`WaitForMessageResponse`], rendering delivered
+    /// messages with `display` and omitting structured `body` when `echo_rendered` is `true`.
+    pub fn into_response(
+        self,
+        display: &DisplayFormat,
+        echo_rendered: bool,
+        session_secret: Option<String>,
+        now: TimestampMs,
+    ) -> WaitForMessageResponse {
+        self.into_response_with_body_mode(display, echo_rendered, false, session_secret, now)
+    }
 }
 
 impl BrokerService {
@@ -166,6 +189,19 @@ impl BrokerService {
         .await
     }
 
+    /// HTTP variant of [`Self::wait_for_message`] that preserves structured `body` fields on
+    /// delivered [`WaitMessageItem`]s even for `echo_rendered` vendors (such as `codex`).
+    pub async fn wait_for_message_http(
+        &self,
+        params: WaitForMessageParams,
+        cancel: CancellationToken,
+    ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError> {
+        self.wait_for_message_inner(params, None, None, cancel, None, true, |_, _| {
+            std::future::ready(())
+        })
+        .await
+    }
+
     /// Variant of [`Self::wait_for_message_with_on_bind`] that also tags the registered
     /// `WakeupHub` waiter (and any auto-registered Claude channel driver) with the owning
     /// `Mcp-Session-Id`.
@@ -176,6 +212,33 @@ impl BrokerService {
         peer: Option<Peer<RoleServer>>,
         cancel: CancellationToken,
         mcp_session_id: Option<&str>,
+        on_bind: F,
+    ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError>
+    where
+        F: FnOnce(SessionId, u64) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.wait_for_message_inner(
+            params,
+            bound_session,
+            peer,
+            cancel,
+            mcp_session_id,
+            false,
+            on_bind,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_message_inner<F, Fut>(
+        &self,
+        params: WaitForMessageParams,
+        bound_session: Option<&(SessionId, u64)>,
+        peer: Option<Peer<RoleServer>>,
+        cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
+        preserve_body: bool,
         on_bind: F,
     ) -> Result<(SessionId, CommandEnvelope<WaitForMessageResponse>), BrokerError>
     where
@@ -391,8 +454,13 @@ impl BrokerService {
         drop(waiter);
         let finished_now = self.clock.now_ms()?;
         let attach_awareness = matches!(outcome, WaitOutcome::Delivered(_) | WaitOutcome::TimedOut);
-        let mut response =
-            outcome.into_response(&self.display, echo_rendered, auto_secret, finished_now);
+        let mut response = outcome.into_response_with_body_mode(
+            &self.display,
+            echo_rendered,
+            preserve_body,
+            auto_secret,
+            finished_now,
+        );
         let awareness = if attach_awareness {
             self.compute_caller_awareness(&session_id, finished_now)
                 .await?

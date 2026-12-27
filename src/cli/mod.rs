@@ -22,8 +22,28 @@ pub use self::args::{
     UnreadCommandArgs,
 };
 
+/// Validates that top-level `ServeOverrides` flags were not supplied alongside a subcommand.
+pub fn validate_top_level_overrides(cli: &Cli) -> Result<(), String> {
+    if cli.command.is_none() {
+        return Ok(());
+    }
+    let flags = cli.serve.provided_flags();
+    if flags.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "top-level serve option(s) {} cannot be used before a subcommand; pass subcommand options after the subcommand name",
+        flags.join(", ")
+    ))
+}
+
 /// Dispatches the parsed CLI invocation and returns the process exit code.
 pub async fn run(cli: Cli) -> ExitCode {
+    if let Err(err) = validate_top_level_overrides(&cli) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
     match cli.command {
         Some(Command::Config { action }) => config::manage::run(action),
         Some(Command::Hook { action }) => harness::hook::run(action).await,
@@ -78,9 +98,11 @@ pub async fn run(cli: Cli) -> ExitCode {
             broker,
             reconnect_timeout_seconds,
         }) => daemon::mcp_proxy::run(&broker, reconnect_timeout_seconds).await,
-        Some(Command::Preview { config, format }) => {
-            config::preview::run(config.as_deref(), format)
-        }
+        Some(Command::Preview {
+            system_config,
+            config,
+            format,
+        }) => config::preview::run(system_config.as_deref(), config.as_deref(), format),
         Some(Command::SessionTitle { set, ensure, json }) => {
             harness::session_title::run(set.as_deref(), ensure.as_deref(), json).await
         }
@@ -178,16 +200,18 @@ pub async fn run(cli: Cli) -> ExitCode {
             let UnreadCommandArgs {
                 broker,
                 from,
+                include_body,
                 filter,
                 auth,
             } = *unread_cmd;
             let flags = FlagOverrides::from(&broker);
-            let args = filter.into_query_cli_args(
+            let mut args = filter.into_query_cli_args(
                 QueryView::Messages,
                 from,
                 vec![DeliveryState::Pending],
                 auth,
             );
+            args.no_body = !include_body;
             broker::query::run(broker.config.as_deref(), &flags, &args).await
         }
         Some(Command::Send(send_cmd)) => {

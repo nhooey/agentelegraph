@@ -170,6 +170,9 @@ pub enum DomainError {
         from_session: SessionId,
         reason: String,
     },
+    ForbiddenMessageBodyScope {
+        session_id: SessionId,
+    },
     InvalidQueryTimeBounds {
         field: &'static str,
         after_ms: TimestampMs,
@@ -355,6 +358,10 @@ impl fmt::Display for DomainError {
                 from_session,
                 reason,
             } => write!(f, "policy denied for session \"{from_session}\": {reason}"),
+            Self::ForbiddenMessageBodyScope { session_id } => write!(
+                f,
+                "session \"{session_id}\" is not a participant in the requested message filter and cannot read its bodies"
+            ),
             Self::InvalidQueryTimeBounds {
                 field,
                 after_ms,

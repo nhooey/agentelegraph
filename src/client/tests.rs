@@ -379,7 +379,7 @@ async fn register_session_round_trips_create_refresh_conflict_forbidden_and_bad_
     };
     let created_resp = client.register_session(&create_params).await.unwrap();
     assert_eq!(created_resp.status_code, 200);
-    let created_body = created_resp.body.unwrap();
+    let created_body = created_resp.body.unwrap().data;
     assert!(created_body.created);
     assert_eq!(created_body.session.session_id.as_str(), "agy-http");
     assert_eq!(created_body.mode, RegisterMode::OnDemand);
@@ -413,7 +413,7 @@ async fn register_session_round_trips_create_refresh_conflict_forbidden_and_bad_
     };
     let refreshed_resp = client.register_session(&refresh_params).await.unwrap();
     assert_eq!(refreshed_resp.status_code, 200);
-    let refreshed_body = refreshed_resp.body.unwrap();
+    let refreshed_body = refreshed_resp.body.unwrap().data;
     assert!(!refreshed_body.created);
     assert_eq!(refreshed_body.session_secret, created_body.session_secret);
     assert_eq!(refreshed_body.mode, RegisterMode::Listen);
@@ -554,7 +554,8 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     let bob = client
         .register_session(&RegisterParams {
             session_id: Some("bob".to_owned()),
@@ -570,7 +571,8 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
 
     // 1. Auth error checks on /messages/send (401 without secret, 403 with wrong secret).
     let unauth_resp = client
@@ -613,7 +615,7 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
         .await
         .unwrap();
     assert_eq!(dry_resp.status_code, 200);
-    let dry_body = dry_resp.body.unwrap();
+    let dry_body = dry_resp.body.unwrap().data;
     assert!(dry_body.dry_run);
     assert_eq!(
         dry_body.matched_sessions.unwrap(),
@@ -632,7 +634,8 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     let msg_id = sent_to_revoke.message.unwrap().id.as_i64();
 
     let revoked = client
@@ -670,7 +673,7 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
             .unwrap()
             .body
             .unwrap();
-        assert_eq!(drained.messages.len(), 1);
+        assert_eq!(drained.data.messages.len(), 1);
         let _ = reply_client
             .send_message(&SendMessageParams {
                 from_session: Some("bob".to_owned()),
@@ -697,7 +700,7 @@ async fn message_http_endpoints_round_trip_send_wait_revoke_filter_and_sync_repl
         .await
         .unwrap();
     assert_eq!(ask_resp.status_code, 200);
-    let ask_body = ask_resp.body.unwrap();
+    let ask_body = ask_resp.body.unwrap().data;
     assert!(!ask_body.reply_timed_out);
     let reply = ask_body.reply.expect("expected correlated reply");
     assert_eq!(reply.from_session.as_str(), "bob");
@@ -783,6 +786,7 @@ async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
                 .unwrap()
                 .body
                 .unwrap()
+                .data
         }
     };
 
@@ -803,6 +807,7 @@ async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     let m2 = client
@@ -818,6 +823,7 @@ async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -836,12 +842,12 @@ async fn query_messages_http_enforces_header_auth_peer_and_since_id_filters() {
         .unwrap();
     assert_eq!(missing_secret.status_code, 401);
 
-    // 2. Wrong secret -> 401 Unauthorized.
+    // 2. Wrong secret -> 403 Forbidden.
     let wrong_secret = client
         .query_with_auth(&all_messages_query, Some("hank"), Some("wrong-secret"))
         .await
         .unwrap();
-    assert_eq!(wrong_secret.status_code, 401);
+    assert_eq!(wrong_secret.status_code, 403);
 
     // 3. Query-string secret rejected (401 without headers, 400 with headers).
     let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -966,6 +972,7 @@ async fn ack_message_and_get_message_round_trip_with_auth_and_conflict_checks() 
                 .unwrap()
                 .body
                 .unwrap()
+                .data
         }
     };
 
@@ -985,6 +992,7 @@ async fn ack_message_and_get_message_round_trip_with_auth_and_conflict_checks() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -1027,7 +1035,7 @@ async fn ack_message_and_get_message_round_trip_with_auth_and_conflict_checks() 
         .await
         .unwrap();
     assert_eq!(accepted.status_code, 200);
-    let accepted_msg = accepted.body.unwrap().message;
+    let accepted_msg = accepted.body.unwrap().data.message;
     assert_eq!(accepted_msg.ack_state, AckState::Accepted);
     assert_eq!(accepted_msg.ack_note.as_deref(), Some("queued"));
 
@@ -1042,7 +1050,10 @@ async fn ack_message_and_get_message_round_trip_with_auth_and_conflict_checks() 
         .await
         .unwrap();
     assert_eq!(finished.status_code, 200);
-    assert_eq!(finished.body.unwrap().message.ack_state, AckState::Finished);
+    assert_eq!(
+        finished.body.unwrap().data.message.ack_state,
+        AckState::Finished
+    );
 
     // Further transition after terminal finished -> 409 Conflict.
     let conflict = client
@@ -1125,6 +1136,7 @@ async fn query_http_round_trips_all_views_awareness_exclude_self_and_non_destruc
                 .unwrap()
                 .body
                 .unwrap()
+                .data
         }
     };
 
@@ -1144,6 +1156,7 @@ async fn query_http_round_trips_all_views_awareness_exclude_self_and_non_destruc
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -1285,7 +1298,8 @@ async fn query_http_round_trips_all_views_awareness_exclude_self_and_non_destruc
         .await
         .unwrap()
         .body
-        .unwrap();
+        .unwrap()
+        .data;
     assert_eq!(drained.messages.len(), 1);
     assert_eq!(drained.messages[0].id, m1.id);
 
@@ -1339,6 +1353,7 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
                 .unwrap()
                 .body
                 .unwrap()
+                .data
         }
     };
 
@@ -1359,6 +1374,7 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -1375,6 +1391,7 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -1440,7 +1457,7 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
         .unwrap();
     assert_eq!(qs_secret.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // 4. Auth checks: 401 on missing/incomplete/wrong credentials.
+    // 4. Auth checks: 401 on missing/incomplete credentials, 403 on wrong secret.
     let body_query = Query::messages(MessageFilter::default());
     let no_auth = client.query(&body_query).await.unwrap();
     assert_eq!(no_auth.status_code, 401);
@@ -1455,9 +1472,9 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
         .query_with_auth(&body_query, Some("hank"), Some("wrong-secret"))
         .await
         .unwrap();
-    assert_eq!(wrong_secret.status_code, 401);
+    assert_eq!(wrong_secret.status_code, 403);
 
-    // Incomplete or bad headers on metadata views are also rejected with 401.
+    // Incomplete headers on metadata views return 401; wrong secret returns 403.
     let meta_incomplete = client
         .query_with_auth(&Query::default(), Some("hank"), None)
         .await
@@ -1468,7 +1485,7 @@ async fn query_http_enforces_validation_auth_headers_and_body_participant_scopin
         .query_with_auth(&Query::default(), Some("hank"), Some("wrong-secret"))
         .await
         .unwrap();
-    assert_eq!(meta_bad_secret.status_code, 401);
+    assert_eq!(meta_bad_secret.status_code, 403);
 
     // 5. Foreign pair body read -> 403 Forbidden (both exact and glob filters).
     let eve_reads_pair = client
@@ -1581,7 +1598,7 @@ async fn http_register_and_query_round_trip_conversation_id_metadata_and_validat
         .await
         .unwrap();
     assert_eq!(with_meta.status_code, 200);
-    let with_meta_body = with_meta.body.unwrap();
+    let with_meta_body = with_meta.body.unwrap().data;
     assert_eq!(
         with_meta_body.session.conversation_id.as_deref(),
         Some("conv-http-01")
@@ -1601,7 +1618,7 @@ async fn http_register_and_query_round_trip_conversation_id_metadata_and_validat
         .await
         .unwrap();
     assert_eq!(without_meta.status_code, 200);
-    let without_meta_body = without_meta.body.unwrap();
+    let without_meta_body = without_meta.body.unwrap().data;
     assert_eq!(without_meta_body.session.conversation_id, None);
     assert!(without_meta_body.session.metadata.is_empty());
 
@@ -1618,7 +1635,7 @@ async fn http_register_and_query_round_trip_conversation_id_metadata_and_validat
         .await
         .unwrap();
     assert_eq!(merged.status_code, 200);
-    let merged_body = merged.body.unwrap();
+    let merged_body = merged.body.unwrap().data;
     assert!(!merged_body.created);
     assert_eq!(
         merged_body.session.conversation_id.as_deref(),
@@ -1694,6 +1711,190 @@ async fn http_register_and_query_round_trip_conversation_id_metadata_and_validat
         .unwrap();
     assert!(plain_json.get("conversation_id").is_none());
     assert!(plain_json.get("metadata").is_none());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_wait_and_send_preserve_structured_body_for_codex_and_envelopes_preserve_awareness() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock};
+    use crate::core::{AckStatus, RegisterMode};
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(3_000_000).unwrap();
+    let mut config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+        .unwrap()
+        .config;
+    config.display.outbound_unread_footer = true;
+    config.display.inbound_unread_footer = true;
+    config.display.outbound_unread_min_age_seconds = 5;
+
+    let options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None);
+    let broker =
+        BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(broker, &config);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = BrokerClient::from_socket_addr(addr, DEFAULT_CLIENT_TIMEOUT).unwrap();
+    let codex_a = client
+        .register_session(&RegisterParams {
+            session_id: Some("codex-a".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            mode: Some(RegisterMode::Listen),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data;
+    let codex_b = client
+        .register_session(&RegisterParams {
+            session_id: Some("codex-b".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            mode: Some(RegisterMode::Listen),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data;
+
+    // 1. Send codex-a -> codex-b and advance clock so caller_awareness activates.
+    let m1 = client
+        .send_message(&SendMessageParams {
+            from_session: Some("codex-a".to_owned()),
+            session_secret: Some(codex_a.session_secret.clone()),
+            to_session: Some("codex-b".to_owned()),
+            thread_id: Some("CardCheck".to_owned()),
+            body: "native terminal card body".to_owned(),
+            ..SendMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap()
+        .data
+        .message
+        .unwrap();
+
+    clock.advance_secs(10);
+
+    // 2. Refreshing codex-a via BrokerClient preserves caller_awareness on CommandEnvelope<RegisterResponse>.
+    let refresh_env = client
+        .register_session(&RegisterParams {
+            session_id: Some("codex-a".to_owned()),
+            vendor: "codex".to_owned(),
+            workspace: "/repo".to_owned(),
+            session_secret: Some(codex_a.session_secret.clone()),
+            mode: Some(RegisterMode::Listen),
+            ..RegisterParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(
+        refresh_env
+            .caller_awareness
+            .as_ref()
+            .map(|a| a.pending_outbound_total),
+        Some(1)
+    );
+
+    // 3. HTTP /messages/wait preserves structured `body` even though codex has `echo_rendered == true`.
+    let wait_env = client
+        .wait_for_message(&WaitForMessageParams {
+            session_id: Some("codex-b".to_owned()),
+            session_secret: Some(codex_b.session_secret.clone()),
+            timeout_seconds: Some(0),
+            ..WaitForMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(wait_env.data.echo_rendered);
+    assert_eq!(wait_env.data.messages.len(), 1);
+    assert_eq!(
+        wait_env.data.messages[0].body.as_deref(),
+        Some("native terminal card body")
+    );
+
+    // 4. Ack preserves CommandEnvelope<AckMessageResponse>.
+    let ack_env = client
+        .ack_message(&AckMessageParams {
+            message_id: m1.id.as_i64(),
+            status: AckStatus::Accepted,
+            note: None,
+            session_id: Some("codex-b".to_owned()),
+            session_secret: Some(codex_b.session_secret.clone()),
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(ack_env.data.message.id, m1.id);
+
+    // 5. HTTP /messages/send with wait_reply_seconds preserves structured `reply.body` for codex.
+    let reply_client = client.clone();
+    let codex_b_secret = codex_b.session_secret.clone();
+    let responder = tokio::spawn(async move {
+        let drained = reply_client
+            .wait_for_message(&WaitForMessageParams {
+                session_id: Some("codex-b".to_owned()),
+                session_secret: Some(codex_b_secret.clone()),
+                timeout_seconds: Some(5),
+                ..WaitForMessageParams::default()
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(drained.data.messages.len(), 1);
+        let _ = reply_client
+            .send_message(&SendMessageParams {
+                from_session: Some("codex-b".to_owned()),
+                session_secret: Some(codex_b_secret),
+                to_session: Some("codex-a".to_owned()),
+                thread_id: Some("SyncCodex".to_owned()),
+                body: "structured reply body".to_owned(),
+                ..SendMessageParams::default()
+            })
+            .await
+            .unwrap();
+    });
+
+    let ask_env = client
+        .send_message(&SendMessageParams {
+            from_session: Some("codex-a".to_owned()),
+            session_secret: Some(codex_a.session_secret.clone()),
+            to_session: Some("codex-b".to_owned()),
+            thread_id: Some("SyncCodex".to_owned()),
+            body: "ping codex".to_owned(),
+            wait_reply_seconds: Some(5),
+            ..SendMessageParams::default()
+        })
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(ask_env.data.echo_rendered);
+    let reply = ask_env.data.reply.expect("expected reply");
+    assert_eq!(reply.body.as_deref(), Some("structured reply body"));
+    responder.await.unwrap();
 
     server.abort();
 }

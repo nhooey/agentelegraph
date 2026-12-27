@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::core::{
     CallerAwareness, CommandEnvelope, DomainError, PendingOutboundSummary, Query, QueryResponse,
     RecipientStatus, SessionId, TimestampMs, append_awareness_footer,
-    compute_unread_alert_in_seconds,
+    compute_unread_alert_in_seconds, glob_match,
 };
 use crate::storage::{
     BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness,
@@ -63,6 +63,33 @@ fn project_caller_awareness(
         pending_inbound_count,
     };
     (!awareness.is_empty()).then_some(awareness)
+}
+
+/// Rejects message-body queries whose explicit `from_session` / `to_session` filters
+/// exclude `caller` from participating on either side.
+///
+/// Applied uniformly in [`BrokerService::query`] so HTTP and MCP share one canonical check.
+pub fn validate_message_body_scope(query: &Query, caller: &SessionId) -> Result<(), DomainError> {
+    if !query.effective_include_body() {
+        return Ok(());
+    }
+    let Some(filter) = query.messages.as_ref() else {
+        return Ok(());
+    };
+    let from_allows_caller = filter
+        .from_session
+        .as_deref()
+        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
+    let to_allows_caller = filter
+        .to_session
+        .as_deref()
+        .is_none_or(|pattern| glob_match(pattern, caller.as_str()));
+    if !from_allows_caller && !to_allows_caller {
+        return Err(DomainError::ForbiddenMessageBodyScope {
+            session_id: caller.clone(),
+        });
+    }
+    Ok(())
 }
 
 impl BrokerService {
@@ -144,8 +171,11 @@ impl BrokerService {
         caller_session: Option<&SessionId>,
     ) -> Result<CommandEnvelope<QueryResponse>, BrokerError> {
         query.validate()?;
-        if query.effective_include_body() && caller_session.is_none() {
-            return Err(BrokerError::Domain(DomainError::SessionNotBound));
+        if query.effective_include_body() {
+            let Some(caller) = caller_session else {
+                return Err(BrokerError::Domain(DomainError::SessionNotBound));
+            };
+            validate_message_body_scope(&query, caller)?;
         }
         let now = self.clock.now_ms()?;
         let active_listeners = self.active_listeners();
@@ -167,5 +197,57 @@ impl BrokerService {
         };
 
         Ok(CommandEnvelope::with_awareness(response, awareness))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use crate::core::{MessageFilter, QueryView};
+    use crate::storage::InMemoryStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn broker_query_enforces_forbidden_message_body_scope_uniformly() {
+        let config = crate::config::load_shipped_defaults().unwrap().config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions,
+            config.display,
+        );
+        let hank = SessionId::parse("hank").unwrap();
+        let eve = SessionId::parse("eve").unwrap();
+
+        let foreign_body_query = Query::messages(MessageFilter {
+            from_session: Some("hank".to_owned()),
+            to_session: Some("agnes".to_owned()),
+            ..MessageFilter::default()
+        });
+        let err = broker
+            .query(foreign_body_query.clone(), Some(&eve))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BrokerError::Domain(DomainError::ForbiddenMessageBodyScope { ref session_id })
+                if session_id == &eve
+        ));
+
+        // Participant `hank` is allowed.
+        assert!(broker.query(foreign_body_query, Some(&hank)).await.is_ok());
+
+        // Non-participant `eve` is allowed when `include_body` is false.
+        let metadata_query = Query {
+            view: QueryView::Messages,
+            messages: Some(MessageFilter {
+                from_session: Some("hank".to_owned()),
+                to_session: Some("agnes".to_owned()),
+                ..MessageFilter::default()
+            }),
+            include_body: false,
+            ..Query::default()
+        };
+        assert!(broker.query(metadata_query, Some(&eve)).await.is_ok());
     }
 }

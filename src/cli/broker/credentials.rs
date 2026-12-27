@@ -20,10 +20,22 @@ pub const ENV_SESSION_ID: &str = "AGENTELEGRAPH_SESSION_ID";
 pub const ENV_SESSION_SECRET: &str = "AGENTELEGRAPH_SESSION_SECRET";
 
 /// Resolved caller credentials for authenticated broker HTTP requests.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolvedCredentials {
     pub session_id: Option<String>,
     pub session_secret: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedCredentials")
+            .field("session_id", &self.session_id)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Injectable environment and cache directories for hermetic credential resolution tests.

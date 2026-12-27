@@ -239,7 +239,7 @@ impl BrokerClient {
     pub async fn register_session(
         &self,
         params: &RegisterParams,
-    ) -> Result<BrokerResponse<RegisterResponse>, BrokerClientError> {
+    ) -> Result<BrokerResponse<CommandEnvelope<RegisterResponse>>, BrokerClientError> {
         let url = format!("{}/sessions/register", self.base_url);
         let request_timeout = self.timeout.min(DEFAULT_REGISTER_TIMEOUT);
         let resp = self
@@ -278,7 +278,7 @@ impl BrokerClient {
     pub async fn ack_message(
         &self,
         params: &AckMessageParams,
-    ) -> Result<BrokerResponse<AckMessageResponse>, BrokerClientError> {
+    ) -> Result<BrokerResponse<CommandEnvelope<AckMessageResponse>>, BrokerClientError> {
         let url = format!("{}/messages/{}/status", self.base_url, params.message_id);
         let payload = UpdateMessageStatusRequest {
             status: params.status,
@@ -302,7 +302,7 @@ impl BrokerClient {
     pub async fn send_message(
         &self,
         params: &SendMessageParams,
-    ) -> Result<BrokerResponse<SendMessageResponse>, BrokerClientError> {
+    ) -> Result<BrokerResponse<CommandEnvelope<SendMessageResponse>>, BrokerClientError> {
         let url = format!("{}/messages/send", self.base_url);
         let request_timeout = match params.wait_reply_seconds.filter(|&secs| secs > 0) {
             Some(secs) => self
@@ -326,7 +326,7 @@ impl BrokerClient {
     pub async fn wait_for_message(
         &self,
         params: &WaitForMessageParams,
-    ) -> Result<BrokerResponse<WaitForMessageResponse>, BrokerClientError> {
+    ) -> Result<BrokerResponse<CommandEnvelope<WaitForMessageResponse>>, BrokerClientError> {
         let url = format!("{}/messages/wait", self.base_url);
         let request_timeout = match params.timeout_seconds {
             Some(0) => Some(self.timeout),
@@ -355,7 +355,7 @@ impl BrokerClient {
     pub async fn revoke_message(
         &self,
         params: &RevokeMessageParams,
-    ) -> Result<BrokerResponse<RevokeMessageResponse>, BrokerClientError> {
+    ) -> Result<BrokerResponse<CommandEnvelope<RevokeMessageResponse>>, BrokerClientError> {
         let url = format!("{}/messages/revoke", self.base_url);
         let resp = self
             .client
