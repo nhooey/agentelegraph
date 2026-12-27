@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - sqlite-decoder-and-query-hardening
 touches:

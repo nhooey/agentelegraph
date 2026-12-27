@@ -8,13 +8,13 @@ mod oracle;
 
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
-    AckMessageInput, ActivityQuery, ActivitySnapshot, AlertSweepKind, AlertSweepOutcome,
-    MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, RedeliveryPolicy, RegisterInput,
+    AckMessageInput, AlertSweepKind, AlertSweepOutcome, MessageHistoryQuery, MessageId,
+    MessageRecord, PeerSummary, Query, QueryResponse, RedeliveryPolicy, RegisterInput,
     SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use agentelegraph::storage::{
-    AlertSweepContext, BrokerStore, InMemoryStore, StorageError, StoredMcpSession, StoredMessage,
-    StoredRegistration,
+    AlertSweepContext, BrokerStore, CallerAwarenessRequest, InMemoryStore, RawCallerAwareness,
+    StorageError, StorageQueryContext, StoredMcpSession, StoredMessage, StoredRegistration,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestRunnerConfig, TestError, TestRunner};
@@ -116,13 +116,19 @@ impl BrokerStore for FaultyExitStore {
         self.0.get_message(caller_session, message_id)
     }
 
-    fn activity_snapshot(
+    fn query(
         &self,
-        query: &ActivityQuery,
-        now: TimestampMs,
-        session_ttl_seconds: u64,
-    ) -> Result<ActivitySnapshot, StorageError> {
-        self.0.activity_snapshot(query, now, session_ttl_seconds)
+        query: &Query,
+        ctx: &StorageQueryContext<'_>,
+    ) -> Result<QueryResponse, StorageError> {
+        self.0.query(query, ctx)
+    }
+
+    fn caller_awareness(
+        &self,
+        request: &CallerAwarenessRequest<'_>,
+    ) -> Result<RawCallerAwareness, StorageError> {
+        self.0.caller_awareness(request)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

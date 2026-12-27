@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use sea_query::extension::sqlite::SqliteExpr;
 use sea_query::{CaseStatement, Condition, Expr, ExprTrait, Func, Iden, SelectStatement};
 
-use crate::core::{AckState, DeliveryState, RecipientStatus, SessionId, TimestampMs};
+use crate::core::{AckState, DeliveryState, RecipientStatus, SessionId};
+pub(super) use crate::core::{age_cutoff_ms, max_age_cutoff_ms};
 use crate::storage::StorageError;
 
 /// SQLite `sessions` table and columns.
@@ -268,36 +269,6 @@ pub(super) fn project_message_columns(
         (alias, Messages::UnreadAlertSentAtMs),
         (alias, Messages::AckExpiryAlertSentAtMs),
     ]);
-}
-
-/// Clamps an `i128` millisecond cutoff into signed 64-bit SQLite `INTEGER` range.
-#[must_use]
-fn clamp_i128_to_i64(value: i128) -> i64 {
-    if value < i128::from(i64::MIN) {
-        i64::MIN
-    } else if value > i128::from(i64::MAX) {
-        i64::MAX
-    } else {
-        i64::try_from(value).unwrap_or(i64::MIN)
-    }
-}
-
-/// Computes the signed Unix millisecond threshold `now - age_seconds * 1000` in `i128` without
-/// clamping at `0`, so `created_at_ms <= threshold` matches zero valid rows when `age_seconds`
-/// exceeds `now` (including at `TimestampMs(i64::MAX)`).
-#[must_use]
-pub(super) fn age_cutoff_ms(now: TimestampMs, age_seconds: u64) -> i64 {
-    let cutoff = i128::from(now.as_i64()) - i128::from(age_seconds) * 1_000;
-    clamp_i128_to_i64(cutoff)
-}
-
-/// Computes the inclusive lower bound `now - (max_age_seconds * 1000 + 999)` in `i128` for
-/// whole-second `max_age_seconds` filtering so sub-second ages (e.g. `500 ms` with
-/// `max_age_seconds: 0`) match `elapsed_ms_since(now, created_at) / 1000 <= max_age_seconds`.
-#[must_use]
-pub(super) fn max_age_cutoff_ms(now: TimestampMs, max_age_seconds: u64) -> i64 {
-    let cutoff = i128::from(now.as_i64()) - (i128::from(max_age_seconds) * 1_000 + 999);
-    clamp_i128_to_i64(cutoff)
 }
 
 /// Collects sorted string slices from an active listener set for parameterized `IN (...)` predicates.

@@ -83,10 +83,11 @@ pub use policy::{
     evaluate_direct_send, validate_policy_selector, validate_role_name,
 };
 pub use query::{
-    CallerAwareness, CommandEnvelope, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, MessageFilter,
-    MessageQueryRow, PendingOutboundSummary, Query, QueryResponse, QuerySort, QueryView,
-    SessionQueryRow, SessionSelector, SummaryBucket, SummaryGroupBy, ThreadSummaryRow,
-    is_within_seconds,
+    CallerAwareness, CallerAwarenessOrder, CallerAwarenessRequest, CommandEnvelope,
+    DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, MessageFilter, MessageQueryRow, PendingOutboundSummary,
+    Query, QueryResponse, QuerySort, QueryView, RawCallerAwareness, RawPendingOutbound,
+    SessionQueryRow, SessionSelector, StorageQueryContext, SummaryBucket, SummaryGroupBy,
+    ThreadSummaryRow, age_cutoff_ms, is_within_seconds, max_age_cutoff_ms,
 };
 pub use state::{
     AckOutcome, BrokerState, ClaimAndEnqueueAlertsOutcome, ClaimDueAlertsOutcome,

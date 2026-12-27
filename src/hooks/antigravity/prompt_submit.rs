@@ -1224,15 +1224,16 @@ mod tests {
             !renamed_msg.contains("opt-alpha"),
             "previous session must be retired and excluded from active_peers: {renamed_msg}"
         );
-        let active_after_rename = broker
-            .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+        let crate::core::QueryResponse::Sessions(active_after_rename) = broker
+            .query(crate::core::Query::default(), None)
             .await
-            .unwrap();
-        assert_eq!(active_after_rename.sessions.len(), 1);
-        assert_eq!(
-            active_after_rename.sessions[0].session_id.as_str(),
-            "opt-beta"
-        );
+            .unwrap()
+            .data
+        else {
+            panic!("expected sessions response");
+        };
+        assert_eq!(active_after_rename.len(), 1);
+        assert_eq!(active_after_rename[0].session_id.as_str(), "opt-beta");
         let cached_after_rename = load_conversation_state(state_dir.path(), "conv-cont").unwrap();
         assert_eq!(cached_after_rename.title, None);
         assert_eq!(

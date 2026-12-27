@@ -240,7 +240,7 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
     use tokio_util::sync::CancellationToken;
 
     use crate::config::MessagesConfig;
-    use crate::protocol::http::ListMessagesQueryParams;
+    use crate::core::{MessageFilter, Query, QueryResponse};
     use crate::protocol::mcp::WaitForMessageParams;
 
     let clock = Arc::new(ManualClock::new(TimestampMs::new(10_000).unwrap()));
@@ -375,7 +375,7 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         Some(TimestampMs::new(35_000).unwrap())
     );
 
-    // At t = 34_999 (1ms before deadline), ack_expired is false across get_message, list_messages, register.
+    // At t = 34_999 (1ms before deadline), ack_expired is false across get_message, query, register.
     clock.set_millis(34_999).unwrap();
     let before_get = broker
         .get_message(
@@ -387,18 +387,20 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
         .await
         .unwrap();
     assert!(!before_get.message.ack_expired);
-    let before_list = broker
-        .list_messages(
-            Some("hank"),
-            Some(&hank.session_secret),
-            &ListMessagesQueryParams::default(),
-            None,
+    let QueryResponse::Messages(before_list) = broker
+        .query(
+            Query::messages(MessageFilter::default()),
+            Some(&hank.session.session_id),
         )
         .await
-        .unwrap();
-    assert!(!before_list.messages[0].ack_expired);
+        .unwrap()
+        .data
+    else {
+        panic!("expected messages response");
+    };
+    assert!(!before_list[0].ack_expired);
 
-    // At t = 35_000 (exact deadline), ack_expired flips purely to true across get_message, list_messages, and register.include_recent_messages.
+    // At t = 35_000 (exact deadline), ack_expired flips purely to true across get_message, query, and register.include_recent_messages.
     clock.set_millis(35_000).unwrap();
     let after_get = broker
         .get_message(
@@ -412,16 +414,18 @@ async fn broker_projects_ack_expired_purely_against_manual_clock_on_get_list_and
     assert!(after_get.message.ack_expired);
     assert_eq!(after_get.message.delivery_attempts, 1);
 
-    let after_list = broker
-        .list_messages(
-            Some("hank"),
-            Some(&hank.session_secret),
-            &ListMessagesQueryParams::default(),
-            None,
+    let QueryResponse::Messages(after_list) = broker
+        .query(
+            Query::messages(MessageFilter::default()),
+            Some(&hank.session.session_id),
         )
         .await
-        .unwrap();
-    assert!(after_list.messages[0].ack_expired);
+        .unwrap()
+        .data
+    else {
+        panic!("expected messages response");
+    };
+    assert!(after_list[0].ack_expired);
 
     let after_register = broker
         .register(

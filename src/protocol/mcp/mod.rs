@@ -91,22 +91,6 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct ListSessionsParams {
-    pub ttl_seconds: Option<u64>,
-    #[serde(default)]
-    #[schemars(with = "Option<CompactSessionSelectorSchema>")]
-    pub filter: Option<SessionFilter>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ListSessionsResponse {
-    pub sessions: Vec<PeerSummary>,
-    pub echo_rendered: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rendered: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]

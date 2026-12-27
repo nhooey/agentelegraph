@@ -1,13 +1,15 @@
-//! Pure-`std` uniform query algebraic data types, validation, and session selector predicate.
-//!
-//! Defines the typed read query contract shared across CLI, HTTP, MCP, and SQLite storage
-//! (`SqliteStore` executes relational filtering, sorting, and grouping via `sea-query` without a
-//! duplicate in-memory engine).
+//! Pure-`std` uniform query algebraic data types, validation, evaluation contexts, and session
+//! selector predicate shared across CLI, HTTP, MCP, pure `BrokerState`, and SQLite storage.
 
+mod context;
 mod envelope;
 #[cfg(test)]
 mod tests;
 
+pub use self::context::{
+    CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, RawPendingOutbound,
+    StorageQueryContext, age_cutoff_ms, max_age_cutoff_ms,
+};
 pub use self::envelope::{CallerAwareness, CommandEnvelope, PendingOutboundSummary};
 
 use std::collections::BTreeMap;
@@ -245,7 +247,12 @@ impl SessionSelector {
             return false;
         }
 
-        if !self.vendor.is_empty() && !self.vendor.contains(vendor) {
+        if !self.vendor.is_empty()
+            && !self
+                .vendor
+                .iter()
+                .any(|candidate| candidate.as_label() == vendor.as_label())
+        {
             return false;
         }
 

@@ -337,7 +337,7 @@ async fn wait_for_message_auto_register_reclaims_expired_session_and_rejects_liv
 
 #[tokio::test(start_paused = true)]
 async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allowing_live_hijack() {
-    use crate::protocol::mcp::{ListSessionsParams, SendMessageParams};
+    use crate::protocol::mcp::SendMessageParams;
     use crate::storage::StoredMcpSession;
 
     let broker = BrokerService::new(
@@ -446,17 +446,16 @@ async fn clean_exit_via_cancel_and_mcp_delete_reclaims_immediately_without_allow
     let (_, wait_resp) = wait_task.await.unwrap();
     assert!(wait_resp.data.cancelled);
 
-    // Cleanly exited worker does not appear in list_sessions.
-    let listed = broker
-        .list_sessions(ListSessionsParams::default(), None)
+    // Cleanly exited worker does not appear in default sessions query.
+    let crate::core::QueryResponse::Sessions(listed) = broker
+        .query(crate::core::Query::default(), None)
         .await
-        .unwrap();
-    assert!(
-        listed
-            .sessions
-            .iter()
-            .all(|p| p.session_id.as_str() != "worker-1")
-    );
+        .unwrap()
+        .data
+    else {
+        panic!("expected sessions response");
+    };
+    assert!(listed.iter().all(|p| p.session_id.as_str() != "worker-1"));
 
     // Enqueue a message before relaunch; it must survive reclaim.
     broker

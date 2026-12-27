@@ -586,39 +586,14 @@ impl BrokerService {
         let (matched_ids, enqueued, dry_run_awareness) = {
             let mut store = self.store.lock().await;
             let matched: Vec<(SessionId, TimestampMs, RecipientStatus)> =
-                match store.query(&selector_query, &query_ctx) {
-                    Ok(QueryResponse::Sessions(rows)) => rows
+                match store.query(&selector_query, &query_ctx)? {
+                    QueryResponse::Sessions(rows) => rows
                         .into_iter()
                         .map(|row| (row.session_id, row.last_seen_at, row.status))
                         .collect(),
-                    Ok(
-                        QueryResponse::Messages(_)
-                        | QueryResponse::Threads(_)
-                        | QueryResponse::Summary(_),
-                    ) => Vec::new(),
-                    Err(StorageError::Unsupported(_)) => {
-                        let fetch_ttl = if filter.includes_stale() {
-                            u64::MAX
-                        } else {
-                            effective_ttl
-                        };
-                        store
-                            .list_sessions(now, fetch_ttl)?
-                            .into_iter()
-                            .filter_map(|peer| {
-                                let status = RecipientStatus::classify(
-                                    active_listeners.contains(&peer.session_id),
-                                    peer.last_seen_at,
-                                    now,
-                                    effective_ttl,
-                                );
-                                filter
-                                    .matches_at(&peer, status, now, Some(&from_session), true)
-                                    .then_some((peer.session_id, peer.last_seen_at, status))
-                            })
-                            .collect()
-                    }
-                    Err(err) => return Err(BrokerError::Storage(err)),
+                    QueryResponse::Messages(_)
+                    | QueryResponse::Threads(_)
+                    | QueryResponse::Summary(_) => Vec::new(),
                 };
 
             let matched_ids: Vec<SessionId> = matched.iter().map(|(id, _, _)| id.clone()).collect();

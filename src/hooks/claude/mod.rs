@@ -488,11 +488,14 @@ mod tests {
             "session_secret must never be exposed in additionalContext: {ctx}"
         );
 
-        let sessions = broker
-            .list_sessions(crate::protocol::mcp::ListSessionsParams::default(), None)
+        let crate::core::QueryResponse::Sessions(sessions) = broker
+            .query(crate::core::Query::default(), None)
             .await
             .unwrap()
-            .sessions;
+            .data
+        else {
+            panic!("expected sessions response");
+        };
         let claude_peer = sessions
             .iter()
             .find(|s| s.session_id.as_str() == "claude-async")

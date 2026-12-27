@@ -15,14 +15,10 @@ use tokio_util::sync::CancellationToken;
 use crate::channels::{PushChannelRegistry, PushDriver, PushDriverKind};
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
-    ActivityQuery, ActivitySnapshot, BROKER_SYSTEM_SESSION_ID, ClientVendor, DEFAULT_HISTORY_LIMIT,
-    DeliveryState, DisplayFormat, DomainError, Harness, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT,
-    MessageFilter, MessageHistoryQuery, MessageId, ProgrammaticRenderPolicy, Query, QueryResponse,
-    QueryView, RecipientStatus, RedeliveryPolicy, RenderTarget, RoleBindings, SessionFilter,
-    SessionId, SessionRow, SummaryGroupBy, format_sessions_with_style, normalize_optional_text,
+    BROKER_SYSTEM_SESSION_ID, ClientVendor, DeliveryState, DisplayFormat, DomainError, Harness,
+    MAX_QUERY_LIMIT, MessageFilter, ProgrammaticRenderPolicy, Query, QueryResponse, QueryView,
+    RedeliveryPolicy, RoleBindings, SessionId, SummaryGroupBy,
 };
-use crate::protocol::http::{ListMessagesQueryParams, MessageHistoryResponse};
-use crate::protocol::mcp::{ListSessionsParams, ListSessionsResponse};
 use crate::storage::{BrokerStore, StorageError, StorageQueryContext, StoredMcpSession};
 
 use super::clock::Clock;
@@ -159,24 +155,8 @@ impl WakeReadinessProbe for BrokerWakeProbe {
                     QueryResponse::Sessions(_)
                     | QueryResponse::Threads(_)
                     | QueryResponse::Summary(_),
-                ) => false,
-                Err(StorageError::Unsupported(_)) => {
-                    let history_query = MessageHistoryQuery {
-                        caller_session: session_id.clone(),
-                        peer: None,
-                        thread_id: None,
-                        since_id: None,
-                        limit: MAX_HISTORY_LIMIT,
-                    };
-                    store_guard.list_messages(&history_query).is_ok_and(|rows| {
-                        rows.iter().any(|row| {
-                            row.to_session == session_id
-                                && matches!(row.status, crate::core::DeliveryStatus::Pending)
-                                && !super::wake::is_synthetic_broker_message(row)
-                        })
-                    })
-                }
-                Err(_) => false,
+                )
+                | Err(_) => false,
             }
         })
     }
@@ -371,11 +351,8 @@ impl BrokerService {
         self.wake_dispatcher.in_flight_count().await
     }
 
-    /// Checks storage readiness and returns live session, pending message, and channel counts.
-    ///
-    /// Uses lightweight [`QueryView::Summary`] aggregations on relational stores instead of
-    /// materializing full session rows, falling back to `list_sessions` only when a store
-    /// reports [`StorageError::Unsupported`].
+    /// Checks storage readiness and returns live session, pending message, and channel counts
+    /// using lightweight [`QueryView::Summary`] aggregations.
     pub async fn health_metrics(&self) -> Result<HealthMetrics, BrokerError> {
         let now = self.clock.now_ms()?;
         let ttl = self.sessions_config.ttl_seconds;
@@ -400,8 +377,8 @@ impl BrokerService {
         let (active_sessions, pending_messages) = {
             let store = self.store.lock().await;
             store.health_check()?;
-            match store.query(&vendor_query, &ctx) {
-                Ok(QueryResponse::Summary(vendor_buckets)) => {
+            match store.query(&vendor_query, &ctx)? {
+                QueryResponse::Summary(vendor_buckets) => {
                     let active_sessions = vendor_buckets.iter().map(|b| b.count).sum();
                     let pending_messages = match store.query(&pending_query, &ctx)? {
                         QueryResponse::Summary(state_buckets) => state_buckets
@@ -414,18 +391,9 @@ impl BrokerService {
                     };
                     (active_sessions, pending_messages)
                 }
-                Ok(
-                    QueryResponse::Sessions(_)
-                    | QueryResponse::Messages(_)
-                    | QueryResponse::Threads(_),
-                ) => (0, 0),
-                Err(StorageError::Unsupported(_)) => {
-                    let sessions = store.list_sessions(now, ttl)?;
-                    let active_sessions = sessions.len();
-                    let pending_messages = sessions.iter().map(|s| s.unread_count).sum();
-                    (active_sessions, pending_messages)
-                }
-                Err(err) => return Err(BrokerError::Storage(err)),
+                QueryResponse::Sessions(_)
+                | QueryResponse::Messages(_)
+                | QueryResponse::Threads(_) => (0, 0),
             }
         };
         Ok(HealthMetrics {
@@ -493,120 +461,6 @@ impl BrokerService {
         Ok(store
             .get_session(sid)?
             .is_none_or(|s| self.should_echo_rendered_for_vendor(&s.vendor)))
-    }
-
-    pub async fn list_sessions(
-        &self,
-        params: ListSessionsParams,
-        bound_session: Option<&SessionId>,
-    ) -> Result<ListSessionsResponse, BrokerError> {
-        let now = self.clock.now_ms()?;
-        let effective_ttl = params
-            .ttl_seconds
-            .or_else(|| params.filter.as_ref().and_then(|f| f.ttl_seconds))
-            .unwrap_or(self.sessions_config.ttl_seconds);
-        let fetch_ttl = if params
-            .filter
-            .as_ref()
-            .is_some_and(SessionFilter::includes_stale)
-        {
-            u64::MAX
-        } else {
-            effective_ttl
-        };
-        let mut sessions = {
-            let store = self.store.lock().await;
-            store.list_sessions(now, fetch_ttl)?
-        };
-        if let Some(filter) = params.filter.as_ref() {
-            sessions.retain(|peer| {
-                let status = RecipientStatus::classify(
-                    self.has_active_listener(&peer.session_id),
-                    peer.last_seen_at,
-                    now,
-                    effective_ttl,
-                );
-                filter.matches_at(peer, status, now, bound_session, false)
-            });
-        }
-        let echo_rendered = self.echo_rendered_for_optional(bound_session).await?;
-        let rendered = if echo_rendered {
-            let rows: Vec<SessionRow<'_>> = sessions.iter().map(SessionRow::from).collect();
-            Some(format_sessions_with_style(
-                &rows,
-                &self.display,
-                RenderTarget::Markdown,
-            ))
-        } else {
-            None
-        };
-        Ok(ListSessionsResponse {
-            sessions,
-            echo_rendered,
-            rendered,
-        })
-    }
-
-    /// Non-destructively lists conversation history scoped strictly to the authenticated session.
-    ///
-    /// Never modifies `delivery_state`, updates `last_seen_at`, or wakes parked listeners.
-    pub async fn list_messages(
-        &self,
-        caller_session: Option<&str>,
-        session_secret: Option<&str>,
-        filter: &ListMessagesQueryParams,
-        bound_session: Option<&(SessionId, u64)>,
-    ) -> Result<MessageHistoryResponse, BrokerError> {
-        let caller_session = self
-            .resolve_authorized_session(bound_session, caller_session, session_secret)
-            .await?;
-        let peer = normalize_optional_text(filter.peer.as_deref())
-            .as_deref()
-            .map(SessionId::parse)
-            .transpose()?;
-        let thread_id = normalize_optional_text(filter.thread_id.as_deref());
-        let since_id = filter.since_id.map(MessageId::new).transpose()?;
-        let limit = filter
-            .limit
-            .unwrap_or(DEFAULT_HISTORY_LIMIT)
-            .min(MAX_HISTORY_LIMIT);
-
-        let query = MessageHistoryQuery {
-            caller_session,
-            peer,
-            thread_id,
-            since_id,
-            limit,
-        };
-        let now = self.clock.now_ms()?;
-        let messages = {
-            let store = self.store.lock().await;
-            store.list_messages(&query)?
-        }
-        .into_iter()
-        .map(|msg| msg.with_ack_expired(now))
-        .collect();
-        Ok(MessageHistoryResponse { messages })
-    }
-
-    /// Computes a strictly metadata-only activity and wait-time snapshot against the broker clock,
-    /// joining live `WakeupHub` and `PushChannelRegistry` listener liveness onto waiting recipients.
-    ///
-    /// Never exposes message bodies, modifies delivery state, updates `last_seen_at`, or wakes
-    /// parked listeners.
-    pub async fn activity(&self, query: &ActivityQuery) -> Result<ActivitySnapshot, BrokerError> {
-        let now = self.clock.now_ms()?;
-        let ttl = self.sessions_config.ttl_seconds;
-        let mut snapshot = {
-            let store = self.store.lock().await;
-            store.activity_snapshot(query, now, ttl)?
-        };
-        for row in &mut snapshot.waiting_requests {
-            if self.has_active_listener(&row.to_session) {
-                row.recipient_status = RecipientStatus::Listening;
-            }
-        }
-        Ok(snapshot)
     }
 
     pub const fn session_ttl_seconds(&self) -> u64 {

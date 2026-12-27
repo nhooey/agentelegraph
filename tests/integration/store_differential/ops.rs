@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
-    AckStatus, ClientVendor, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES, MAX_ACTIVITY_LIMIT,
-    MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_SESSION_METADATA_ENTRIES,
-    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, RedeliveryPolicy,
-    RegisterMode, SessionId, SessionSecret, StaticIdentityPolicy,
+    AckState, AckStatus, ClientVendor, DeliveryState, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES,
+    MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MAX_SESSION_METADATA_ENTRIES,
+    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, MessageFilter, QuerySort,
+    QueryView, RecipientStatus, RedeliveryPolicy, RegisterMode, SessionId, SessionSecret,
+    SessionSelector, StaticIdentityPolicy, SummaryGroupBy,
 };
+use agentelegraph::storage::CallerAwarenessOrder;
 use proptest::prelude::*;
 
 /// Static identity session configured with `allow_takeover: true`.
@@ -39,22 +41,27 @@ pub const MCP_SESSIONS: &[&str] = &["mcp-1", "mcp-2"];
 /// Bounded pool of idempotency keys (small to trigger frequent retries and conflicts).
 const IDEMPOTENCY_KEYS: &[&str] = &["idem-1", "idem-2", "idem-3"];
 
-/// Meaningful clock increments spanning sub-second ticks and exact TTL boundaries.
+/// Meaningful clock deltas spanning negative (non-monotonic / `now = 0`), sub-second, and TTL boundaries.
 const CLOCK_DELTAS_MS: &[i64] = &[
-    0, 1, 50, 500, 4_999, 5_000, 5_001, 9_999, 10_000, 10_001, 60_001,
+    -100_000, -5_000, -1, 0, 1, 50, 500, 4_999, 5_000, 5_001, 9_999, 10_000, 10_001, 60_001,
 ];
 
-/// TTL values (seconds) spanning zero, short, and standard windows.
-pub const TTL_BUCKETS_SECS: &[u64] = &[0, 5, 10, 60];
+/// TTL values (seconds) spanning zero, short, standard, and `u64::MAX` windows.
+pub const TTL_BUCKETS_SECS: &[u64] = &[0, 5, 10, 60, u64::MAX];
 
 /// History query limits testing zero, small pages, defaults, and clamping above `MAX_HISTORY_LIMIT`.
 const HISTORY_LIMITS: &[usize] = &[0, 1, 2, 5, 50, MAX_HISTORY_LIMIT + 15];
 
-/// Activity lookback windows (seconds) spanning zero, short, and long windows.
-pub const ACTIVITY_WINDOW_BUCKETS_SECS: &[u64] = &[0, 5, 30, 3_600];
-
-/// Activity query limits testing zero, small pages, defaults, and clamping above `MAX_ACTIVITY_LIMIT`.
-const ACTIVITY_LIMITS: &[usize] = &[0, 1, 2, 5, 50, MAX_ACTIVITY_LIMIT + 10];
+/// Uniform query limits testing invalid zero, small pages, omitted default, and above-max bounds.
+const QUERY_LIMITS: &[Option<usize>] = &[
+    None,
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(5),
+    Some(50),
+    Some(MAX_QUERY_LIMIT + 1),
+];
 
 /// MCP protocol versions cycled across `save_mcp_session` updates.
 pub const MCP_INIT_PAYLOADS: &[&str] = &[
@@ -188,11 +195,30 @@ pub enum StoreOp {
     ListSessions {
         ttl_seconds: u64,
     },
-    ActivitySnapshot {
-        window_seconds: u64,
-        waiting_only: bool,
-        limit: usize,
-        ttl_seconds: u64,
+    Query {
+        view: QueryView,
+        sessions: Option<Box<SessionSelector>>,
+        messages: Option<Box<MessageFilter>>,
+        since_target: Option<MessageTarget>,
+        created_after_back_ms: Option<i64>,
+        created_before_back_ms: Option<i64>,
+        delivered_after_back_ms: Option<i64>,
+        delivered_before_back_ms: Option<i64>,
+        group_by: Option<SummaryGroupBy>,
+        sort: Option<QuerySort>,
+        limit: Option<usize>,
+        include_body: bool,
+        caller_idx: Option<usize>,
+        default_ttl_seconds: u64,
+        default_exclude_self: bool,
+        active_listener_mask: u8,
+    },
+    CallerAwareness {
+        session_idx: usize,
+        session_ttl_seconds: u64,
+        min_age_seconds: u64,
+        max_items: usize,
+        order: CallerAwarenessOrder,
     },
     RevokeMessage {
         caller_idx: usize,
@@ -232,11 +258,13 @@ fn arb_mcp_idx() -> impl Strategy<Value = usize> {
 
 fn arb_vendor() -> impl Strategy<Value = ClientVendor> {
     prop_oneof![
-        Just(ClientVendor::Known(Harness::Antigravity)),
-        Just(ClientVendor::Known(Harness::ClaudeCode)),
-        Just(ClientVendor::Known(Harness::Codex)),
-        Just(ClientVendor::Known(Harness::OpenCode)),
-        Just(ClientVendor::Other("custom-agent".to_owned())),
+        3 => Just(ClientVendor::Known(Harness::Antigravity)),
+        3 => Just(ClientVendor::Known(Harness::ClaudeCode)),
+        3 => Just(ClientVendor::Known(Harness::Codex)),
+        3 => Just(ClientVendor::Known(Harness::OpenCode)),
+        2 => Just(ClientVendor::Other("custom-agent".to_owned())),
+        2 => Just(ClientVendor::Other("codex".to_owned())),
+        1 => Just(ClientVendor::Other(String::new())),
     ]
 }
 
@@ -589,20 +617,28 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let list_sessions =
         arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::ListSessions { ttl_seconds });
 
-    let activity_snapshot = (
-        prop::sample::select(ACTIVITY_WINDOW_BUCKETS_SECS),
-        any::<bool>(),
-        prop::sample::select(ACTIVITY_LIMITS),
+    let query = arb_query_op();
+    let caller_awareness = (
+        arb_session_idx(),
         arb_ttl_seconds(),
+        prop::sample::select(&[0_u64, 1, 5, 10, 60, u64::MAX][..]),
+        prop::sample::select(&[0_usize, 1, 2, 5, 20][..]),
+        prop_oneof![
+            Just(CallerAwarenessOrder::OldestFirst),
+            Just(CallerAwarenessOrder::NewestFirst),
+        ],
     )
-        .prop_map(|(window_seconds, waiting_only, limit, ttl_seconds)| {
-            StoreOp::ActivitySnapshot {
-                window_seconds,
-                waiting_only,
-                limit,
-                ttl_seconds,
-            }
-        });
+        .prop_map(
+            |(session_idx, session_ttl_seconds, min_age_seconds, max_items, order)| {
+                StoreOp::CallerAwareness {
+                    session_idx,
+                    session_ttl_seconds,
+                    min_age_seconds,
+                    max_items,
+                    order,
+                }
+            },
+        );
 
     let prune = arb_ttl_seconds().prop_map(|ttl_seconds| StoreOp::PruneExpired { ttl_seconds });
 
@@ -644,7 +680,8 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (6, advance.boxed()),
         (4, exit.boxed()),
         (4, list_sessions.boxed()),
-        (6, activity_snapshot.boxed()),
+        (14, query.boxed()),
+        (8, caller_awareness.boxed()),
         (4, prune.boxed()),
         (3, save_mcp.boxed()),
         (2, bind_mcp.boxed()),
@@ -692,4 +729,282 @@ fn arb_redelivery_policy() -> impl Strategy<Value = RedeliveryPolicy> {
         4 => Just(RedeliveryPolicy::enabled(2)),
         4 => Just(RedeliveryPolicy::enabled(3)),
     ]
+}
+
+fn arb_session_pattern() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        5 => Just(None),
+        2 => Just(Some("alpha".to_owned())),
+        2 => Just(Some("beta".to_owned())),
+        2 => Just(Some("static-*".to_owned())),
+        1 => Just(Some("?????".to_owned())),
+        1 => Just(Some("*a*".to_owned())),
+    ]
+}
+
+fn arb_workspace_pattern() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        5 => Just(None),
+        2 => Just(Some("/repo/a".to_owned())),
+        2 => Just(Some("/repo/*".to_owned())),
+        1 => Just(Some("*/b".to_owned())),
+    ]
+}
+
+fn arb_conversation_pattern() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        6 => Just(None),
+        2 => Just(Some("conv-*".to_owned())),
+        1 => Just(Some("conv-alpha-1".to_owned())),
+    ]
+}
+
+fn arb_thread_pattern() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        5 => Just(None),
+        2 => Just(Some("t1".to_owned())),
+        2 => Just(Some("t?".to_owned())),
+        1 => Just(Some("*".to_owned())),
+    ]
+}
+
+fn arb_recipient_status_vec() -> impl Strategy<Value = Vec<RecipientStatus>> {
+    prop_oneof![
+        4 => Just(Vec::new()),
+        2 => Just(vec![RecipientStatus::Listening]),
+        2 => Just(vec![RecipientStatus::Idle]),
+        2 => Just(vec![RecipientStatus::Stale]),
+        2 => Just(vec![RecipientStatus::Listening, RecipientStatus::Stale]),
+        1 => Just(vec![RecipientStatus::Listening, RecipientStatus::Idle, RecipientStatus::Stale]),
+    ]
+}
+
+fn arb_delivery_state_vec() -> impl Strategy<Value = Vec<DeliveryState>> {
+    prop_oneof![
+        4 => Just(Vec::new()),
+        2 => Just(vec![DeliveryState::Pending]),
+        2 => Just(vec![DeliveryState::Delivered]),
+        1 => Just(vec![DeliveryState::Revoked]),
+        2 => Just(vec![DeliveryState::Pending, DeliveryState::Delivered]),
+    ]
+}
+
+fn arb_ack_state_vec() -> impl Strategy<Value = Vec<AckState>> {
+    prop_oneof![
+        5 => Just(Vec::new()),
+        2 => Just(vec![AckState::Unacked]),
+        2 => Just(vec![AckState::Accepted, AckState::Started]),
+        1 => Just(vec![AckState::Finished, AckState::Failed]),
+    ]
+}
+
+fn arb_session_selector() -> impl Strategy<Value = SessionSelector> {
+    let vendors = prop_oneof![
+        5 => Just(Vec::new()),
+        2 => Just(vec![ClientVendor::Known(Harness::Codex)]),
+        2 => Just(vec![ClientVendor::Other("codex".to_owned())]),
+        2 => Just(vec![ClientVendor::Known(Harness::ClaudeCode), ClientVendor::Other("custom-agent".to_owned())]),
+    ];
+    let modes = prop_oneof![
+        5 => Just(Vec::new()),
+        2 => Just(vec![RegisterMode::Listen]),
+        2 => Just(vec![RegisterMode::OnDemand, RegisterMode::SendOnly]),
+    ];
+    let exclude_sessions = prop_oneof![
+        6 => Just(Vec::new()),
+        2 => Just(vec!["alpha".to_owned()]),
+        1 => Just(vec!["  beta  ".to_owned(), "   ".to_owned()]),
+    ];
+    let last_seen_within = prop::option::of(prop::sample::select(&[0_u64, 5, 60, u64::MAX][..]));
+
+    (
+        arb_session_pattern(),
+        arb_conversation_pattern(),
+        vendors,
+        arb_workspace_pattern(),
+        modes,
+        arb_recipient_status_vec(),
+        prop::option::of(any::<bool>()),
+        exclude_sessions,
+        prop::option::of(arb_ttl_seconds()),
+        last_seen_within,
+    )
+        .prop_map(
+            |(
+                session_id,
+                conversation_id,
+                vendor,
+                workspace,
+                mode,
+                status,
+                exclude_self,
+                exclude_sessions,
+                ttl_seconds,
+                last_seen_within_seconds,
+            )| SessionSelector {
+                session_id,
+                conversation_id,
+                vendor,
+                workspace,
+                mode,
+                status,
+                exclude_self,
+                exclude_sessions,
+                ttl_seconds,
+                last_seen_within_seconds,
+            },
+        )
+}
+
+fn arb_message_filter_base() -> impl Strategy<Value = MessageFilter> {
+    let age_opt = prop::option::of(prop::sample::select(&[0_u64, 1, 5, 10, 60, u64::MAX][..]));
+    (
+        arb_session_pattern(),
+        arb_session_pattern(),
+        arb_session_pattern(),
+        arb_thread_pattern(),
+        arb_delivery_state_vec(),
+        age_opt.clone(),
+        age_opt,
+        arb_recipient_status_vec(),
+        arb_recipient_status_vec(),
+        arb_ack_state_vec(),
+        prop::option::of(any::<bool>()),
+    )
+        .prop_map(
+            |(
+                from_session,
+                to_session,
+                peer,
+                thread_id,
+                state,
+                min_age_seconds,
+                max_age_seconds,
+                sender_status,
+                recipient_status,
+                ack_state,
+                ack_expired,
+            )| MessageFilter {
+                from_session,
+                to_session,
+                peer,
+                thread_id,
+                since_id: None,
+                state,
+                created_after_ms: None,
+                created_before_ms: None,
+                delivered_after_ms: None,
+                delivered_before_ms: None,
+                min_age_seconds,
+                max_age_seconds,
+                sender_status,
+                recipient_status,
+                ack_state,
+                ack_expired,
+            },
+        )
+}
+
+fn arb_query_sort() -> impl Strategy<Value = Option<QuerySort>> {
+    prop_oneof![
+        3 => Just(None),
+        2 => Just(Some(QuerySort::IdAsc)),
+        2 => Just(Some(QuerySort::CreatedAsc)),
+        2 => Just(Some(QuerySort::CreatedDesc)),
+        2 => Just(Some(QuerySort::AgeDesc)),
+        2 => Just(Some(QuerySort::SessionIdAsc)),
+        2 => Just(Some(QuerySort::LastSeenDesc)),
+    ]
+}
+
+fn arb_query_view() -> impl Strategy<Value = QueryView> {
+    prop_oneof![
+        Just(QueryView::Sessions),
+        Just(QueryView::Messages),
+        Just(QueryView::Threads),
+        Just(QueryView::Summary),
+    ]
+}
+
+fn arb_summary_group_by() -> impl Strategy<Value = Option<SummaryGroupBy>> {
+    prop_oneof![
+        2 => Just(None),
+        2 => Just(Some(SummaryGroupBy::UnreadBySender)),
+        2 => Just(Some(SummaryGroupBy::UnreadByRecipient)),
+        2 => Just(Some(SummaryGroupBy::CountsByState)),
+        2 => Just(Some(SummaryGroupBy::CountsByVendor)),
+    ]
+}
+
+fn arb_time_back_ms() -> impl Strategy<Value = Option<i64>> {
+    prop_oneof![
+        6 => Just(None),
+        2 => Just(Some(0_i64)),
+        2 => Just(Some(500_i64)),
+        2 => Just(Some(10_000_i64)),
+        1 => Just(Some(100_000_i64)),
+    ]
+}
+
+fn arb_query_op() -> impl Strategy<Value = StoreOp> {
+    let time_bounds = (
+        arb_time_back_ms(),
+        arb_time_back_ms(),
+        arb_time_back_ms(),
+        arb_time_back_ms(),
+    );
+    let ctx_part = (
+        prop::option::of(arb_session_idx()),
+        arb_ttl_seconds(),
+        any::<bool>(),
+        0_u8..(1_u8 << ALL_SESSIONS.len()),
+    );
+    (
+        arb_query_view(),
+        prop::option::of(arb_session_selector()),
+        prop::option::of(arb_message_filter_base()),
+        prop::option::of(arb_message_target()),
+        time_bounds,
+        arb_summary_group_by(),
+        arb_query_sort(),
+        prop::sample::select(QUERY_LIMITS),
+        any::<bool>(),
+        ctx_part,
+    )
+        .prop_map(
+            |(
+                view,
+                sessions,
+                messages,
+                since_target,
+                (
+                    created_after_back_ms,
+                    created_before_back_ms,
+                    delivered_after_back_ms,
+                    delivered_before_back_ms,
+                ),
+                group_by,
+                sort,
+                limit,
+                include_body,
+                (caller_idx, default_ttl_seconds, default_exclude_self, active_listener_mask),
+            )| StoreOp::Query {
+                view,
+                sessions: sessions.map(Box::new),
+                messages: messages.map(Box::new),
+                since_target,
+                created_after_back_ms,
+                created_before_back_ms,
+                delivered_after_back_ms,
+                delivered_before_back_ms,
+                group_by,
+                sort,
+                limit,
+                include_body,
+                caller_idx,
+                default_ttl_seconds,
+                default_exclude_self,
+                active_listener_mask,
+            },
+        )
 }

@@ -650,14 +650,14 @@ mod tests {
                 .is_some_and(|s| !s.is_empty())
         );
 
-        let sessions = broker
-            .list_sessions(
-                agentelegraph::protocol::mcp::ListSessionsParams::default(),
-                None,
-            )
+        let agentelegraph::core::QueryResponse::Sessions(sessions) = broker
+            .query(agentelegraph::core::Query::default(), None)
             .await
             .unwrap()
-            .sessions;
+            .data
+        else {
+            panic!("expected sessions response");
+        };
         let codex_peer = sessions
             .iter()
             .find(|s| s.session_id.as_str() == "codex-alpha")
