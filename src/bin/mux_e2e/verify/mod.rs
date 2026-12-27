@@ -166,7 +166,7 @@ pub(crate) async fn verify_checkpoint_pass(
     let client = BrokerClient::from_base_url(base_url, Duration::from_secs(2))
         .map_err(|err| DriverError::Runtime(err.to_string()))?;
 
-    // 1. Verify MCP endpoint and all 5 tool schemas directly.
+    // 1. Verify MCP endpoint and all 6 tool schemas directly.
     let probe_started = Instant::now();
     let probe = probe_mcp_endpoint(&mcp_url, Duration::from_secs(15)).await;
     let mcp_probe_ms = elapsed_ms(probe_started);
@@ -178,7 +178,7 @@ pub(crate) async fn verify_checkpoint_pass(
         )));
     }
 
-    // 2. Verify panes alive and sessions registered in HTTP /sessions and SQLite.
+    // 2. Verify panes alive and sessions registered in HTTP POST /query (sessions) and SQLite.
     let peer_count = desired.peers.len();
     let pair_count = if peer_count == 2 { 1 } else { peer_count };
 

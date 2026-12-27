@@ -28,10 +28,12 @@ let
     root = ../.;
     pname = "agentelegraph";
     extraFilesets = [
+      ../README.md
       ../clippy.toml
       ../config
       ../deny.toml
       ../docs/cli-and-mcp.md
+      ../docs/harnesses.md
       ../docs/multi-bot-workflows.md
       ../docs/networking.md
       ../migrations

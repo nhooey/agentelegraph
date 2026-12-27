@@ -1,40 +1,33 @@
+use anstyle_parse::{Parser, Perform};
+
 use crate::cli::{AGY_EXIT_BANNER, CANARY_PING_TOOL};
 use crate::report::AntigravityHostSurface;
 
-pub(crate) fn strip_ansi(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else if ch != '\r' {
-            out.push(ch);
+struct ScreenSink<'a> {
+    out: &'a mut String,
+}
+
+impl Perform for ScreenSink<'_> {
+    fn print(&mut self, c: char) {
+        self.out.push(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        if byte != b'\r' {
+            self.out.push(char::from(byte));
         }
+    }
+}
+
+pub(crate) fn strip_ansi(raw: &str) -> String {
+    if !raw.contains('\x1b') && !raw.contains('\r') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut parser: Parser = Parser::default();
+    let mut sink = ScreenSink { out: &mut out };
+    for &byte in raw.as_bytes() {
+        parser.advance(&mut sink, byte);
     }
     out
 }
@@ -149,5 +142,28 @@ pub(crate) const fn classify_host_surface(
         AntigravityHostSurface::AgyCli
     } else {
         AntigravityHostSurface::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_control_strings_and_cr() {
+        let raw = concat!(
+            "\x1b[2K\x1b[38;5;245mResume ",
+            "\x1b(B\x1b[1mwith -c\x1b[22m ",
+            "\x1b]0;🚀 title\x07(or ",
+            "\x1b]2;other\x1b\\below):\x1b[0m\r\n",
+            "\x1bP>|dcs\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\ok",
+        );
+        assert_eq!(strip_ansi(raw), "Resume with -c (or below):\nok");
+    }
+
+    #[test]
+    fn strip_ansi_preserves_plain_unicode_text() {
+        let plain = "Hello 中文 ✅ ⚠️\nnext line";
+        assert_eq!(strip_ansi(plain), plain);
     }
 }

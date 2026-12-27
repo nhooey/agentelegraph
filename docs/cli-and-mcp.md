@@ -23,9 +23,12 @@ agentelegraph query messages --state pending --no-body
 agentelegraph query threads --limit 25
 agentelegraph query summary --group-by counts_by_state
 agentelegraph unread
+agentelegraph unread --include-body
 agentelegraph activity
 agentelegraph activity --window-seconds 900 --waiting-only --limit 50 --json
 ```
+
+`agentelegraph unread` defaults to unauthenticated, metadata-only output and accepts `--include-body` when authenticated callers want message bodies.
 
 Send, acknowledge, inspect history, wait for, or revoke messages directly from shell scripts or the terminal without invoking an LLM:
 
@@ -38,12 +41,12 @@ agentelegraph wait --timeout 0
 agentelegraph revoke <message_id>
 ```
 
-Cancel parked `wait` listeners on demand while leaving pending messages intact in SQLite:
+Cancel parked `wait` listeners on demand while leaving pending messages intact in SQLite (scoped cancellation requires `session_secret`, and `--all` requires an operator admin token configured via `server.admin_token_env` or `server.admin_token_file`):
 
 ```bash
-agentelegraph cancel-waiter <session_id>
-agentelegraph cancel-waiter --all
-agentelegraph cancel-waiter --all --json
+agentelegraph cancel-waiter <session_id> --secret "$AGENTELEGRAPH_SESSION_SECRET"
+agentelegraph cancel-waiter --all --admin-token "$AGENTELEGRAPH_ADMIN_TOKEN"
+agentelegraph cancel-waiter --all --admin-token "$AGENTELEGRAPH_ADMIN_TOKEN" --json
 ```
 
 Preview a realistic peer exchange rendered with your effective `display` settings:
@@ -68,7 +71,7 @@ Alongside Streamable HTTP MCP at `server.mcp_path` (default `/mcp`), the broker 
 | `POST /messages/send` | Zero-LLM direct or `to_filter` send supporting `idempotency_key`, `require_ack`, `ack_timeout_seconds`, `notify_if_unread_after_seconds`, and `wait_reply_seconds`. |
 | `POST /messages/wait` | Zero-LLM non-blocking drain or bounded/blocking wait for inbound messages. |
 | `POST /messages/revoke` | Sender-only cancellation of an unread pending message. |
-| `POST /waiters/cancel` | Release parked `wait` listeners for one session or `--all`. |
+| `POST /waiters/cancel` | Authenticated release of parked `wait` listeners (`session_secret` required for scoped `session_id` / `clean_exit: true`, and opt-in `server.admin_token_env` / `server.admin_token_file` required for `all: true`). |
 
 ## MCP tools
 
@@ -120,16 +123,39 @@ The auto-generated JSON Schema serialized in YAML (`config/schema.yaml`, also pr
 
 ### Multi-bot reliability, policy, and networking sections
 
-- **`server`:** Configures `server.host` (loopback or private VPN IPv4/IPv6 address), `server.port`, and `server.mcp_path`; see [Networking](networking.md) for Tailscale and WireGuard topologies.
+- **`server`:** Configures `server.host` (loopback or private VPN IPv4/IPv6 address), `server.port`, `server.mcp_path`, `server.allowed_hosts` (additional allowed HTTP `Host` headers such as Tailscale MagicDNS hostnames), `server.allowed_origins` (fail-closed when empty), and opt-in `server.admin_token_env` / `server.admin_token_file` for `POST /waiters/cancel` with `all: true`; see [Networking](networking.md) for Tailscale and WireGuard topologies.
+- **`plugins`:** Configures canonical storage backends under `plugins.storage.backend` and `plugins.storage.backends.sqlite.options.{db_path,busy_timeout_ms,synchronous}`, plus multiplexer title synchronization under `plugins.multiplexer.{sync_title,fallback,order}` and `plugins.multiplexer.plugins.cmux.options.sync_workspace` (legacy `storage.*` and `launch.sync_*` keys remain deprecated compatibility bridges).
 - **`sessions.identities`:** Declares permanent named bot identities backed by `secret_env` or `secret_file` (never inline plaintext), optional `description`, `allow_takeover` (default `true`), `roles`, and operator-only idle wake settings (`wake_command` `argv` array, `wake_cooldown_seconds` default `30`, `wake_timeout_seconds` default `300`, and optional `wake_working_dir`).
-- **`messages`:** Configures `default_ack_timeout_seconds` (default `60`), opt-in `redeliver_on_ack_timeout` (default `false`), `max_delivery_attempts` (default `3`), `default_unread_alert_after_seconds` (default `300`, `0` disables broker-wide), and `unread_alert_poll_interval_ms` (default `1000`, which also polls expired `started` ack leases even when `default_unread_alert_after_seconds` is `0`).
+- **`messages`:** Configures `default_ack_timeout_seconds` (default `60`), opt-in `redeliver_on_ack_timeout` (default `false`), `max_delivery_attempts` (default `3`), `default_unread_alert_after_seconds` (default `300`, `0` disables broker-wide), and `unread_alert_poll_interval_ms` (default `1000`, which also polls expired `started` ack leases even when `default_unread_alert_after_seconds` is `0`); `query` and `messages` return up to `100` rows by default and allow `--limit` up to `1000`.
+- **`launch` and `hooks`:** Configure `launch.prompt_name` (`on-collision`), `launch.name_shorthand` (`true`), `launch.hook_pre_register` (`true`), `hooks.antigravity_pre_invocation_terminate` (`false`), and `hooks.antigravity_stop_repark` (`false`).
 - **`policy`:** Configures additive, order-independent `policy.enforce` (default `false`) and `policy.grants` connecting `from` and `to` `role:<name>` or session-glob selectors with optional `broadcast: true`.
+
+Example canonical sparse user configuration (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`):
+
+```yaml
+server:
+  allowed_hosts: ["broker.tailnet.ts.net"]
+  admin_token_env: "AGENTELEGRAPH_ADMIN_TOKEN"
+plugins:
+  storage:
+    backends:
+      sqlite:
+        kind: sqlite
+        options:
+          synchronous: full
+  multiplexer:
+    sync_title: true
+    fallback: osc2
+hooks:
+  antigravity_pre_invocation_terminate: false
+  antigravity_stop_repark: false
+```
 
 See [Multi-bot workflows](multi-bot-workflows.md) for complete YAML examples and recipes.
 
 ### Storage durability and permissions
 
-The SQLite database runs in WAL mode with `PRAGMA foreign_keys = ON` and `PRAGMA synchronous = FULL` by default (`storage.synchronous: full`, configurable to `normal` for lower per-commit fsync latency).
+The SQLite database runs in WAL mode with `PRAGMA foreign_keys = ON` and `PRAGMA synchronous = FULL` by default (`plugins.storage.backends.sqlite.options.synchronous: full`, configurable to `normal` for lower per-commit fsync latency).
 The database directory and file are restricted to the owning user (`u=rwx,go=` and `u=rw,go=`) on Unix.
 
 ### Display customization and piggybacked awareness footers

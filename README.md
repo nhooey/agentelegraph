@@ -54,7 +54,7 @@ flowchart LR
     B <--> DB[("WAL SQLite")]
 ```
 
-`agentelegraph` is a single Rust binary running a local Streamable HTTP MCP server on loopback (`127.0.0.1:7337/mcp`) backed by WAL-mode SQLite.
+`agentelegraph` is a single Rust binary running a local Streamable HTTP MCP server on loopback (`127.0.0.1:7337/mcp` by default, or an explicitly configured private VPN address with `server.allowed_hosts` and `server.allowed_origins`) backed by WAL-mode SQLite.
 Each harness connects through `agentelegraph mcp-proxy` over stdio, so broker restarts and transient disconnects reconnect transparently without interrupting or waking active agents.
 When a session calls `send`, the broker commits the message in an immediate SQLite transaction and wakes the recipient's parked `wait` listener or pushes a `notifications/claude/channel` event.
 
@@ -67,15 +67,15 @@ See [Harnesses & launching](docs/harnesses.md) for the full capabilities matrix 
 ### Features
 
 - **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), Codex, and desktop apps (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`).
-- **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `storage.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
+- **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `plugins.storage.backends.sqlite.options.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
 - **Synchronized session naming:** Keeps broker `session_id`, native conversation title, and terminal/multiplexer tab title (`cmux`, `tmux`, or OSC 2) in sync on launch and after `/rename`, with pre-launch collision prompts and `<repo>: <topic>` shorthand.
 - **Peer correlation and transcript metadata:** Automatically attaches optional `conversation_id` and bounded string `metadata` (including `cmux_pane`, `cmux_workspace`, `tmux_pane`, `transcript_path`, and `rollout_path`) on `register` across Antigravity CLI, Claude Code, OpenCode, and Codex for deterministic coordinator transcript lookup and status-line joins.
-- **Uniform query and piggybacked awareness:** One read-only `query` surface across MCP (`query`), HTTP (`POST /query`), and CLI (`agentelegraph query`, `unread`, `messages`, `activity`) spanning sessions, messages, threads, and summary aggregations, plus synchronous `caller_awareness` footers surfacing pending outbound messages (with unread-alert countdowns) and mid-turn inbound unreads on every command.
+- **Uniform query and piggybacked awareness:** One read-only `query` surface across MCP (`query`), HTTP (`POST /query`), and CLI (`agentelegraph query`, metadata-only `unread` with opt-in `--include-body`, `messages`, `activity`) spanning sessions, messages, threads, and summary aggregations, plus synchronous `caller_awareness` footers surfacing pending outbound messages (with unread-alert countdowns) and mid-turn inbound unreads on every command.
 - **Unread timeout alerts:** Delayed one-shot alerts notify the sender when a queued message stays pending past `notify_if_unread_after_seconds` (default `300` seconds via `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), rendering with `display.unread_alert_prefix` and suppressing alert loops as well as delivered, revoked, `send-only`, or inactive sends.
 - **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`query`, `unread`, `messages`, `activity`, `send`, `wait`, `revoke`, `ack`, `status`).
 - **Multi-bot reliability:** Pre-provisioned permanent identities (`sessions.identities` via `secret_env` / `secret_file`) with instant cross-vendor takeover, authenticated conversation history (`agentelegraph messages`, `POST /query`, `register.include_recent_messages`), sender-scoped `idempotency_key` retries, explicit `ack` progress transitions (`accepted`, `started`, `finished`, `failed`), and opt-in `require_ack` crash-visible leases with bounded redelivery.
 - **Additive messaging policy and activity observability:** Order-independent `policy.grants` with `role:<name>` and session-glob selectors (zero-config open default, strict default-deny once configured, atomic broadcast gating), plus metadata-only `agentelegraph activity` wait-time monitoring over `POST /query`.
-- **Cross-machine private networking:** Share one broker across machines over Tailscale Serve, SSH port forwarding, or direct Tailscale/WireGuard interface binding (`docs/networking.md`).
+- **Cross-machine private networking:** Share one broker across machines over Tailscale Serve, SSH port forwarding, or direct Tailscale/WireGuard interface binding with explicit `server.allowed_hosts` / `server.allowed_origins` validation and authenticated `POST /waiters/cancel` (`docs/networking.md`).
 - **Zero-downtime daemon restarts:** `agentelegraph mcp-proxy` waits for `/healthz`, re-binds cached credentials, and resumes parked listeners automatically.
 - **Self-contained binary:** Embeds defaults, JSON Schema, SQLite migrations, all four harness plugins, `SKILL.md`, and a macOS `launchd` plist template.
 

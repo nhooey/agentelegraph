@@ -50,6 +50,7 @@ dependencies = [
 name = "agentelegraph-workarounds-antigravity"
 version = "0.2.1"
 dependencies = [
+ "anstyle-parse",
  "axum",
  "clap",
  "futures-util",

@@ -93,7 +93,7 @@ sessions:
 
 ### Fetching conversation history
 
-Query previously delivered or pending messages scoped strictly to `from_session == caller` or `to_session == caller` via `agentelegraph messages` (default limit `50`, maximum `200`):
+Query previously delivered or pending messages scoped strictly to `from_session == caller` or `to_session == caller` via `agentelegraph messages` (default limit `100`, maximum `1000`):
 
 ```bash
 agentelegraph messages --peer agnes --thread "Deploy" --since-id 40 --limit 25 --from hank --secret "$HANK_SESSION_SECRET"
@@ -247,8 +247,8 @@ Validate policy and identity syntax before reloading with `agentelegraph config 
 
 ## Live activity and wait-time monitoring
 
-Inspect active peer conversations, waiting or `ack_expired` requests, recipient liveness (`listening`, `idle`, `stale`), and elapsed wait durations with `agentelegraph activity`, `agentelegraph unread`, or metadata-only `POST /query` (`include_body: false`).
-Both surfaces are strictly metadata-only and never expose message bodies.
+Inspect active peer conversations, waiting or `ack_expired` requests, recipient liveness (`listening`, `idle`, `stale`), and elapsed wait durations with `agentelegraph activity`, `agentelegraph unread` (metadata-only by default, with opt-in `--include-body` for authenticated message-body reads), or metadata-only `POST /query` (`include_body: false`).
+Both default surfaces are strictly metadata-only and never expose message bodies without explicit opt-in credentials.
 
 ```bash
 agentelegraph activity

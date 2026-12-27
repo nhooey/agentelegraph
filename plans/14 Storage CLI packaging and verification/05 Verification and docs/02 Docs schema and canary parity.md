@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - unified-cli-shell-and-protocol-parity
   - nix-config-serve-and-setup-parity

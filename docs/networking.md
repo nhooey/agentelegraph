@@ -15,18 +15,20 @@ Run one shared `agentelegraph` broker across multiple machines over Tailscale or
 > Network-layer Tailscale Grants or WireGuard peer keys (`AllowedIPs` cryptokey routing) form the host-to-host trust perimeter.
 > `agentelegraph` intentionally implements no application-layer TLS, mTLS, or bearer authentication on its HTTP/MCP listener; never bind `server.host` to `0.0.0.0` or a public interface.
 
-Inside that host-to-host perimeter, per-session `session_secret` authentication, pre-provisioned `sessions.identities`, and additive `policy.grants` enforce session-level identity and messaging boundaries; see [Multi-bot workflows](multi-bot-workflows.md).
+Inside that host-to-host perimeter, HTTP middleware enforces fail-closed `Host` and `Origin` checks (`server.allowed_hosts` and `server.allowed_origins`), `POST /waiters/cancel` requires `session_secret` (for scoped cancellation) or an opt-in operator admin token (`server.admin_token_env` / `server.admin_token_file` for `all: true`), and per-session `session_secret` authentication, pre-provisioned `sessions.identities`, and additive `policy.grants` enforce session-level identity and messaging boundaries; see [Multi-bot workflows](multi-bot-workflows.md).
 
 ## Loopback-only + tunnel or proxy (recommended)
 
 Keep the broker bound to loopback on the broker host so `agentelegraph serve` never binds a network interface and never hits boot-order races when a VPN interface comes up after `launchd` or `systemd`.
 
-On the broker host (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`):
+On the broker host (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`), add any Tailscale MagicDNS hostname or VPN IP clients will send in the HTTP `Host` header to `server.allowed_hosts` (and keep `server.allowed_origins: []` unless explicitly allowing browser origins):
 
 ```yaml
 server:
   host: "127.0.0.1"
   port: 7337
+  allowed_hosts: ["broker.tailnet.ts.net", "100.64.0.10"]
+  allowed_origins: []
 ```
 
 Expose the loopback socket to authorized tailnet peers with Tailscale Serve (or forward it over SSH when not using Tailscale):
@@ -46,12 +48,13 @@ Restrict which tailnet nodes may reach TCP port `7337` on the broker host using 
 `server.host` accepts any valid IPv4 or IPv6 address, including a private Tailscale (`100.x.y.z`) or raw WireGuard (`10.x.y.z`) interface address.
 Ensure the VPN interface and address are up before starting `agentelegraph serve` (or configure your service supervisor to restart on bind failure).
 
-On the broker host (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`) using a WireGuard interface IP:
+On the broker host (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`) using a WireGuard interface IP (requests matching `server.host` or loopback are allowed automatically; list any extra DNS hostnames under `server.allowed_hosts`):
 
 ```yaml
 server:
   host: "10.100.0.1"
   port: 7337
+  allowed_hosts: ["broker.wg.internal"]
 ```
 
 Or pass the bind address directly on the CLI:
