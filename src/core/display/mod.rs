@@ -41,9 +41,9 @@ pub use self::alert::{
     format_unread_alert_plain_with_style, format_unread_alert_with_style,
 };
 pub use self::awareness::{
-    CallerAwarenessFooter, OutboundAwarenessItem, OutboundAwarenessSection,
-    append_awareness_footer, build_caller_awareness_footer, format_caller_awareness_footer,
-    render_caller_awareness_footer,
+    CallerAwarenessFooter, MAX_AWARENESS_THREAD_WIDTH, OutboundAwarenessItem,
+    OutboundAwarenessSection, append_awareness_footer, build_caller_awareness_footer,
+    format_caller_awareness_footer, render_caller_awareness_footer,
 };
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
@@ -54,17 +54,17 @@ pub use self::card::{
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,
-    format_duration_seconds, format_humantime_ms, format_relative_age, format_utc_timestamp,
-    parse_columns_env,
+    detect_terminal_table_target, format_duration_seconds, format_humantime_ms,
+    format_relative_age, format_utc_timestamp, parse_columns_env,
 };
 pub use self::ir::{
     BadgeStyle, CardRecipient, CardRecipients, ColumnAlign, DisplayBadge, DisplayCard, DisplayView,
     SessionsTable, SessionsTableRow, TableColumn,
 };
 pub use self::table::{
-    SessionRow, build_sessions_table, build_sessions_table_with_options,
-    format_sessions_with_style, render_example_exchange, render_example_exchange_with_width,
-    render_table,
+    SessionRow, build_sessions_table, build_sessions_table_with_options, comfy_cell_alignment,
+    format_sessions_with_style, new_styled_table, render_example_exchange,
+    render_example_exchange_with_width, render_plain_comfy_table, render_table,
 };
 pub use self::tool_card::{build_tool_result_view, format_tool_result_card, render_view};
 

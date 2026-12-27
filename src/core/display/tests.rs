@@ -1310,7 +1310,7 @@ fn unicode_width_and_ansi_helpers_handle_cjk_combining_marks_and_escapes() {
 #[test]
 fn wrap_ansi_line_preserves_sgr_carryover_breaks_long_words_and_aligns_vs16_boundaries() {
     let styled = "\x1b[1m\x1b[36malpha beta gamma delta epsilon\x1b[0m tail";
-    let wrapped = wrap_ansi_line_to_width(styled, 14);
+    let wrapped = wrap_ansi_line_to_width(styled, 14, true);
     assert!(wrapped.len() >= 3, "expected multi-line wrap: {wrapped:?}");
     assert!(wrapped[0].ends_with("\x1b[0m"));
     assert!(wrapped[1].starts_with("\x1b[1m\x1b[36m"));
@@ -1319,7 +1319,7 @@ fn wrap_ansi_line_preserves_sgr_carryover_breaks_long_words_and_aligns_vs16_boun
     }
 
     let long_colored = "\x1b[36mabcdefghijklmnopqrstuvwxyz0123456789\x1b[0m";
-    let broken = wrap_ansi_line_to_width(long_colored, 10);
+    let broken = wrap_ansi_line_to_width(long_colored, 10, true);
     assert_eq!(broken.len(), 4);
     for chunk in &broken {
         assert!(visible_width_ansi(chunk) <= 10);
@@ -1330,20 +1330,26 @@ fn wrap_ansi_line_preserves_sgr_carryover_breaks_long_words_and_aligns_vs16_boun
 
     // VS16 emoji sequences stay bounded at wrap widths without dropping characters.
     let clustered_unbroken = format!("{}{}", "⚠️".repeat(11), "a".repeat(9));
-    let clustered_wrapped = wrap_ansi_line_to_width(&clustered_unbroken, 20);
+    let clustered_wrapped = wrap_ansi_line_to_width(&clustered_unbroken, 20, true);
     for line in &clustered_wrapped {
         assert!(visible_width_ansi(line) <= 20, "overflowed: {line:?}");
     }
     assert_eq!(clustered_wrapped.join(""), clustered_unbroken);
 
     // Zero max_width clamps to 1; unclosed SGR closes cleanly; blank/tab handling is deterministic.
-    assert_eq!(wrap_ansi_line_to_width("abc", 0), vec!["a", "b", "c"]);
+    assert_eq!(wrap_ansi_line_to_width("abc", 0, true), vec!["a", "b", "c"]);
     assert_eq!(
-        wrap_ansi_line_to_width("\x1b[36mshort", 20),
+        wrap_ansi_line_to_width("\x1b[36mshort", 20, true),
         vec!["\x1b[36mshort\x1b[0m"]
     );
-    assert_eq!(wrap_ansi_line_to_width("   \t  ", 20), vec![String::new()]);
-    assert_eq!(wrap_ansi_line_to_width("\thello", 20), vec!["    hello"]);
+    assert_eq!(
+        wrap_ansi_line_to_width("   \t  ", 20, true),
+        vec![String::new()]
+    );
+    assert_eq!(
+        wrap_ansi_line_to_width("\thello", 20, true),
+        vec!["    hello"]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,4 +1645,323 @@ fn ack_timeout_alert_ir_covers_structured_multiline_and_fallback_metadata() {
         tool_rendered,
         "⏳ ❯ Ack lease expired after 2m: 🤖·agnes  🧵·\"Deploy\"  🔖·42 (still started, stale)"
     );
+}
+
+#[test]
+fn non_color_renderers_strip_ansi_from_badges_body_and_warnings_and_emit_zero_resets() {
+    let fmt = shipped_display_format();
+    let card = DisplayCard {
+        prefix: fmt.inbound_prefix.clone(),
+        badges: vec![
+            badge(
+                &fmt.session_emoji,
+                "\x1b[31mpeer-a\x1b[0m",
+                BadgeStyle::Code,
+            ),
+            badge(
+                &fmt.thread_emoji,
+                "\x1b]0;evil\x07\x1b[1;33mDeploy\x1b[0m",
+                BadgeStyle::Quoted,
+            ),
+            badge(&fmt.sequence_emoji, "42", BadgeStyle::Code),
+        ],
+        suffix: Some("\x1b[35m(deduplicated)\x1b[0m".to_owned()),
+        recipients: Some(CardRecipients {
+            label: "Recipients",
+            entries: vec![CardRecipient {
+                session_id: "\x1b[36mpeer-b\x1b[0m".to_owned(),
+                message_id: Some(43),
+            }],
+        }),
+        body_lines: vec![
+            "\x1b[31mred alert\x1b[0m and \x1b[32munclosed green payload that wraps across lines"
+                .to_owned(),
+        ],
+        warnings: vec!["⚠️ \x1b[1;33mstale peer\x1b[0m".to_owned()],
+        underline_when_empty: false,
+    };
+
+    let md = render_markdown(&card, &fmt, Some(40));
+    let plain = render_plain(&card, &fmt);
+    let no_color_term = render_terminal(&card, &fmt, false, Some(40));
+
+    for (label, output) in [
+        ("markdown", &md),
+        ("plain", &plain),
+        ("terminal(color:false)", &no_color_term),
+    ] {
+        assert!(
+            !output.contains('\x1b'),
+            "{label} must emit zero ANSI escapes:\n{output}"
+        );
+        assert!(output.contains("peer-a"), "{label} missing session");
+        assert!(output.contains("Deploy"), "{label} missing thread");
+        assert!(output.contains("peer-b"), "{label} missing recipient");
+        assert!(output.contains("red alert"), "{label} missing body");
+        assert!(output.contains("stale peer"), "{label} missing warning");
+        assert!(output.contains("(deduplicated)"), "{label} missing suffix");
+    }
+
+    // Direct wrap_ansi_line_to_width with color: false strips escapes and emits zero \x1b[0m.
+    let no_color_wrapped =
+        wrap_ansi_line_to_width("\x1b[36munclosed colored text that wraps", 12, false);
+    assert!(no_color_wrapped.len() >= 2);
+    for line in &no_color_wrapped {
+        assert!(!line.contains('\x1b'), "unexpected escape in {line:?}");
+    }
+    assert_eq!(
+        wrap_ansi_line_to_width("\x1b[36mshort", 20, false),
+        vec!["short"]
+    );
+}
+
+#[test]
+fn wrap_ansi_line_handles_compound_sgr_resets_and_extended_color_zero_params() {
+    // `\x1b[0;32m` resets bold `\x1b[1m` and leaves only `\x1b[32m` active on wrapped lines.
+    let compound = "\x1b[1mbold \x1b[0;32mgreen alpha beta gamma delta\x1b[0m";
+    let wrapped = wrap_ansi_line_to_width(compound, 12, true);
+    assert!(wrapped.len() >= 3, "expected wrap: {wrapped:?}");
+    assert!(
+        wrapped[1].starts_with("\x1b[32m"),
+        "bold should be cleared by 0;32m, got {:?}",
+        wrapped[1]
+    );
+    assert!(
+        !wrapped[1].contains("\x1b[1m"),
+        "stale bold leaked past 0;32m: {:?}",
+        wrapped[1]
+    );
+
+    // Trailing reset `\x1b[1;31;0m` clears active SGR so subsequent lines emit no reopen/close.
+    let trailing_reset = "\x1b[1;31;0mplain words wrapping onto second line";
+    let wrapped_plain = wrap_ansi_line_to_width(trailing_reset, 15, true);
+    assert!(wrapped_plain.len() >= 2);
+    assert!(
+        !wrapped_plain[1].contains('\x1b'),
+        "trailing 0 in compound SGR should clear active state: {:?}",
+        wrapped_plain
+    );
+
+    // Extended 256-color `38;5;0` (color index 0) must NOT be misread as an SGR reset.
+    let black_256 = "\x1b[38;5;0mblack foreground alpha beta gamma\x1b[0m";
+    let wrapped_black = wrap_ansi_line_to_width(black_256, 14, true);
+    assert!(wrapped_black.len() >= 2);
+    assert!(
+        wrapped_black[1].starts_with("\x1b[38;5;0m"),
+        "38;5;0m should carry over, got {:?}",
+        wrapped_black[1]
+    );
+}
+
+#[test]
+fn markdown_escaping_sanitizes_pipes_backticks_and_newlines_across_tables_activity_and_badges() {
+    use crate::core::model::{
+        AckState, ActivitySnapshot, ConversationActivityRow, DeliveryState, MessageId,
+        RecipientStatus, SessionId, TimestampMs, WaitingRequestRow,
+    };
+
+    let fmt = shipped_display_format();
+
+    // 1. Sessions table Markdown escaping for vendor, workspace, conversation_id.
+    let sessions_ir = build_sessions_table_with_options(
+        &[SessionRow {
+            session_id: "peer-1",
+            vendor: "custom|vendor`1\nv2",
+            unread_count: 2,
+            workspace: "/tmp/a|b/`code`\nline2",
+            conversation_id: Some("conv|id`with`ticks\nnext"),
+        }],
+        &fmt,
+        true,
+    );
+    let md_sessions = render_table(&sessions_ir, &fmt, RenderTarget::Markdown);
+    let data_lines: Vec<&str> = md_sessions
+        .lines()
+        .filter(|line| line.starts_with("| `peer-1`"))
+        .collect();
+    assert_eq!(
+        data_lines.len(),
+        1,
+        "newlines in cells must not split table row:\n{md_sessions}"
+    );
+    let row_line = data_lines[0];
+    assert!(row_line.contains(r"``custom\|vendor`1 v2``"), "{row_line}");
+    assert!(
+        row_line.contains(r"``/tmp/a\|b/`code` line2``"),
+        "{row_line}"
+    );
+    assert!(
+        row_line.contains(r"``conv\|id`with`ticks next``"),
+        "{row_line}"
+    );
+
+    // 2. Activity snapshot Markdown escaping for thread_id.
+    let ts = TimestampMs::new(1_700_000_000_000).unwrap();
+    let snapshot = ActivitySnapshot {
+        generated_at: ts,
+        window_seconds: 3_600,
+        waiting_only: false,
+        conversations: vec![ConversationActivityRow {
+            from_session: SessionId::parse("hank").unwrap(),
+            to_session: SessionId::parse("agnes").unwrap(),
+            thread_id: Some("deploy|prod `v1`\npart2".to_owned()),
+            message_count: 1,
+            latest_status: DeliveryState::Pending,
+            last_activity_at: ts,
+            idle_ms: 5_000,
+        }],
+        waiting_requests: vec![WaitingRequestRow {
+            message_id: MessageId::new(7).unwrap(),
+            from_session: SessionId::parse("hank").unwrap(),
+            to_session: SessionId::parse("agnes").unwrap(),
+            thread_id: Some("deploy|prod `v1`\npart2".to_owned()),
+            delivery_state: DeliveryState::Pending,
+            ack_state: AckState::Unacked,
+            ack_expired: false,
+            delivery_attempts: 1,
+            waiting_ms: 5_000,
+            recipient_status: RecipientStatus::Idle,
+        }],
+    };
+    let md_activity = format_activity_snapshot(&snapshot, RenderTarget::Markdown);
+    assert!(
+        md_activity.contains(r"``deploy\|prod `v1` part2``"),
+        "activity Markdown must escape pipe, backticks, and newline:\n{md_activity}"
+    );
+    assert_eq!(
+        md_activity
+            .lines()
+            .filter(|l| l.contains("deploy\\|prod"))
+            .count(),
+        2
+    );
+
+    // 3. Message card header inline code span for thread_id with backticks and newlines.
+    let card_md = format_message_with_style(
+        &fmt.inbound_prefix,
+        "peer-a",
+        Some("check `foo`\nbar"),
+        9,
+        "body",
+        &fmt,
+        RenderTarget::Markdown,
+    );
+    let header_line = card_md.lines().next().unwrap();
+    assert!(
+        header_line.contains("``\"check `foo` bar\"``"),
+        "thread badge must fence backticks and collapse newlines: {header_line}"
+    );
+}
+
+#[test]
+fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfaces_send_and_session_states()
+ {
+    use crate::core::model::{MessageId, RecipientStatus, SessionId};
+    use crate::core::query::{CallerAwareness, PendingOutboundSummary};
+
+    let fmt = shipped_display_format();
+
+    // 1. Awareness footer collapses newlines, strips ANSI, and caps width on thread_id.
+    let long_thread = format!("\x1b[31mline1\nline2\r\n{}\x1b[0m", "segment-".repeat(12));
+    let awareness = CallerAwareness {
+        pending_outbound: vec![PendingOutboundSummary {
+            message_id: MessageId::new(15).unwrap(),
+            to_session: SessionId::parse("peer-a").unwrap(),
+            thread_id: Some(long_thread),
+            age_seconds: 60,
+            recipient_status: RecipientStatus::Idle,
+            unread_alert_in_seconds: None,
+        }],
+        pending_outbound_total: 1,
+        pending_inbound_count: 0,
+    };
+    let footer_ir = build_caller_awareness_footer(&awareness, &fmt).unwrap();
+    let thread = footer_ir.outbound.as_ref().unwrap().items[0]
+        .thread_id
+        .as_deref()
+        .unwrap();
+    assert!(!thread.contains('\n') && !thread.contains('\r'));
+    assert!(!thread.contains('\x1b'));
+    assert!(thread.starts_with("line1 line2 segment-"));
+    assert!(thread.ends_with('…'));
+    assert!(display_width_str(thread) <= MAX_AWARENESS_THREAD_WIDTH);
+
+    let rendered_footer = render_caller_awareness_footer(&footer_ir);
+    assert_eq!(rendered_footer.lines().count(), 1);
+
+    // 2. tool_card surfaces deduplicated and reply_timed_out on send envelopes.
+    let dedup_view = build_tool_result_view(
+        "send",
+        &json!({
+            "message": { "id": 51, "to_session": "peer-a", "thread_id": "Retry" },
+            "deduplicated": true,
+            "reply_timed_out": true
+        }),
+        &fmt,
+        Some(1_700_000_000_000),
+    )
+    .unwrap();
+    match dedup_view {
+        DisplayView::Card(ref card) => {
+            assert_eq!(card.suffix.as_deref(), Some("(deduplicated)"));
+            assert_eq!(card.warnings, vec!["Timed out waiting for a reply."]);
+        }
+        other @ (DisplayView::CardBatch { .. } | DisplayView::Table(_)) => {
+            panic!("expected Card, got {other:?}")
+        }
+    }
+
+    // 3. tool_card preserves the Conversation column when any queried session carries one.
+    let sessions_with_conv = build_tool_result_view(
+        "query",
+        &json!({
+            "view": "sessions",
+            "items": [
+                {
+                    "session_id": "agy-1",
+                    "vendor": "antigravity",
+                    "unread_count": 1,
+                    "workspace": "repo",
+                    "conversation_id": "conv-abc-123"
+                },
+                {
+                    "session_id": "claude-1",
+                    "vendor": "claude-code",
+                    "unread_count": 0,
+                    "workspace": "repo"
+                }
+            ]
+        }),
+        &fmt,
+        None,
+    )
+    .unwrap();
+    match sessions_with_conv {
+        DisplayView::Table(ref table) => {
+            let labels: Vec<&str> = table.columns.iter().map(|c| c.label).collect();
+            assert_eq!(
+                labels,
+                vec!["Session", "Vendor", "Unread", "Workspace", "Conversation"]
+            );
+            assert_eq!(
+                table.rows[0].conversation_id.as_deref(),
+                Some("conv-abc-123")
+            );
+            assert_eq!(table.rows[1].conversation_id, None);
+        }
+        other @ (DisplayView::Card(_) | DisplayView::CardBatch { .. }) => {
+            panic!("expected Table, got {other:?}")
+        }
+    }
+
+    // 4. detect_terminal_table_target + RenderTarget::uses_color contract.
+    assert_eq!(
+        detect_terminal_table_target(true, false),
+        RenderTarget::Terminal { color: true }
+    );
+    assert!(detect_terminal_table_target(true, false).uses_color());
+    assert!(!detect_terminal_table_target(true, true).uses_color());
+    assert!(!detect_terminal_table_target(false, false).uses_color());
+    assert!(!RenderTarget::Markdown.uses_color());
+    assert!(!RenderTarget::Plain.uses_color());
 }

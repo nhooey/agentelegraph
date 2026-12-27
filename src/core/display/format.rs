@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::core::model::TimestampMs;
+use crate::util::ansi::strip_ansi;
 
 use super::wrap::display_width_char;
 
@@ -140,6 +141,14 @@ pub enum RenderTarget {
     Terminal { color: bool },
 }
 
+impl RenderTarget {
+    /// Returns `true` when this target permits ANSI color/styling escapes.
+    #[must_use]
+    pub const fn uses_color(self) -> bool {
+        matches!(self, Self::Terminal { color: true })
+    }
+}
+
 /// CLI / caller preference for selecting a [`RenderTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
@@ -169,6 +178,59 @@ pub const fn detect_render_target(
     }
 }
 
+/// Pure execution-context detector for terminal table commands (`activity`, `query`)
+/// that always render box-drawn tables and enable color only on TTY stdout without `NO_COLOR`.
+#[must_use]
+pub const fn detect_terminal_table_target(is_tty: bool, no_color: bool) -> RenderTarget {
+    RenderTarget::Terminal {
+        color: is_tty && !no_color,
+    }
+}
+
+pub(super) fn collapse_newlines(value: &str) -> String {
+    if !value.contains(['\n', '\r']) {
+        return value.to_owned();
+    }
+    value.replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
+fn max_backtick_run(value: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in value.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    max_run
+}
+
+/// Formats `value` as a single-line CommonMark/GFM inline code span, stripping ANSI escapes,
+/// collapsing newlines, and sizing the backtick fence above any interior backtick run.
+pub(super) fn format_markdown_code_span(value: &str) -> String {
+    let clean = collapse_newlines(&strip_ansi(value));
+    let fence = "`".repeat(max_backtick_run(&clean) + 1);
+    let needs_padding = clean.starts_with('`')
+        || clean.ends_with('`')
+        || (clean.starts_with(' ') && clean.ends_with(' ') && clean.chars().any(|c| c != ' '));
+    if needs_padding {
+        format!("{fence} {clean} {fence}")
+    } else {
+        format!("{fence}{clean}{fence}")
+    }
+}
+
+/// Formats `value` as a GFM table cell inline code span, stripping ANSI escapes,
+/// collapsing newlines, escaping pipe delimiters (`\|`), and fencing interior backticks.
+pub(super) fn format_markdown_table_code_cell(value: &str) -> String {
+    let clean = collapse_newlines(&strip_ansi(value));
+    let pipe_escaped = clean.replace('|', "\\|");
+    format_markdown_code_span(&pipe_escaped)
+}
+
 pub(super) fn normalized_thread_id(thread_id: Option<&str>) -> Option<&str> {
     thread_id.map(str::trim).filter(|t| !t.is_empty())
 }
@@ -195,26 +257,37 @@ pub(super) fn format_denoted_field(
 ) -> String {
     let styled_value = match target {
         RenderTarget::Plain => {
+            let clean = collapse_newlines(&strip_ansi(value));
             if as_quoted {
-                format!("\"{value}\"")
+                format!("\"{clean}\"")
             } else {
-                value.to_owned()
+                clean
             }
         }
         RenderTarget::Markdown => {
+            let clean = collapse_newlines(&strip_ansi(value));
             if as_quoted {
-                format!("`\"{value}\"`")
+                format_markdown_code_span(&format!("\"{clean}\""))
             } else if as_code {
-                format!("`{value}`")
+                format_markdown_code_span(&clean)
             } else {
-                value.to_owned()
+                clean
             }
         }
         RenderTarget::Terminal { color } => {
-            let raw = if as_quoted {
-                format!("\"{value}\"")
+            let raw = if color {
+                if as_quoted {
+                    format!("\"{value}\"")
+                } else {
+                    value.to_owned()
+                }
             } else {
-                value.to_owned()
+                let clean = collapse_newlines(&strip_ansi(value));
+                if as_quoted {
+                    format!("\"{clean}\"")
+                } else {
+                    clean
+                }
             };
             if !color {
                 raw

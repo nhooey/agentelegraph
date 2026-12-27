@@ -333,6 +333,14 @@ mod tests {
         assert!(rendered.contains("Benchmark Summary (nonce: relay-abc12345)"));
         assert!(rendered.contains("Broker startup:              45 ms"));
         assert!(rendered.contains("Ring round-trip:           8715 ms"));
+        assert!(
+            rendered.contains('┌'),
+            "must use shared comfy-table UTF8_FULL borders"
+        );
+        assert!(
+            !rendered.contains('\x1b'),
+            "plain benchmark tables must emit zero ANSI"
+        );
         assert!(rendered.contains("claude-test -> agy-test"));
         assert!(rendered.contains("4200 ms"));
         assert!(rendered.contains("4500 ms"));

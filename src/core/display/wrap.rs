@@ -32,6 +32,73 @@ pub(super) fn visible_width_ansi(s: &str) -> usize {
     display_width_str(&strip_ansi(s))
 }
 
+pub(super) fn truncate_display_width(value: &str, max_width: usize) -> String {
+    if display_width_str(value) <= max_width {
+        return value.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let ch_width = display_width_char(ch);
+        if used + ch_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+fn is_zero_sgr_param(param: &str) -> bool {
+    param.is_empty() || param.bytes().all(|b| b == b'0')
+}
+
+fn apply_sgr_sequence(seq: &str, active_sgr: &mut String) {
+    let Some(params) = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) else {
+        active_sgr.push_str(seq);
+        return;
+    };
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut last_reset_idx: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let part = parts[idx];
+        if matches!(part, "38" | "48" | "58") {
+            match parts.get(idx + 1).copied() {
+                Some("5") => {
+                    idx += 3;
+                    continue;
+                }
+                Some("2") => {
+                    idx += 5;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if is_zero_sgr_param(part) {
+            last_reset_idx = Some(idx);
+        }
+        idx += 1;
+    }
+
+    if let Some(reset_idx) = last_reset_idx {
+        active_sgr.clear();
+        let trailing = &parts[reset_idx + 1..];
+        if !trailing.is_empty() {
+            active_sgr.push_str("\x1b[");
+            active_sgr.push_str(&trailing.join(";"));
+            active_sgr.push('m');
+        }
+    } else {
+        active_sgr.push_str(seq);
+    }
+}
+
 fn next_sgr_state(line: &str, mut active_sgr: String) -> String {
     if !line.contains('\x1b') {
         return active_sgr;
@@ -47,11 +114,7 @@ fn next_sgr_state(line: &str, mut active_sgr: String) -> String {
                 seq.push(esc);
                 if ('\x40'..='\x7e').contains(&esc) {
                     if esc == 'm' {
-                        if seq == "\x1b[0m" || seq == "\x1b[m" {
-                            active_sgr.clear();
-                        } else {
-                            active_sgr.push_str(&seq);
-                        }
+                        apply_sgr_sequence(&seq, &mut active_sgr);
                     }
                     break;
                 }
@@ -119,16 +182,21 @@ fn wrap_segment_to_unicode_width(text: &str, max_width: usize, limit: usize) -> 
         .collect()
 }
 
-pub(super) fn wrap_ansi_line_to_width(line: &str, max_width: usize) -> Vec<String> {
-    if line.trim().is_empty() {
+pub(super) fn wrap_ansi_line_to_width(line: &str, max_width: usize, color: bool) -> Vec<String> {
+    let source = if color {
+        Cow::Borrowed(line)
+    } else {
+        Cow::Owned(strip_ansi(line))
+    };
+    if source.trim().is_empty() {
         return vec![String::new()];
     }
 
-    let expanded = line.replace('\t', "    ");
+    let expanded = source.replace('\t', "    ");
     let max_width = max_width.max(1);
-    let has_ansi = expanded.contains('\x1b');
+    let preserve_ansi = color && expanded.contains('\x1b');
     if visible_width_ansi(&expanded) <= max_width {
-        return if has_ansi {
+        return if preserve_ansi {
             apply_sgr_carryover(std::iter::once(Cow::Borrowed(expanded.as_str())))
         } else {
             vec![expanded]
@@ -136,7 +204,7 @@ pub(super) fn wrap_ansi_line_to_width(line: &str, max_width: usize) -> Vec<Strin
     }
 
     let wrapped = wrap_fit_unicode_width(&expanded, max_width);
-    if has_ansi {
+    if preserve_ansi {
         apply_sgr_carryover(wrapped.into_iter().map(Cow::Owned))
     } else {
         wrapped

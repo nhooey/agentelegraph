@@ -1,11 +1,8 @@
 //! Local caller credential resolution (`session_id` + `session_secret`) for zero-LLM CLI fast-paths.
 
-use std::io::IsTerminal;
 use std::path::Path;
 
-use agentelegraph::core::{
-    AGENT_CONTEXT_ENV_VARS, Harness, PreviewMode, RenderTarget, detect_render_target,
-};
+use agentelegraph::core::{Harness, PreviewMode, RenderTarget};
 use agentelegraph::hooks::antigravity::{
     load_conversation_state, load_surface_conversation_state, resolve_surface_key_with,
 };
@@ -13,6 +10,7 @@ use agentelegraph::hooks::state_store::{
     default_harness_state_dir, find_credential_across_dirs_by_session_id, load_credential_in_dir,
 };
 use agentelegraph::launch::ENV_LAUNCH_NAME;
+use agentelegraph::util::StdoutTerminalEnv;
 use agentelegraph::util::xdg::non_empty_trimmed;
 
 /// Environment variable overriding the caller's `session_id` for CLI fast-paths.
@@ -40,12 +38,7 @@ pub struct CredentialResolutionContext<'a> {
 
 /// Detects the appropriate [`RenderTarget`] for interactive CLI stdout.
 pub fn detect_cli_render_target() -> RenderTarget {
-    let is_tty = std::io::stdout().is_terminal();
-    let in_agent_context = AGENT_CONTEXT_ENV_VARS
-        .iter()
-        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    detect_render_target(PreviewMode::Auto, is_tty, in_agent_context, no_color)
+    StdoutTerminalEnv::detect().render_target(PreviewMode::Auto)
 }
 
 /// Resolves caller `session_id` and `session_secret` from explicit CLI flags, environment
