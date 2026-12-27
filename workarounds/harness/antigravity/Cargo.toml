@@ -14,6 +14,7 @@ name = "check-agy-workarounds"
 path = "src/canaries/main.rs"
 
 [dependencies]
+anstyle-parse = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"

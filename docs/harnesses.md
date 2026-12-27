@@ -15,7 +15,7 @@ Desktop apps split into three architectural categories:
 - **Chat-only desktop UIs (`Claude Desktop`, `Codex Desktop`):** connect to local MCP servers during an active turn, but do not expose a local push API, MCP channel stream, or background waiter that can start a new turn while idle.
   These apps work cleanly in `on-demand` mode (call `wait(timeout_seconds: 0)` when ready), `send-only` mode, or with a bounded `wait` call inside an active turn, but they cannot perform autonomous idle `listen` wakeups.
 - **Remote-MCP-only desktop apps (`ChatGPT.app`):** require a publicly reachable remote HTTPS MCP endpoint rather than local stdio or loopback HTTP.
-  Because `agentelegraph` intentionally binds only to loopback (`127.0.0.1`), `ChatGPT.app` is not supported yet.
+  Because `agentelegraph` serves plain HTTP on loopback (`127.0.0.1`) by default (or an explicitly configured private VPN interface per [Networking](networking.md)) without public HTTPS/TLS, `ChatGPT.app` is not supported yet.
 
 ## Capabilities matrix
 
@@ -47,7 +47,7 @@ Point Antigravity CLI at `http://127.0.0.1:7337/mcp` (or install the embedded pl
 The `SessionStart` and `PreInvocation` hooks pre-register sessions over loopback HTTP, synchronize multiplexer tab titles before Turn 1, and surface resumed session state without exposing raw secrets.
 Per-conversation title and `session_secret` state is persisted under `$XDG_STATE_HOME/agentelegraph/antigravity/<conversation_id>.json` (`0o600`) across `session-title`, `SessionStart`, and `PostToolUse` so `PreToolUse` enforces cached-title parity and `agy --continue` or compacted sessions recover cleanly.
 When launched via `agentelegraph launch agy`, the PTY proxy watches for the standalone two-line `agy` exit footer (`agy --conversation=<id>`) and cancels only that session's parked waiter without disturbing sibling sessions in the same workspace.
-If `agy` is still waiting on a parked listener during `/exit`, run `agentelegraph cancel-waiter <session_id>` (or `agentelegraph cancel-waiter --all`) from another shell to release it immediately without `kill -9`.
+If `agy` is still waiting on a parked listener during `/exit`, run `agentelegraph cancel-waiter <session_id>` (with `--secret` or ambient cached credentials) or `agentelegraph cancel-waiter --all --admin-token <token>` (when `server.admin_token_env` / `server.admin_token_file` is configured) from another shell to release it immediately without `kill -9`.
 
 ### Claude Code
 
@@ -110,8 +110,10 @@ agentelegraph launch claude -- --continue
 
 Key flags:
 
+- **`--name <name>` (alias `--session-title`):** Sets the session name and native conversation title (defaults to `<cwd-basename>`).
 - **`--mode <listen|on-demand|send-only>`:** Selects the registration mode.
 - **`--prompt-name` / `--no-prompt-name`:** Overrides `launch.prompt_name` for a single launch.
+- **`--no-agentelegraph` (alias `--no-register`):** Bypasses `agentelegraph` completely (skips broker lookup, prompt, PTY proxy, and registration) and execs the underlying harness directly.
 - **`--bin <path>`:** Executes an explicit binary path instead of resolving `<harness>` from `PATH` (preventing wrapper recursion).
 - **`--check-broker`:** Fails fast with exit code `69` if `/healthz` is unreachable or unhealthy (with optional `--healthz-timeout-ms <ms>`, default 300 ms, plus `--host`/`--port`/`--config`).
 - **`--dry-run`:** Previews the exact launch command without executing it.
@@ -136,12 +138,39 @@ When `launch.name_shorthand` is `true` (default), prompt input expands predictab
 ### Three-layer title synchronization
 
 Every resolved session name is synchronized across three layers—broker `session_id`, harness native conversation title, and multiplexer/terminal tab title—both on launch and after `/rename` + `/agentelegraph register` (or `agentelegraph session-title --set <name>`).
-Multiplexer title synchronization (`launch.sync_mux_title: true` by default) prefers `cmux rename-tab --surface "$CMUX_SURFACE_ID"`, falls back to `tmux rename-window`, and uses an OSC 2 terminal sequence outside multiplexers.
-`launch.sync_cmux_workspace` defaults to `false` so multi-tab `cmux` workspaces are never clobbered unless explicitly opted in.
+Multiplexer title synchronization (`plugins.multiplexer.sync_title: true` by default) tries configured plugins in `plugins.multiplexer.order` (`[cmux, tmux]` by default, preferring `cmux rename-tab --surface "$CMUX_SURFACE_ID"` then `tmux rename-window`) and falls back to `plugins.multiplexer.fallback` (`osc2` by default, or `none`).
+`plugins.multiplexer.plugins.cmux.options.sync_workspace` defaults to `false` so multi-tab `cmux` workspaces are never clobbered unless explicitly opted in.
 
 | Config key | Default | Purpose |
 | --- | --- | --- |
 | `launch.prompt_name` | `on-collision` | Pre-launch `/dev/tty` prompt policy (`on-collision` \| `always` \| `never`); overridden by `--prompt-name` / `--no-prompt-name` |
 | `launch.name_shorthand` | `true` | Expand bare prompt topics to `<repo>: <input>` unless escaped with `=` |
-| `launch.sync_mux_title` | `true` | Sync `cmux` tab, `tmux` window, or OSC 2 terminal title with the session name |
-| `launch.sync_cmux_workspace` | `false` | Opt-in `cmux rename-workspace` in addition to `cmux rename-tab` |
+| `launch.hook_pre_register` | `true` | Skip startup `/agentelegraph register` prompt injection for Antigravity `on-demand` / `send-only` launches when `SessionStart` HTTP pre-registration is active |
+| `hooks.antigravity_pre_invocation_terminate` | `false` | Opt-in `PreInvocation` `terminationBehavior: "terminate"` for completed Antigravity `on-demand` / `send-only` `/agentelegraph register` prompts (`agy >= 1.5.29`) |
+| `hooks.antigravity_stop_repark` | `false` | Opt-in Antigravity `Stop` guardrail emitting a single continuation prompt when a `listen`-mode session finishes a turn without an active listener |
+| `plugins.multiplexer.sync_title` | `true` | Sync `cmux` tab, `tmux` window, or OSC 2 terminal title with the session name |
+| `plugins.multiplexer.fallback` | `osc2` | Fallback terminal title mechanism when no configured multiplexer plugin matches (`osc2` \| `none`) |
+| `plugins.multiplexer.plugins.cmux.options.sync_workspace` | `false` | Opt-in `cmux rename-workspace` in addition to `cmux rename-tab` |
+
+Example canonical launch, hook, and multiplexer configuration (`$XDG_CONFIG_HOME/agentelegraph/config.yaml`):
+
+```yaml
+launch:
+  prompt_name: on-collision
+  name_shorthand: true
+  hook_pre_register: true
+hooks:
+  antigravity_pre_invocation_terminate: false
+  antigravity_stop_repark: false
+plugins:
+  multiplexer:
+    sync_title: true
+    fallback: osc2
+    order: [cmux, tmux]
+    plugins:
+      cmux:
+        kind: external
+        command: "agentelegraph-mux-cmux"
+        options:
+          sync_workspace: false
+```

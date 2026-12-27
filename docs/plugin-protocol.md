@@ -189,16 +189,27 @@ Every structured plugin error uses `error.data.kind` so hosts can preserve exact
   - Carry `"variant"` naming the exact `DomainError` variant plus its structured payload fields (never retryable).
   - Supported variants and payload fields:
     - `EmptyWorkspace`, `EmptyMessageBody`, `MissingRecipientTarget`, `AmbiguousRecipientTarget`, `MissingMaxRecipients`, `SessionNotBound` (no extra fields).
-    - `InvalidSessionId`, `InvalidSessionSecret`, `InvalidVendor` (`reason`: string).
+    - `InvalidSessionId`, `InvalidSessionSecret`, `InvalidIdempotencyKey`, `IdempotencyKeyUnsupported`, `InvalidVendor`, `InvalidConversationId`, `InvalidSessionMetadata`, `InvalidAckNote`, `InvalidAckTimeout`, `InvalidMessageMetadata`, `WaitReplyUnsupported` (`reason`: string).
     - `InvalidMessageId`, `InvalidTimestamp` (`value`: integer).
-    - `InvalidDeliveryState`, `InvalidRegisterMode` (`value`: string).
+    - `InvalidDeliveryState`, `InvalidAckState`, `InvalidAckStatus`, `InvalidRegisterMode`, `InvalidRecipientStatus` (`value`: string).
     - `NixStoreWorkspace` (`workspace`: string).
+    - `MessageBodyTooLarge` (`bytes`: integer, `max_bytes`: integer).
+    - `IdempotencyConflict` (`idempotency_key`: string, `existing_message_id`: positive integer).
+    - `InvalidAckTransition` (`message_id`: positive integer, `delivery_state`: `"pending"` \| `"delivered"` \| `"revoked"`, `current`: `"unacked"` \| `"accepted"` \| `"started"` \| `"finished"` \| `"failed"`, `requested`: `"accepted"` \| `"started"` \| `"finished"` \| `"failed"`).
+    - `UnauthorizedAck` (`message_id`: positive integer, `session_id`: session ID string).
     - `InvalidRecipientBounds` (`min_recipients`: integer, `max_recipients`: integer).
     - `RecipientCountGuardFailed` (`matched_count`: integer, `min_recipients`: integer, `max_recipients`: integer, `matched_sessions`: array of strings).
     - `UnknownTargetSession` (`target`: session ID string).
     - `UnknownMessage` (`message_id`: positive integer).
     - `MessageNotRevocable` (`message_id`: positive integer, `state`: `"pending"` \| `"delivered"` \| `"revoked"`).
-    - `UnauthorizedSession` (`session_id`: session ID string).
+    - `UnauthorizedSession`, `ForbiddenMessageBodyScope` (`session_id`: session ID string).
+    - `PolicyDenied` (`from_session`: session ID string, `reason`: string).
+    - `InvalidQueryTimeBounds` (`field`: string, `after_ms`: integer, `before_ms`: integer).
+    - `InvalidQueryAgeBounds` (`min_age_seconds`: integer, `max_age_seconds`: integer).
+    - `InvalidQueryLimit` (`limit`: integer, `max_limit`: integer).
+    - `InvalidQueryGroupBy` (`view`: string).
+    - `InvalidQuerySort` (`sort`: string, `reason`: string).
+    - `InvalidQueryFilter` (`field`: string, `reason`: string).
 - **Storage errors (`kind: "storage"`, code `-32020`), multiplexer errors (`kind: "multiplexer"`, code `-32030`), and generic plugin errors (`kind: "plugin"`, code `-32040`):**
   - Carry `"retryable"` (boolean), `"message"` (string), and an optional machine-readable `"code"` (string).
   - Set `"retryable": true` for transient I/O, lock-contention, or IPC failures and `"retryable": false` for permanent configuration or caller errors.

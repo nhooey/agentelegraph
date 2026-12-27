@@ -701,9 +701,12 @@ messages:
     );
 }
 
+const DOC_README: &str = include_str!("../../README.md");
+const DOC_CLI_AND_MCP: &str = include_str!("../../docs/cli-and-mcp.md");
+const DOC_HARNESSES: &str = include_str!("../../docs/harnesses.md");
 const DOC_NETWORKING: &str = include_str!("../../docs/networking.md");
 const DOC_MULTI_BOT: &str = include_str!("../../docs/multi-bot-workflows.md");
-const DOC_CLI_AND_MCP: &str = include_str!("../../docs/cli-and-mcp.md");
+const DOC_SKILL: &str = include_str!("../../skills/agentelegraph/SKILL.md");
 
 /// Pure Markdown fenced code block extractor returning `(1_based_start_line, block_body)`
 /// for every block matching `language`.
@@ -752,6 +755,7 @@ fn extract_documented_cli_invocations(markdown: &str) -> Vec<(String, Vec<String
                     let subcmd = tokens[1].to_owned();
                     let flags = tokens[2..]
                         .iter()
+                        .take_while(|tok| **tok != "--")
                         .filter(|tok| tok.starts_with("--") && tok.len() > 2)
                         .map(|tok| tok.split('=').next().unwrap_or(tok).to_owned())
                         .collect();
@@ -762,15 +766,192 @@ fn extract_documented_cli_invocations(markdown: &str) -> Vec<(String, Vec<String
         .collect()
 }
 
+/// Minimal pure Draft 2020-12 JSON Schema validator covering the subset emitted
+/// in `config/schema.yaml` (`$ref` into `$defs`, `type`, `const`, `properties`,
+/// `additionalProperties`, `required`, `items`, `minItems`, `minLength`, `minimum`,
+/// `maximum`, `oneOf`, `anyOf`).
+fn validate_against_schema(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    if let Some(ref_path) = obj.get("$ref").and_then(serde_json::Value::as_str) {
+        let def_name = ref_path
+            .strip_prefix("#/$defs/")
+            .ok_or_else(|| format!("{path}: unsupported $ref `{ref_path}`"))?;
+        let target = root
+            .get("$defs")
+            .and_then(|defs| defs.get(def_name))
+            .ok_or_else(|| format!("{path}: missing schema definition `{def_name}`"))?;
+        validate_against_schema(root, target, instance, path)?;
+    }
+
+    if let Some(expected_const) = obj.get("const")
+        && instance != expected_const
+    {
+        return Err(format!(
+            "{path}: expected const {expected_const}, got {instance}"
+        ));
+    }
+
+    if let Some(type_val) = obj.get("type") {
+        let matches_type = |ty: &str| match ty {
+            "object" => instance.is_object(),
+            "array" => instance.is_array(),
+            "string" => instance.is_string(),
+            "boolean" => instance.is_boolean(),
+            "null" => instance.is_null(),
+            "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
+            "number" => instance.is_number(),
+            _ => false,
+        };
+        let ok = match type_val {
+            serde_json::Value::String(ty) => matches_type(ty),
+            serde_json::Value::Array(types) => types
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(matches_type),
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::Object(_) => true,
+        };
+        if !ok {
+            return Err(format!("{path}: expected type {type_val}, got {instance}"));
+        }
+    }
+
+    if let Some(s) = instance.as_str()
+        && let Some(min_len) = obj.get("minLength").and_then(serde_json::Value::as_u64)
+        && (s.chars().count() as u64) < min_len
+    {
+        return Err(format!(
+            "{path}: string length {} < minLength {min_len}",
+            s.chars().count()
+        ));
+    }
+
+    if let Some(n) = instance.as_i64() {
+        if let Some(min) = obj.get("minimum").and_then(serde_json::Value::as_i64)
+            && n < min
+        {
+            return Err(format!("{path}: integer {n} < minimum {min}"));
+        }
+        if let Some(max) = obj.get("maximum").and_then(serde_json::Value::as_i64)
+            && n > max
+        {
+            return Err(format!("{path}: integer {n} > maximum {max}"));
+        }
+    }
+
+    if let Some(arr) = instance.as_array() {
+        if let Some(min_items) = obj.get("minItems").and_then(serde_json::Value::as_u64)
+            && (arr.len() as u64) < min_items
+        {
+            return Err(format!(
+                "{path}: array len {} < minItems {min_items}",
+                arr.len()
+            ));
+        }
+        if let Some(item_schema) = obj.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_against_schema(root, item_schema, item, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
+
+    if let Some(map) = instance.as_object() {
+        if let Some(required) = obj.get("required").and_then(serde_json::Value::as_array) {
+            for req in required.iter().filter_map(serde_json::Value::as_str) {
+                if !map.contains_key(req) {
+                    return Err(format!("{path}: missing required key `{req}`"));
+                }
+            }
+        }
+        let props = obj.get("properties").and_then(serde_json::Value::as_object);
+        let additional = obj.get("additionalProperties");
+        for (key, val) in map {
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+                validate_against_schema(root, prop_schema, val, &child_path)?;
+            } else if let Some(add_schema) = additional {
+                match add_schema {
+                    serde_json::Value::Bool(false) => {
+                        return Err(format!("{child_path}: additional property not allowed"));
+                    }
+                    serde_json::Value::Bool(true) => {}
+                    serde_json::Value::Null
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::String(_)
+                    | serde_json::Value::Array(_)
+                    | serde_json::Value::Object(_) => {
+                        validate_against_schema(root, add_schema, val, &child_path)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(one_of) = obj.get("oneOf").and_then(serde_json::Value::as_array) {
+        let matches = one_of
+            .iter()
+            .filter(|sub| validate_against_schema(root, sub, instance, path).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "{path}: expected exactly 1 oneOf match, found {matches} for {instance}"
+            ));
+        }
+    }
+
+    if let Some(any_of) = obj.get("anyOf").and_then(serde_json::Value::as_array) {
+        let mut errors = Vec::new();
+        let mut matched = false;
+        for sub in any_of {
+            match validate_against_schema(root, sub, instance, path) {
+                Ok(()) => {
+                    matched = true;
+                    break;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "{path}: did not match anyOf branches: {}",
+                errors.join("; ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
-fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
+fn documented_yaml_config_snippets_pass_config_check_schema_and_identity_resolution() {
     let dir = tempfile::tempdir().unwrap();
-    let docs: [(&str, &str, usize); 2] = [
+    let schema: serde_json::Value = serde_yaml_ng::from_str(SHIPPED_SCHEMA).unwrap();
+    let docs: [(&str, &str, usize); 6] = [
+        ("docs/cli-and-mcp.md", DOC_CLI_AND_MCP, 1),
+        ("docs/harnesses.md", DOC_HARNESSES, 1),
         ("docs/networking.md", DOC_NETWORKING, 3),
         ("docs/multi-bot-workflows.md", DOC_MULTI_BOT, 4),
+        ("README.md", DOC_README, 0),
+        ("skills/agentelegraph/SKILL.md", DOC_SKILL, 0),
     ];
 
     let mut saw_non_loopback_host = false;
+    let mut saw_allowed_hosts = false;
+    let mut saw_plugins = false;
     let mut saw_identities = false;
     let mut saw_messages = false;
     let mut saw_policy_grants = false;
@@ -784,6 +965,12 @@ fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
         );
 
         for (idx, (line_no, yaml)) in blocks.iter().enumerate() {
+            let doc_value: serde_json::Value = serde_yaml_ng::from_str(yaml)
+                .unwrap_or_else(|err| panic!("{doc_name}:{line_no} invalid YAML: {err}\n{yaml}"));
+            validate_against_schema(&schema, &schema, &doc_value, "").unwrap_or_else(|err| {
+                panic!("{doc_name}:{line_no} failed config/schema.yaml validation: {err}\n{yaml}")
+            });
+
             let safe_name = doc_name.replace(['/', '.'], "_");
             let cfg_path = dir.path().join(format!("{safe_name}_{idx}.yaml"));
             write_fixture(&cfg_path, yaml);
@@ -818,6 +1005,12 @@ fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
 
             if parsed.server.host != "127.0.0.1" {
                 saw_non_loopback_host = true;
+            }
+            if !parsed.server.allowed_hosts.is_empty() {
+                saw_allowed_hosts = true;
+            }
+            if doc_value.get("plugins").is_some() {
+                saw_plugins = true;
             }
             if !parsed.sessions.identities.is_empty() {
                 saw_identities = true;
@@ -862,6 +1055,14 @@ fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
         "expected docs/networking.md to include a VPN interface server.host snippet"
     );
     assert!(
+        saw_allowed_hosts,
+        "expected docs to include a server.allowed_hosts snippet"
+    );
+    assert!(
+        saw_plugins,
+        "expected docs to include canonical plugins.* YAML snippets"
+    );
+    assert!(
         saw_identities,
         "expected docs/multi-bot-workflows.md to include sessions.identities snippets"
     );
@@ -873,6 +1074,80 @@ fn documented_yaml_config_snippets_pass_config_check_and_identity_resolution() {
         saw_policy_grants,
         "expected docs/multi-bot-workflows.md to include policy.grants snippet"
     );
+}
+
+#[test]
+fn sparse_user_yaml_fixtures_and_shipped_defaults_validate_against_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema: serde_json::Value = serde_yaml_ng::from_str(SHIPPED_SCHEMA).unwrap();
+
+    let defaults_value: serde_json::Value = serde_yaml_ng::from_str(SHIPPED_DEFAULTS).unwrap();
+    validate_against_schema(&schema, &schema, &defaults_value, "")
+        .expect("shipped defaults.yaml must validate against config/schema.yaml");
+
+    let valid_sparse_fixtures: [(&str, &str); 6] = [
+        ("empty", "{}\n"),
+        (
+            "server_hosts_and_admin",
+            "server:\n  port: 7447\n  allowed_hosts: [\"broker.tailnet.ts.net\"]\n  allowed_origins: []\n  admin_token_env: \"AGENTELEGRAPH_ADMIN_TOKEN\"\n",
+        ),
+        (
+            "plugins_sqlite_and_mux",
+            "plugins:\n  storage:\n    backend: sqlite\n    backends:\n      sqlite:\n        kind: sqlite\n        options:\n          synchronous: normal\n  multiplexer:\n    sync_title: false\n    fallback: none\n",
+        ),
+        (
+            "hooks_and_launch",
+            "launch:\n  prompt_name: always\n  hook_pre_register: false\nhooks:\n  antigravity_pre_invocation_terminate: true\n  antigravity_stop_repark: true\n",
+        ),
+        (
+            "identity_with_wake",
+            "sessions:\n  identities:\n    worker:\n      secret_file: \"~/.config/agentelegraph/worker.secret\"\n      roles: [worker]\n      wake_command: [\"agy\", \"--print\", \"Drain messages.\"]\n",
+        ),
+        (
+            "policy_and_messages",
+            "messages:\n  default_unread_alert_after_seconds: 0\npolicy:\n  enforce: true\n  grants:\n    - from: [\"role:coordinator\"]\n      to: [\"role:worker\"]\n",
+        ),
+    ];
+
+    for (name, yaml) in valid_sparse_fixtures {
+        let value: serde_json::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        validate_against_schema(&schema, &schema, &value, "")
+            .unwrap_or_else(|err| panic!("sparse fixture `{name}` failed schema check: {err}"));
+
+        let path = dir.path().join(format!("sparse_{name}.yaml"));
+        write_fixture(&path, yaml);
+        let check = isolated_cmd(dir.path())
+            .args(["config", "check", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success() && check.stderr.is_empty(),
+            "sparse fixture `{name}` failed `config check`: stderr={}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    let invalid_sparse_fixtures: [(&str, &str); 4] = [
+        ("unknown_server_key", "server:\n  bogus_option: true\n"),
+        ("port_zero", "server:\n  port: 0\n"),
+        (
+            "inline_plaintext_secret",
+            "sessions:\n  identities:\n    bot:\n      secret: \"nope\"\n",
+        ),
+        (
+            "empty_grant_from",
+            "policy:\n  grants:\n    - from: []\n      to: [\"*\"]\n",
+        ),
+    ];
+
+    for (name, yaml) in invalid_sparse_fixtures {
+        let value: serde_json::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(
+            validate_against_schema(&schema, &schema, &value, "").is_err(),
+            "invalid sparse fixture `{name}` unexpectedly passed config/schema.yaml validation"
+        );
+    }
 }
 
 #[test]
@@ -921,6 +1196,24 @@ fn documented_cli_subcommands_and_flags_match_compiled_binary() {
             &[
                 "--note", "--from", "--secret", "--json", "accepted", "started", "finished",
                 "failed",
+            ],
+        ),
+        ("unread", &["--include-body", "--no-body", "--json"]),
+        (
+            "cancel-waiter",
+            &["--all", "--secret", "--admin-token", "--json"],
+        ),
+        (
+            "launch",
+            &[
+                "--name",
+                "--mode",
+                "--prompt-name",
+                "--no-prompt-name",
+                "--no-agentelegraph",
+                "--bin",
+                "--check-broker",
+                "--dry-run",
             ],
         ),
         (
