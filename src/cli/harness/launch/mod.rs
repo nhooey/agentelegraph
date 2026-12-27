@@ -101,9 +101,10 @@ async fn pre_register_codex_session(
     if !resp.is_success() {
         return false;
     }
-    let Ok(reg) = resp.body else {
+    let Ok(envelope) = resp.body else {
         return false;
     };
+    let reg = envelope.data;
 
     if let Some(dir) = state_dir {
         let update = CredentialUpdate {
@@ -471,9 +472,9 @@ mod tests {
         });
 
         let broker = BrokerEndpointArgs {
-            config: None,
             host: Some(addr.ip().to_string()),
             port: Some(addr.port()),
+            ..BrokerEndpointArgs::default()
         };
         let ok_code = run(LaunchRequest {
             harness: Harness::Antigravity,
@@ -497,9 +498,9 @@ mod tests {
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
         let closed_broker = BrokerEndpointArgs {
-            config: None,
             host: Some(closed_addr.ip().to_string()),
             port: Some(closed_addr.port()),
+            ..BrokerEndpointArgs::default()
         };
         let closed_code = run(LaunchRequest {
             harness: Harness::Antigravity,
@@ -538,14 +539,13 @@ mod tests {
     #[tokio::test]
     async fn run_launch_loads_config_unconditionally_for_all_harnesses_without_check_broker() {
         let invalid_host_broker = BrokerEndpointArgs {
-            config: None,
             host: Some("not-an-ip-address".to_owned()),
-            port: None,
+            ..BrokerEndpointArgs::default()
         };
         let valid_broker = BrokerEndpointArgs {
-            config: None,
             host: Some("127.0.0.1".to_owned()),
             port: Some(1),
+            ..BrokerEndpointArgs::default()
         };
 
         for harness in Harness::ALL {

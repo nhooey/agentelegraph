@@ -7,8 +7,16 @@ use agentelegraph::util::{StdoutTerminalEnv, detect_terminal_width};
 
 use crate::cli::PreviewFormatArg;
 
-pub fn run(config_path: Option<&Path>, format: PreviewFormatArg) -> ExitCode {
-    let effective = match load_from_environment(config_path, &FlagOverrides::default()) {
+pub fn run(
+    system_config: Option<&Path>,
+    config_path: Option<&Path>,
+    format: PreviewFormatArg,
+) -> ExitCode {
+    let flags = FlagOverrides {
+        system_config: system_config.map(Path::to_path_buf),
+        ..FlagOverrides::default()
+    };
+    let effective = match load_from_environment(config_path, &flags) {
         Ok(effective) => effective,
         Err(err) => {
             eprintln!("config error: {err}");

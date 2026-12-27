@@ -115,6 +115,7 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
             .unwrap()
             .body
             .unwrap()
+            .data
             .message
             .unwrap()
         }
@@ -217,7 +218,7 @@ async fn e2e_vendor_switch_conversation_history_across_register_http_cli_and_sql
         .query_with_auth(&all_msgs_query, Some("hank"), Some("bad-secret"))
         .await
         .unwrap();
-    assert_eq!(invalid_secret.status_code, 401);
+    assert_eq!(invalid_secret.status_code, 403);
 
     let qs_secret_no_hdr = raw_http
         .post(format!(

@@ -12,15 +12,15 @@ use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     AckState, BROKER_SYSTEM_SESSION_ID, CardRenderContext, DeliveryState, DisplayFormat,
     MessageCard, MessageFilter, MessageId, MessageQueryRow, Query, QueryResponse, QuerySort,
-    QueryView, RecipientStatus, RenderTarget, TimestampMs, append_awareness_footer,
-    build_broker_alert_card_parts, format_message_card, format_relative_age,
-    is_broker_alert_metadata, normalize_optional_text, render_card,
+    QueryView, RecipientStatus, RenderTarget, TimestampMs, build_broker_alert_card_parts,
+    format_message_card, format_relative_age, is_broker_alert_metadata, normalize_optional_text,
+    render_card,
 };
 use agentelegraph::util::now_unix_ms;
 
 use super::credentials::{detect_cli_render_target, resolve_credentials_from_env};
 use super::query::{self, QueryCliArgs};
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{BrokerCliContext, emit_broker_envelope, open_broker_client, report_client_error};
 
 /// Parsed arguments for `agentelegraph messages`.
 #[derive(Debug, Clone, Default)]
@@ -48,10 +48,27 @@ pub struct MessagesCliArgs {
 }
 
 impl MessagesCliArgs {
-    /// Returns `true` when any uniform-query-only message filter flag was provided.
+    /// Returns `true` when `--from` is being used as legacy caller-auth pairing
+    /// (`--from <session> --secret <secret>` without `--session-id`, `--no-body`, or globs).
+    fn is_legacy_caller_from(&self) -> bool {
+        self.session_id.is_none()
+            && self.secret.is_some()
+            && !self.no_body
+            && self
+                .from
+                .as_deref()
+                .is_some_and(|f| !f.contains('*') && !f.contains('?'))
+    }
+
+    /// Returns `true` when any uniform-query-only message filter flag was provided (including
+    /// `--from` when used as a sender filter rather than legacy caller-auth pairing).
     #[must_use]
     pub fn uses_uniform_query(&self) -> bool {
         self.to.is_some()
+            || (self.from.is_some()
+                && !self.is_legacy_caller_from()
+                && self.peer.is_none()
+                && self.since_id.is_none())
             || !self.state.is_empty()
             || !self.status.is_empty()
             || !self.sender_status.is_empty()
@@ -74,14 +91,7 @@ impl MessagesCliArgs {
     /// `--secret` is provided, `--no-body` is false, and `--from` contains no glob wildcards.
     #[must_use]
     pub fn to_query_args(&self) -> QueryCliArgs {
-        let is_legacy_caller_from = self.session_id.is_none()
-            && self.secret.is_some()
-            && !self.no_body
-            && self
-                .from
-                .as_deref()
-                .is_some_and(|f| !f.contains('*') && !f.contains('?'));
-        let (from_filter, session_id) = if is_legacy_caller_from {
+        let (from_filter, session_id) = if self.is_legacy_caller_from() {
             (None, self.from.clone())
         } else {
             (self.from.clone(), self.session_id.clone())
@@ -113,14 +123,31 @@ impl MessagesCliArgs {
         }
     }
 
+    /// Resolves the explicit caller session ID for history-mode credential lookup.
+    ///
+    /// Only falls back to `--from` when legacy caller-auth pairing (`--from <id> --secret <sec>`)
+    /// is active; otherwise `--from` is a sender filter and must not overwrite ambient env creds.
+    #[must_use]
+    pub fn history_caller_id(&self) -> Option<&str> {
+        if self.is_legacy_caller_from() {
+            self.from.as_deref()
+        } else {
+            self.session_id.as_deref()
+        }
+    }
+
     /// Builds a `POST /query` payload for conversation-history retrieval (`--peer`, `--thread`,
-    /// `--since-id`, `--limit`).
+    /// `--since-id`, `--limit`, plus `--from` when used as an explicit sender filter).
     pub fn to_history_query(&self) -> Result<Query, String> {
         let since_id = self
             .since_id
             .map(|raw| MessageId::new(raw).map_err(|err| format!("invalid --since-id: {err}")))
             .transpose()?;
+        let from_session = (!self.is_legacy_caller_from())
+            .then(|| normalize_optional_text(self.from.as_deref()))
+            .flatten();
         let filter = MessageFilter {
+            from_session,
             peer: normalize_optional_text(self.peer.as_deref()),
             thread_id: normalize_optional_text(self.thread.as_deref()),
             since_id,
@@ -246,10 +273,10 @@ pub async fn run(
         Err(code) => return code,
     };
 
-    let caller_id = args.session_id.as_deref().or(args.from.as_deref());
+    let caller_id = args.history_caller_id();
     let creds = resolve_credentials_from_env(caller_id, args.secret.as_deref());
 
-    let resp = match client
+    let mut resp = match client
         .query_with_auth(
             &query,
             creds.session_id.as_deref(),
@@ -261,70 +288,37 @@ pub async fn run(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (args.json, resp.body) {
-        (true, Ok(mut envelope)) => {
-            if args.since_id.is_none()
-                && let QueryResponse::Messages(ref mut messages) = envelope.data
-            {
-                messages.reverse();
-            }
-            match serde_json::to_string_pretty(&envelope.data) {
-                Ok(rendered) => println!("{rendered}"),
-                Err(err) => {
-                    eprintln!("messages error: failed to format JSON: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        (true, Err(api_err)) => match serde_json::to_string_pretty(&api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("messages error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(mut envelope)) => {
+    if args.since_id.is_none()
+        && let Ok(ref mut envelope) = resp.body
+        && let QueryResponse::Messages(ref mut messages) = envelope.data
+    {
+        messages.reverse();
+    }
+
+    emit_broker_envelope(
+        &resp,
+        "messages",
+        args.json,
+        &effective.config.display,
+        None,
+        |data| {
             let target = detect_cli_render_target();
             let now = TimestampMs::new(now_unix_ms()).ok();
-            let messages = match &mut envelope.data {
-                QueryResponse::Messages(messages) => {
-                    if args.since_id.is_none() {
-                        messages.reverse();
-                    }
-                    messages.as_slice()
-                }
+            let messages = match data {
+                QueryResponse::Messages(messages) => messages.as_slice(),
                 QueryResponse::Sessions(_)
                 | QueryResponse::Threads(_)
                 | QueryResponse::Summary(_) => &[],
             };
-            let base = format_message_rows(
+            format_message_rows(
                 messages,
                 creds.session_id.as_deref(),
                 &effective.config.display,
                 target,
                 now,
-            );
-            let rendered = append_awareness_footer(
-                &base,
-                envelope.caller_awareness.as_ref(),
-                &effective.config.display,
-            );
-            println!("{rendered}");
-        }
-        (false, Err(api_err)) => {
-            eprintln!(
-                "messages error (HTTP {}): {}",
-                resp.status_code, api_err.error
-            );
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+            )
+        },
+    )
 }
 
 #[cfg(test)]
@@ -560,5 +554,54 @@ mod tests {
         assert_eq!(glob_from.from.as_deref(), Some("hank-*"));
         assert_eq!(glob_from.session_id, None);
         assert_eq!(glob_from.session_secret.as_deref(), Some("sec"));
+
+        // Plain `--from hank` (no --secret) routes through uniform POST /query with sender filter.
+        let plain_from = MessagesCliArgs {
+            from: Some("hank".to_owned()),
+            ..MessagesCliArgs::default()
+        };
+        assert!(plain_from.uses_uniform_query());
+        assert_eq!(plain_from.to_query_args().from.as_deref(), Some("hank"));
+
+        // History query with explicit `--session-id` + `--from` preserves `from_session` rather than dropping it.
+        let history_with_from = MessagesCliArgs {
+            peer: Some("agnes".to_owned()),
+            from: Some("hank".to_owned()),
+            session_id: Some("agnes".to_owned()),
+            secret: Some("sec".to_owned()),
+            ..MessagesCliArgs::default()
+        };
+        let history_q = history_with_from.to_history_query().unwrap();
+        let filter = history_q.messages.unwrap();
+        assert_eq!(filter.from_session.as_deref(), Some("hank"));
+        assert_eq!(filter.peer.as_deref(), Some("agnes"));
+        assert_eq!(history_with_from.history_caller_id(), Some("agnes"));
+
+        // History query `--peer agnes --from hank` (no --session-id/--secret) must NOT overwrite env caller with `--from`.
+        let env_caller_with_from = MessagesCliArgs {
+            peer: Some("agnes".to_owned()),
+            from: Some("hank".to_owned()),
+            ..MessagesCliArgs::default()
+        };
+        assert!(!env_caller_with_from.uses_uniform_query());
+        assert_eq!(env_caller_with_from.history_caller_id(), None);
+        assert_eq!(
+            env_caller_with_from
+                .to_history_query()
+                .unwrap()
+                .messages
+                .unwrap()
+                .from_session
+                .as_deref(),
+            Some("hank")
+        );
+
+        // Legacy `--from hank --secret sec` resolves caller_id to Some("hank").
+        let legacy_history = MessagesCliArgs {
+            from: Some("hank".to_owned()),
+            secret: Some("sec".to_owned()),
+            ..MessagesCliArgs::default()
+        };
+        assert_eq!(legacy_history.history_caller_id(), Some("hank"));
     }
 }

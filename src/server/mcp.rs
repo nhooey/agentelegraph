@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{BrokerError, BrokerService, WaitAuthPlan};
 use crate::channels::advertised_mcp_capabilities;
-use crate::core::{DomainError, Query, SessionId};
+use crate::core::SessionId;
 use crate::protocol::mcp::{
     AckMessageParams, QueryParams, RegisterParams, RevokeMessageParams, SendMessageParams,
     WaitForMessageParams, tool_definitions,
@@ -435,9 +435,6 @@ impl BrokerMcpHandler {
             Ok(caller) => caller,
             Err(err) => return Ok(tool_error_result(&format_broker_error(&err))),
         };
-        if let Err(err) = enforce_query_body_privacy(&query, caller.as_ref()) {
-            return Ok(tool_error_result(&format_broker_error(&err)));
-        }
         match self.broker.query(query, caller.as_ref()).await {
             Ok(resp) => ok_json_result(&resp),
             Err(err) => Ok(tool_error_result(&format_broker_error(&err))),
@@ -704,21 +701,6 @@ fn resolve_query_caller_candidate<'a>(
         .or_else(|| non_glob_value(params.session_id.as_deref()))
         .or_else(|| non_glob_value(params.from_session.as_deref()))
         .or_else(|| non_glob_value(params.to_session.as_deref()))
-}
-
-/// Rejects unauthenticated `query` calls requesting message bodies (`view: "messages"` with
-/// `include_body: true`), matching HTTP/broker body privacy rules.
-///
-/// When `caller` is authenticated and `include_body` is `true`, SQLite enforces participant
-/// scoping (`from_session = caller OR to_session = caller`) directly in SQL before `LIMIT`.
-fn enforce_query_body_privacy(
-    query: &Query,
-    caller: Option<&SessionId>,
-) -> Result<(), BrokerError> {
-    if query.effective_include_body() && caller.is_none() {
-        return Err(BrokerError::Domain(DomainError::SessionNotBound));
-    }
-    Ok(())
 }
 
 fn extract_mcp_session_id(context: &RequestContext<RoleServer>) -> Option<String> {

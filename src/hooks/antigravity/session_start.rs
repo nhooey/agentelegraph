@@ -353,7 +353,7 @@ pub(super) async fn attempt_http_pre_register(
     let client = BrokerClient::from_base_url(broker_base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
     let resp = client.register_session(&params).await.ok()?;
     if resp.is_success() {
-        resp.body.ok()
+        resp.body.ok().map(|env| env.data)
     } else {
         None
     }

@@ -8,7 +8,7 @@ use agentelegraph::core::AckStatus;
 use agentelegraph::protocol::http::{AckMessageParams, AckMessageResponse};
 
 use super::credentials::resolve_credentials_from_env;
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{BrokerCliContext, emit_broker_envelope, open_broker_client, report_client_error};
 
 /// Parsed arguments for `agentelegraph ack`.
 #[derive(Debug, Clone)]
@@ -38,7 +38,7 @@ pub fn format_ack_response(resp: &AckMessageResponse) -> String {
 }
 
 pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, args: &AckCliArgs) -> ExitCode {
-    let BrokerCliContext { client, .. } = match open_broker_client(config_path, flags) {
+    let BrokerCliContext { effective, client } = match open_broker_client(config_path, flags) {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
@@ -57,35 +57,14 @@ pub async fn run(config_path: Option<&Path>, flags: &FlagOverrides, args: &AckCl
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("ack error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("ack error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
-            println!("{}", format_ack_response(payload));
-        }
-        (false, Err(api_err)) => {
-            eprintln!("ack error (HTTP {}): {}", resp.status_code, api_err.error);
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    emit_broker_envelope(
+        &resp,
+        "ack",
+        args.json,
+        &effective.config.display,
+        None,
+        format_ack_response,
+    )
 }
 
 #[cfg(test)]

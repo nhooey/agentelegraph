@@ -100,6 +100,17 @@ impl BrokerService {
             .await
     }
 
+    /// HTTP variant of [`Self::send_message_with_cancel`] that preserves structured `body`
+    /// on synchronous `wait_reply_seconds` replies even for `echo_rendered` vendors (such as `codex`).
+    pub async fn send_message_http(
+        &self,
+        params: SendMessageParams,
+        cancel: CancellationToken,
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
+        self.send_message_inner(params, None, cancel, None, true)
+            .await
+    }
+
     /// Sends a message with an explicit [`CancellationToken`] and optional owning `Mcp-Session-Id`
     /// for any scoped `wait_reply_seconds` waiter.
     pub async fn send_message_with_cancel_and_owner(
@@ -108,6 +119,18 @@ impl BrokerService {
         bound_session: Option<&(SessionId, u64)>,
         cancel: CancellationToken,
         mcp_session_id: Option<&str>,
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
+        self.send_message_inner(params, bound_session, cancel, mcp_session_id, false)
+            .await
+    }
+
+    async fn send_message_inner(
+        &self,
+        params: SendMessageParams,
+        bound_session: Option<&(SessionId, u64)>,
+        cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
+        preserve_reply_body: bool,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let from_session = self
             .resolve_authorized_session(
@@ -161,6 +184,7 @@ impl BrokerService {
                     },
                     cancel,
                     mcp_session_id,
+                    preserve_reply_body,
                 )
                 .await
             }
@@ -194,6 +218,7 @@ impl BrokerService {
         request: SendSingleRequest,
         cancel: CancellationToken,
         mcp_session_id: Option<&str>,
+        preserve_reply_body: bool,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let SendSingleRequest {
             from_session,
@@ -511,11 +536,12 @@ impl BrokerService {
                         Some(out) => format!("{out}\n\n{reply_card}"),
                         None => reply_card,
                     };
-                    (
-                        Some(WaitMessageItem::metadata_only(reply_record)),
-                        false,
-                        Some(combined),
-                    )
+                    let item = if preserve_reply_body {
+                        WaitMessageItem::with_body(reply_record)
+                    } else {
+                        WaitMessageItem::metadata_only(reply_record)
+                    };
+                    (Some(item), false, Some(combined))
                 } else {
                     (Some(WaitMessageItem::with_body(reply_record)), false, None)
                 }

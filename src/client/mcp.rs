@@ -68,11 +68,21 @@ pub fn parse_mcp_response_body(
 
     if is_sse {
         let events = parse_sse_data_lines(stripped);
-        let Some(last) = events.into_iter().last() else {
+        let selected = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event
+                    .as_object()
+                    .is_some_and(|obj| obj.contains_key("result") || obj.contains_key("error"))
+            })
+            .cloned()
+            .or_else(|| events.into_iter().last());
+        let Some(frame) = selected else {
             let preview: String = stripped.chars().take(200).collect();
             return Err(format!("no JSON-RPC data frame in SSE body: {preview:?}"));
         };
-        return match last {
+        return match frame {
             Value::Object(map) => Ok(Some(map)),
             other @ (Value::Null
             | Value::Bool(_)
@@ -688,6 +698,32 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"step\":2}}\n";
                 .unwrap()
                 .unwrap();
         assert_eq!(sse_without_header["result"]["tools"], json!([]));
+
+        // Trailing server notification after a JSON-RPC result or error must not clobber the response.
+        let trailing_notif = "\
+event: message\n\
+data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\
+\n\
+event: message\n\
+data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\
+\n\
+event: message\n\
+data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\"}}\n\n";
+        let selected_result = parse_mcp_response_body(trailing_notif, "text/event-stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected_result["id"], 7);
+        assert_eq!(selected_result["result"]["ok"], true);
+
+        let trailing_after_err = "\
+data: {\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32602,\"message\":\"bad args\"}}\n\
+\n\
+data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\"}\n\n";
+        let selected_err = parse_mcp_response_body(trailing_after_err, "text/event-stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected_err["id"], 8);
+        assert_eq!(selected_err["error"]["code"], -32602);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod query_params;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,7 +20,7 @@ use crate::core::{
 pub use self::catalog::tool_definitions;
 pub use self::query_params::{QueryParams, QueryParamsError};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RegisterParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -47,7 +48,27 @@ pub struct RegisterParams {
     pub include_recent_messages: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for RegisterParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterParams")
+            .field("session_id", &self.session_id)
+            .field("vendor", &self.vendor)
+            .field("workspace", &self.workspace)
+            .field("description", &self.description)
+            .field("conversation_id", &self.conversation_id)
+            .field("metadata", &self.metadata)
+            .field("supports_claude_channel", &self.supports_claude_channel)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("mode", &self.mode)
+            .field("include_recent_messages", &self.include_recent_messages)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterResponse {
     pub session: SessionRecord,
     pub session_secret: String,
@@ -63,6 +84,24 @@ pub struct RegisterResponse {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_messages: Option<Vec<MessageRecord>>,
+}
+
+impl fmt::Debug for RegisterResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterResponse")
+            .field("session", &self.session)
+            .field("session_secret", &"<redacted>")
+            .field("created", &self.created)
+            .field("mode", &self.mode)
+            .field("echo_rendered", &self.echo_rendered)
+            .field("rendered", &self.rendered)
+            .field("echo_inbound_rendered", &self.echo_inbound_rendered)
+            .field("unread_count", &self.unread_count)
+            .field("active_peers", &self.active_peers)
+            .field("duration_ms", &self.duration_ms)
+            .field("recent_messages", &self.recent_messages)
+            .finish()
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -91,7 +130,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
@@ -124,6 +163,34 @@ pub struct SendMessageParams {
     /// Unread alert secs (0=off)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_if_unread_after_seconds: Option<u64>,
+}
+
+impl fmt::Debug for SendMessageParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendMessageParams")
+            .field("from_session", &self.from_session)
+            .field("to_session", &self.to_session)
+            .field("to_filter", &self.to_filter)
+            .field("max_recipients", &self.max_recipients)
+            .field("min_recipients", &self.min_recipients)
+            .field("dry_run", &self.dry_run)
+            .field("body", &self.body)
+            .field("thread_id", &self.thread_id)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("metadata", &self.metadata)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("wait_reply_seconds", &self.wait_reply_seconds)
+            .field("require_ack", &self.require_ack)
+            .field("ack_timeout_seconds", &self.ack_timeout_seconds)
+            .field(
+                "notify_if_unread_after_seconds",
+                &self.notify_if_unread_after_seconds,
+            )
+            .finish()
+    }
 }
 
 const fn is_zero_u32(value: &u32) -> bool {
@@ -301,13 +368,26 @@ pub struct SendMessageResponse {
     pub rendered: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RevokeMessageParams {
     pub message_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+}
+
+impl fmt::Debug for RevokeMessageParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokeMessageParams")
+            .field("message_id", &self.message_id)
+            .field("from_session", &self.from_session)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +398,7 @@ pub struct RevokeMessageResponse {
     pub rendered: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AckMessageParams {
     pub message_id: i64,
     /// accepted|started|finished|failed
@@ -332,12 +412,27 @@ pub struct AckMessageParams {
     pub session_secret: Option<String>,
 }
 
+impl fmt::Debug for AckMessageParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AckMessageParams")
+            .field("message_id", &self.message_id)
+            .field("status", &self.status)
+            .field("note", &self.note)
+            .field("session_id", &self.session_id)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckMessageResponse {
     pub message: MessageRecord,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaitForMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -354,6 +449,23 @@ pub struct WaitForMessageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub mode: Option<RegisterMode>,
+}
+
+impl fmt::Debug for WaitForMessageParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitForMessageParams")
+            .field("session_id", &self.session_id)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("vendor", &self.vendor)
+            .field("workspace", &self.workspace)
+            .field("description", &self.description)
+            .field("mode", &self.mode)
+            .finish()
+    }
 }
 
 /// Wire representation of an inbound message in [`WaitForMessageResponse`].
@@ -505,7 +617,7 @@ impl<'de> Deserialize<'de> for WaitMessageItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitForMessageResponse {
     pub messages: Vec<WaitMessageItem>,
     pub timed_out: bool,
@@ -518,4 +630,21 @@ pub struct WaitForMessageResponse {
     pub rendered: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+}
+
+impl fmt::Debug for WaitForMessageResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaitForMessageResponse")
+            .field("messages", &self.messages)
+            .field("timed_out", &self.timed_out)
+            .field("cancelled", &self.cancelled)
+            .field("broker_restarting", &self.broker_restarting)
+            .field("echo_rendered", &self.echo_rendered)
+            .field("rendered", &self.rendered)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }

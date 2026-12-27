@@ -1,5 +1,5 @@
 ---
-source: src/protocol/mcp.rs
+source: src/protocol/mcp/tests.rs
 expression: tools
 ---
 [
@@ -66,6 +66,9 @@ expression: tools
           },
           "type": "array"
         },
+        "caller_session": {
+          "type": "string"
+        },
         "conversation_id": {
           "type": "string"
         },
@@ -75,8 +78,20 @@ expression: tools
         "created_before_ms": {
           "type": "integer"
         },
+        "delivered_after_ms": {
+          "type": "integer"
+        },
+        "delivered_before_ms": {
+          "type": "integer"
+        },
         "exclude_self": {
           "type": "boolean"
+        },
+        "exclude_sessions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "from_session": {
           "type": "string"
@@ -86,6 +101,9 @@ expression: tools
         },
         "include_body": {
           "type": "boolean"
+        },
+        "last_seen_within_seconds": {
+          "type": "integer"
         },
         "limit": {
           "type": "integer"
@@ -102,11 +120,29 @@ expression: tools
           },
           "type": "array"
         },
+        "peer": {
+          "type": "string"
+        },
+        "recipient_status": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sender_status": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "session_id": {
           "type": "string"
         },
         "session_secret": {
           "type": "string"
+        },
+        "since_id": {
+          "type": "integer"
         },
         "sort": {
           "type": "string"

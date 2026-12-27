@@ -1,5 +1,7 @@
 //! Typed HTTP DTOs shared between the broker server and local HTTP clients.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::core::{AckStatus, DomainError, MessageRecord, SessionId};
@@ -41,7 +43,7 @@ pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
 pub const HEADER_ADMIN_TOKEN: &str = "x-agentelegraph-admin-token";
 
 /// Request payload for `POST /messages/{id}/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMessageStatusRequest {
     pub status: AckStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +52,20 @@ pub struct UpdateMessageStatusRequest {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+}
+
+impl fmt::Debug for UpdateMessageStatusRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateMessageStatusRequest")
+            .field("status", &self.status)
+            .field("note", &self.note)
+            .field("session_id", &self.session_id)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Response payload for `GET /messages/{id}`.
@@ -127,7 +143,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// Request payload for `POST /waiters/cancel`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelWaitersRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -137,6 +153,20 @@ pub struct CancelWaitersRequest {
     pub all: Option<bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clean_exit: bool,
+}
+
+impl fmt::Debug for CancelWaitersRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelWaitersRequest")
+            .field("session_id", &self.session_id)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("all", &self.all)
+            .field("clean_exit", &self.clean_exit)
+            .finish()
+    }
 }
 
 impl From<&CancelTarget> for CancelWaitersRequest {
@@ -562,5 +592,34 @@ mod tests {
             serde_json::from_value::<CommandEnvelope<QueryResponse>>(aware_json).unwrap(),
             aware_envelope
         );
+    }
+
+    #[test]
+    fn http_secret_bearing_dtos_redact_session_secret_in_debug() {
+        let secret = "http-secret-do-not-leak-777";
+        let update_dbg = format!(
+            "{:?}",
+            UpdateMessageStatusRequest {
+                status: AckStatus::Accepted,
+                note: None,
+                session_id: Some("hank".to_owned()),
+                session_secret: Some(secret.to_owned()),
+            }
+        );
+        let cancel_dbg = format!(
+            "{:?}",
+            CancelWaitersRequest {
+                session_id: Some("hank".to_owned()),
+                session_secret: Some(secret.to_owned()),
+                ..CancelWaitersRequest::default()
+            }
+        );
+        for rendered in [update_dbg, cancel_dbg] {
+            assert!(!rendered.contains(secret), "leaked secret: {rendered}");
+            assert!(
+                rendered.contains("<redacted>"),
+                "missing redaction: {rendered}"
+            );
+        }
     }
 }

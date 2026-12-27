@@ -7,7 +7,9 @@ use agentelegraph::protocol::http::CancelTarget;
 use agentelegraph::server::resolve_admin_token;
 
 use super::credentials::resolve_credentials_from_env;
-use super::{BrokerCliContext, open_broker_client, report_client_error};
+use super::{
+    BrokerCliContext, EmitOptions, emit_broker_response, open_broker_client, report_client_error,
+};
 
 const ENV_ADMIN_TOKEN: &str = "AGENTELEGRAPH_ADMIN_TOKEN";
 
@@ -67,36 +69,15 @@ pub async fn run(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (json_output, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("cancel-waiter error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
+    emit_broker_response(
+        &resp,
+        &EmitOptions {
+            command: "cancel-waiter",
+            json: json_output,
+            display: None,
+            awareness: None,
+            error_hint: None,
         },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("cancel-waiter error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
-            println!("Cancelled {} parked wait listener(s).", payload.cancelled);
-        }
-        (false, Err(api_err)) => {
-            eprintln!(
-                "cancel-waiter error (HTTP {}): {}",
-                resp.status_code, api_err.error
-            );
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+        |payload| format!("Cancelled {} parked wait listener(s).", payload.cancelled),
+    )
 }

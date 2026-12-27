@@ -26,13 +26,22 @@ struct CompactQuerySchema {
     #[serde(default)]
     status: Vec<String>,
     exclude_self: Option<bool>,
+    #[serde(default)]
+    exclude_sessions: Vec<String>,
     ttl_seconds: Option<u64>,
+    last_seen_within_seconds: Option<u64>,
     from_session: Option<String>,
     to_session: Option<String>,
+    peer: Option<String>,
     thread_id: Option<String>,
+    since_id: Option<i64>,
     /// pending|delivered|revoked
     #[serde(default)]
     state: Vec<String>,
+    #[serde(default)]
+    sender_status: Vec<String>,
+    #[serde(default)]
+    recipient_status: Vec<String>,
     #[serde(default)]
     ack_state: Vec<String>,
     ack_expired: Option<bool>,
@@ -40,10 +49,13 @@ struct CompactQuerySchema {
     max_age_seconds: Option<u64>,
     created_after_ms: Option<i64>,
     created_before_ms: Option<i64>,
+    delivered_after_ms: Option<i64>,
+    delivered_before_ms: Option<i64>,
     group_by: Option<String>,
     sort: Option<String>,
     limit: Option<usize>,
     include_body: Option<bool>,
+    caller_session: Option<String>,
     session_secret: Option<String>,
 }
 

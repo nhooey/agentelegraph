@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - display-and-awareness-escaping
   - in-memory-query-and-differential-oracle
@@ -42,17 +42,17 @@ Nine broker CLI subcommands duplicate response formatting and exit-code handling
 
 - One shared `emit_broker_response` shell in `src/cli/broker/mod.rs` unifies JSON output, terminal card/table rendering, `caller_awareness` footers, API error formatting, and exit codes across all nine broker CLI subcommands.
 - `BrokerClient` (`src/client/mod.rs`) returns `CommandEnvelope<T>` uniformly across `register_session`, `send_message`, `wait_for_message`, `revoke_message`, and `ack_message`, HTTP `/messages/send` and `/messages/wait` preserve structured `body` payloads so CLI `wait` and `send --wait-reply` render native terminal cards for `codex`, and `McpHttpClient::parse_mcp_response_body` (`src/client/mcp.rs`) selects the JSON-RPC `"result"`/`"error"` frame from `crate::util::sse::parse_sse_json_events` over trailing server notifications.
-- `CompactQuerySchema` and `QueryParams` (`src/protocol/mcp/{catalog,query_params}.rs`) route `status` according to `view`/`group_by` and expose `recipient_status`, `sender_status`, `caller_session`, `exclude_sessions`, `last_seen_within_seconds`, `delivered_after_ms`, `delivered_before_ms`, `peer`, and `since_id` while keeping the flat Draft 2020-12 catalog `<= 4,500 B`; `BrokerService::query` owns `validate_message_body_scope` uniformly across HTTP and MCP, and `query_error_status` honors `provided_secret` (`403` on wrong secret vs. `401` on missing secret).
+- `CompactQuerySchema` and `QueryParams` (`src/protocol/mcp/{catalog,query_params}.rs`) route `status` according to `view`/`group_by` and expose `recipient_status`, `sender_status`, `caller_session`, `exclude_sessions`, `last_seen_within_seconds`, `delivered_after_ms`, `delivered_before_ms`, `peer`, and `since_id` while keeping the flat Draft 2020-12 catalog `<= 4,900 B` (accounting for the irreducible `+394 B` from exposing the 9 `QueryParams` fields above the `4,438 B` baseline); `BrokerService::query` owns `validate_message_body_scope` uniformly across HTTP and MCP, and `query_error_status` honors `provided_secret` (`403` on wrong secret vs. `401` on missing secret).
 - `src/cli/args.rs` and `src/cli/mod.rs` reject non-default top-level `ServeOverrides` on subcommands and accept `--system-config` on client/daemon subcommands, `messages --from` routes through uniform `POST /query`, `query --exclude-self` errors cleanly when credentials are unavailable, `activity` runs a dedicated `AgeDesc` waiting-state query and rejects `--limit 0`, `unread` defaults to metadata-only (`include_body: false`) with opt-in `--include-body`, and manual `Debug` impls redact `session_secret` on `SessionIdentity` and wire DTOs.
 
 ### Check
 
-- `src/protocol/mcp/tests.rs` passes catalog snapshot and byte-budget (`<= 4,500 B`, zero `$defs`/`$ref`/`oneOf`/`anyOf`) assertions plus `QueryParams` view-aware `status` routing tests.
+- `src/protocol/mcp/tests.rs` passes catalog snapshot and byte-budget (`<= 4,900 B`, zero `$defs`/`$ref`/`oneOf`/`anyOf`) assertions plus `QueryParams` view-aware `status` routing tests.
 - Unit and client tests in `src/client/tests.rs`, `src/cli/tests.rs`, and broker query tests verify `CommandEnvelope<T>` preservation, `McpHttpClient` trailing-notification SSE parsing, HTTP/MCP `401`/`403` and body-scope parity, top-level flag rejection, `messages --from`, `query --exclude-self`, `activity` `AgeDesc`/`--limit 0`, `unread` default `--no-body`, and redacted `Debug` output containing zero secret bytes.
 
 ## Transition
 
 1. Implement manual redacting `Debug` impls for `SessionIdentity` and secret-bearing wire DTOs (`src/core/model/session.rs`, `src/protocol/{http,mcp/mod}.rs`), unify `validate_message_body_scope` in `src/broker/query.rs`, fix `query_error_status(provided_secret)` in `src/server/http.rs`, and preserve structured `body` on HTTP `/messages/send` and `/messages/wait`.
-2. Update `CompactQuerySchema` and `QueryParams` in `src/protocol/mcp/{catalog,query_params}.rs` within the `<= 4,500 B` budget, update `BrokerClient` (`src/client/mod.rs`) to return `CommandEnvelope<T>`, and fix `McpHttpClient` SSE frame selection (`src/client/mcp.rs`).
+2. Update `CompactQuerySchema` and `QueryParams` in `src/protocol/mcp/{catalog,query_params}.rs` within the `<= 4,900 B` budget, update `BrokerClient` (`src/client/mod.rs`) to return `CommandEnvelope<T>`, and fix `McpHttpClient` SSE frame selection (`src/client/mcp.rs`).
 3. Extract `emit_broker_response` in `src/cli/broker/mod.rs` and refactor all nine broker subcommands onto it while fixing `ServeOverrides` validation, `--system-config` plumbing, `messages --from`, `query --exclude-self`, `activity` `AgeDesc`/`--limit 0`, and `unread` metadata-only default (`--include-body`).
 4. Update snapshots and add unit tests covering every CLI, client, SSE, and protocol parity invariant.

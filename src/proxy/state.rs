@@ -333,7 +333,7 @@ impl DownstreamInitState {
 
 /// Observed broker session identity cached by the proxy for transparent re-binding
 /// and re-registration across broker restarts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub session_id: Option<String>,
     pub vendor: Option<String>,
@@ -342,6 +342,23 @@ pub struct SessionIdentity {
     pub mode: Option<String>,
     pub supports_claude_channel: Option<bool>,
     pub session_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SessionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionIdentity")
+            .field("session_id", &self.session_id)
+            .field("vendor", &self.vendor)
+            .field("workspace", &self.workspace)
+            .field("description", &self.description)
+            .field("mode", &self.mode)
+            .field("supports_claude_channel", &self.supports_claude_channel)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SessionIdentity {
@@ -1199,6 +1216,11 @@ mod tests {
             bound.apply_tool_credentials("query", &json!({"view": "sessions"}), None, None);
         assert_eq!(omitted["caller_session"], "codex-1");
         assert_eq!(omitted["session_secret"], "sec-codex-1");
+
+        // Manual Debug impl redacts session_secret so no secret bytes appear in logs.
+        let dbg = format!("{bound:?}");
+        assert!(!dbg.contains("sec-codex-1"), "Debug leaked secret: {dbg}");
+        assert!(dbg.contains("<redacted>"), "Debug missing redaction: {dbg}");
     }
 
     #[test]

@@ -103,6 +103,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -132,6 +133,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     clock.set(TimestampMs::new(t_final - 595_000).unwrap());
@@ -157,6 +159,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     clock.set(TimestampMs::new(t_final - 585_000).unwrap());
@@ -195,6 +198,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     let m_finished = http
@@ -212,6 +216,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -261,6 +266,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
 
@@ -279,6 +285,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     let m_revoked = http
@@ -293,6 +300,7 @@ async fn e2e_activity_http_and_cli_multi_pair_waits_expiry_and_zero_body_leak() 
         .unwrap()
         .body
         .unwrap()
+        .data
         .message
         .unwrap();
     http.revoke_message(&RevokeMessageParams {

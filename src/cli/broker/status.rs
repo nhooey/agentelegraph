@@ -7,7 +7,10 @@ use agentelegraph::config::FlagOverrides;
 use agentelegraph::protocol::http::MessageStatusResponse;
 
 use super::credentials::resolve_credentials_from_env;
-use super::{BrokerCliContext, open_broker_client_with_timeout, report_client_error};
+use super::{
+    BrokerCliContext, EmitOptions, emit_broker_response, open_broker_client_with_timeout,
+    report_client_error,
+};
 
 /// Parsed arguments for `agentelegraph status`.
 #[derive(Debug, Clone, Default)]
@@ -143,38 +146,17 @@ async fn run_message_status(
         Err(err) => return report_client_error(&err),
     };
 
-    let success = resp.is_success();
-    match (args.json, &resp.body) {
-        (true, Ok(payload)) => match serde_json::to_string_pretty(payload) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("status error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
+    emit_broker_response(
+        &resp,
+        &EmitOptions {
+            command: "status",
+            json: args.json,
+            display: None,
+            awareness: None,
+            error_hint: None,
         },
-        (true, Err(api_err)) => match serde_json::to_string_pretty(api_err) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("status error: failed to format JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        (false, Ok(payload)) => {
-            println!("{}", format_message_status(payload));
-        }
-        (false, Err(api_err)) => {
-            eprintln!(
-                "status error (HTTP {}): {}",
-                resp.status_code, api_err.error
-            );
-        }
-    }
-
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+        format_message_status,
+    )
 }
 
 #[cfg(test)]
