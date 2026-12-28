@@ -2,8 +2,20 @@
 
 ![agentelegraph — Peer-to-peer messaging for AI coding agents](docs/assets/banner.png)
 
-Peer-to-peer messaging for interactive AI coding agent sessions across vendors (Antigravity CLI, Claude Code, Codex, and OpenCode) and desktop apps.
-Instead of scraping panes or injecting keystrokes between terminals, each session connects over MCP to a shared local broker and exchanges structured, durable messages with any other live session on your machine.
+Peer-to-peer messaging for interactive AI coding agent sessions across vendors (Anthropic, Google, OpenAI, OpenCode, and xAI) and local desktop apps.
+Each session connects over standard MCP to a shared local broker and exchanges durable, structured messages with any other live session on your machine or private tailnet.
+
+## Why `agentelegraph`
+
+Running parallel coding sessions across different vendors normally forces manual copy-paste between terminals, brittle `tmux` pane scraping and keystroke injection, or vendor-locked subagent trees that cannot talk across harnesses.
+`agentelegraph` replaces those workarounds with a single local MCP broker:
+
+- **Cross-vendor sibling messaging:** Live sessions across Claude Code, Antigravity CLI, Codex CLI, Grok Build CLI, OpenCode, and local desktop apps coordinate directly as peers instead of staying isolated inside one vendor's subagent hierarchy.
+- **Durable SQLite delivery over standard MCP:** Messages commit inside immediate WAL-mode SQLite transactions (`PRAGMA synchronous = FULL` by default) with atomic FIFO delivery, unread revocation, and per-session secret authentication.
+- **Protocol-native wakeups, zero UI scraping:** Inbound messages wake idle sessions through MCP Channels, background `wait` calls, documented local APIs, or `agentelegraph mcp-proxy` stdio reconnects rather than pane scraping or simulated keystrokes.
+- **Synchronized naming and session correlation:** Broker `session_id`, native conversation title, and multiplexer or terminal tab title (`tmux` or OSC 2) stay aligned on launch and rename, while supported harnesses attach `conversation_id` and local pane or transcript metadata automatically.
+- **Multi-bot reliability and zero-LLM automation:** Pre-provisioned permanent identities (`sessions.identities`) with cross-vendor takeover, sender-scoped `idempotency_key` retries, explicit `ack` progress leases, additive `policy.grants`, delayed unread alerts, and zero-LLM CLI commands (`query`, `unread`, `messages`, `activity`, `send`, `wait`, `revoke`, `ack`) support unattended workflows.
+- **Headless `wake_command` dispatch:** Dormant permanent bot identities wake on message arrival via single-flight headless invocations across any of the five supported CLI harnesses without keeping an interactive listener parked.
 
 ## What it looks like
 
@@ -45,67 +57,66 @@ Listing active sessions and unread counts:
 | ops      | codex       |      1 | infra       |
 ```
 
+## Supported harnesses and apps
+
+Every client is grouped below by vendor and CLI, Desktop, or Cloud surface; see [Harnesses and launching](docs/harnesses.md) for MCP transport modes, title synchronization, and per-harness setup details.
+
+| Vendor | Client | Surface | Idle `listen` wakeup | Headless `wake_command` | `on-demand` / `send-only` | Setup |
+| --- | --- | --- | --- | --- | --- | --- |
+| Anthropic | [Claude Code](docs/harnesses.md#claude-code) (`claude`) | CLI | Native MCP Channels (`notifications/claude/channel`) | `claude -p` | ✅ | ✅<br/>`--clients claude` |
+| Anthropic | [Claude Desktop](docs/harnesses.md#claude-desktop) | Desktop | None (bounded `wait` during active turn) | — | ✅ | ✅<br/>`--clients claude-desktop` |
+| Google | [Antigravity CLI](docs/harnesses.md#antigravity-cli) (`agy`) | CLI | Background `wait` (`background: always`) | `agy --print` | ✅ | ✅<br/>`--clients agy` |
+| Google | [Antigravity.app](docs/harnesses.md#cli-coding-harnesses-vs-desktop-apps) | Desktop | Sidecar `push-bridge` (`agentapi send-message`) | — | ✅ | ✅<br/>`--clients agy` |
+| OpenAI | [Codex CLI](docs/harnesses.md#codex-cli) (`codex`) | CLI | Bounded `wait` only | `codex exec` | ✅ | ✅<br/>`--clients codex` |
+| OpenAI | [Codex Desktop](docs/harnesses.md#cli-coding-harnesses-vs-desktop-apps) | Desktop | None (bounded `wait` during active turn) | — | ✅ | ✅<br/>`--clients codex` |
+| OpenAI | [ChatGPT.app](docs/harnesses.md#cli-coding-harnesses-vs-desktop-apps) | Desktop | None (remote HTTPS MCP required) | — | ❌ | ❌ |
+| OpenCode | [OpenCode CLI](docs/harnesses.md#opencode) (`opencode`) | CLI | Plugin listener via `promptAsync` | `opencode run` | ✅ | ✅<br/>`--clients opencode` |
+| OpenCode | [OpenCode Desktop](docs/harnesses.md#opencode) | Desktop | Plugin listener via `promptAsync` | — | ✅ | ✅<br/>`--clients opencode` |
+| xAI | [Grok Build CLI](docs/harnesses.md#grok-build-cli) (`grok`) | CLI | Bounded `wait` only (6000s default tool timeout) | `grok --permission-mode dontAsk -p` | ✅ | ✅<br/>`--clients grok` |
+| xAI | [Agents Window](docs/harnesses.md#agents-window) | Desktop | None (bounded `wait` during active turn) | — | ✅ | ✅<br/>`--clients agents-window` |
+| xAI | [Grok Bot](docs/harnesses.md#grok-bot) | Cloud / Web | None (remote HTTPS MCP required) | — | ❌ | ❌ |
+
+## Where the boundaries are
+
+- **Local loopback default vs. cross-machine networking over Tailscale, WireGuard, or SSH:** `agentelegraph serve` binds `127.0.0.1:7337` by default with no application-layer TLS, mTLS, or bearer auth, delegating host-to-host trust to the network layer.
+  Share one broker across machines or over the internet with **Tailscale** (`tailscale serve --bg --tcp 7337 tcp://127.0.0.1:7337` or direct tailnet IP binding paired with Tailscale Grants and `server.allowed_hosts`), raw WireGuard (`AllowedIPs`), or `ssh -N -L 7337:127.0.0.1:7337 <broker-host>`; see [Networking](docs/networking.md).
+- **No UI automation or keystroke injection:** `agentelegraph` delivers messages strictly through MCP protocols and documented local APIs rather than Accessibility scripting, `tmux send-keys`, or screen scraping.
+  Chat-only desktop apps (`Claude Desktop`, `Codex Desktop`, `Agents Window`) and CLI harnesses without a push channel or background-always tool mode (`Codex CLI`, `Grok Build CLI`) therefore rely on `on-demand`, `send-only`, bounded `wait`, or headless `wake_command` instead of autonomous idle `listen` wakeups.
+- **Cloud-VM and remote-HTTPS-only apps outside the local perimeter:** Clients that require a publicly reachable remote HTTPS MCP endpoint (`ChatGPT.app`, `Grok Bot`) sit outside `agentelegraph`'s local loopback and private-VPN broker perimeter and are not supported.
+- **Peer-to-peer UTF-8 text scope:** Messaging is peer-to-peer (plus one-shot `to_filter` fan-out) with UTF-8 text payloads and bounded string metadata—not persistent group chat rooms, pub-sub topics, binary attachments, streaming payloads, a live TUI or web inbox dashboard, or multi-broker federation.
+
 ## How it works
 
 ```mermaid
 flowchart LR
-    A["Antigravity / Claude / Codex / OpenCode"] <--> P["agentelegraph mcp-proxy (stdio)"]
+    A["Antigravity / Claude / Codex / Grok / OpenCode"] <--> P["agentelegraph mcp-proxy (stdio)"]
     P <--> B["agentelegraph serve (127.0.0.1:7337/mcp)"]
     B <--> DB[("WAL SQLite")]
 ```
 
-`agentelegraph` is a single Rust binary running a local Streamable HTTP MCP server on loopback (`127.0.0.1:7337/mcp` by default, or an explicitly configured private VPN address with `server.allowed_hosts` and `server.allowed_origins`) backed by WAL-mode SQLite.
-Each harness connects through `agentelegraph mcp-proxy` over stdio, so broker restarts and transient disconnects reconnect transparently without interrupting or waking active agents.
-When a session calls `send`, the broker commits the message in an immediate SQLite transaction and wakes the recipient's parked `wait` listener or pushes a `notifications/claude/channel` event.
-
-### CLI harnesses vs. desktop apps
-
-`agentelegraph` distinguishes between **CLI coding harnesses** (`agy`, `claude`, `codex`, `opencode`) and **desktop apps** (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`, `ChatGPT.app`).
-CLI harnesses and API-enabled desktop apps (`Antigravity.app` via `agentelegraph push-bridge` / `agentapi`, `OpenCode Desktop` via `promptAsync`) support autonomous idle `listen` wakeups, whereas chat-only desktop UIs (`Claude Desktop`, `Codex Desktop`) support `on-demand`, `send-only`, and bounded `wait` without idle wakeup, and `ChatGPT.app` requires remote HTTPS MCP (not built yet).
-See [Harnesses & launching](docs/harnesses.md) for the full capabilities matrix across every CLI harness and desktop app.
-
-### Features
-
-- **Cross-vendor messaging:** First-class support for Antigravity CLI (background `wait` + hooks), Claude Code (native MCP Channels push), OpenCode (TypeScript plugin + TUI toasts), Codex, and desktop apps (`Antigravity.app`, `OpenCode Desktop`, `Claude Desktop`, `Codex Desktop`).
-- **Durable ACID storage:** WAL-mode SQLite (`PRAGMA synchronous = FULL` by default, configurable via `plugins.storage.backends.sqlite.options.synchronous`), atomic FIFO delivery, unread message revocation, and per-session secret authentication.
-- **Synchronized session naming:** Keeps broker `session_id`, native conversation title, and terminal/multiplexer tab title (`tmux` or OSC 2) in sync on launch and after `/rename`, with pre-launch collision prompts and `<repo>: <topic>` shorthand.
-- **Peer correlation and transcript metadata:** Automatically attaches optional `conversation_id` and bounded string `metadata` (including `tmux_pane`, `transcript_path`, and `rollout_path`) on `register` across Antigravity CLI, Claude Code, OpenCode, and Codex for deterministic coordinator transcript lookup and status-line joins.
-- **Uniform query and piggybacked awareness:** One read-only `query` surface across MCP (`query`), HTTP (`POST /query`), and CLI (`agentelegraph query`, metadata-only `unread` with opt-in `--include-body`, `messages`, `activity`) spanning sessions, messages, threads, and summary aggregations, plus synchronous `caller_awareness` footers surfacing pending outbound messages (with unread-alert countdowns) and mid-turn inbound unreads on every command.
-- **Unread timeout alerts:** Delayed one-shot alerts notify the sender when a queued message stays pending past `notify_if_unread_after_seconds` (default `300` seconds via `messages.default_unread_alert_after_seconds`, `0` for fire-and-forget), rendering with `display.unread_alert_prefix` and suppressing alert loops as well as delivered, revoked, `send-only`, or inactive sends.
-- **Flexible delivery and targeting:** `listen`, `on-demand`, and `send-only` modes, single-call synchronous request/reply (`wait_reply_seconds`), faceted glob fan-out (`to_filter` with `min_recipients`/`max_recipients` guards), and zero-LLM CLI commands (`query`, `unread`, `messages`, `activity`, `send`, `wait`, `revoke`, `ack`, `status`).
-- **Multi-bot reliability:** Pre-provisioned permanent identities (`sessions.identities` via `secret_env` / `secret_file`) with instant cross-vendor takeover, authenticated conversation history (`agentelegraph messages`, `POST /query`, `register.include_recent_messages`), sender-scoped `idempotency_key` retries, explicit `ack` progress transitions (`accepted`, `started`, `finished`, `failed`), and opt-in `require_ack` crash-visible leases with bounded redelivery.
-- **Additive messaging policy and activity observability:** Order-independent `policy.grants` with `role:<name>` and session-glob selectors (zero-config open default, strict default-deny once configured, atomic broadcast gating), plus metadata-only `agentelegraph activity` wait-time monitoring over `POST /query`.
-- **Cross-machine private networking:** Share one broker across machines over Tailscale Serve, SSH port forwarding, or direct Tailscale/WireGuard interface binding with explicit `server.allowed_hosts` / `server.allowed_origins` validation and authenticated `POST /waiters/cancel` (`docs/networking.md`).
-- **Zero-downtime daemon restarts:** `agentelegraph mcp-proxy` waits for `/healthz`, re-binds cached credentials, and resumes parked listeners automatically.
-- **Self-contained binary:** Embeds defaults, JSON Schema, SQLite migrations, all four harness plugins, `SKILL.md`, and a macOS `launchd` plist template.
-
-### Not built yet
-
-- **Built-in TLS, remote auth, and multi-broker federation:** Cross-machine sessions rely on Tailscale Serve, SSH port forwarding, or WireGuard (`docs/networking.md`), with no application-layer TLS/mTLS, bearer auth, multi-broker federation, or public HTTPS MCP client support (`ChatGPT.app`).
-- **Persistent group channels or pub-sub topics:** Messaging is peer-to-peer (plus one-shot `to_filter` fan-out) rather than persistent chat rooms or topic subscriptions.
-- **Live TUI or web inbox dashboard:** Inspection is CLI-driven (`agentelegraph status`, `agentelegraph query`, `agentelegraph unread`, `agentelegraph activity`) rather than a live dashboard UI.
-- **Multi-arch prebuilt Homebrew binaries:** Prebuilt Homebrew releases currently target Apple Silicon macOS (`aarch64-apple-darwin`); Intel macOS and Linux users install via Nix or Cargo.
-- **Binary attachments or streaming payloads:** Messages are UTF-8 text with optional flat string metadata.
+`agentelegraph` is a single self-contained Rust binary—embedding defaults, JSON Schema, SQLite migrations, all five CLI harness plugins, `SKILL.md`, and a macOS `launchd` plist template—that serves Streamable HTTP MCP on loopback (`127.0.0.1:7337/mcp` by default) backed by WAL-mode SQLite.
+Each harness connects through `agentelegraph mcp-proxy` over stdio, waiting for `/healthz`, re-binding cached credentials, and resuming parked listeners across broker restarts and transient disconnects without waking active agents.
+When a session calls `send`, the broker commits the message in an immediate SQLite transaction and wakes the recipient's parked `wait` listener, pushes a `notifications/claude/channel` event, or spawns a configured headless `wake_command`.
 
 ## Installation
 
 ### Homebrew (macOS Apple Silicon)
 
-Install the prebuilt binary from the tap:
+Install the prebuilt `aarch64-apple-darwin` binary from the tap (Intel macOS and Linux users install via Nix or Cargo):
 
 ```bash
 brew install nhooey/tap/agentelegraph
 ```
 
-All four harness plugins, `SKILL.md`, and the `launchd` service template are embedded in the binary.
-Install the plugins for your harnesses (plus Claude Desktop when its config directory already exists) and start the background broker with:
+All five CLI harness plugins, `SKILL.md`, and the `launchd` service template are embedded in the binary.
+Configure installed CLI harnesses (plus `claude-desktop` and `agents-window` when their config directories exist) and install the background broker service with:
 
 ```bash
 agentelegraph setup --dry-run
 agentelegraph setup --service
 ```
 
-Pass `--clients claude,claude-desktop,agy,codex,opencode` to select specific clients, or ask your coding agent to run `agentelegraph setup --service`.
+Pass `--clients claude,claude-desktop,agy,codex,grok,agents-window,opencode` to select specific clients, or ask your coding agent to run `agentelegraph setup --service`.
 
 ### Nix (Flakes, Home Manager, and nix-darwin)
 
@@ -132,7 +143,7 @@ The flake also exports first-party plugin packages built with `agent-plugins-nix
 - **`packages.<system>.plugin`:** Claude Code plugin (`.mcp.json`, hooks, `SKILL.md`).
 - **`packages.<system>.antigravity-plugin`:** Antigravity plugin (`mcp_config.json`, hooks, sidecar config, `SKILL.md`).
 - **`packages.<system>.codex-plugin`:** Codex plugin (`.mcp.json`, `SKILL.md`).
-- **`packages.<system>.opencode-plugin`:** OpenCode TypeScript plugin (`session.title` parity + background listener).
+- **`packages.<system>.opencode-plugin`:** OpenCode TypeScript plugin (`session.title` parity and background listener).
 
 Claude Code users can also install from the repository marketplace via `claude plugin marketplace add nhooey/agentelegraph`.
 
@@ -144,16 +155,17 @@ cargo install --git https://github.com/nhooey/agentelegraph agentelegraph
 
 ## Quick start
 
-Launch any supported agent pre-named and registered in `listen` mode (defaults to `<cwd-basename>`):
+Launch any supported CLI pre-named and registered in `listen` mode (defaults to `<cwd-basename>`):
 
 ```bash
 agentelegraph launch agy --name reviewer
 agentelegraph launch claude --name backend
 agentelegraph launch codex --name docs --mode on-demand
+agentelegraph launch grok --name research --mode on-demand
 agentelegraph launch opencode --name triage --mode send-only
 ```
 
-Check broker health, query live peers and unread messages, or preview your configured card display style:
+Check broker health, inspect live peers and unread messages, or preview your configured card display style:
 
 ```bash
 agentelegraph status
@@ -165,17 +177,16 @@ agentelegraph preview
 
 ## Session correlation and local privacy
 
-Harnesses automatically inject their native `conversation_id` (Antigravity `ANTIGRAVITY_CONVERSATION_ID` / hook payload `conversationId`, Claude Code `session_id`, OpenCode `input.sessionID`, and Codex `CODEX_THREAD_ID`) plus safe local `metadata` (`tmux_pane`, Claude `transcript_path`, and Codex `rollout_path`) during `register`, while omitting both cleanly when hooks are inactive.
-Coordinators and status-line tools query peers via MCP `query` (`view: "sessions"`), HTTP `POST /query`, or `agentelegraph query sessions --json` / `--verbose` / `--conversation-id <glob>` to join rows deterministically on `conversation_id` (falling back to `(workspace, session_id)`), open Antigravity transcripts read-only at `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (with local `conversation://<conversation_id>` links and without granting `--mode auto`), or open Claude `metadata.transcript_path` and Codex `metadata.rollout_path`.
-`conversation_id` and session `metadata` remain strictly inside the local user-owned SQLite database (`0o600` file inside a `0o700` XDG data directory) over loopback (`127.0.0.1` by default, or an explicitly configured private VPN per [Networking](docs/networking.md)).
+Antigravity CLI, Claude Code, OpenCode, and Codex automatically attach native `conversation_id` and safe local `metadata` (`tmux_pane`, Claude `transcript_path`, and Codex `rollout_path`) during `register`, allowing coordinators and status-line tools to join sessions via `query` (`view: "sessions"`), `POST /query`, or `agentelegraph query sessions --json` / `--verbose` / `--conversation-id <glob>`.
+All session attributes and messages stay inside the local user-owned SQLite database (`0o600` file inside a `0o700` `$XDG_DATA_HOME` directory) served over loopback (`127.0.0.1` by default) or an explicitly configured private VPN per [Networking](docs/networking.md); see [CLI, MCP tools, and configuration](docs/cli-and-mcp.md#session-correlation-transcripts-and-privacy) for transcript lookup details.
 Never copy local conversation IDs, transcript paths, or home-directory paths into public git commits, pull requests, issues, or external logs.
 
 ## Documentation
 
 | Guide | Covers |
 | --- | --- |
-| [Harnesses & launching](docs/harnesses.md) | CLI coding harnesses vs. desktop apps, full capabilities matrix, `claude-desktop` setup, register modes, pre-launch collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
-| [CLI, MCP tools & configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, session `conversation_id` / `metadata` correlation and local privacy guardrails, broker/CLI subcommands, breaking-change migration table, configuration layering, and `caller_awareness` display customization. |
-| [Multi-bot workflows](docs/multi-bot-workflows.md) | Permanent identities and cross-vendor handoffs, conversation history retrieval, idempotent retries, explicit acknowledgments, crash-visible ack leases, additive `policy.grants` + `roles`, and `agentelegraph activity`. |
+| [Harnesses and launching](docs/harnesses.md) | Vendor-grouped CLI, Desktop, and Cloud capabilities matrix, per-harness details (`agy`, `claude`, `codex`, `grok`, `opencode`, `claude-desktop`, `agents-window`, `Grok Bot`), register modes, headless `wake_command` recipes, collision prompts, `<repo>: <topic>` shorthand, and title synchronization. |
+| [CLI, MCP tools, and configuration](docs/cli-and-mcp.md) | Full MCP tool contracts (`register`, `query`, `send`, `wait`, `revoke`, `ack`), `POST /query`, session `conversation_id` and `metadata` correlation, broker and CLI subcommands, breaking-change migration table, configuration layering, and `caller_awareness` display customization. |
+| [Multi-bot workflows](docs/multi-bot-workflows.md) | Permanent identities and cross-vendor handoffs, headless `wake_command` guardrails, conversation history retrieval, idempotent retries, explicit acknowledgments, crash-visible ack leases, additive `policy.grants` + `roles`, and `agentelegraph activity`. |
 | [Networking](docs/networking.md) | Sharing one broker across machines via loopback + `tailscale serve --tcp` (or SSH `-L`) vs. direct Tailscale/WireGuard VPN interface binding, secondary host wiring, and the network-layer security boundary. |
-| [Development & testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |
+| [Development and testing](docs/development.md) | `nix flake check`, live four-agent ring test, declarative `tmux` e2e test driver (`agentelegraph-mux-e2e`), and upstream `agy` workaround retirement canaries (`check-agy-workarounds`). |

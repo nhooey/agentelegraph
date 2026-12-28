@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - grok-cli-adapter-plugin-and-launch
   - agents-window-desktop-setup

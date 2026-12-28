@@ -16,6 +16,7 @@ Run one shared `agentelegraph` broker across multiple machines over Tailscale or
 > `agentelegraph` intentionally implements no application-layer TLS, mTLS, or bearer authentication on its HTTP/MCP listener; never bind `server.host` to `0.0.0.0` or a public interface.
 
 Inside that host-to-host perimeter, HTTP middleware enforces fail-closed `Host` and `Origin` checks (`server.allowed_hosts` and `server.allowed_origins`), `POST /waiters/cancel` requires `session_secret` (for scoped cancellation) or an opt-in operator admin token (`server.admin_token_env` / `server.admin_token_file` for `all: true`), and per-session `session_secret` authentication, pre-provisioned `sessions.identities`, and additive `policy.grants` enforce session-level identity and messaging boundaries; see [Multi-bot workflows](multi-bot-workflows.md).
+Remote-HTTPS-only clients such as `ChatGPT.app` and `Grok Bot` sit outside this local loopback and private-VPN perimeter; see [Harnesses and launching](harnesses.md#capabilities-matrix).
 
 ## Loopback-only + tunnel or proxy (recommended)
 
