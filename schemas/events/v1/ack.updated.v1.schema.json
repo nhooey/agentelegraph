@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/ack.updated.v1.schema.json",
+  "title": "AckUpdatedV1",
+  "description": "Authoritative transition emitted when a recipient advances a message acknowledgment state.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "from_session",
+    "to_session",
+    "previous_ack_state",
+    "ack_state",
+    "note_bytes"
+  ],
+  "properties": {
+    "message_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "previous_ack_state": {
+      "type": "string",
+      "enum": ["none", "unacked", "accepted", "started", "finished", "failed"]
+    },
+    "ack_state": {
+      "type": "string",
+      "enum": ["accepted", "started", "finished", "failed"]
+    },
+    "note_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "note_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "note": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

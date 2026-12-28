@@ -29,6 +29,11 @@ var GoExtensionsSchemaYAML []byte
 //go:embed migrations/*.sql
 var MigrationsFS embed.FS
 
+// EventSchemasFS embeds the Draft 2020-12 CloudEvents payload schemas under schemas/events/v1/*.schema.json.
+//
+//go:embed schemas/events/v1/*.schema.json
+var EventSchemasFS embed.FS
+
 // SkillMD holds the canonical shared skill guide from skills/agentelegraph/SKILL.md.
 //
 //go:embed skills/agentelegraph/SKILL.md

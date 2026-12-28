@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/policy.denied.v1.schema.json",
+  "title": "PolicyDeniedV1",
+  "description": "Non-disclosing transition emitted when messaging ACL policy denies a send or broadcast request.",
+  "type": "object",
+  "required": [
+    "action",
+    "from_session",
+    "target_kind",
+    "reason_code",
+    "denied_count"
+  ],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": ["send", "broadcast"]
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_kind": {
+      "type": "string",
+      "enum": ["session", "filter"]
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": ["policy_denied"]
+    },
+    "denied_count": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false
+}

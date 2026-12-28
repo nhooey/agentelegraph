@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/alert.ack_expiry.v1.schema.json",
+  "title": "AlertAckExpiryV1",
+  "description": "Authoritative transition emitted when a require_ack lease expires before terminal completion.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "from_session",
+    "to_session",
+    "ack_state",
+    "ack_timeout_seconds",
+    "delivery_attempt",
+    "redelivery_eligible"
+  ],
+  "properties": {
+    "message_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ack_state": {
+      "type": "string",
+      "enum": ["unacked", "accepted", "started"]
+    },
+    "ack_timeout_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "delivery_attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "redelivery_eligible": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false
+}

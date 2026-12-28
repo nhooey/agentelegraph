@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/session.exited.v1.schema.json",
+  "title": "SessionExitedV1",
+  "description": "Authoritative transition emitted when a session exits or is terminated.",
+  "type": "object",
+  "required": [
+    "session_id",
+    "session_epoch",
+    "reason"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "type": "string",
+      "enum": ["graceful", "disconnected", "terminated"]
+    }
+  },
+  "additionalProperties": false
+}

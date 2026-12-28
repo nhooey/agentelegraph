@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/federation.dead_lettered.v1.schema.json",
+  "title": "FederationDeadLetteredV1",
+  "description": "Authoritative transition emitted when an outbound federated message is moved to the dead-letter queue.",
+  "type": "object",
+  "required": [
+    "origin_node",
+    "target_node",
+    "from_session",
+    "to_session",
+    "remote_message_id",
+    "attempts",
+    "reason_code",
+    "body_bytes",
+    "body_sha256"
+  ],
+  "properties": {
+    "origin_node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "remote_message_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": ["max_attempts_exceeded", "peer_rejected", "ttl_expired", "unroutable"]
+    },
+    "body_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "body_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "body": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - go-module-nix-build-and-pure-domain-core
 touches:
