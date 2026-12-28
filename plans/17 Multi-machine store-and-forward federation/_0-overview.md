@@ -53,7 +53,7 @@ Each host remains the sole authoritative writer for its own local inbox while a 
 - **Built-in TLS, mTLS, or per-origin Ed25519 cryptographic envelope signatures:** Tailscale Grants and WireGuard `AllowedIPs` remain the encrypted transport perimeter paired with per-peer shared secrets; application-layer TLS/mTLS and cryptographic relay end-to-end signatures belong to a future hardening plan.
 - **Real `headscale` or Tailscale control-plane E2E:** MVP verifies federation networking on an isolated Linux bridge (`10.99.0.0/24`) via `systemd-nspawn`; `headscale` tailnet E2E belongs to Phase 2.
 - **External storage or multiplexer plugin wire protocols:** owned by [06 Plugin runtime and config](../06%20Plugin%20runtime%20and%20config/_0-overview.md), [07 Multiplexer plugins](../07%20Multiplexer%20plugins/_0-overview.md), and [08 Storage plugins](../08%20Storage%20plugins/_0-overview.md).
-- **Single-broker unread resolution (`0016`) and xAI Grok support:** owned by [16 Unread awareness resolution and plugin hygiene](../16%20Unread%20awareness%20resolution%20and%20plugin%20hygiene/_0-overview.md) and [15 xAI Grok support and README restructure](../15%20xAI%20Grok%20support%20and%20README%20restructure/_0-overview.md).
+- **Single-broker unread resolution (`0016`) and xAI Grok support:** single-broker closed-loop unread resolution is landed in migration `0016` on `master` (`migrations/0016_unread_surfaced_tracking.sql`), and xAI Grok support is owned by [15 xAI Grok support and README restructure](../15%20xAI%20Grok%20support%20and%20README%20restructure/_0-overview.md).
 
 ### Rabbit Holes
 
