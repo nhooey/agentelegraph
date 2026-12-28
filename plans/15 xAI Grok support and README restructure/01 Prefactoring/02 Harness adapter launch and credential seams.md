@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/core/harness/mod.rs
   - src/core/harness/antigravity.rs

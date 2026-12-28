@@ -73,7 +73,7 @@ impl HarnessAdapter for OpenCodeAdapter {
         &self,
         _mode: RegisterMode,
         pre_registration_enabled: bool,
-        _codex_pre_registered: bool,
+        _pre_registered_before_exec: bool,
     ) -> bool {
         !pre_registration_enabled
     }

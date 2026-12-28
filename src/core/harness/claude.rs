@@ -5,6 +5,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::core::display::DisplayCapability;
+use crate::core::env::ENV_CLAUDE_SESSION_ID;
 use crate::core::model::RegisterMode;
 
 use super::{
@@ -41,6 +42,14 @@ impl HarnessAdapter for ClaudeCodeAdapter {
 
     fn binary_name(&self) -> &'static str {
         "claude"
+    }
+
+    fn state_subdir(&self) -> &'static str {
+        "secrets"
+    }
+
+    fn ambient_session_id_env_var(&self) -> Option<&'static str> {
+        Some(ENV_CLAUDE_SESSION_ID)
     }
 
     fn aliases(&self) -> &'static [&'static str] {
@@ -91,7 +100,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         &self,
         mode: RegisterMode,
         pre_registration_enabled: bool,
-        _codex_pre_registered: bool,
+        _pre_registered_before_exec: bool,
     ) -> bool {
         !pre_registration_enabled || matches!(mode, RegisterMode::Listen)
     }

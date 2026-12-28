@@ -102,3 +102,44 @@ fn embedded_assets_and_continue_resume_contracts_are_populated() {
         );
     }
 }
+
+#[test]
+fn launch_and_credential_seams_match_harness_contracts() {
+    use crate::core::env::{ENV_CLAUDE_SESSION_ID, ENV_CODEX_THREAD_ID};
+
+    for harness in Harness::ALL {
+        let adapter = harness.adapter();
+        match harness {
+            Harness::Antigravity => {
+                assert_eq!(adapter.state_subdir(), "antigravity");
+                assert_eq!(adapter.ambient_session_id_env_var(), None);
+                assert!(adapter.fresh_launch_scrub_env_vars().is_empty());
+                assert!(!adapter.supports_launch_pre_register());
+            }
+            Harness::ClaudeCode => {
+                assert_eq!(adapter.state_subdir(), "secrets");
+                assert_eq!(
+                    adapter.ambient_session_id_env_var(),
+                    Some(ENV_CLAUDE_SESSION_ID)
+                );
+                assert!(adapter.fresh_launch_scrub_env_vars().is_empty());
+                assert!(!adapter.supports_launch_pre_register());
+            }
+            Harness::Codex => {
+                assert_eq!(adapter.state_subdir(), "codex");
+                assert_eq!(adapter.ambient_session_id_env_var(), None);
+                assert_eq!(
+                    adapter.fresh_launch_scrub_env_vars(),
+                    &[ENV_CODEX_THREAD_ID]
+                );
+                assert!(adapter.supports_launch_pre_register());
+            }
+            Harness::OpenCode => {
+                assert_eq!(adapter.state_subdir(), "opencode");
+                assert_eq!(adapter.ambient_session_id_env_var(), None);
+                assert!(adapter.fresh_launch_scrub_env_vars().is_empty());
+                assert!(!adapter.supports_launch_pre_register());
+            }
+        }
+    }
+}

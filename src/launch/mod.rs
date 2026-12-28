@@ -77,11 +77,18 @@ pub struct LaunchSpec {
     pub env_remove: Vec<String>,
 }
 
-/// Returns `true` when launching `harness` should scrub an inherited `CODEX_THREAD_ID`
-/// so a fresh nested Codex session cannot hijack the parent session's thread or rollout path.
+/// Returns inherited environment variable names to scrub before launching `harness`.
+///
+/// On fresh (non-resume) launches, returns [`crate::core::HarnessAdapter::fresh_launch_scrub_env_vars`]
+/// so a nested session cannot inherit its parent's native thread or session identity; on
+/// resumed launches, returns an empty slice so the resumed session preserves its context.
 #[must_use]
-pub const fn should_scrub_codex_thread_id(harness: Harness, is_resuming: bool) -> bool {
-    matches!(harness, Harness::Codex) && !is_resuming
+pub fn launch_scrub_env_vars(harness: Harness, is_resuming: bool) -> &'static [&'static str] {
+    if is_resuming {
+        &[]
+    } else {
+        harness.adapter().fresh_launch_scrub_env_vars()
+    }
 }
 
 impl LaunchSpec {
@@ -216,17 +223,19 @@ pub struct LaunchPromptOptions {
     /// pre-register over HTTP (`Antigravity` and `ClaudeCode` in `on-demand` / `send-only`,
     /// and `OpenCode` across all modes).
     pub pre_registration_enabled: bool,
-    /// When `true`, indicates `agentelegraph launch codex` already pre-registered the session
-    /// over HTTP before `exec`, omitting the startup prompt for `on-demand` / `send-only` and
-    /// emitting a minimal context hint for `listen`.
-    pub codex_pre_registered: bool,
+    /// When `true`, indicates `agentelegraph launch` already pre-registered the session
+    /// over HTTP before `exec` (for harnesses where
+    /// [`crate::core::HarnessAdapter::supports_launch_pre_register`] is `true`), omitting
+    /// the startup prompt for `on-demand` / `send-only` and emitting a minimal context hint
+    /// for `listen`.
+    pub pre_registered_before_exec: bool,
 }
 
 impl Default for LaunchPromptOptions {
     fn default() -> Self {
         Self {
             pre_registration_enabled: true,
-            codex_pre_registered: false,
+            pre_registered_before_exec: false,
         }
     }
 }
@@ -242,11 +251,11 @@ pub fn should_inject_register_prompt(
     harness.adapter().should_inject_register_prompt(
         mode,
         options.pre_registration_enabled,
-        options.codex_pre_registered,
+        options.pre_registered_before_exec,
     )
 }
 
-fn build_codex_pre_registered_hint(session_name: Option<&str>) -> String {
+fn build_pre_registered_hint(session_name: Option<&str>) -> String {
     match session_name {
         Some(name) => format!(
             "agentelegraph session {name:?} is pre-registered in listen mode; call `wait` when polling for inbound peer messages."
@@ -310,8 +319,7 @@ pub fn build_launch_spec_from_inputs_with_options(
         .collect();
 
     let has_existing_prompt = has_existing_prompt_arg(inputs.harness, &inputs.filtered_extra_args);
-    let codex_pre_registered_hint =
-        build_codex_pre_registered_hint(final_name.session_name.as_deref());
+    let pre_registered_hint = build_pre_registered_hint(final_name.session_name.as_deref());
     let args = inputs
         .harness
         .adapter()
@@ -322,15 +330,14 @@ pub fn build_launch_spec_from_inputs_with_options(
             prompt,
             has_existing_prompt,
             inject_register_prompt,
-            codex_pre_registered_hint: &codex_pre_registered_hint,
+            pre_registered_hint: &pre_registered_hint,
         });
 
     let program = resolve_launch_program(inputs.harness, bin_override);
-    let env_remove = if should_scrub_codex_thread_id(inputs.harness, inputs.is_resuming) {
-        vec![crate::core::env::ENV_CODEX_THREAD_ID.to_owned()]
-    } else {
-        Vec::new()
-    };
+    let env_remove = launch_scrub_env_vars(inputs.harness, inputs.is_resuming)
+        .iter()
+        .map(|&key| key.to_owned())
+        .collect();
 
     LaunchSpec {
         program,
@@ -361,11 +368,10 @@ pub fn build_direct_launch_spec(
 ) -> LaunchSpec {
     let (_, without_bypass) = extract_no_agentelegraph_from_extra_args(extra_args);
     let filtered_args = strip_universal_session_title_from_extra_args(&without_bypass);
-    let env_remove = if should_scrub_codex_thread_id(harness, is_resuming_session(&filtered_args)) {
-        vec![crate::core::env::ENV_CODEX_THREAD_ID.to_owned()]
-    } else {
-        Vec::new()
-    };
+    let env_remove = launch_scrub_env_vars(harness, is_resuming_session(&filtered_args))
+        .iter()
+        .map(|&key| key.to_owned())
+        .collect();
     LaunchSpec {
         program: resolve_launch_program(harness, bin_override),
         args: filtered_args,

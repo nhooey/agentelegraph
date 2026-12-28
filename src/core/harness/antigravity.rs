@@ -122,7 +122,7 @@ impl HarnessAdapter for AntigravityAdapter {
         &self,
         mode: RegisterMode,
         pre_registration_enabled: bool,
-        _codex_pre_registered: bool,
+        _pre_registered_before_exec: bool,
     ) -> bool {
         !pre_registration_enabled || matches!(mode, RegisterMode::Listen)
     }
