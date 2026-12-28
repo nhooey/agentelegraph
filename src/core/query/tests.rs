@@ -352,6 +352,7 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
             },
         ],
         pending_outbound_total: 2,
+        pending_outbound_aged_total: None,
         pending_inbound_count: 1,
     };
     assert!(!awareness.is_empty());
@@ -363,6 +364,11 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
     assert_eq!(
         enriched_json["caller_awareness"]["pending_outbound_total"],
         2
+    );
+    assert!(
+        enriched_json["caller_awareness"]
+            .get("pending_outbound_aged_total")
+            .is_none()
     );
     assert_eq!(
         enriched_json["caller_awareness"]["pending_inbound_count"],

@@ -1873,6 +1873,7 @@ fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfa
             unread_alert_in_seconds: None,
         }],
         pending_outbound_total: 1,
+        pending_outbound_aged_total: None,
         pending_inbound_count: 0,
     };
     let footer_ir = build_caller_awareness_footer(&awareness, &fmt).unwrap();

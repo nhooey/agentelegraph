@@ -24,6 +24,7 @@ async fn tool_responses_include_broker_rendered_markdown_with_display_overrides(
         underline_headers: false,
         frame_body: false,
         quote_thread: false,
+        outbound_unread_min_age_seconds: 0,
         ..shipped_display_format()
     };
     let broker = BrokerService::with_display_format(
@@ -1782,4 +1783,760 @@ async fn filtered_broadcast_rolls_back_atomically_and_skips_wakeups_on_mid_batch
         w1_inbox.data.messages.is_empty(),
         "worker-1 message must be rolled back on worker-2 failure"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_handoff_to_parked_waiter_returns_delivered_with_zero_pending_outbound() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock, SEND_HANDOFF_TIMEOUT};
+    use crate::core::DeliveryStatus;
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(1_000_000).unwrap();
+    // Use explicit min_age = 0 to prove handoff eliminates pending_outbound even without footer suppression.
+    let display = DisplayFormat {
+        outbound_unread_min_age_seconds: 0,
+        ..shipped_display_format()
+    };
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: std::collections::BTreeMap::new(),
+            },
+            display,
+        )
+        .with_clock(Arc::new(clock))
+        .with_timing_dir(None),
+    );
+
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let receiver = broker
+        .register(
+            RegisterParams {
+                session_id: Some("bob".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    let waiter_broker = broker.clone();
+    let receiver_binding = receiver.session.binding();
+    let waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&receiver_binding),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&receiver.session.session_id) {
+        tokio::task::yield_now().await;
+    }
+
+    let started = tokio::time::Instant::now();
+    let sent_env = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob".to_owned()),
+                thread_id: Some("handoff".to_owned()),
+                body: "instant handoff".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.binding()),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < SEND_HANDOFF_TIMEOUT,
+        "event-driven handoff must settle via Notify well before timeout, elapsed={elapsed:?}"
+    );
+    let sent_msg = sent_env.data.message.as_ref().unwrap();
+    assert!(
+        matches!(sent_msg.status, DeliveryStatus::Delivered { .. }),
+        "expected Delivered status after handoff, got {:?}",
+        sent_msg.status
+    );
+    assert_eq!(
+        sent_env.data.recipient_status,
+        Some(RecipientStatus::Listening)
+    );
+    assert_eq!(sent_env.data.recipient_warning, None);
+    assert_eq!(
+        sent_env.caller_awareness, None,
+        "immediately-consumed send must attach zero pending_outbound"
+    );
+    assert!(
+        !sent_env
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("Unread outbound"),
+        "rendered={:?}",
+        sent_env.data.rendered
+    );
+
+    let (_, drained) = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.data.messages.len(), 1);
+    assert_eq!(drained.data.messages[0].id, sent_msg.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_handoff_to_scoped_reply_waiter_returns_delivered_with_zero_pending_outbound() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock, SEND_HANDOFF_TIMEOUT};
+    use crate::core::DeliveryStatus;
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(1_500_000).unwrap();
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: std::collections::BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_clock(Arc::new(clock))
+        .with_timing_dir(None),
+    );
+
+    let alice = broker
+        .register(
+            RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let bob = broker
+        .register(
+            RegisterParams {
+                session_id: Some("bob".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    let requester_broker = broker.clone();
+    let alice_binding = alice.session.binding();
+    let requester = tokio::spawn(async move {
+        requester_broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("bob".to_owned()),
+                    thread_id: Some("rpc".to_owned()),
+                    body: "ping".to_owned(),
+                    wait_reply_seconds: Some(5),
+                    ..SendMessageParams::default()
+                },
+                Some(&alice_binding),
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&alice.session.session_id) {
+        tokio::task::yield_now().await;
+    }
+
+    // Bob drains alice's ping, then sends a matching reply back to alice's scoped reply waiter.
+    let (_, ping) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&bob.session.binding()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping.data.messages.len(), 1);
+
+    let started = tokio::time::Instant::now();
+    let reply_env = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("alice".to_owned()),
+                thread_id: Some("rpc".to_owned()),
+                body: "pong".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&bob.session.binding()),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(elapsed < SEND_HANDOFF_TIMEOUT);
+    assert!(matches!(
+        reply_env.data.message.as_ref().unwrap().status,
+        DeliveryStatus::Delivered { .. }
+    ));
+    assert_eq!(reply_env.caller_awareness, None);
+
+    let alice_env = tokio::time::timeout(Duration::from_secs(1), requester)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(alice_env.data.reply.is_some());
+    assert!(matches!(
+        alice_env.data.message.as_ref().unwrap().status,
+        DeliveryStatus::Delivered { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn filtered_send_handoff_separates_active_waiter_delivery_from_idle_pending() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock, SEND_HANDOFF_TIMEOUT};
+    use crate::core::DeliveryStatus;
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(2_000_000).unwrap();
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: std::collections::BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_clock(Arc::new(clock))
+        .with_timing_dir(None),
+    );
+
+    let coord = broker
+        .register(
+            RegisterParams {
+                session_id: Some("coord".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::SendOnly),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let listening = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-listening".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::Listen),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let idle = broker
+        .register(
+            RegisterParams {
+                session_id: Some("worker-idle".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    let waiter_broker = broker.clone();
+    let listening_binding = listening.session.binding();
+    let waiter = tokio::spawn(async move {
+        waiter_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&listening_binding),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&listening.session.session_id) {
+        tokio::task::yield_now().await;
+    }
+
+    let started = tokio::time::Instant::now();
+    let sent_env = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("worker-*".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(2),
+                body: "mixed broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&coord.session.binding()),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < SEND_HANDOFF_TIMEOUT,
+        "mixed to_filter must not wait for idle recipients, elapsed={elapsed:?}"
+    );
+    let deliveries = sent_env.data.deliveries.as_ref().unwrap();
+    assert_eq!(deliveries.len(), 2);
+
+    let d_listening = deliveries
+        .iter()
+        .find(|d| d.message.to_session == listening.session.session_id)
+        .unwrap();
+    let d_idle = deliveries
+        .iter()
+        .find(|d| d.message.to_session == idle.session.session_id)
+        .unwrap();
+    assert!(matches!(
+        d_listening.message.status,
+        DeliveryStatus::Delivered { .. }
+    ));
+    assert_eq!(d_listening.recipient_status, RecipientStatus::Listening);
+    assert!(matches!(d_idle.message.status, DeliveryStatus::Pending));
+    assert_eq!(d_idle.recipient_status, RecipientStatus::Idle);
+
+    // Structured JSON awareness immediately lists ONLY the idle recipient's pending message,
+    // while the shipped 30s default suppresses `⏳ Unread outbound` in `rendered`.
+    let awareness = sent_env
+        .caller_awareness
+        .as_ref()
+        .expect("idle recipient must appear immediately in caller_awareness JSON");
+    assert_eq!(awareness.pending_outbound_total, 1);
+    assert_eq!(awareness.pending_outbound.len(), 1);
+    assert_eq!(
+        awareness.pending_outbound[0].to_session,
+        idle.session.session_id
+    );
+    assert_eq!(awareness.pending_outbound[0].message_id, d_idle.message.id);
+    assert!(
+        !sent_env
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("Unread outbound")
+    );
+
+    let (_, drained) = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.data.messages.len(), 1);
+}
+
+#[tokio::test]
+async fn idle_peer_surfaces_immediate_json_awareness_and_defers_human_footer_until_default_min_age()
+{
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock};
+    use crate::core::DeliveryStatus;
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(3_000_000).unwrap();
+    let default_display = shipped_display_format();
+    assert_eq!(default_display.outbound_unread_min_age_seconds, 30);
+
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 300,
+                max_wait_seconds: 0,
+                identities: std::collections::BTreeMap::new(),
+            },
+            default_display,
+        )
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None),
+    );
+
+    let alice = broker
+        .register(
+            RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    broker
+        .register(
+            RegisterParams {
+                session_id: Some("bob-idle".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // At 0s age: JSON has state=pending + immediate caller_awareness, footer omits `⏳ Unread outbound`.
+    let sent = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("bob-idle".to_owned()),
+                thread_id: Some("quiet-footer".to_owned()),
+                body: "hello idle".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&alice.session.binding()),
+        )
+        .await
+        .unwrap();
+    let sent_msg = sent.data.message.as_ref().unwrap();
+    assert!(matches!(sent_msg.status, DeliveryStatus::Pending));
+    let awareness = sent
+        .caller_awareness
+        .as_ref()
+        .expect("idle send must attach immediate caller_awareness JSON");
+    assert_eq!(awareness.pending_outbound_total, 1);
+    assert_eq!(awareness.pending_outbound[0].message_id, sent_msg.id);
+    assert_eq!(awareness.pending_outbound[0].age_seconds, 0);
+    assert!(
+        !sent
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("⏳ Unread outbound"),
+        "default 30s min_age must suppress 0s footer: {:?}",
+        sent.data.rendered
+    );
+
+    // At 29s age: still suppressed in rendered footer.
+    clock.advance_secs(29);
+    let reg_29 = broker
+        .register(
+            RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                session_secret: Some(alice.session_secret.clone()),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            Some(&alice.session.binding()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reg_29.caller_awareness.as_ref().unwrap().pending_outbound[0].age_seconds,
+        29
+    );
+    assert!(
+        !reg_29
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("⏳ Unread outbound")
+    );
+
+    // At 30s age: rendered footer activates cleanly.
+    clock.advance_secs(1);
+    let reg_30 = broker
+        .register(
+            RegisterParams {
+                session_id: Some("alice".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                session_secret: Some(alice.session_secret),
+                mode: Some(RegisterMode::OnDemand),
+                ..RegisterParams::default()
+            },
+            Some(&alice.session.binding()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reg_30.caller_awareness.as_ref().unwrap().pending_outbound[0].age_seconds,
+        30
+    );
+    assert!(
+        reg_30
+            .data
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("⏳ Unread outbound (1): #1 → bob-idle: quiet-footer (idle, 30s ago"),
+        "expected aged footer at 30s, got: {:?}",
+        reg_30.data.rendered
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_handoff_handles_spurious_notifications_and_shared_timeout_fallback() {
+    use std::sync::Arc;
+
+    use crate::broker::{BrokerOptions, ManualClock, SEND_HANDOFF_TIMEOUT};
+    use crate::core::DeliveryStatus;
+    use crate::storage::sqlite::SqliteStore;
+
+    let clock = ManualClock::from_millis(4_000_000).unwrap();
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: std::collections::BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_clock(Arc::new(clock))
+        .with_timing_dir(None),
+    );
+
+    let sender = broker
+        .register(
+            RegisterParams {
+                session_id: Some("sender".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                supports_claude_channel: Some(false),
+                mode: Some(RegisterMode::SendOnly),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    for name in ["wedged-1", "wedged-2", "wedged-3", "wedged-4", "active-5"] {
+        broker
+            .register(
+                RegisterParams {
+                    session_id: Some(name.to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    supports_claude_channel: Some(false),
+                    mode: Some(RegisterMode::Listen),
+                    ..RegisterParams::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Single-recipient wedged waiter + spurious delivery notification: must NOT report
+    //    Delivered on a spurious wakeup and must fall back cleanly to Pending at 50 ms.
+    let wedged_1_id = SessionId::parse("wedged-1").unwrap();
+    let wedged_guard_1 = broker.hub.register_waiter(&wedged_1_id);
+    let spurious_hub = broker.hub.clone();
+    let spurious_target = wedged_1_id.clone();
+    let spurious_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        spurious_hub.notify_delivery(&spurious_target);
+    });
+
+    let started = tokio::time::Instant::now();
+    let single_timeout = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("wedged-1".to_owned()),
+                body: "wedged single".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.binding()),
+        )
+        .await
+        .unwrap();
+    let single_elapsed = started.elapsed();
+    spurious_task.await.unwrap();
+
+    assert_eq!(
+        single_elapsed, SEND_HANDOFF_TIMEOUT,
+        "spurious wakeup must re-await within the same single 50 ms deadline"
+    );
+    assert!(matches!(
+        single_timeout.data.message.as_ref().unwrap().status,
+        DeliveryStatus::Pending
+    ));
+    assert_eq!(
+        single_timeout
+            .caller_awareness
+            .as_ref()
+            .unwrap()
+            .pending_outbound_total,
+        1
+    );
+
+    // 2. Multi-recipient `to_filter` with 4 wedged waiters + 1 live draining waiter shares ONE
+    //    50 ms deadline (never 4 * 50 ms) and still refreshes the live waiter to Delivered.
+    let wedged_guard_2 = broker
+        .hub
+        .register_waiter(&SessionId::parse("wedged-2").unwrap());
+    let wedged_guard_3 = broker
+        .hub
+        .register_waiter(&SessionId::parse("wedged-3").unwrap());
+    let wedged_guard_4 = broker
+        .hub
+        .register_waiter(&SessionId::parse("wedged-4").unwrap());
+    let active_5_id = SessionId::parse("active-5").unwrap();
+    let active_broker = broker.clone();
+    let active_5_binding = super::bound(&active_5_id);
+    let active_waiter = tokio::spawn(async move {
+        active_broker
+            .wait_for_message(
+                WaitForMessageParams {
+                    timeout_seconds: Some(-1),
+                    ..WaitForMessageParams::default()
+                },
+                Some(&active_5_binding),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+    });
+    while !broker.hub.has_active_waiter(&active_5_id) {
+        tokio::task::yield_now().await;
+    }
+
+    let batch_started = tokio::time::Instant::now();
+    let batch_env = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    workspace: Some("/repo".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                body: "shared deadline broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.binding()),
+        )
+        .await
+        .unwrap();
+    let batch_elapsed = batch_started.elapsed();
+
+    assert_eq!(
+        batch_elapsed, SEND_HANDOFF_TIMEOUT,
+        "to_filter with 4 wedged waiters must share one 50 ms deadline, not 50 ms * N"
+    );
+    let deliveries = batch_env.data.deliveries.as_ref().unwrap();
+    assert_eq!(deliveries.len(), 5);
+    for delivery in deliveries {
+        if delivery.message.to_session == active_5_id {
+            assert!(matches!(
+                delivery.message.status,
+                DeliveryStatus::Delivered { .. }
+            ));
+        } else {
+            assert!(matches!(delivery.message.status, DeliveryStatus::Pending));
+        }
+    }
+
+    let (_, active_drained) = tokio::time::timeout(Duration::from_secs(1), active_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_drained.data.messages.len(), 1);
+    drop(wedged_guard_1);
+    drop(wedged_guard_2);
+    drop(wedged_guard_3);
+    drop(wedged_guard_4);
 }

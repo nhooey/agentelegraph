@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - config/defaults.yaml
   - src/config/model.rs

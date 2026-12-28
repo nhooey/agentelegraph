@@ -1,7 +1,12 @@
 //! Direct and filtered message dispatch, revocation, and wakeup signaling.
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
+use tokio::sync::futures::OwnedNotified;
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
@@ -22,11 +27,45 @@ use crate::protocol::mcp::{
 };
 use crate::storage::{StorageError, StorageQueryContext};
 
+use super::hub::DeliveryGuard;
 use super::service::{BrokerError, BrokerService};
 use super::wait::wait_heartbeat_interval;
 
 /// Maximum wall-clock duration a foreground `send_message(..., wait_reply_seconds)` call may block.
 pub const MAX_SYNC_REPLY_WAIT_SECONDS: u64 = 300;
+
+/// Maximum wall-clock duration `send` awaits an active in-process `wait` or scoped reply
+/// waiter to drain a newly enqueued message before returning `state: "pending"`.
+pub const SEND_HANDOFF_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Enabled delivery handoff subscription for a single newly enqueued message.
+///
+/// Constructed while holding the storage lock (strictly before waking the recipient's waiter)
+/// so fast in-process drains cannot lose the handoff signal.
+struct PendingDeliveryHandoff {
+    delivery_index: usize,
+    message_id: MessageId,
+    notified: Pin<Box<OwnedNotified>>,
+    guard: DeliveryGuard,
+}
+
+impl PendingDeliveryHandoff {
+    fn new(delivery_index: usize, message_id: MessageId, guard: DeliveryGuard) -> Self {
+        let mut notified = Box::pin(guard.notifier_owned().notified_owned());
+        notified.as_mut().enable();
+        Self {
+            delivery_index,
+            message_id,
+            notified,
+            guard,
+        }
+    }
+
+    fn re_enable(&mut self) {
+        self.notified = Box::pin(self.guard.notifier_owned().notified_owned());
+        self.notified.as_mut().enable();
+    }
+}
 
 /// Typed parameters for sending a single 1:1 message (with optional bounded reply wait).
 #[derive(Debug, Clone)]
@@ -194,22 +233,80 @@ impl BrokerService {
                 max_recipients,
                 dry_run,
             } => {
-                self.send_filtered_message(SendFilteredRequest {
-                    from_session,
-                    filter: *filter,
-                    min_recipients,
-                    max_recipients,
-                    dry_run,
-                    thread_id: params.thread_id,
-                    body: params.body,
-                    metadata: params.metadata,
-                    require_ack,
-                    ack_timeout_seconds,
-                    unread_alert_at,
-                    now,
-                })
+                self.send_filtered_message(
+                    SendFilteredRequest {
+                        from_session,
+                        filter: *filter,
+                        min_recipients,
+                        max_recipients,
+                        dry_run,
+                        thread_id: params.thread_id,
+                        body: params.body,
+                        metadata: params.metadata,
+                        require_ack,
+                        ack_timeout_seconds,
+                        unread_alert_at,
+                        now,
+                    },
+                    cancel,
+                )
                 .await
             }
+        }
+    }
+
+    /// Awaits delivery of one or more newly enqueued messages whose in-process waiters were
+    /// woken, sharing a single bounded [`SEND_HANDOFF_TIMEOUT`] across the entire `send` call.
+    async fn await_delivery_handoff(
+        &self,
+        from_session: &SessionId,
+        mut pending: Vec<PendingDeliveryHandoff>,
+        refreshed: &mut BTreeMap<usize, MessageRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<(), BrokerError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let outcome = tokio::time::timeout(SEND_HANDOFF_TIMEOUT, async {
+            while !pending.is_empty() {
+                let next_ready = futures_util::future::poll_fn(|cx| {
+                    for (idx, item) in pending.iter_mut().enumerate() {
+                        if item.notified.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(idx);
+                        }
+                    }
+                    Poll::Pending
+                });
+                let ready_idx = tokio::select! {
+                    biased;
+                    () = self.shutdown_token.cancelled() => break,
+                    () = cancel.cancelled() => break,
+                    idx = next_ready => idx,
+                };
+
+                // Re-enable this session's handoff notifier BEFORE checking storage so a
+                // concurrent drain cannot slip between the storage read and the next await.
+                pending[ready_idx].re_enable();
+
+                let store = self.store.lock().await;
+                let mut idx = 0;
+                while idx < pending.len() {
+                    let message_id = pending[idx].message_id;
+                    let record = store.get_message(from_session, message_id)?;
+                    if !record.status.is_pending() {
+                        let settled = pending.swap_remove(idx);
+                        refreshed.insert(settled.delivery_index, record);
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            Ok::<(), BrokerError>(())
+        })
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(_elapsed) => Ok(()),
         }
     }
 
@@ -244,7 +341,7 @@ impl BrokerService {
         )?;
         let _ = MessageBody::parse(&body)?;
 
-        let (stored, recipient_last_seen_at, recipient_exited) = {
+        let (stored, recipient_last_seen_at, recipient_exited, delivery_handoff) = {
             let mut store = self.store.lock().await;
             // Cold-start seeding for configured permanent identities with `wake_command`:
             // if the identity has never registered yet on this database, insert a dormant
@@ -324,10 +421,30 @@ impl BrokerService {
                 .map_or((now, false), |record| {
                     (record.last_seen_at, record.exited_at.is_some())
                 });
-            (stored, recipient_last_seen_at, recipient_exited)
+            let delivery_handoff = (!stored.deduplicated
+                && wait_reply_duration.is_none()
+                && self.hub.has_matching_waiter(
+                    &to_session,
+                    &from_session,
+                    stored.message.thread_id.as_deref(),
+                ))
+            .then(|| {
+                PendingDeliveryHandoff::new(
+                    0,
+                    stored.message.id,
+                    self.hub.subscribe_delivery(&to_session),
+                )
+            });
+            (
+                stored,
+                recipient_last_seen_at,
+                recipient_exited,
+                delivery_handoff,
+            )
         };
-        let message = stored.message;
+        let mut message = stored.message;
         let deduplicated = stored.deduplicated;
+        let had_matching_waiter = delivery_handoff.is_some();
 
         // Register our scoped reply waiter BEFORE waking the recipient so an immediate reply
         // routes directly to this synchronous call instead of racing a parked background listener.
@@ -341,8 +458,8 @@ impl BrokerService {
         });
 
         let had_waiter = self.hub.has_active_waiter(&to_session);
-        let (woke_reply, push_outcome) = if deduplicated {
-            (false, PushOutcome::NoSubscriber)
+        let (woke_reply, woke_general, push_outcome) = if deduplicated {
+            (false, false, PushOutcome::NoSubscriber)
         } else {
             // Prefer waking a matching scoped reply waiter on the target before its general listener.
             let woke_reply = self.hub.notify_reply_waiters(
@@ -350,9 +467,11 @@ impl BrokerService {
                 &message.from_session,
                 message.thread_id.as_deref(),
             );
-            if !woke_reply {
-                self.hub.notify(&to_session);
-            }
+            let woke_general = if woke_reply {
+                false
+            } else {
+                self.hub.notify(&to_session)
+            };
             // Dispatch through the target's active push driver (if any) when no scoped
             // reply waiter is already claiming this reply synchronously.
             let push_outcome = if woke_reply {
@@ -360,13 +479,30 @@ impl BrokerService {
             } else {
                 self.channels.push_message(&message).await
             };
-            (woke_reply, push_outcome)
+            (woke_reply, woke_general, push_outcome)
         };
         let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
-        let has_listener = had_waiter
+        let has_listener = had_matching_waiter
+            || had_waiter
             || woke_reply
+            || woke_general
             || push_outcome.is_pushed()
             || self.channels.has_subscriber(&to_session);
+        if let Some(handoff) = delivery_handoff
+            && (woke_reply || woke_general)
+        {
+            let mut refreshed = BTreeMap::new();
+            self.await_delivery_handoff(
+                &message.from_session,
+                vec![handoff],
+                &mut refreshed,
+                &cancel,
+            )
+            .await?;
+            if let Some(updated) = refreshed.remove(&0) {
+                message = updated;
+            }
+        }
         if !deduplicated {
             let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
         }
@@ -443,6 +579,7 @@ impl BrokerService {
                     };
 
                     if let Some(reply_record) = claimed {
+                        self.hub.notify_delivery(&reply_record.to_session);
                         break ReplyWaitOutcome::Received(Box::new(reply_record));
                     }
 
@@ -549,9 +686,27 @@ impl BrokerService {
         };
 
         let awareness_now = self.clock.now_ms()?;
-        let awareness = self
-            .compute_caller_awareness(&message.from_session, awareness_now)
-            .await?;
+        let must_refresh_status = !deduplicated
+            && message.status.is_pending()
+            && (had_matching_waiter || woke_reply || woke_general || wait_reply_duration.is_some());
+        let (message, awareness) = if must_refresh_status || self.awareness_enabled() {
+            let active_listeners = self.active_listeners();
+            let store = self.store.lock().await;
+            let refreshed = if !deduplicated && message.status.is_pending() {
+                store.get_message(&message.from_session, message.id)?
+            } else {
+                message
+            };
+            let awareness = self.compute_caller_awareness_locked(
+                &**store,
+                &refreshed.from_session,
+                awareness_now,
+                &active_listeners,
+            )?;
+            (refreshed, awareness)
+        } else {
+            (message, None)
+        };
         let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
 
         Ok(CommandEnvelope::with_awareness(
@@ -578,6 +733,7 @@ impl BrokerService {
     async fn send_filtered_message(
         &self,
         request: SendFilteredRequest,
+        cancel: CancellationToken,
     ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
         let SendFilteredRequest {
             from_session,
@@ -659,11 +815,31 @@ impl BrokerService {
                     })
                     .collect();
                 let stored_batch = store.send_messages_batch(batch_inputs)?;
-                let enqueued = stored_batch
+                let enqueued: Vec<(
+                    MessageRecord,
+                    TimestampMs,
+                    RecipientStatus,
+                    Option<PendingDeliveryHandoff>,
+                )> = stored_batch
                     .into_iter()
                     .zip(matched)
-                    .map(|(stored, (_, last_seen_at, initial_status))| {
-                        (stored.message, last_seen_at, initial_status)
+                    .enumerate()
+                    .map(|(idx, (stored, (_, last_seen_at, initial_status)))| {
+                        let handoff = self
+                            .hub
+                            .has_matching_waiter(
+                                &stored.message.to_session,
+                                &stored.message.from_session,
+                                stored.message.thread_id.as_deref(),
+                            )
+                            .then(|| {
+                                PendingDeliveryHandoff::new(
+                                    idx,
+                                    stored.message.id,
+                                    self.hub.subscribe_delivery(&stored.message.to_session),
+                                )
+                            });
+                        (stored.message, last_seen_at, initial_status, handoff)
                     })
                     .collect();
                 (matched_ids, enqueued, None)
@@ -716,16 +892,31 @@ impl BrokerService {
         }
 
         let mut deliveries = Vec::with_capacity(enqueued.len());
+        let mut pending_handoffs = Vec::new();
+        let mut refresh_indices = Vec::new();
         let mut warnings = Vec::new();
-        for (message, recipient_last_seen_at, initial_status) in enqueued {
+        for (idx, (message, recipient_last_seen_at, initial_status, handoff)) in
+            enqueued.into_iter().enumerate()
+        {
+            let had_matching_waiter = handoff.is_some();
             let had_waiter = self.hub.has_active_waiter(&message.to_session);
             let woke_reply = self.hub.notify_reply_waiters(
                 &message.to_session,
                 &message.from_session,
                 message.thread_id.as_deref(),
             );
-            if !woke_reply {
-                self.hub.notify(&message.to_session);
+            let woke_general = if woke_reply {
+                false
+            } else {
+                self.hub.notify(&message.to_session)
+            };
+            if let Some(pending_handoff) = handoff
+                && (woke_reply || woke_general)
+            {
+                pending_handoffs.push(pending_handoff);
+            }
+            if had_matching_waiter || woke_reply || woke_general {
+                refresh_indices.push(idx);
             }
             let push_outcome = if woke_reply {
                 PushOutcome::NoSubscriber
@@ -733,8 +924,10 @@ impl BrokerService {
                 self.channels.push_message(&message).await
             };
             let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
-            let has_listener = had_waiter
+            let has_listener = had_matching_waiter
+                || had_waiter
                 || woke_reply
+                || woke_general
                 || push_outcome.is_pushed()
                 || self.channels.has_subscriber(&message.to_session);
             let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
@@ -762,10 +955,41 @@ impl BrokerService {
             });
         }
 
+        if !pending_handoffs.is_empty() {
+            let mut refreshed = BTreeMap::new();
+            self.await_delivery_handoff(&from_session, pending_handoffs, &mut refreshed, &cancel)
+                .await?;
+            for (idx, record) in refreshed {
+                if let Some(delivery) = deliveries.get_mut(idx) {
+                    delivery.message = SentMessageSummary::from(record);
+                }
+            }
+        }
+
         let awareness_now = self.clock.now_ms()?;
-        let awareness = self
-            .compute_caller_awareness(&from_session, awareness_now)
-            .await?;
+        let must_refresh_any = refresh_indices.iter().any(|&idx| {
+            deliveries
+                .get(idx)
+                .is_some_and(|delivery| delivery.message.status.is_pending())
+        });
+        let awareness = if must_refresh_any || self.awareness_enabled() {
+            let active_listeners = self.active_listeners();
+            let store = self.store.lock().await;
+            for delivery in &mut deliveries {
+                if delivery.message.status.is_pending() {
+                    let refreshed = store.get_message(&from_session, delivery.message.id)?;
+                    delivery.message = SentMessageSummary::from(refreshed);
+                }
+            }
+            self.compute_caller_awareness_locked(
+                &**store,
+                &from_session,
+                awareness_now,
+                &active_listeners,
+            )?
+        } else {
+            None
+        };
         let rendered = echo_rendered.then(|| {
             let items: Vec<MultiRecipientItem<'_>> = deliveries
                 .iter()

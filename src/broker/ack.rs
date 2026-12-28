@@ -46,6 +46,7 @@ impl BrokerService {
             )?;
             (message, awareness)
         };
+        self.hub.notify_delivery(&caller_session);
 
         Ok(CommandEnvelope::with_awareness(
             AckMessageResponse { message },

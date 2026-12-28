@@ -718,6 +718,7 @@ fn command_envelope_flattens_query_response_and_omits_empty_awareness() {
                 unread_alert_in_seconds: None,
             }],
             pending_outbound_total: 1,
+            pending_outbound_aged_total: None,
             pending_inbound_count: 3,
         }),
     );

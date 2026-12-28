@@ -88,7 +88,7 @@ display:
   # Appends a compact unread-outbound awareness footer below rendered tool output when the caller has still-pending outbound messages.
   outbound_unread_footer: true
   # Minimum age in whole seconds before a still-pending outbound message appears in the caller awareness footer (0 includes all immediately).
-  outbound_unread_min_age_seconds: 0
+  outbound_unread_min_age_seconds: 30
   # Maximum number of individual pending outbound messages shown in the caller awareness footer before collapsing the remainder into `+N more` (>= 1).
   outbound_unread_max_items: 5
   # Appends a compact unread-inbound awareness count below rendered tool output when the caller has waiting inbound messages.

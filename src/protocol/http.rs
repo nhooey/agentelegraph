@@ -581,6 +581,7 @@ mod tests {
                 unread_alert_in_seconds: None,
             }],
             pending_outbound_total: 1,
+            pending_outbound_aged_total: None,
             pending_inbound_count: 3,
         };
         let aware_envelope = CommandEnvelope::with_awareness(payload, Some(awareness));

@@ -18,39 +18,45 @@ use super::service::{BrokerError, BrokerService};
 /// with live in-process listener upgrades and configured channel filtering.
 fn project_caller_awareness(
     raw: RawCallerAwareness,
+    pending_outbound_aged_total: Option<usize>,
     now: TimestampMs,
     active_listeners: &BTreeSet<SessionId>,
     include_outbound: bool,
     include_inbound: bool,
 ) -> Option<CallerAwareness> {
-    let (pending_outbound, pending_outbound_total) = if include_outbound {
-        let items = raw
-            .pending_outbound
-            .into_iter()
-            .map(|item| {
-                let recipient_status = if active_listeners.contains(&item.to_session) {
-                    RecipientStatus::Listening
-                } else {
-                    item.recipient_status
-                };
-                PendingOutboundSummary {
-                    message_id: item.message_id,
-                    to_session: item.to_session,
-                    thread_id: item.thread_id,
-                    age_seconds: item.age_seconds,
-                    recipient_status,
-                    unread_alert_in_seconds: compute_unread_alert_in_seconds(
-                        item.unread_alert_at,
-                        item.unread_alert_sent_at,
-                        now,
-                    ),
-                }
-            })
-            .collect();
-        (items, raw.pending_outbound_total)
-    } else {
-        (Vec::new(), 0)
-    };
+    let (pending_outbound, pending_outbound_total, pending_outbound_aged_total) =
+        if include_outbound {
+            let items = raw
+                .pending_outbound
+                .into_iter()
+                .map(|item| {
+                    let recipient_status = if active_listeners.contains(&item.to_session) {
+                        RecipientStatus::Listening
+                    } else {
+                        item.recipient_status
+                    };
+                    PendingOutboundSummary {
+                        message_id: item.message_id,
+                        to_session: item.to_session,
+                        thread_id: item.thread_id,
+                        age_seconds: item.age_seconds,
+                        recipient_status,
+                        unread_alert_in_seconds: compute_unread_alert_in_seconds(
+                            item.unread_alert_at,
+                            item.unread_alert_sent_at,
+                            now,
+                        ),
+                    }
+                })
+                .collect();
+            (
+                items,
+                raw.pending_outbound_total,
+                pending_outbound_aged_total,
+            )
+        } else {
+            (Vec::new(), 0, None)
+        };
     let pending_inbound_count = if include_inbound {
         raw.pending_inbound_count
     } else {
@@ -60,6 +66,7 @@ fn project_caller_awareness(
     let awareness = CallerAwareness {
         pending_outbound,
         pending_outbound_total,
+        pending_outbound_aged_total,
         pending_inbound_count,
     };
     (!awareness.is_empty()).then_some(awareness)
@@ -110,11 +117,15 @@ impl BrokerService {
         if !self.awareness_enabled() {
             return Ok(None);
         }
+        // Keep structured `caller_awareness.pending_outbound` JSON unfiltered by
+        // `display.outbound_unread_min_age_seconds` so agents see unconsumed sends
+        // immediately; human-facing footers apply `outbound_unread_min_age_seconds`
+        // during rendering in `build_caller_awareness_footer`.
         let request = CallerAwarenessRequest {
             session_id: caller,
             now,
             session_ttl_seconds: self.sessions_config.ttl_seconds,
-            min_age_seconds: self.display.outbound_unread_min_age_seconds,
+            min_age_seconds: 0,
             max_items: if self.display.outbound_unread_footer {
                 self.display.outbound_unread_max_items
             } else {
@@ -123,8 +134,30 @@ impl BrokerService {
             order: CallerAwarenessOrder::OldestFirst,
         };
         let raw = store.caller_awareness(&request)?;
+        // When `pending_outbound` is truncated and every returned (oldest-first) item already
+        // meets `outbound_unread_min_age_seconds`, compute the aged total via one bounded
+        // covering-index lookup so younger truncated messages never inflate footer totals or
+        // `+N more` overflow counts.
+        let pending_outbound_aged_total = if self.display.outbound_unread_footer
+            && self.display.outbound_unread_min_age_seconds > 0
+            && raw.pending_outbound_total > raw.pending_outbound.len()
+            && raw.pending_outbound.last().is_some_and(|item| {
+                item.age_seconds >= self.display.outbound_unread_min_age_seconds
+            }) {
+            let aged_request = CallerAwarenessRequest {
+                min_age_seconds: self.display.outbound_unread_min_age_seconds,
+                max_items: 1,
+                ..request
+            };
+            let aged = store.caller_awareness(&aged_request)?;
+            (aged.pending_outbound_total < raw.pending_outbound_total)
+                .then_some(aged.pending_outbound_total)
+        } else {
+            None
+        };
         Ok(project_caller_awareness(
             raw,
+            pending_outbound_aged_total,
             now,
             active_listeners,
             self.display.outbound_unread_footer,

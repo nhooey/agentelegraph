@@ -21,13 +21,14 @@ mod tests;
 pub use alerts::{AlertSuppressionReason, DEFAULT_UNREAD_ALERT_BATCH_LIMIT};
 pub use auth::WaitAuthPlan;
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use hub::{WaiterGuard, WakeupHub};
+pub use hub::{DeliveryGuard, WaiterGuard, WakeupHub};
 pub use identities::{
     ResolvedStaticIdentity, StaticIdentityResolutionError, resolve_static_identities,
     resolve_static_identities_with,
 };
 pub use options::BrokerOptions;
 pub use query::validate_message_body_scope;
+pub use send::SEND_HANDOFF_TIMEOUT;
 pub use service::{BrokerError, BrokerService, HealthMetrics};
 pub use wait::WaitOutcome;
 pub use wake::{

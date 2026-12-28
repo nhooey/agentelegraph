@@ -409,6 +409,7 @@ impl BrokerService {
             };
 
             if !drained.is_empty() {
+                self.hub.notify_delivery(&session_id);
                 break WaitOutcome::Delivered(drained);
             }
 

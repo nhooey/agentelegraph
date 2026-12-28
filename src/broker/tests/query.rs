@@ -646,6 +646,14 @@ async fn filtered_send_uses_sqlite_session_selector_guards_and_policy_atomically
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].message.to_session, fast_id);
     assert_eq!(deliveries[0].recipient_status, RecipientStatus::Listening);
+    assert!(
+        !deliveries[0].message.status.is_pending(),
+        "in-broker handoff must report active-waiter delivery immediately"
+    );
+    assert_eq!(
+        live.caller_awareness, None,
+        "immediately delivered send must not attach pending_outbound"
+    );
 
     let (_, fast_received) = tokio::time::timeout(Duration::from_secs(1), fast_waiter)
         .await
@@ -871,16 +879,19 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
         )
         .await
         .unwrap();
-    // Even on `send_message` itself, `coord` sees its 3 aged pending outbound + 1 pending inbound,
-    // and its echoing `rendered` card ends with the exact structured awareness footer.
+    // Even on `send_message` itself, `coord` sees all 4 pending outbound messages (including
+    // `m_young`) immediately in structured JSON plus 1 pending inbound, while its echoing
+    // `rendered` card ends with the exact structured awareness footer.
     let send_awareness = m_young
         .caller_awareness
         .as_ref()
         .expect("send_message must attach caller_awareness");
-    assert_eq!(send_awareness.pending_outbound_total, 3);
+    assert_eq!(send_awareness.pending_outbound_total, 4);
+    assert_eq!(send_awareness.pending_outbound_aged_total, Some(3));
     assert_eq!(send_awareness.pending_inbound_count, 1);
     let send_footer_ir = build_caller_awareness_footer(send_awareness, &display).unwrap();
     assert_eq!(send_footer_ir.pending_inbound_count, Some(1));
+    assert_eq!(send_footer_ir.outbound.as_ref().unwrap().total_count, 3);
     assert_eq!(send_footer_ir.outbound.as_ref().unwrap().overflow_count, 1);
     let expected_send_footer = format_caller_awareness_footer(send_awareness, &display).unwrap();
     assert!(
@@ -919,7 +930,8 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 unread_alert_in_seconds: Some(270),
             },
         ],
-        pending_outbound_total: 3,
+        pending_outbound_total: 4,
+        pending_outbound_aged_total: Some(3),
         pending_inbound_count: 1,
     };
     assert_eq!(q_env.caller_awareness.as_ref(), Some(&expected_awareness));
@@ -972,7 +984,8 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
         .caller_awareness
         .as_ref()
         .expect("revoke must attach updated caller_awareness");
-    assert_eq!(revoke_awareness.pending_outbound_total, 2);
+    assert_eq!(revoke_awareness.pending_outbound_total, 3);
+    assert_eq!(revoke_awareness.pending_outbound_aged_total, Some(2));
     assert_eq!(revoke_awareness.pending_inbound_count, 1);
     assert_eq!(
         revoke_awareness
@@ -1012,12 +1025,16 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
         .caller_awareness
         .as_ref()
         .expect("wait_for_message must keep outbound awareness");
-    assert_eq!(wait_awareness.pending_outbound_total, 2);
+    assert_eq!(wait_awareness.pending_outbound_total, 3);
+    assert_eq!(wait_awareness.pending_outbound_aged_total, Some(2));
     assert_eq!(wait_awareness.pending_inbound_count, 0);
     let wait_footer_ir = build_caller_awareness_footer(wait_awareness, &display).unwrap();
     assert_eq!(wait_footer_ir.pending_inbound_count, None);
+    let wait_outbound = wait_footer_ir.outbound.as_ref().unwrap();
+    assert_eq!(wait_outbound.total_count, 2);
+    assert_eq!(wait_outbound.overflow_count, 0);
     assert_eq!(
-        wait_footer_ir.outbound.as_ref().unwrap().items,
+        wait_outbound.items,
         vec![
             OutboundAwarenessItem {
                 message_id: m2,
@@ -1089,13 +1106,18 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
         .unwrap();
     assert!(!prog_send.data.echo_rendered);
     assert_eq!(prog_send.data.rendered, None);
-    assert_eq!(
-        prog_send
-            .caller_awareness
-            .as_ref()
-            .map(|a| a.pending_inbound_count),
-        Some(1)
-    );
+    let prog_awareness = prog_send
+        .caller_awareness
+        .as_ref()
+        .expect("programmatic peer must receive immediate caller_awareness JSON");
+    assert_eq!(prog_awareness.pending_inbound_count, 1);
+    assert_eq!(prog_awareness.pending_outbound_total, 1);
+    assert_eq!(prog_awareness.pending_outbound.len(), 1);
+    assert_eq!(prog_awareness.pending_outbound[0].age_seconds, 0);
+    // Human footer suppresses the 0s outbound item under min_age_seconds = 10 while keeping inbound.
+    let prog_footer = build_caller_awareness_footer(prog_awareness, &display).unwrap();
+    assert_eq!(prog_footer.outbound, None);
+    assert_eq!(prog_footer.pending_inbound_count, Some(1));
 
     // 9. Disabling footers via DisplayFormat suppresses disabled channels and collapses cleanly to None.
     for (outbound_on, inbound_on, expect_outbound, expect_inbound) in [
@@ -1543,4 +1565,106 @@ async fn send_message_three_way_unread_alert_semantics_and_awareness_countdown()
         .message
         .unwrap();
     assert_eq!(explicit.unread_alert_at, Some(ts(1_095_000)));
+}
+
+#[tokio::test]
+async fn overflow_aged_pending_outbound_does_not_leak_fresh_send_into_footer_totals() {
+    let clock = ManualClock::from_millis(6_000_000).unwrap();
+    let display = shipped_display_format();
+    assert_eq!(display.outbound_unread_min_age_seconds, 30);
+    assert_eq!(display.outbound_unread_max_items, 5);
+    let broker = sqlite_broker(
+        &clock,
+        300,
+        display.clone(),
+        PolicyConfig::default(),
+        BTreeMap::new(),
+    );
+
+    let (sender_id, _) = register_peer(
+        &broker,
+        "sender",
+        "codex",
+        "/repo",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+    let (_idle_id, _) = register_peer(
+        &broker,
+        "peer-idle",
+        "codex",
+        "/repo",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    // Seed 5 pending outbound messages (exact `outbound_unread_max_items` cap) and age them to 30s.
+    for i in 1..=5 {
+        broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some("peer-idle".to_owned()),
+                    body: format!("aged-{i}"),
+                    ..SendMessageParams::default()
+                },
+                Some(&super::bound(&sender_id)),
+            )
+            .await
+            .unwrap();
+    }
+    clock.advance_secs(30);
+
+    // Sending a 6th brand-new (0s) message to an idle peer must surface total=6 immediately in
+    // structured JSON while keeping the rendered human footer at (5) with zero `+1 more` leak.
+    let sixth = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("peer-idle".to_owned()),
+                body: "fresh-6".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&sender_id)),
+        )
+        .await
+        .unwrap();
+    let awareness = sixth
+        .caller_awareness
+        .as_ref()
+        .expect("6th send must attach caller_awareness");
+    assert_eq!(awareness.pending_outbound.len(), 5);
+    assert_eq!(awareness.pending_outbound_total, 6);
+    assert_eq!(awareness.pending_outbound_aged_total, Some(5));
+
+    let footer_ir = build_caller_awareness_footer(awareness, &display).unwrap();
+    let outbound = footer_ir.outbound.as_ref().unwrap();
+    assert_eq!(outbound.total_count, 5);
+    assert_eq!(outbound.items.len(), 5);
+    assert_eq!(outbound.overflow_count, 0);
+
+    let rendered = sixth.data.rendered.as_deref().unwrap();
+    assert!(
+        rendered.contains("⏳ Unread outbound (5):"),
+        "expected aged total (5) without fresh message leak, got: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("+1 more"),
+        "fresh 0s send must not leak into +1 more overflow: {rendered:?}"
+    );
+
+    // Once the 6th message also ages to 30s, all 6 are aged so `pending_outbound_aged_total`
+    // is omitted (`None`) and the rendered footer reports `(6)` with `+1 more`.
+    clock.advance_secs(30);
+    let q_after = broker
+        .query(Query::default(), Some(&sender_id))
+        .await
+        .unwrap();
+    let aged_all = q_after.caller_awareness.as_ref().unwrap();
+    assert_eq!(aged_all.pending_outbound_total, 6);
+    assert_eq!(aged_all.pending_outbound_aged_total, None);
+    let aged_footer = build_caller_awareness_footer(aged_all, &display).unwrap();
+    let aged_outbound = aged_footer.outbound.as_ref().unwrap();
+    assert_eq!(aged_outbound.total_count, 6);
+    assert_eq!(aged_outbound.overflow_count, 1);
 }
