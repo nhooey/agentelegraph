@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/message.sent.v1.schema.json",
+  "title": "MessageSentV1",
+  "description": "Authoritative transition emitted when a message is accepted by the broker.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "from_session",
+    "to_session",
+    "require_ack",
+    "deduplicated",
+    "body_bytes",
+    "body_sha256"
+  ],
+  "properties": {
+    "message_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "require_ack": {
+      "type": "boolean"
+    },
+    "ack_timeout_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "deduplicated": {
+      "type": "boolean"
+    },
+    "body_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "body_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "body": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

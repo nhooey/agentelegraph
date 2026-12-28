@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/session.superseded.v1.schema.json",
+  "title": "SessionSupersededV1",
+  "description": "Authoritative transition emitted when an existing session epoch is superseded via takeover or reclaim.",
+  "type": "object",
+  "required": [
+    "session_id",
+    "previous_epoch",
+    "new_epoch",
+    "reason",
+    "vendor",
+    "workspace",
+    "mode"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "previous_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "new_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "type": "string",
+      "enum": ["taken_over", "reclaimed"]
+    },
+    "vendor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workspace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["listen", "on-demand", "send-only"]
+    }
+  },
+  "additionalProperties": false
+}

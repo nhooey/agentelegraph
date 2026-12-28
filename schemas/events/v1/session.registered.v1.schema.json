@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/session.registered.v1.schema.json",
+  "title": "SessionRegisteredV1",
+  "description": "Authoritative transition emitted when a session registers or refreshes its lease.",
+  "type": "object",
+  "required": [
+    "session_id",
+    "vendor",
+    "workspace",
+    "mode",
+    "session_epoch",
+    "is_static_identity",
+    "refreshed"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "vendor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workspace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["listen", "on-demand", "send-only"]
+    },
+    "session_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "is_static_identity": {
+      "type": "boolean"
+    },
+    "refreshed": {
+      "type": "boolean"
+    },
+    "description": {
+      "type": "string"
+    },
+    "conversation_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

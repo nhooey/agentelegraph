@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/awareness.outbound_surfaced.v1.schema.json",
+  "title": "AwarenessOutboundSurfacedV1",
+  "description": "Authoritative transition emitted when pending outbound awareness items are surfaced to a caller.",
+  "type": "object",
+  "required": [
+    "caller_session",
+    "pending_count",
+    "surfaced_message_ids",
+    "oldest_age_ms"
+  ],
+  "properties": {
+    "caller_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pending_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "surfaced_message_ids": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "oldest_age_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false
+}

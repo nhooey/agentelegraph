@@ -20,6 +20,18 @@ func TestLoadShippedDefaultsValidatesCleanly(t *testing.T) {
 	if eff.Config.Federation.Mode != config.FederationModeDisabled {
 		t.Fatalf("expected default federation mode disabled, got %q", eff.Config.Federation.Mode)
 	}
+	if eff.Config.EventLog.Enabled || eff.Config.EventLog.IncludeBody {
+		t.Fatalf("expected event_log disabled and include_body false by default: %+v", eff.Config.EventLog)
+	}
+	if eff.Config.EventLog.Durability != config.EventLogDurabilityBestEffort {
+		t.Fatalf("expected default event_log.durability best_effort, got %q", eff.Config.EventLog.Durability)
+	}
+	if eff.Config.EventLog.Sinks.File.Enabled || eff.Config.EventLog.Sinks.Stdout.Enabled || eff.Config.EventLog.Sinks.NATS.Enabled {
+		t.Fatalf("expected all event_log sinks disabled by default: %+v", eff.Config.EventLog.Sinks)
+	}
+	if eff.Config.EventLog.Sinks.NATS.Stream != "AG_EVENTS" {
+		t.Fatalf("expected default event_log.sinks.nats.stream AG_EVENTS, got %q", eff.Config.EventLog.Sinks.NATS.Stream)
+	}
 	if len(eff.Warnings) != 0 {
 		t.Fatalf("expected zero warnings on shipped defaults, got %+v", eff.Warnings)
 	}
@@ -245,5 +257,83 @@ func TestSecretSourceExclusivityAndResolution(t *testing.T) {
 	)
 	if !config.HasSecretResolveCode(missErr, config.SecretResolveMissingEnvVar) {
 		t.Fatalf("expected MissingEnvVar error, got %v", missErr)
+	}
+}
+
+func TestEventLogConfigOverlayAndValidation(t *testing.T) {
+	validYAML := `
+event_log:
+  enabled: true
+  include_body: true
+  durability: sync_file
+  sinks:
+    file:
+      enabled: true
+      path: "/tmp/agentelegraph-events.ndjson"
+      max_size_mb: 128
+      max_backups: 10
+      max_age_days: 14
+    stdout:
+      enabled: true
+    nats:
+      enabled: true
+      stream: "AG_EVENTS_CUSTOM"
+      max_age_hours: 72
+      max_bytes: 10485760
+`
+	eff, err := config.LoadConfig(&config.NamedYAML{Label: "test", YAML: validYAML}, nil, config.FlagOverrides{})
+	if err != nil {
+		t.Fatalf("valid event_log config failed: %v", err)
+	}
+	el := eff.Config.EventLog
+	if !el.Enabled || !el.IncludeBody || el.Durability != config.EventLogDurabilitySyncFile {
+		t.Fatalf("unexpected event_log config: %+v", el)
+	}
+	if !el.Sinks.File.Enabled || el.Sinks.File.MaxSizeMB != 128 || el.Sinks.File.MaxBackups != 10 || el.Sinks.File.MaxAgeDays != 14 {
+		t.Fatalf("unexpected event_log.sinks.file: %+v", el.Sinks.File)
+	}
+	if !el.Sinks.Stdout.Enabled || !el.Sinks.NATS.Enabled || el.Sinks.NATS.Stream != "AG_EVENTS_CUSTOM" {
+		t.Fatalf("unexpected event_log.sinks.{stdout,nats}: %+v", el.Sinks)
+	}
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "unknown event_log key",
+			yaml: "event_log:\n  consumer_endpoint: \"http://localhost:8080\"\n",
+		},
+		{
+			name: "invalid durability",
+			yaml: "event_log:\n  durability: fsync_always\n",
+		},
+		{
+			name: "zero file max_size_mb",
+			yaml: "event_log:\n  sinks:\n    file:\n      max_size_mb: 0\n",
+		},
+		{
+			name: "empty file path",
+			yaml: "event_log:\n  sinks:\n    file:\n      path: \"\"\n",
+		},
+		{
+			name: "invalid nats stream name with dot",
+			yaml: "event_log:\n  sinks:\n    nats:\n      stream: \"AG.EVENTS\"\n",
+		},
+		{
+			name: "zero nats max_age_hours",
+			yaml: "event_log:\n  sinks:\n    nats:\n      max_age_hours: 0\n",
+		},
+		{
+			name: "zero nats max_bytes",
+			yaml: "event_log:\n  sinks:\n    nats:\n      max_bytes: 0\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.LoadConfig(&config.NamedYAML{Label: "test", YAML: tc.yaml}, nil, config.FlagOverrides{}); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
 	}
 }

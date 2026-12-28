@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/message.delivered.v1.schema.json",
+  "title": "MessageDeliveredV1",
+  "description": "Authoritative transition emitted when a pending message is delivered to its recipient session.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "from_session",
+    "to_session",
+    "delivery_attempt",
+    "require_ack"
+  ],
+  "properties": {
+    "message_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "delivery_attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "require_ack": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false
+}

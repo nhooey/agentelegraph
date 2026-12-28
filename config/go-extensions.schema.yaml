@@ -2,5 +2,98 @@ $schema: https://json-schema.org/draft/2020-12/schema
 title: AppConfigGoExtensions
 description: Coexistence Draft 2020-12 schema extensions merged on top of config/schema.yaml by the Go config loader.
 type: object
-properties: {}
-$defs: {}
+properties:
+  event_log:
+    description: Downstream-agnostic CloudEvents 1.0 append-only event log settings.
+    $ref: '#/$defs/EventLogConfig'
+$defs:
+  EventLogDurability:
+    description: Write durability policy for the append-only event log (`best_effort` or `sync_file`).
+    type: string
+    enum:
+      - best_effort
+      - sync_file
+  EventLogFileSinkConfig:
+    description: Rotating NDJSON file sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable writing CloudEvents 1.0 NDJSON records to a rotating 0o600 file.
+        type: boolean
+      max_age_days:
+        description: Maximum age in days to retain rotated backup files (0 disables age-based pruning).
+        type: integer
+        format: uint32
+        minimum: 0
+      max_backups:
+        description: Maximum number of rotated backup files to retain (0 keeps no backups).
+        type: integer
+        format: uint32
+        minimum: 0
+      max_size_mb:
+        description: Maximum file size in megabytes before rotation (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      path:
+        description: Path to the rotating NDJSON event log file.
+        type: string
+        minLength: 1
+    additionalProperties: false
+  EventLogStdoutSinkConfig:
+    description: Single-line NDJSON stdout sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable emitting single-line CloudEvents 1.0 NDJSON records to stdout.
+        type: boolean
+    additionalProperties: false
+  EventLogNATSSinkConfig:
+    description: Local embedded JetStream event stream sink settings.
+    type: object
+    properties:
+      enabled:
+        description: Enable publishing CloudEvents 1.0 records to the local embedded JetStream stream.
+        type: boolean
+      max_age_hours:
+        description: Maximum retention age in hours for events in the local JetStream stream (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      max_bytes:
+        description: Maximum retention size in bytes for events in the local JetStream stream (>= 1).
+        type: integer
+        format: uint64
+        minimum: 1
+      stream:
+        description: Local JetStream stream name for append-only domain events.
+        type: string
+        minLength: 1
+        pattern: '^[A-Za-z0-9_-]+$'
+    additionalProperties: false
+  EventLogSinksConfig:
+    description: Independent zero-coupling event log output sinks.
+    type: object
+    properties:
+      file:
+        $ref: '#/$defs/EventLogFileSinkConfig'
+      nats:
+        $ref: '#/$defs/EventLogNATSSinkConfig'
+      stdout:
+        $ref: '#/$defs/EventLogStdoutSinkConfig'
+    additionalProperties: false
+  EventLogConfig:
+    description: Downstream-agnostic CloudEvents 1.0 append-only event log configuration.
+    type: object
+    properties:
+      durability:
+        $ref: '#/$defs/EventLogDurability'
+      enabled:
+        description: Master toggle for emitting append-only CloudEvents 1.0 domain event records.
+        type: boolean
+      include_body:
+        description: Opt-in flag to include raw message bodies in emitted events (false emits only body_bytes and body_sha256).
+        type: boolean
+      sinks:
+        $ref: '#/$defs/EventLogSinksConfig'
+    additionalProperties: false

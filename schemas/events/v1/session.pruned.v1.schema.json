@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/session.pruned.v1.schema.json",
+  "title": "SessionPrunedV1",
+  "description": "Authoritative transition emitted when an idle session is pruned after exceeding its TTL.",
+  "type": "object",
+  "required": [
+    "session_id",
+    "session_epoch",
+    "ttl_seconds",
+    "idle_ms"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "idle_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false
+}

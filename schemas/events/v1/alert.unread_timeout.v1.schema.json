@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/alert.unread_timeout.v1.schema.json",
+  "title": "AlertUnreadTimeoutV1",
+  "description": "Authoritative transition emitted when an unread-timeout alert fires for a pending message.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "from_session",
+    "to_session",
+    "notify_after_seconds",
+    "age_ms"
+  ],
+  "properties": {
+    "message_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "from_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "to_session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "notify_after_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "age_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false
+}

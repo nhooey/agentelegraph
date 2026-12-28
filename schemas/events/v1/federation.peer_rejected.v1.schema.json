@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nhooey/agentelegraph/schemas/events/v1/federation.peer_rejected.v1.schema.json",
+  "title": "FederationPeerRejectedV1",
+  "description": "Authoritative transition emitted when a federation peer handshake or request is rejected without disclosing credentials.",
+  "type": "object",
+  "required": [
+    "peer_node",
+    "direction",
+    "reason_code"
+  ],
+  "properties": {
+    "peer_node": {
+      "type": "string",
+      "minLength": 1
+    },
+    "direction": {
+      "type": "string",
+      "enum": ["inbound", "outbound"]
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": ["authentication_failed", "unknown_peer", "untrusted_relay", "node_mismatch", "policy_denied"]
+    }
+  },
+  "additionalProperties": false
+}

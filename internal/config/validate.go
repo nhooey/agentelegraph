@@ -120,7 +120,10 @@ func ValidateConfig(cfg AppConfig) error {
 	if err := validatePolicyConfig(cfg.Policy); err != nil {
 		return err
 	}
-	return validateFederationConfig(cfg.Node, cfg.Federation)
+	if err := validateFederationConfig(cfg.Node, cfg.Federation); err != nil {
+		return err
+	}
+	return validateEventLogConfig(cfg.EventLog)
 }
 
 func validateMCPPath(mcpPath string) error {
@@ -451,6 +454,41 @@ func validateFederationConfig(node NodeConfig, fed FederationConfig) error {
 		if err := validateRelayAlias(fed, localNode, "", "federation.default_relay", *fed.DefaultRelay); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func validateEventLogConfig(el EventLogConfig) error {
+	switch el.Durability {
+	case EventLogDurabilityBestEffort, EventLogDurabilitySyncFile:
+	default:
+		return invalidValue("event_log.durability", string(el.Durability), `must be "best_effort" or "sync_file"`)
+	}
+	if strings.TrimSpace(el.Sinks.File.Path) == "" {
+		return invalidValue("event_log.sinks.file.path", el.Sinks.File.Path, "must not be empty")
+	}
+	if strings.ContainsRune(el.Sinks.File.Path, 0) {
+		return invalidValue("event_log.sinks.file.path", strings.ReplaceAll(el.Sinks.File.Path, "\x00", `\0`), "must not contain NUL bytes")
+	}
+	if el.Sinks.File.MaxSizeMB == 0 {
+		return invalidValue("event_log.sinks.file.max_size_mb", "0", "must be >= 1")
+	}
+	stream := el.Sinks.NATS.Stream
+	if strings.TrimSpace(stream) == "" {
+		return invalidValue("event_log.sinks.nats.stream", stream, "must not be empty")
+	}
+	for i := 0; i < len(stream); i++ {
+		b := stream[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+		if !ok {
+			return invalidValue("event_log.sinks.nats.stream", stream, "must contain only ASCII alphanumeric characters, '-', or '_'")
+		}
+	}
+	if el.Sinks.NATS.MaxAgeHours == 0 {
+		return invalidValue("event_log.sinks.nats.max_age_hours", "0", "must be >= 1")
+	}
+	if el.Sinks.NATS.MaxBytes == 0 {
+		return invalidValue("event_log.sinks.nats.max_bytes", "0", "must be >= 1")
 	}
 	return nil
 }

@@ -49,6 +49,7 @@ type AppConfig struct {
 	Policy     core.PolicyConfig `yaml:"policy" json:"policy"`
 	Node       NodeConfig        `yaml:"node" json:"node"`
 	Federation FederationConfig  `yaml:"federation" json:"federation"`
+	EventLog   EventLogConfig    `yaml:"event_log" json:"event_log"`
 }
 
 // ServerConfig configures the Streamable HTTP MCP server listener.
@@ -319,6 +320,51 @@ type FederationConfig struct {
 	InitialBackoffMs         uint64                          `yaml:"initial_backoff_ms" json:"initial_backoff_ms"`
 	MaxBackoffMs             uint64                          `yaml:"max_backoff_ms" json:"max_backoff_ms"`
 	RelayPullIntervalSeconds uint64                          `yaml:"relay_pull_interval_seconds" json:"relay_pull_interval_seconds"`
+}
+
+// EventLogDurability configures write durability for the append-only event log.
+type EventLogDurability string
+
+const (
+	EventLogDurabilityBestEffort EventLogDurability = "best_effort"
+	EventLogDurabilitySyncFile   EventLogDurability = "sync_file"
+)
+
+// EventLogConfig configures the downstream-agnostic CloudEvents 1.0 append-only event log.
+type EventLogConfig struct {
+	Enabled     bool                `yaml:"enabled" json:"enabled"`
+	IncludeBody bool                `yaml:"include_body" json:"include_body"`
+	Durability  EventLogDurability  `yaml:"durability" json:"durability"`
+	Sinks       EventLogSinksConfig `yaml:"sinks" json:"sinks"`
+}
+
+// EventLogSinksConfig configures independent zero-coupling event log output sinks.
+type EventLogSinksConfig struct {
+	File   EventLogFileSinkConfig   `yaml:"file" json:"file"`
+	Stdout EventLogStdoutSinkConfig `yaml:"stdout" json:"stdout"`
+	NATS   EventLogNATSSinkConfig   `yaml:"nats" json:"nats"`
+}
+
+// EventLogFileSinkConfig configures the rotating NDJSON file sink.
+type EventLogFileSinkConfig struct {
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	Path       string `yaml:"path" json:"path"`
+	MaxSizeMB  uint64 `yaml:"max_size_mb" json:"max_size_mb"`
+	MaxBackups uint32 `yaml:"max_backups" json:"max_backups"`
+	MaxAgeDays uint32 `yaml:"max_age_days" json:"max_age_days"`
+}
+
+// EventLogStdoutSinkConfig configures the single-line NDJSON stdout sink.
+type EventLogStdoutSinkConfig struct {
+	Enabled bool `yaml:"enabled" json:"enabled"`
+}
+
+// EventLogNATSSinkConfig configures the local embedded JetStream event stream sink.
+type EventLogNATSSinkConfig struct {
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	Stream      string `yaml:"stream" json:"stream"`
+	MaxAgeHours uint64 `yaml:"max_age_hours" json:"max_age_hours"`
+	MaxBytes    uint64 `yaml:"max_bytes" json:"max_bytes"`
 }
 
 // FlagOverrides holds sparse CLI flag overrides applied as the highest-precedence layer.
