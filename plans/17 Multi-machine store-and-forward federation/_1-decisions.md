@@ -11,15 +11,14 @@
 | Shared env/file secret loading and constant-time comparison | 3 (Factor out shared `SecretSource` from `src/broker/identities.rs` and `src/server/http.rs`) | `src/core/model/ids.rs` + `cli-plugin-config` | `SessionSecret::parse`, `SessionSecret::constant_time_eq`, `cli_plugin_config::expand_tilde` |
 | Destination-side cross-node additive messaging grants | 2 (Existing local unit over `wildmatch 2`) | `src/core/policy.rs` + `src/core/filter.rs` | `PolicyConfig::is_enforced`, `evaluate_direct_send`, `glob_match` |
 | Dual-backend (`SqliteStore` vs. `InMemoryStore`) differential verification | 2 / 4 (Existing local harness over `proptest 1.12.0`) | `src/storage/contract_tests.rs` + `tests/integration/store_differential/` | `proptest::proptest!`, `run_differential_sequence` |
-| Declarative Linux multi-node containers and kernel fault injection | 1 (Native NixOS, systemd, and Linux netstack built-ins) | `nixpkgs` (`lib.nixosSystem`, `boot.isContainer = true`), `systemd-nspawn`, `systemd-networkd`, `iproute2`, `nftables` | `systemd-nspawn --boot --ephemeral --bind-ro=/nix/store --network-bridge=<br>`, `systemd.network.networks`, `ip link set`, `nft add rule`, `tc qdisc add ... netem` |
+| Declarative Linux multi-node containers and kernel fault injection | 1 (Native NixOS test framework, `systemd-nspawn`, and Linux netstack built-ins) | `nixpkgs` (`pkgs.testers.runNixOSTest` with `containers.<name>`), `iproute2`, `nftables` | `pkgs.testers.runNixOSTest { containers = { ... }; testScript = builtins.readFile ...; }`, `ip link set`, `nft add rule bridge`, `tc qdisc add ... netem` |
 
 ### Explicit compromise disclosures
 
 - **Direct `url 2.5.9` dependency and `uuid` `"v7"` feature:** Both crates are already pinned in `Cargo.lock`; promoting `url` to a direct dependency avoids hand-rolling URL validation regexes, and enabling `uuid`'s `"v7"` feature gives RFC 9562 time-ordered IDs with zero new crate downloads.
 - **Trusted-relay custody without per-origin cryptographic signatures in MVP:** A peer explicitly configured with `trusted_relay: true` and an allow-listed `relay_for_nodes` set is trusted to preserve `origin_node` when forwarding buffered envelopes across disjoint laptop sleep windows.
   This compromise is bounded behind the `FederationEnvelope` wire contract so Phase 2 can add optional Ed25519 origin signatures without changing routing or SQLite outbox tables.
-- **Standalone `apps.<linux-system>.federation-nspawn-test` driver instead of `testers.runNixOSTest` `containers`:** `nixpkgs`'s `systemd-nspawn` backend for `testers.runNixOSTest` (`baseNspawnOS` in `nixos/lib/testing/nodes.nix`) requires host Nix-daemon sandbox relaxation (`sandbox-paths` / `programs.nix-required-mounts`) to execute inside `nix flake check` builds.
-  Building the three NixOS container toplevels purely with `lib.nixosSystem` (`boot.isContainer = true`) and driving `systemd-nspawn --ephemeral` from an opt-in Linux flake app keeps `nix flake check` 100% pure and sandbox-safe while granting direct `ip`, `nft`, `tc netem`, and `SIGKILL` control on the OrbStack VM.
+- **Standalone Python test script loaded via `builtins.readFile`:** `pkgs.testers.runNixOSTest` drives `containers.<name>` using NixOS's built-in Python test driver (`testScript`); keeping the script in a standalone tracked file (`tests/nspawn/federation_chaos.py`, formatted/linted with proper `.py` extension) avoids inline script strings in `.nix` files while reusing NixOS's Tier 1 container lifecycle, private netns, and automatic teardown without writing a custom host-root Rust harness.
 
 ## Store-and-forward SQLite outbox versus NATS JetStream Leaf Nodes and Raft
 
@@ -63,14 +62,16 @@
 - **Mark outbound federated messages `delivered` as soon as the local outbox accepts them:** Rejected because senders would lose unread awareness, `revoke` visibility, and partition alerts while messages sit unsent on a disconnected laptop.
 - **Forbid `revoke` on federated messages after local enqueue:** Rejected because revoking a message that is still sitting locally in `queued_for_peer` is 100% atomic and prevents accidental sends from leaving a sleeping laptop, while best-effort remote tombstones handle post-handoff revokes honestly when the recipient has not yet drained.
 
-## Standalone systemd-nspawn E2E app versus runNixOSTest containers
+## Sandboxed `runNixOSTest` containers versus standalone host `systemd-nspawn` runner
 
-- **Decision:** Build three `aarch64-linux` (and `x86_64-linux`) NixOS container configurations (`boot.isContainer = true`) reusing a dedicated `nix/modules/nixos.nix` module and drive them via a tracked Rust E2E binary (`src/bin/federation_nspawn_e2e/`, exposed as `apps.<linux-system>.federation-nspawn-test`) over an isolated Linux bridge (`10.99.0.0/24`) with direct `ip`, `nft`, `tc netem`, and `SIGKILL` fault injection.
-- **Drivers:** Runs natively inside an `aarch64-linux` OrbStack NixOS VM without nested KVM or weakening the Nix build sandbox, directly exercises the real Linux network stack and `systemd` service packaging, and mirrors `src/bin/mux_e2e/`'s declarative Rust E2E pattern with zero inline scripts.
+- **Decision:** Run the six-scenario multi-node chaos suite using NixOS's native Tier 1 `pkgs.testers.runNixOSTest` with `containers.<name>` (`relay`, `laptop1`, `laptop2`) and a standalone tracked `tests/nspawn/federation_chaos.py` driver exposed under `checks.<linux-system>.federation-nspawn-test`.
+- **Drivers:** Live verification on an `aarch64-linux` OrbStack NixOS builder (configured with `nixos-test`, `uid-range`, and `devnet` system features) proved a multi-container `runNixOSTest` runs full `ip link set <node>-eth1 down/up`, asymmetric `nft bridge` drop, and `tc qdisc ... netem delay 100ms loss 20%` inside the Nix sandbox's private netns in `5.00s` with zero `sudo`, zero host bridge mutation, zero teardown code, and zero `/dev/kvm` requirement.
+  Because NixOS test `/etc/hosts` populates dual-stack IPv4 and IPv6 addresses, asymmetric `nft bridge` drop rules match `ether type { ip, ip6 }` so IPv6 fallback never bypasses a partition rule.
 
 ### Alternatives Considered
 
-- **QEMU-backed `testers.runNixOSTest` (`nodes`):** Rejected for local Apple Silicon OrbStack workflows because QEMU without nested KVM falls back to slow software emulation and adds multi-minute boot overhead per run.
+- **Custom Rust `src/bin/federation_nspawn_e2e/` binary managing host bridges and `systemd-nspawn --ephemeral`:** Rejected for MVP because Tier 1 `pkgs.testers.runNixOSTest` (`containers.<name>`) already handles container lifecycle, private netns isolation, and teardown with zero custom root plumbing; host-level `systemd-nspawn` with `--bind=/dev/net/tun --capability=CAP_NET_ADMIN` remains available if Phase 2 adds interactive debugging or real `headscale` + `tailscaled` E2E containers.
+- **QEMU-backed `testers.runNixOSTest` (`nodes`):** Rejected for local Apple Silicon OrbStack workflows because QEMU without nested `/dev/kvm` falls back to slow software emulation and adds multi-minute boot overhead per run.
 - **In-process Rust HTTP mock tests only:** Rejected as the sole verification tier because loopback mock sockets cannot catch real systemd packaging issues, kernel TCP stall/reset behavior under `nft` asymmetric drops, `tc netem` packet loss, or `SIGKILL` SQLite WAL recovery across separate OS namespaces.
 
 ## Global envelope deduplication key
@@ -97,9 +98,10 @@
 
 ## OrbStack aarch64-linux NixOS VM preflight
 
-- **Status:** Open (blocks `orbstack-aarch64-linux-vm-preflight-gate` and downstream leaf `03 Nspawn federation fault-injection runner.md`).
-- **Recommended default:** Confirm that an `aarch64-linux` OrbStack NixOS VM is live and verifies four probes before implementing or running the container E2E runner: `systemd-nspawn --version`, bridge/`veth` creation (`ip link`), `nft` + `tc qdisc netem` inside the VM kernel, and `nix build .#packages.aarch64-linux.agentelegraph`.
-
-### Alternatives Considered
-
-- **Write and merge the `systemd-nspawn` runner blindly without live VM capability verification:** Rejected because OrbStack kernel config options (`CONFIG_NET_SCH_NETEM`, `CONFIG_NF_TABLES`, `CONFIG_BRIDGE`, `CONFIG_VETH`, and cgroup delegation for `systemd-nspawn`) must be empirically confirmed once so the runner targets exact supported kernel primitives.
+- **Status:** Settled (`orbstack-aarch64-linux-vm-preflight-gate` is `implemented`).
+- **Empirical findings:** Verified on an `aarch64-linux` OrbStack NixOS VM (`Linux 7.3.7-orbstack aarch64`, `btrfs` root, no `/dev/kvm`) wired as a macOS remote Nix builder (`nixos-test`, `uid-range`, `devnet`):
+  - **Kernel primitives:** `bridge`, `veth`, `nftables` (`inet` and `bridge` hooks), `tc netem` (`sch_netem.ko` auto-loads), `/dev/net/tun`, and `wireguard.ko` all work cleanly.
+  - **Pure sandboxed `pkgs.testers.runNixOSTest` (`containers.<name>`):** Verified a 2-container chaos test running `ip link set <node>-eth1 down/up`, asymmetric `nft bridge` drop, and `tc qdisc ... netem delay 100ms loss 20%` inside the Nix sandbox's private netns from macOS via remote builder in `5.00s` with zero `sudo`, zero host bridge mutation, and zero teardown logic.
+  - **Host `systemd-nspawn` notes (for optional Phase 2 `/dev/net/tun` / `headscale` runs):** Ephemeral `--boot --ephemeral` reflinks require a `btrfs` parent directory (`/var/tmp`, not `tmpfs`), `--console=pipe`, `--private-users=no`, `chattr -i -R` before cleanup (NixOS immutable `/var/empty`), explicit `PATH=/run/current-system/sw/bin:/usr/bin:/bin` under `systemd-run -M`, and a dedicated `table bridge <run>` under `CONFIG_BRIDGE_NETFILTER=y`; `/dev/net/tun` works via `--bind=/dev/net/tun --property="DeviceAllow=/dev/net/tun rwm" --capability=CAP_NET_ADMIN`.
+  - **Dual-stack caution in `runNixOSTest`:** NixOS test `/etc/hosts` populates both IPv4 and IPv6 addresses, so `nft bridge` partition rules must match `ether type { ip, ip6 }` (or force IPv4) to prevent silent IPv6 fallback.
+  - **Build & SQLite WAL:** `agentelegraph` `aarch64-linux` built cleanly and SQLite WAL concurrent-write stress passed across `tmpfs`, `btrfs`, and VirtioFS.
