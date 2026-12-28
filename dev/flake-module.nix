@@ -72,6 +72,18 @@
         pluginPackages = self.packages.${system};
       };
 
+      # Opt-in Linux-only sandboxed container chaos suite kept out of `checks` so
+      # stock Linux hosts without `uid-range`/`devnet` daemon features still pass
+      # `nix flake check` cleanly.
+      legacyPackages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        tests = {
+          federation-nspawn = import ./tests/federation-nspawn.nix {
+            inherit pkgs agentelegraph;
+            nixosModule = self.nixosModules.agentelegraph;
+          };
+        };
+      };
+
       devshells.default = {
         # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
         # so the name must not shadow `agentelegraph`.

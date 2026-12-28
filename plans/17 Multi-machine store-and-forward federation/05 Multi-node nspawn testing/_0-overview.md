@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - orbstack-aarch64-linux-vm-preflight-gate
   - nixos-service-module-and-nspawn-topologies

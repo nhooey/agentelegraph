@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - remote-revoke-tombstones-and-reverse-ack-sync
   - orbstack-aarch64-linux-vm-preflight-gate
