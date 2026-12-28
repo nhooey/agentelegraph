@@ -1033,6 +1033,15 @@ pub fn unread_alert_sweeper_task(broker: &BrokerService) -> BackgroundTask {
     })
 }
 
+/// Builds the supervised [`BackgroundTask`] running [`BrokerService::spawn_federation_forwarder`].
+#[must_use]
+pub fn federation_forwarder_task(broker: &BrokerService) -> BackgroundTask {
+    let forwarder_broker = broker.clone();
+    BackgroundTask::new("federation-forwarder", move |cancel| {
+        forwarder_broker.spawn_federation_forwarder(cancel)
+    })
+}
+
 /// Runs the HTTP server on `listener` alongside an ordered list of supervised
 /// [`CancellationToken`]-scoped background tasks until `shutdown` completes.
 ///

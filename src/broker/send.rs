@@ -865,7 +865,8 @@ impl BrokerService {
         let deduplicated = stored.deduplicated;
 
         // Register our scoped reply waiter against canonical `"<remote_session>@<target_node>"`
-        // so an inbound federated reply routes directly to this synchronous wait call.
+        // so an inbound federated reply routes directly to this synchronous wait call before
+        // waking the background outbox forwarder.
         let reply_waiter = wait_reply_duration.map(|_| {
             self.hub.register_reply_waiter_with_owner(
                 &message.from_session,
@@ -874,6 +875,9 @@ impl BrokerService {
                 mcp_session_id.map(str::to_owned),
             )
         });
+        if !deduplicated {
+            self.notify_federation_outbox();
+        }
 
         let echo_rendered = self.echo_rendered_for(&message.from_session).await?;
         let outbound_rendered = echo_rendered.then(|| {

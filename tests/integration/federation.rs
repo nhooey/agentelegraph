@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,32 +16,40 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use agentelegraph::broker::{
-    ManualClock, ResolvedFederationConfig, ResolvedFederationPeer, ResolvedStaticIdentity,
-    ResolvedWakeConfig, WakeExecutionOutcome, WakeExecutor, WakeRequest,
+    BrokerOptions, BrokerService, FederationForwarder, ManualClock, ResolvedFederationConfig,
+    ResolvedFederationPeer, ResolvedStaticIdentity, ResolvedWakeConfig, WakeEndpoint,
+    WakeExecutionOutcome, WakeExecutor, WakeRequest,
 };
 use agentelegraph::channels::PushDriver;
+use agentelegraph::client::BrokerClient;
 use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::config::{
     FederationMode, FlagOverrides, PolicyConfig, PolicyGrant, load_config,
 };
 use agentelegraph::core::{
-    ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, BROKER_SYSTEM_SESSION_ID, EnvelopeId,
-    FederationEnvelopeKind, FederationOutboxState, MessageFilter, MessageId, NodeId, OutboxId,
-    Query, QueryResponse, QueryView, RegisterMode, SessionId, SessionSecret, TimestampMs,
+    ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, BROKER_SYSTEM_SESSION_ID, DeliveryStatus,
+    EnvelopeId, FederationEnvelopeKind, FederationOutboxState, MessageFilter, MessageId, NodeId,
+    OutboxId, Query, QueryResponse, QueryView, RegisterMode, SessionId, SessionSecret, TimestampMs,
 };
 use agentelegraph::protocol::http::{
     FederationEnvelope, FederationMessagePayload, HEADER_FEDERATION_NODE_ID, IngestRequest,
     IngestResponse, PullAckRequest, PullAckResponse, PullRequest, PullResponse,
-    RegisterSessionRequest, WaitForMessageRequest, WaitForMessageResponse,
+    RegisterSessionRequest, SendMessageRequest, SendMessageResponse, WaitForMessageRequest,
+    WaitForMessageResponse,
 };
-use agentelegraph::server::MAX_HTTP_BODY_BYTES;
+use agentelegraph::server::{
+    BackgroundTask, DEFAULT_SSE_KEEP_ALIVE, MAX_HTTP_BODY_BYTES, federation_forwarder_task,
+    serve_with_background_tasks,
+};
+use agentelegraph::storage::sqlite::SqliteStore;
 
-use crate::common::{TestServer, localhost_http_client};
+use crate::common::{TestServer, localhost_http_client, wait_until};
 
 #[derive(Debug, Clone, Default)]
 struct CapturingWakeExecutor {
@@ -1576,4 +1586,1338 @@ async fn relay_mode_custody_deduplicates_isolates_pull_redelivers_unacked_and_ho
     assert_eq!(unauth_pull.status(), StatusCode::UNAUTHORIZED);
 
     server.stop().await;
+}
+
+struct FederatedSqliteNode {
+    addr: SocketAddr,
+    base_url: String,
+    broker: BrokerService,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl FederatedSqliteNode {
+    async fn start(
+        bind_addr: SocketAddr,
+        db_path: &Path,
+        federation: ResolvedFederationConfig,
+        policy: Option<PolicyConfig>,
+        run_forwarder: bool,
+        pull_batch_limit: Option<usize>,
+    ) -> Self {
+        let flags = FlagOverrides {
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(if bind_addr.port() == 0 {
+                7337
+            } else {
+                bind_addr.port()
+            }),
+            db_path: Some(db_path.display().to_string()),
+            ..FlagOverrides::default()
+        };
+        let config = load_config(None, &BTreeMap::new(), &flags).unwrap().config;
+        let store = SqliteStore::open(
+            db_path,
+            config.storage.busy_timeout_ms,
+            config.storage.synchronous,
+        )
+        .unwrap();
+        let listener = TcpListener::bind(bind_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+            .with_messages_config(config.messages.clone())
+            .with_timing_dir(None)
+            .with_wake_endpoint(WakeEndpoint::from_socket_addr(addr))
+            .with_federation(federation);
+        if let Some(policy_cfg) = policy {
+            options = options.with_policy(policy_cfg);
+        }
+        let broker = BrokerService::with_options(Box::new(store), options);
+
+        let mut tasks = Vec::new();
+        if run_forwarder {
+            match pull_batch_limit {
+                Some(limit) => {
+                    let forwarder = FederationForwarder::new(broker.clone())
+                        .unwrap()
+                        .expect("federation enabled")
+                        .with_pull_batch_limit(limit);
+                    tasks.push(BackgroundTask::new("federation-forwarder", move |cancel| {
+                        forwarder.spawn(cancel)
+                    }));
+                }
+                None => {
+                    tasks.push(federation_forwarder_task(&broker));
+                }
+            }
+        }
+
+        let server_broker = broker.clone();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            serve_with_background_tasks(
+                listener,
+                server_broker,
+                &config,
+                Some(DEFAULT_SSE_KEEP_ALIVE),
+                tasks,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let health_client = BrokerClient::from_socket_addr(addr, Duration::from_secs(2)).unwrap();
+        health_client
+            .wait_for_healthz(Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        Self {
+            addr,
+            base_url: format!("http://{addr}"),
+            broker,
+            shutdown_tx: Some(shutdown_tx),
+            handle,
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::timeout(Duration::from_secs(3), self.handle)
+            .await
+            .expect("federated node must shut down cleanly within 3s")
+            .unwrap();
+    }
+}
+
+fn make_peer_at(
+    id: &str,
+    addr: SocketAddr,
+    secret: &str,
+    via: Option<&str>,
+    trusted_relay: bool,
+    relay_for: &[&str],
+) -> ResolvedFederationPeer {
+    ResolvedFederationPeer {
+        node_id: node(id),
+        url: Url::parse(&format!("http://{addr}")).unwrap(),
+        secret: SessionSecret::parse(secret).unwrap(),
+        secret_env: None,
+        via: via.map(node),
+        trusted_relay,
+        relay_for_nodes: relay_for.iter().map(|n| node(n)).collect::<BTreeSet<_>>(),
+    }
+}
+
+async fn send_http_message(
+    client: &reqwest::Client,
+    base_url: &str,
+    from_session: &str,
+    secret: &str,
+    to_session: &str,
+    thread_id: Option<&str>,
+    body: &str,
+) -> SendMessageResponse {
+    let resp = client
+        .post(format!("{base_url}/messages/send"))
+        .json(&SendMessageRequest {
+            from_session: Some(from_session.to_owned()),
+            session_secret: Some(secret.to_owned()),
+            to_session: Some(to_session.to_owned()),
+            thread_id: thread_id.map(str::to_owned),
+            body: body.to_owned(),
+            ..SendMessageRequest::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.json::<SendMessageResponse>().await.unwrap()
+}
+
+async fn drain_http_messages(
+    client: &reqwest::Client,
+    base_url: &str,
+    session_id: &str,
+    secret: &str,
+) -> WaitForMessageResponse {
+    let resp = client
+        .post(format!("{base_url}/messages/wait"))
+        .json(&WaitForMessageRequest {
+            session_id: Some(session_id.to_owned()),
+            session_secret: Some(secret.to_owned()),
+            timeout_seconds: Some(0),
+            ..WaitForMessageRequest::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.json::<WaitForMessageResponse>().await.unwrap()
+}
+
+#[tokio::test]
+async fn direct_partition_buffers_in_sqlite_and_forwards_automatically_when_peer_starts() {
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l1_db = tmp.path().join("laptop-1.sqlite3");
+    let l2_db = tmp.path().join("laptop-2.sqlite3");
+
+    // 1. Seed `agnes` on `laptop-2`'s SQLite DB, record its bound port, then shut `laptop-2` down
+    //    so `laptop-2` is offline while `laptop-1` sends.
+    let l2_seed_cfg = ResolvedFederationConfig {
+        local_node: node("laptop-2"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::new(),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 80,
+        relay_pull_interval_seconds: 30,
+    };
+    let l2_initial = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        l2_seed_cfg,
+        None,
+        false,
+        None,
+    )
+    .await;
+    let l2_addr = l2_initial.addr;
+    let agnes_secret = register_http_session(&client, &l2_initial.base_url, "agnes", None).await;
+    l2_initial.stop().await;
+
+    // 2. Start `laptop-1` with supervised `federation_forwarder_task` targeting offline `laptop-2`.
+    let l1_fed = ResolvedFederationConfig {
+        local_node: node("laptop-1"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([(
+            node("laptop-2"),
+            make_peer_at("laptop-2", l2_addr, "shared-l1-l2", None, false, &[]),
+        )]),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 80,
+        relay_pull_interval_seconds: 30,
+    };
+    let laptop1 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        l1_fed,
+        None,
+        true,
+        None,
+    )
+    .await;
+    let l1_addr = laptop1.addr;
+    let hank_secret = register_http_session(&client, &laptop1.base_url, "hank", None).await;
+
+    let sent = send_http_message(
+        &client,
+        &laptop1.base_url,
+        "hank",
+        &hank_secret,
+        "agnes@laptop-2",
+        Some("partition-thread"),
+        "buffered during partition",
+    )
+    .await;
+    let sent_msg = sent.message.expect("single federated send returns summary");
+    assert_eq!(sent_msg.status, DeliveryStatus::QueuedForPeer);
+
+    // Wait for at least one retryable attempt while `laptop-2` is down.
+    wait_until(
+        Duration::from_secs(3),
+        "laptop-1 outbox retry attempt while laptop-2 is offline",
+        || {
+            let broker = laptop1.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Pending), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1 && rows[0].attempts >= 1 && rows[0].last_error.is_some()
+            }
+        },
+    )
+    .await;
+
+    // Origin local message must still be `queued_for_peer`.
+    let mid_record = laptop1
+        .broker
+        .get_message(Some("hank"), Some(&hank_secret), sent_msg.id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(mid_record.status, DeliveryStatus::QueuedForPeer);
+
+    // 3. Restart `laptop-2` on the same port and SQLite file with `laptop-1` configured as peer.
+    let l2_fed = ResolvedFederationConfig {
+        local_node: node("laptop-2"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([(
+            node("laptop-1"),
+            make_peer_at("laptop-1", l1_addr, "shared-l1-l2", None, false, &[]),
+        )]),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 80,
+        relay_pull_interval_seconds: 30,
+    };
+    let laptop2 = FederatedSqliteNode::start(l2_addr, &l2_db, l2_fed, None, true, None).await;
+
+    // 4. `laptop-1`'s forwarder automatically delivers to `laptop-2`, marking outbox `delivered`
+    //    and transitioning `laptop-1`'s local mirror `queued_for_peer` -> `pending`.
+    wait_until(
+        Duration::from_secs(3),
+        "laptop-1 outbox delivered after laptop-2 restart",
+        || {
+            let broker = laptop1.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    let updated_origin = laptop1
+        .broker
+        .get_message(Some("hank"), Some(&hank_secret), sent_msg.id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(updated_origin.status, DeliveryStatus::Pending);
+
+    // `agnes` on `laptop-2` receives the message exactly once with qualified sender `hank@laptop-1`.
+    let drained_l2 = drain_http_messages(&client, &laptop2.base_url, "agnes", &agnes_secret).await;
+    assert_eq!(drained_l2.messages.len(), 1);
+    assert_eq!(
+        drained_l2.messages[0].from_session.as_str(),
+        "hank@laptop-1"
+    );
+    assert_eq!(drained_l2.messages[0].to_session.as_str(), "agnes");
+    assert_eq!(
+        drained_l2.messages[0].thread_id.as_deref(),
+        Some("partition-thread")
+    );
+    assert_eq!(
+        drained_l2.messages[0].body.as_deref(),
+        Some("buffered during partition")
+    );
+
+    // 5. Bidirectional reply: `agnes` replies directly to `from_session` (`hank@laptop-1`).
+    let reply_sent = send_http_message(
+        &client,
+        &laptop2.base_url,
+        "agnes",
+        &agnes_secret,
+        drained_l2.messages[0].from_session.as_str(),
+        Some("partition-thread"),
+        "back online and received",
+    )
+    .await;
+    assert_eq!(
+        reply_sent.message.unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+
+    wait_until(
+        Duration::from_secs(3),
+        "hank on laptop-1 receives reply from laptop-2",
+        || {
+            let broker = laptop2.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    let drained_l1 = drain_http_messages(&client, &laptop1.base_url, "hank", &hank_secret).await;
+    assert_eq!(drained_l1.messages.len(), 1);
+    assert_eq!(
+        drained_l1.messages[0].from_session.as_str(),
+        "agnes@laptop-2"
+    );
+    assert_eq!(
+        drained_l1.messages[0].body.as_deref(),
+        Some("back online and received")
+    );
+
+    laptop2.stop().await;
+    laptop1.stop().await;
+}
+
+#[tokio::test]
+async fn disjoint_laptop_sleep_windows_deliver_via_relay_and_startup_pull() {
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l1_db = tmp.path().join("laptop-1.sqlite3");
+    let l2_db = tmp.path().join("laptop-2.sqlite3");
+    let relay_db = tmp.path().join("relay.sqlite3");
+
+    // 1. Seed `agnes` on `laptop-2`'s SQLite DB, capture `l2_addr`, and shut `laptop-2` down.
+    let l2_seed_cfg = ResolvedFederationConfig {
+        local_node: node("laptop-2"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::new(),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 100,
+        relay_pull_interval_seconds: 60,
+    };
+    let l2_seed = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        l2_seed_cfg,
+        None,
+        false,
+        None,
+    )
+    .await;
+    let l2_addr = l2_seed.addr;
+    let agnes_secret = register_http_session(&client, &l2_seed.base_url, "agnes", None).await;
+    l2_seed.stop().await;
+
+    // 2. Start `relay` in `federation.mode: relay` with a LONG push backoff (30s) so this test
+    //    proves `laptop-2`'s immediate startup `POST /federation/pull` drains buffered messages
+    //    without waiting for relay push backoff timers.
+    let relay_fed = ResolvedFederationConfig {
+        local_node: node("relay"),
+        mode: FederationMode::Relay,
+        peers: BTreeMap::from([
+            (
+                node("laptop-1"),
+                make_peer_at(
+                    "laptop-1",
+                    "127.0.0.1:1".parse().unwrap(),
+                    "secret-l1-relay",
+                    None,
+                    false,
+                    &[],
+                ),
+            ),
+            (
+                node("laptop-2"),
+                make_peer_at("laptop-2", l2_addr, "secret-l2-relay", None, false, &[]),
+            ),
+        ]),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 30_000,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 60,
+    };
+    let relay = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &relay_db,
+        relay_fed,
+        None,
+        true,
+        None,
+    )
+    .await;
+    let relay_addr = relay.addr;
+
+    // 3. Start `laptop-1` while `laptop-2` is down; `laptop-1` targets `laptop-2` directly with
+    //    fallback `via: relay`.
+    let l1_fed = ResolvedFederationConfig {
+        local_node: node("laptop-1"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([
+            (
+                node("laptop-2"),
+                make_peer_at(
+                    "laptop-2",
+                    l2_addr,
+                    "secret-l1-l2",
+                    Some("relay"),
+                    false,
+                    &[],
+                ),
+            ),
+            (
+                node("relay"),
+                make_peer_at(
+                    "relay",
+                    relay_addr,
+                    "secret-l1-relay",
+                    None,
+                    true,
+                    &["laptop-2"],
+                ),
+            ),
+        ]),
+        default_relay: Some(node("relay")),
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 100,
+        relay_pull_interval_seconds: 60,
+    };
+    let laptop1 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        l1_fed,
+        None,
+        true,
+        None,
+    )
+    .await;
+    let hank_secret = register_http_session(&client, &laptop1.base_url, "hank", None).await;
+
+    let sent = send_http_message(
+        &client,
+        &laptop1.base_url,
+        "hank",
+        &hank_secret,
+        "agnes@laptop-2",
+        Some("overnight"),
+        "hand off across disjoint sleep windows",
+    )
+    .await;
+    let sent_msg = sent.message.unwrap();
+    assert_eq!(sent_msg.status, DeliveryStatus::QueuedForPeer);
+
+    // `laptop-1`'s forwarder tries offline `laptop-2`, immediately falls back to `relay` (`202`),
+    // marks its outbox `relayed`, and keeps its local mirror `queued_for_peer`.
+    wait_until(
+        Duration::from_secs(3),
+        "laptop-1 outbox marked relayed via fallback",
+        || {
+            let broker = laptop1.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Relayed), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    let l1_local = laptop1
+        .broker
+        .get_message(Some("hank"), Some(&hank_secret), sent_msg.id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(
+        l1_local.status,
+        DeliveryStatus::QueuedForPeer,
+        "relay custody must keep origin local message queued_for_peer until destination confirms"
+    );
+
+    // Wait for `relay` to hold the buffered envelope (and try pushing once, entering its 30s backoff).
+    wait_until(
+        Duration::from_secs(3),
+        "relay buffers envelope for offline laptop-2",
+        || {
+            let broker = relay.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Pending), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1 && rows[0].target_node == node("laptop-2") && rows[0].attempts >= 1
+            }
+        },
+    )
+    .await;
+
+    // 4. Shut `laptop-1` down COMPLETELY before starting `laptop-2` (ZERO simultaneous uptime!).
+    laptop1.stop().await;
+
+    // 5. Start `laptop-2` with `relay` as a trusted relay for `laptop-1` and a long 60s pull
+    //    interval: startup pull MUST drain immediately without waiting 30s or 60s.
+    let l2_fed = ResolvedFederationConfig {
+        local_node: node("laptop-2"),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([(
+            node("relay"),
+            make_peer_at(
+                "relay",
+                relay_addr,
+                "secret-l2-relay",
+                None,
+                true,
+                &["laptop-1"],
+            ),
+        )]),
+        default_relay: Some(node("relay")),
+        max_concurrent_peers: 4,
+        request_timeout_ms: 1_500,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 100,
+        relay_pull_interval_seconds: 60,
+    };
+    let laptop2 = FederatedSqliteNode::start(l2_addr, &l2_db, l2_fed, None, true, None).await;
+
+    wait_until(
+        Duration::from_secs(3),
+        "relay outbox acknowledged as delivered by laptop-2 startup pull",
+        || {
+            let broker = relay.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    let drained = drain_http_messages(&client, &laptop2.base_url, "agnes", &agnes_secret).await;
+    assert_eq!(drained.messages.len(), 1);
+    assert_eq!(drained.messages[0].from_session.as_str(), "hank@laptop-1");
+    assert_eq!(drained.messages[0].to_session.as_str(), "agnes");
+    assert_eq!(drained.messages[0].thread_id.as_deref(), Some("overnight"));
+    assert_eq!(
+        drained.messages[0].body.as_deref(),
+        Some("hand off across disjoint sleep windows")
+    );
+
+    laptop2.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn relay_mode_pushes_buffered_envelopes_on_backoff_when_peer_comes_online() {
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l2_db = tmp.path().join("laptop-2.sqlite3");
+    let relay_db = tmp.path().join("relay.sqlite3");
+
+    // Seed `agnes` on `laptop-2`, capture port, then stop `laptop-2`.
+    let l2_seed = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-2"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::new(),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 40,
+            max_backoff_ms: 80,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        false,
+        None,
+    )
+    .await;
+    let l2_addr = l2_seed.addr;
+    let agnes_secret = register_http_session(&client, &l2_seed.base_url, "agnes", None).await;
+    l2_seed.stop().await;
+
+    // Start `relay` with short push backoff (40..80ms).
+    let relay = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &relay_db,
+        ResolvedFederationConfig {
+            local_node: node("relay"),
+            mode: FederationMode::Relay,
+            peers: BTreeMap::from([
+                (
+                    node("laptop-1"),
+                    make_peer_at(
+                        "laptop-1",
+                        "127.0.0.1:1".parse().unwrap(),
+                        "secret-l1-relay",
+                        None,
+                        false,
+                        &[],
+                    ),
+                ),
+                (
+                    node("laptop-2"),
+                    make_peer_at("laptop-2", l2_addr, "secret-l2-relay", None, false, &[]),
+                ),
+            ]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 40,
+            max_backoff_ms: 80,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        true,
+        None,
+    )
+    .await;
+    let relay_addr = relay.addr;
+
+    // Submit envelope to `relay` while `laptop-2` is offline.
+    let env = message_envelope(
+        501,
+        "laptop-1",
+        "laptop-2",
+        Some(1),
+        basic_payload("hank", "agnes", "pushed by relay forwarder"),
+    );
+    let resp = post_ingest(
+        &client,
+        &relay.base_url,
+        Some("laptop-1"),
+        Some("secret-l1-relay"),
+        &IngestRequest::from(env),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // Wait for `relay` to attempt push and enter backoff while `laptop-2` is down.
+    wait_until(
+        Duration::from_secs(3),
+        "relay records retry attempt against offline laptop-2",
+        || {
+            let broker = relay.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Pending), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1 && rows[0].attempts >= 1
+            }
+        },
+    )
+    .await;
+
+    // Start `laptop-2` WITHOUT a forwarder/pull loop so ONLY `relay` push can deliver!
+    let laptop2 = FederatedSqliteNode::start(
+        l2_addr,
+        &l2_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-2"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::from([(
+                node("relay"),
+                make_peer_at(
+                    "relay",
+                    relay_addr,
+                    "secret-l2-relay",
+                    None,
+                    true,
+                    &["laptop-1"],
+                ),
+            )]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 40,
+            max_backoff_ms: 80,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        false,
+        None,
+    )
+    .await;
+
+    wait_until(
+        Duration::from_secs(3),
+        "relay forwarder pushes envelope directly to laptop-2",
+        || {
+            let broker = relay.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    let drained = drain_http_messages(&client, &laptop2.base_url, "agnes", &agnes_secret).await;
+    assert_eq!(drained.messages.len(), 1);
+    assert_eq!(
+        drained.messages[0].body.as_deref(),
+        Some("pushed by relay forwarder")
+    );
+
+    laptop2.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn permanent_403_destination_policy_rejection_dead_letters_without_retrying() {
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l1_db = tmp.path().join("laptop-1.sqlite3");
+    let l2_db = tmp.path().join("laptop-2.sqlite3");
+
+    // `laptop-2` enforces default-deny destination policy with zero grants.
+    let laptop2 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-2"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::from([(
+                node("laptop-1"),
+                make_peer_at(
+                    "laptop-1",
+                    "127.0.0.1:1".parse().unwrap(),
+                    "shared-secret",
+                    None,
+                    false,
+                    &[],
+                ),
+            )]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 30,
+            max_backoff_ms: 50,
+            relay_pull_interval_seconds: 30,
+        },
+        Some(PolicyConfig {
+            enforce: true,
+            grants: Vec::new(),
+        }),
+        false,
+        None,
+    )
+    .await;
+    let l2_addr = laptop2.addr;
+    let _agnes_secret = register_http_session(&client, &laptop2.base_url, "agnes", None).await;
+
+    // `laptop-1` has permissive local policy and fast backoff (30..50ms).
+    let laptop1 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-1"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::from([(
+                node("laptop-2"),
+                make_peer_at("laptop-2", l2_addr, "shared-secret", None, false, &[]),
+            )]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 30,
+            max_backoff_ms: 50,
+            relay_pull_interval_seconds: 30,
+        },
+        None,
+        true,
+        None,
+    )
+    .await;
+    let hank_secret = register_http_session(&client, &laptop1.base_url, "hank", None).await;
+
+    let _ = send_http_message(
+        &client,
+        &laptop1.base_url,
+        "hank",
+        &hank_secret,
+        "agnes@laptop-2",
+        None,
+        "unauthorized cross-node send",
+    )
+    .await;
+
+    wait_until(
+        Duration::from_secs(3),
+        "laptop-1 dead-letters policy-denied envelope",
+        || {
+            let broker = laptop1.broker.clone();
+            async move {
+                let rows = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::DeadLetter), 10)
+                    .await
+                    .unwrap();
+                rows.len() == 1
+            }
+        },
+    )
+    .await;
+
+    // Wait across several backoff windows and confirm zero additional retries occurred.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dead_rows = laptop1
+        .broker
+        .list_federation_outbox_entries(None, 10)
+        .await
+        .unwrap();
+    assert_eq!(dead_rows.len(), 1);
+    assert_eq!(dead_rows[0].state, FederationOutboxState::DeadLetter);
+    assert_eq!(
+        dead_rows[0].attempts, 1,
+        "permanent 403 must stop retrying immediately after first attempt"
+    );
+    let err_msg = dead_rows[0]
+        .last_error
+        .as_deref()
+        .expect("dead_letter row must record failure reason");
+    assert!(err_msg.contains("403"), "last_error: {err_msg}");
+
+    let l2_messages = laptop2
+        .broker
+        .query(
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter::default()),
+                include_body: false,
+                ..Query::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(l2_messages, QueryResponse::Messages(Vec::new()));
+
+    laptop1.stop().await;
+    laptop2.stop().await;
+}
+
+#[tokio::test]
+async fn paginated_relay_pull_and_graceful_shutdown_cancel_in_flight_http_cleanly() {
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l2_db = tmp.path().join("laptop-2.sqlite3");
+    let relay_db = tmp.path().join("relay.sqlite3");
+    let l1_db = tmp.path().join("laptop-1.sqlite3");
+
+    // --- Part A: Paginated relay pull (`after_id` cursor across multiple batches of size 2) ---
+    let relay = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &relay_db,
+        ResolvedFederationConfig {
+            local_node: node("relay"),
+            mode: FederationMode::Relay,
+            peers: BTreeMap::from([
+                (
+                    node("laptop-1"),
+                    make_peer_at(
+                        "laptop-1",
+                        "127.0.0.1:1".parse().unwrap(),
+                        "sec-l1",
+                        None,
+                        false,
+                        &[],
+                    ),
+                ),
+                (
+                    node("laptop-2"),
+                    make_peer_at(
+                        "laptop-2",
+                        "127.0.0.1:1".parse().unwrap(),
+                        "sec-l2",
+                        None,
+                        false,
+                        &[],
+                    ),
+                ),
+            ]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 30_000,
+            max_backoff_ms: 30_000,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        false,
+        None,
+    )
+    .await;
+
+    // Seed `agnes` on `laptop-2`'s SQLite DB before starting the pull forwarder.
+    let l2_seed = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-2"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::new(),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 50,
+            max_backoff_ms: 100,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        false,
+        None,
+    )
+    .await;
+    let agnes_secret = register_http_session(&client, &l2_seed.base_url, "agnes", None).await;
+    l2_seed.stop().await;
+
+    // Buffer 5 valid messages for `agnes` + 1 permanently rejected message for `missing-session`
+    // (6 envelopes total -> 3 paginated batches at pull_batch_limit = 2).
+    for idx in 1..=5_u64 {
+        let env = message_envelope(
+            700 + idx,
+            "laptop-1",
+            "laptop-2",
+            Some(i64::try_from(idx).unwrap()),
+            basic_payload("hank", "agnes", &format!("batch-msg-{idx}")),
+        );
+        let resp = post_ingest(
+            &client,
+            &relay.base_url,
+            Some("laptop-1"),
+            Some("sec-l1"),
+            &IngestRequest::from(env),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+    let bad_target_env = message_envelope(
+        799,
+        "laptop-1",
+        "laptop-2",
+        Some(99),
+        basic_payload("hank", "ghost-session", "unknown target"),
+    );
+    assert_eq!(
+        post_ingest(
+            &client,
+            &relay.base_url,
+            Some("laptop-1"),
+            Some("sec-l1"),
+            &IngestRequest::from(bad_target_env),
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // Start `laptop-2` with `pull_batch_limit = Some(2)` to exercise cursor pagination.
+    let laptop2 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l2_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-2"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::from([(
+                node("relay"),
+                make_peer_at("relay", relay.addr, "sec-l2", None, true, &["laptop-1"]),
+            )]),
+            default_relay: Some(node("relay")),
+            max_concurrent_peers: 4,
+            request_timeout_ms: 1_500,
+            initial_backoff_ms: 50,
+            max_backoff_ms: 100,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        true,
+        Some(2),
+    )
+    .await;
+
+    wait_until(
+        Duration::from_secs(3),
+        "all 6 paginated relay envelopes processed and acknowledged",
+        || {
+            let broker = relay.broker.clone();
+            async move {
+                let pending = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Pending), 20)
+                    .await
+                    .unwrap();
+                let delivered = broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 20)
+                    .await
+                    .unwrap();
+                pending.is_empty() && delivered.len() == 6
+            }
+        },
+    )
+    .await;
+
+    let drained = drain_http_messages(&client, &laptop2.base_url, "agnes", &agnes_secret).await;
+    let bodies: Vec<&str> = drained
+        .messages
+        .iter()
+        .filter_map(|m| m.body.as_deref())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            "batch-msg-1",
+            "batch-msg-2",
+            "batch-msg-3",
+            "batch-msg-4",
+            "batch-msg-5",
+        ]
+    );
+    laptop2.stop().await;
+    relay.stop().await;
+
+    // --- Part B: Graceful shutdown cancels hung in-flight HTTP forwarder cleanly ---
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+    let blackhole_task = tokio::spawn(async move {
+        if let Ok((_socket, _)) = blackhole.accept().await {
+            let _ = accepted_tx.send(());
+            // Keep socket open without replying to hold the forwarder's HTTP call in-flight.
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let laptop1 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        ResolvedFederationConfig {
+            local_node: node("laptop-1"),
+            mode: FederationMode::Peer,
+            peers: BTreeMap::from([(
+                node("blackhole"),
+                make_peer_at("blackhole", blackhole_addr, "sec-bh", None, false, &[]),
+            )]),
+            default_relay: None,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 30_000,
+            initial_backoff_ms: 50,
+            max_backoff_ms: 100,
+            relay_pull_interval_seconds: 60,
+        },
+        None,
+        true,
+        None,
+    )
+    .await;
+    let hank_secret = register_http_session(&client, &laptop1.base_url, "hank", None).await;
+    let _ = send_http_message(
+        &client,
+        &laptop1.base_url,
+        "hank",
+        &hank_secret,
+        "agnes@blackhole",
+        None,
+        "in-flight during shutdown",
+    )
+    .await;
+
+    // Confirm the forwarder actually connected and has an active in-flight HTTP request.
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("forwarder must initiate outbound TCP connection immediately")
+        .unwrap();
+
+    // Shutdown MUST cancel the 30s in-flight HTTP call and exit cleanly in well under 1s.
+    let started_shutdown = tokio::time::Instant::now();
+    laptop1.stop().await;
+    assert!(
+        started_shutdown.elapsed() < Duration::from_secs(2),
+        "graceful shutdown must cancel in-flight forwarder HTTP tasks immediately, took {:?}",
+        started_shutdown.elapsed()
+    );
+
+    blackhole_task.abort();
+}
+
+#[tokio::test]
+async fn forwarder_respects_max_concurrent_peers_across_multiple_slow_peers() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::sync::Notify;
+
+    let client = localhost_http_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let l1_db = tmp.path().join("laptop-1-conc.sqlite3");
+
+    let active_in_flight = Arc::new(AtomicUsize::new(0));
+    let max_observed = Arc::new(AtomicUsize::new(0));
+    let arrived_count = Arc::new(AtomicUsize::new(0));
+    let total_delivered = Arc::new(AtomicUsize::new(0));
+    let two_arrived = Arc::new(Notify::new());
+    let release_gate = Arc::new(Notify::new());
+    let released = Arc::new(AtomicBool::new(false));
+
+    let mut mock_handles = Vec::new();
+    let mut peers = BTreeMap::new();
+
+    for idx in 1..=3_u8 {
+        let active = Arc::clone(&active_in_flight);
+        let max_seen = Arc::clone(&max_observed);
+        let arrived = Arc::clone(&arrived_count);
+        let delivered = Arc::clone(&total_delivered);
+        let two_arrived_tx = Arc::clone(&two_arrived);
+        let gate = Arc::clone(&release_gate);
+        let gate_open = Arc::clone(&released);
+        let app = Router::new().route(
+            "/federation/ingest",
+            post(move || {
+                let active = Arc::clone(&active);
+                let max_seen = Arc::clone(&max_seen);
+                let arrived = Arc::clone(&arrived);
+                let delivered = Arc::clone(&delivered);
+                let two_arrived_tx = Arc::clone(&two_arrived_tx);
+                let gate = Arc::clone(&gate);
+                let gate_open = Arc::clone(&gate_open);
+                async move {
+                    let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_seen.fetch_max(current, Ordering::AcqRel);
+                    let seen = arrived.fetch_add(1, Ordering::AcqRel) + 1;
+                    if seen == 2 {
+                        two_arrived_tx.notify_waiters();
+                    }
+
+                    // Deterministically hold the first wave behind `release_gate` so the test
+                    // verifies concurrency saturates at 2 and blocks peer #3 without sleep races.
+                    let notified = gate.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !gate_open.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let id = delivered.fetch_add(1, Ordering::AcqRel) + 1;
+                    (
+                        StatusCode::OK,
+                        Json(IngestResponse::accepted_local(
+                            MessageId::new(i64::try_from(id).unwrap()).unwrap(),
+                            false,
+                        )),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        mock_handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+        let peer_name = format!("peer-{idx}");
+        peers.insert(
+            node(&peer_name),
+            make_peer_at(&peer_name, addr, "shared-conc", None, false, &[]),
+        );
+    }
+
+    let l1_fed = ResolvedFederationConfig {
+        local_node: node("laptop-1"),
+        mode: FederationMode::Peer,
+        peers,
+        default_relay: None,
+        max_concurrent_peers: 2,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 100,
+        relay_pull_interval_seconds: 60,
+    };
+
+    // 1. Enqueue all 3 messages into SQLite while the forwarder is stopped so all 3 peers are
+    //    simultaneously due as soon as the forwarder starts.
+    let seed_node = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        l1_fed.clone(),
+        None,
+        false,
+        None,
+    )
+    .await;
+    let hank_secret = register_http_session(&client, &seed_node.base_url, "hank", None).await;
+    for idx in 1..=3_u8 {
+        let _ = send_http_message(
+            &client,
+            &seed_node.base_url,
+            "hank",
+            &hank_secret,
+            &format!("agnes@peer-{idx}"),
+            None,
+            &format!("concurrent msg {idx}"),
+        )
+        .await;
+    }
+    seed_node.stop().await;
+
+    // 2. Start `laptop-1` with the supervised forwarder (`max_concurrent_peers = 2`) and wait
+    //    deterministically for the first two peer requests to arrive concurrently.
+    let two_ready = two_arrived.notified();
+    tokio::pin!(two_ready);
+    two_ready.as_mut().enable();
+
+    let laptop1 = FederatedSqliteNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &l1_db,
+        l1_fed,
+        None,
+        true,
+        None,
+    )
+    .await;
+
+    if arrived_count.load(Ordering::Acquire) < 2 {
+        tokio::time::timeout(Duration::from_secs(3), two_ready)
+            .await
+            .expect("forwarder must dispatch 2 peers concurrently");
+    }
+    // Pause briefly while the first wave is latched to verify the 3rd peer is not dispatched yet.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(active_in_flight.load(Ordering::Acquire), 2);
+    assert_eq!(arrived_count.load(Ordering::Acquire), 2);
+    assert_eq!(max_observed.load(Ordering::Acquire), 2);
+
+    // 3. Release the latch and confirm the 3rd peer dispatches immediately and finishes.
+    released.store(true, Ordering::Release);
+    release_gate.notify_waiters();
+
+    wait_until(
+        Duration::from_secs(3),
+        "all 3 peers delivered under max_concurrent_peers=2",
+        || {
+            let broker = laptop1.broker.clone();
+            async move {
+                broker
+                    .list_federation_outbox_entries(Some(FederationOutboxState::Delivered), 10)
+                    .await
+                    .unwrap()
+                    .len()
+                    == 3
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(max_observed.load(Ordering::Acquire), 2);
+    assert_eq!(total_delivered.load(Ordering::Acquire), 3);
+
+    laptop1.stop().await;
+    for handle in mock_handles {
+        handle.abort();
+    }
 }

@@ -3,9 +3,16 @@
 //! `/messages/send`, `/messages/wait`, `/messages/revoke`, `/waiters/cancel`)
 //! and Streamable HTTP MCP endpoints (`/mcp`).
 
+pub mod federation;
 pub mod mcp;
 #[cfg(test)]
 mod tests;
+
+pub use federation::{
+    DEFAULT_FEDERATION_CONNECT_TIMEOUT, FederationClient, FederationClientError,
+    IngestDeliveryOutcome, MAX_FEDERATION_CONTROL_RESPONSE_BYTES,
+    MAX_FEDERATION_PULL_RESPONSE_BYTES,
+};
 
 use std::net::SocketAddr;
 use std::time::Duration;
