@@ -17,9 +17,9 @@ Each host remains the sole authoritative writer for its own local inbox while a 
 | --- | --- |
 | Cross-machine setups point every host at one shared broker over Tailscale or SSH, so sleeping laptops or WAN partitions stall sends and block local sessions | Each machine runs its own authoritative local daemon (`node.id`), zero-config single-host sessions stay byte-identical, and `session@node` sends commit locally to a SQLite outbox (`queued_for_peer`) and forward automatically on reconnect or through an optional relay |
 | `messages.to_session` enforces a local `sessions` foreign key, `DeliveryState` covers only `pending`, `delivered`, and `revoked`, and no node-to-node ingest or anti-spoofing endpoint exists | Migration `0017` adds `federation_outbox`, `queued_for_peer`, and `(origin_node, envelope_id)` deduplication with full `InMemoryStore` and `store_differential` parity behind per-peer authenticated `POST /federation/ingest` and destination-side `policy.grants` |
-| Multi-machine failure modes (network drops, disjoint laptop sleep, packet loss, `SIGKILL` crashes, and rogue-node spoofing) have no automated multi-host integration test harness | A declarative `aarch64-linux` NixOS `systemd-nspawn` test runner drives ephemeral `laptop-1`, `laptop-2`, and `relay` containers on an isolated bridge with real `ip`, `nft`, `tc netem`, and `SIGKILL` fault injection |
+| Multi-machine failure modes (network drops, disjoint laptop sleep, packet loss, `SIGKILL` crashes, and rogue-node spoofing) have no automated multi-host integration test harness | Pure sandboxed `pkgs.testers.runNixOSTest` (`containers.<name>`) drives `laptop-1`, `laptop-2`, and `relay` NixOS `systemd-nspawn` containers inside `checks.<linux-system>.federation-nspawn-test` with real `ip`, `nft`, `tc netem`, and `SIGKILL` fault injection and zero `sudo` |
 
-**Scope:** Protocol/schema evolution, preparatory refactoring, security hardening, and multi-node integration testing · Targets `nhooey/agentelegraph` core, storage (reserving migration `0017`), broker, HTTP server, NixOS/Darwin/Home Manager modules, `docs/networking.md`, and a Linux `systemd-nspawn` E2E runner · Zero behavior change when `node.id` and `federation` remain unconfigured.
+**Scope:** Protocol/schema evolution, preparatory refactoring, security hardening, and multi-node integration testing · Targets `nhooey/agentelegraph` core, storage (reserving migration `0017`), broker, HTTP server, NixOS/Darwin/Home Manager modules, `docs/networking.md`, and a pure sandboxed Linux `runNixOSTest` (`containers`) chaos suite · Zero behavior change when `node.id` and `federation` remain unconfigured.
 
 ## Decisions needed
 
@@ -27,7 +27,6 @@ Each host remains the sole authoritative writer for its own local inbox while a 
 | --- | --- | --- | --- |
 | Global envelope deduplication key surviving database wipes | `(origin_node, envelope_id)` using time-ordered UUIDv7 (`uuid` `v7` feature) plus `origin_message_id` metadata | `migration-0017-outbox-and-envelope-parity` | [Global envelope deduplication key](_1-decisions.md#global-envelope-deduplication-key) |
 | Relay wakeup drain strategy for sleeping laptops | Supervised relay push plus authenticated startup and periodic `POST /federation/pull` drain from configured relay | `supervised-outbox-forwarder-and-relay-mode` | [Relay wake-drain transport](_1-decisions.md#relay-wake-drain-transport) |
-| OrbStack `aarch64-linux` NixOS VM host capability verification | Verify VM reachability, `systemd-nspawn`, `ip`/`tc`/`nft`, and `aarch64-linux` Nix evaluation before running container E2E | `orbstack-aarch64-linux-vm-preflight-gate` | [OrbStack aarch64-linux NixOS VM preflight](_1-decisions.md#orbstack-aarch64-linux-nixos-vm-preflight) |
 
 ## Desired state
 
@@ -36,14 +35,14 @@ Each host remains the sole authoritative writer for its own local inbox while a 
 - Outbound federated `send` commits atomically in SQLite (`queued_for_peer` plus `federation_outbox` row), forwards via a supervised per-peer worker with bounded concurrency and exponential backoff, and supports optional `federation.mode: relay` custody bridging disjoint laptop sleep windows (`laptop-1 → relay → laptop-2`).
 - Inbound `POST /federation/ingest` authenticates each peer per-node in constant time (env/file secrets only, zero inline YAML secrets), rejects forged `origin_node`, `_broker`, and `agentelegraph.*` metadata, enforces authoritative destination-side `policy.grants` on `from_session@from_node`, deduplicates idempotently, and fires `WakeupHub`, `PushChannelRegistry`, and `wake_command` through the unified local arrival path.
 - `query`, `caller_awareness`, display IR, unread alerts, and `ack_timeout` leases report `queued_for_peer` honestly during partitions, support guaranteed local `revoke` before handoff versus best-effort remote `revoke` tombstones after handoff, and synchronize `delivery_receipt` and `ack` transitions (`accepted`/`started`/`finished`/`failed`) back to the origin node.
-- An `aarch64-linux` (and `x86_64-linux`) declarative `systemd-nspawn` test runner (`nix run .#federation-nspawn-test`) exercises three ephemeral NixOS containers (`laptop-1`, `laptop-2`, `relay`) on an isolated `10.99.0.0/24` bridge under kernel-level partition, asymmetric drop, packet loss, `SIGKILL`, and spoofing fault injection.
+- A pure sandboxed Linux `pkgs.testers.runNixOSTest` suite (`checks.<linux-system>.federation-nspawn-test`, driven by standalone `tests/nspawn/federation_chaos.py`) exercises three `systemd-nspawn` NixOS containers (`laptop-1`, `laptop-2`, `relay`) under real kernel-level partition, asymmetric drop, packet loss, `SIGKILL`, and spoofing fault injection with zero `sudo` or host bridge mutation.
 
 ### Check
 
 - Behavior-preserving prefactoring commits pass the unchanged `cargo test`, `cargo clippy --all-targets`, and `nix flake check` suites before federation feature leaves execute.
 - `src/storage/contract_tests.rs` and `tests/integration/store_differential/` `proptest` suites prove exact parity between `SqliteStore` (migration `0017`) and `InMemoryStore` across outbox enqueue, claim, retry, relay custody, idempotent ingest, revoke cancellation, reverse ack application, and restarts.
 - In-process multi-broker HTTP integration tests verify partition queuing, relay store-and-forward, duplicate ingest idempotency, anti-spoofing (`401`/`403`), destination `policy.grants`, local versus remote `revoke`, reverse `ack` sync, and cross-node `wait_reply_seconds`.
-- Post-gate, `nix run .#federation-nspawn-test` inside the `aarch64-linux` OrbStack NixOS VM passes all six kernel fault-injection scenarios (`ip link down`, disjoint sleep via `relay`, `nft` asymmetric drop + `tc netem` delay/loss, `SIGKILL` crash idempotency, and rogue-node spoofing) with clean teardown.
+- `nix build .#checks.aarch64-linux.federation-nspawn-test` (via an `aarch64-linux` Nix remote builder supporting `nixos-test`, `uid-range`, and `devnet`, or natively on Linux) passes all six kernel fault-injection scenarios (`ip link down`, disjoint sleep via `relay`, dual-stack `nft bridge` asymmetric drop + `tc netem` delay/loss, `SIGKILL` crash idempotency, and rogue-node spoofing) inside the pure Nix sandbox.
 
 ## Scope boundaries
 
@@ -95,6 +94,6 @@ flowchart LR
 | 02 Config and addressing | `node.id` and `federation.*` YAML/schema validation, bare vs. `session@node` routing, and authoritative destination-side `policy.grants` evaluation | [02 Config and addressing](02%20Config%20and%20addressing/_0-overview.md) |
 | 03 Outbox storage and ingest | Migration `0017` (`messages` rebuild + `federation_outbox`), `InMemoryStore`/`store_differential` parity, authenticated `POST /federation/ingest` & `/pull`, supervised per-peer forwarder, and `relay` mode | [03 Outbox storage and ingest](03%20Outbox%20storage%20and%20ingest/_0-overview.md) |
 | 04 Partition semantics and UX | Honest `queued_for_peer` reporting across `query`, `caller_awareness`, display IR, and alerts; guaranteed local vs. best-effort remote `revoke`; reverse `delivery_receipt` and `ack` sync | [04 Partition semantics and UX](04%20Partition%20semantics%20and%20UX/_0-overview.md) |
-| 05 Multi-node nspawn testing | OrbStack `aarch64-linux` VM preflight gate, `nix/modules/nixos.nix` + `federation` Nix module options, ephemeral 3-container NixOS topologies, and kernel fault-injection E2E runner | [05 Multi-node nspawn testing](05%20Multi-node%20nspawn%20testing/_0-overview.md) |
+| 05 Multi-node nspawn testing | Verified `aarch64-linux` NixOS container preflight gate, `nix/modules/nixos.nix` + `federation` Nix module options, reusable container modules, and pure sandboxed `pkgs.testers.runNixOSTest` (`containers`) chaos checks | [05 Multi-node nspawn testing](05%20Multi-node%20nspawn%20testing/_0-overview.md) |
 
 - **Settled ADRs, reuse-ladder verification, and open decisions:** [`_1-decisions.md`](_1-decisions.md)
