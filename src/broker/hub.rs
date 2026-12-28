@@ -24,10 +24,28 @@ struct ActiveReplyWaiter {
     cancel: CancellationToken,
 }
 
+impl ActiveReplyWaiter {
+    fn matches(&self, from_session: &SessionId, normalized_thread: Option<&str>) -> bool {
+        !self.cancel.is_cancelled()
+            && self.expected_peer == *from_session
+            && self
+                .expected_thread_id
+                .as_deref()
+                .is_none_or(|expected| normalized_thread == Some(expected))
+    }
+}
+
+#[derive(Debug)]
+struct DeliveryNotifierEntry {
+    notify: Arc<Notify>,
+    waiters: usize,
+}
+
 #[derive(Debug, Default)]
 struct HubState {
     waiters: BTreeMap<SessionId, ActiveWaiter>,
     reply_waiters: BTreeMap<SessionId, Vec<ActiveReplyWaiter>>,
+    delivery_notifiers: BTreeMap<SessionId, DeliveryNotifierEntry>,
     next_generation: u64,
 }
 
@@ -105,6 +123,45 @@ impl Drop for ReplyWaiterGuard {
             entries.retain(|entry| entry.id != self.id);
             if entries.is_empty() {
                 state.reply_waiters.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+/// RAII subscription to a session's in-broker delivery handoff notifier.
+///
+/// Dropping the guard decrements the session's active subscriber count and removes
+/// the map entry once the last subscriber finishes.
+#[derive(Debug)]
+pub struct DeliveryGuard {
+    hub: WakeupHub,
+    session_id: SessionId,
+    notify: Arc<Notify>,
+}
+
+impl DeliveryGuard {
+    /// Returns a borrowed reference to the underlying [`Notify`].
+    pub fn notifier(&self) -> &Arc<Notify> {
+        &self.notify
+    }
+
+    /// Returns a cloned owned [`Arc<Notify>`] suitable for [`Notify::notified_owned`].
+    pub fn notifier_owned(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.delivery_notifiers.get_mut(&self.session_id) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                state.delivery_notifiers.remove(&self.session_id);
             }
         }
     }
@@ -247,13 +304,7 @@ impl WakeupHub {
                 .map(|entries| {
                     entries
                         .iter()
-                        .filter(|entry| {
-                            !entry.cancel.is_cancelled()
-                                && entry.expected_peer == *from_session
-                                && entry.expected_thread_id.as_deref().is_none_or(|expected| {
-                                    normalized_thread.as_deref() == Some(expected)
-                                })
-                        })
+                        .filter(|entry| entry.matches(from_session, normalized_thread.as_deref()))
                         .map(|entry| Arc::clone(&entry.notify))
                         .collect()
                 })
@@ -400,8 +451,80 @@ impl WakeupHub {
         ids
     }
 
-    /// Wakes the active waiter for `session_id`, if one is currently parked.
-    pub fn notify(&self, session_id: &SessionId) {
+    /// Returns `true` when `to_session` currently has a non-cancelled parked `wait`
+    /// listener or a non-cancelled scoped reply waiter matching `(from_session, thread_id)`.
+    pub fn has_matching_waiter(
+        &self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+    ) -> bool {
+        let normalized_thread = normalize_optional_text(thread_id);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_general = state
+            .waiters
+            .get(to_session)
+            .is_some_and(|waiter| !waiter.cancel.is_cancelled());
+        if has_general {
+            return true;
+        }
+        state.reply_waiters.get(to_session).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.matches(from_session, normalized_thread.as_deref()))
+        })
+    }
+
+    /// Subscribes to delivery handoff notifications for `session_id`, returning an RAII
+    /// [`DeliveryGuard`] that cleans up the entry when the last subscriber drops.
+    #[must_use]
+    pub fn subscribe_delivery(&self, session_id: &SessionId) -> DeliveryGuard {
+        let notify = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = state
+                .delivery_notifiers
+                .entry(session_id.clone())
+                .or_insert_with(|| DeliveryNotifierEntry {
+                    notify: Arc::new(Notify::new()),
+                    waiters: 0,
+                });
+            entry.waiters = entry.waiters.saturating_add(1);
+            Arc::clone(&entry.notify)
+        };
+        DeliveryGuard {
+            hub: self.clone(),
+            session_id: session_id.clone(),
+            notify,
+        }
+    }
+
+    /// Notifies any active in-broker send handoff subscribers waiting on `session_id`
+    /// that one or more messages have been committed as `delivered`.
+    pub fn notify_delivery(&self, session_id: &SessionId) {
+        let notifier = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .delivery_notifiers
+                .get(session_id)
+                .map(|entry| Arc::clone(&entry.notify))
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
+        }
+    }
+
+    /// Wakes the active waiter for `session_id`, if a non-cancelled one is currently parked,
+    /// returning `true` if a waiter was woken.
+    pub fn notify(&self, session_id: &SessionId) -> bool {
         let notifier = {
             let state = self
                 .state
@@ -410,10 +533,14 @@ impl WakeupHub {
             state
                 .waiters
                 .get(session_id)
+                .filter(|waiter| !waiter.cancel.is_cancelled())
                 .map(|waiter| Arc::clone(&waiter.notify))
         };
         if let Some(notifier) = notifier {
             notifier.notify_waiters();
+            true
+        } else {
+            false
         }
     }
 }
@@ -689,5 +816,90 @@ mod tests {
         assert!(hub.cancel_waiter_if_owner(&sender, "mcp-live"));
         assert!(waiter.token().is_cancelled());
         drop(waiter);
+    }
+
+    #[tokio::test]
+    async fn delivery_notifier_wakes_multiple_subscribers_and_cleans_up_on_drop() {
+        let hub = WakeupHub::new();
+        let target = SessionId::parse("peer-delivery").unwrap();
+
+        // Notifying without subscribers must not leak an entry.
+        hub.notify_delivery(&target);
+        {
+            let state = hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(state.delivery_notifiers.is_empty());
+        }
+
+        let sub1 = hub.subscribe_delivery(&target);
+        let sub2 = hub.subscribe_delivery(&target);
+        let mut n1 = Box::pin(sub1.notifier_owned().notified_owned());
+        let mut n2 = Box::pin(sub2.notifier_owned().notified_owned());
+        n1.as_mut().enable();
+        n2.as_mut().enable();
+
+        hub.notify_delivery(&target);
+
+        tokio::time::timeout(Duration::from_millis(200), n1)
+            .await
+            .expect("first delivery subscriber must wake");
+        tokio::time::timeout(Duration::from_millis(200), n2)
+            .await
+            .expect("second delivery subscriber must wake");
+
+        // Dropping one subscriber keeps the entry alive until the final subscriber drops.
+        drop(sub1);
+        {
+            let state = hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                state.delivery_notifiers.get(&target).map(|e| e.waiters),
+                Some(1)
+            );
+        }
+        drop(sub2);
+        {
+            let state = hub
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(state.delivery_notifiers.is_empty());
+        }
+    }
+
+    #[test]
+    fn notify_and_has_matching_waiter_respect_cancellation_and_reply_scope() {
+        let hub = WakeupHub::new();
+        let receiver = SessionId::parse("receiver").unwrap();
+        let peer_a = SessionId::parse("peer-a").unwrap();
+        let peer_b = SessionId::parse("peer-b").unwrap();
+
+        assert!(!hub.notify(&receiver));
+        assert!(!hub.has_matching_waiter(&receiver, &peer_a, Some("t1")));
+
+        // Scoped reply waiter matches only its expected peer and thread.
+        let reply = hub.register_reply_waiter(&receiver, &peer_a, Some("t1"));
+        assert!(hub.has_matching_waiter(&receiver, &peer_a, Some("t1")));
+        assert!(!hub.has_matching_waiter(&receiver, &peer_a, Some("t2")));
+        assert!(!hub.has_matching_waiter(&receiver, &peer_b, Some("t1")));
+        assert!(!hub.notify(&receiver));
+
+        reply.token().cancel();
+        assert!(!hub.has_matching_waiter(&receiver, &peer_a, Some("t1")));
+        drop(reply);
+
+        // General waiter matches any sender/thread until cancelled.
+        let general = hub.register_waiter(&receiver);
+        assert!(hub.has_matching_waiter(&receiver, &peer_b, None));
+        assert!(hub.notify(&receiver));
+
+        general.token().cancel();
+        assert!(!hub.has_matching_waiter(&receiver, &peer_b, None));
+        assert!(!hub.notify(&receiver));
+        drop(general);
     }
 }

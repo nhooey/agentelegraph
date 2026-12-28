@@ -27,6 +27,11 @@ pub struct CallerAwareness {
     pub pending_outbound: Vec<PendingOutboundSummary>,
     #[serde(default)]
     pub pending_outbound_total: usize,
+    /// Count of pending outbound messages meeting `display.outbound_unread_min_age_seconds`,
+    /// populated only when truncated `pending_outbound` items all meet the threshold while
+    /// younger messages inflate `pending_outbound_total`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_outbound_aged_total: Option<usize>,
     #[serde(default)]
     pub pending_inbound_count: usize,
 }

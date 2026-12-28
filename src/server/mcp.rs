@@ -843,6 +843,14 @@ mod tests {
         BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options)
     }
 
+    fn test_broker_with_defaults(clock: &ManualClock) -> BrokerService {
+        let config = crate::config::load_shipped_defaults().unwrap().config;
+        let options = BrokerOptions::new(config.sessions, config.display)
+            .with_clock(Arc::new(clock.clone()))
+            .with_timing_dir(None);
+        BrokerService::with_options(Box::new(SqliteStore::open_in_memory().unwrap()), options)
+    }
+
     fn parse_tool_json(result: &CallToolResult) -> Value {
         assert_ne!(
             result.is_error,
@@ -1595,6 +1603,131 @@ mod tests {
         assert!(
             err.contains("unauthorized"),
             "expected unauthorized error for stale epoch binding, got: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_handoff_to_parked_waiter_and_default_min_age_footer_separation() {
+        let clock = ManualClock::from_millis(5_000_000).unwrap();
+        let broker = test_broker_with_defaults(&clock);
+
+        let alice = BrokerMcpHandler::new(broker.clone());
+        let bob = BrokerMcpHandler::new(broker.clone());
+        let charlie = BrokerMcpHandler::new(broker.clone());
+
+        call_ok(
+            &alice,
+            "register",
+            json!({ "session_id": "alice", "vendor": "codex", "workspace": "/repo/app" }),
+        )
+        .await;
+        call_ok(
+            &bob,
+            "register",
+            json!({ "session_id": "bob", "vendor": "codex", "workspace": "/repo/app", "mode": "listen" }),
+        )
+        .await;
+        call_ok(
+            &charlie,
+            "register",
+            json!({ "session_id": "charlie", "vendor": "codex", "workspace": "/repo/app", "mode": "on-demand" }),
+        )
+        .await;
+
+        // 1. Parked MCP `wait` listener (`bob`) drains within the bounded handoff window so
+        //    `send` returns `state: "delivered"` and omits `caller_awareness`.
+        let bob_waiter_handler = bob.clone();
+        let bob_wait_task = tokio::spawn(async move {
+            call_ok(
+                &bob_waiter_handler,
+                "wait",
+                json!({ "timeout_seconds": -1 }),
+            )
+            .await
+        });
+        let bob_id = crate::core::SessionId::parse("bob").unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !broker.active_listeners().contains(&bob_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bob wait must register in WakeupHub");
+
+        let started = tokio::time::Instant::now();
+        let delivered_send = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "bob", "thread_id": "live", "body": "instant mcp handoff" }),
+        )
+        .await;
+        assert!(
+            started.elapsed() < crate::broker::SEND_HANDOFF_TIMEOUT,
+            "MCP send handoff must settle via Notify well before timeout, elapsed={:?}",
+            started.elapsed()
+        );
+        assert_eq!(delivered_send["message"]["state"], "delivered");
+        assert!(delivered_send["message"]["delivered_at"].as_i64().is_some());
+        assert_eq!(delivered_send["recipient_status"], "listening");
+        assert!(
+            delivered_send.get("caller_awareness").is_none(),
+            "delivered handoff must omit caller_awareness: {delivered_send:?}"
+        );
+        assert!(
+            !delivered_send["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("Unread outbound"),
+            "rendered={:?}",
+            delivered_send["rendered"]
+        );
+
+        let bob_waited = tokio::time::timeout(Duration::from_secs(1), bob_wait_task)
+            .await
+            .expect("bob wait must return")
+            .unwrap();
+        assert_eq!(bob_waited["messages"].as_array().unwrap().len(), 1);
+
+        // 2. Idle peer (`charlie`) returns `state: "pending"` with immediate structured JSON
+        //    `caller_awareness.pending_outbound`, while the shipped 30s default suppresses the
+        //    human `⏳ Unread outbound` footer until aged >= 30s.
+        let idle_send = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "charlie", "thread_id": "later", "body": "waiting" }),
+        )
+        .await;
+        assert_eq!(idle_send["message"]["state"], "pending");
+        assert_eq!(idle_send["caller_awareness"]["pending_outbound_total"], 1);
+        assert_eq!(
+            idle_send["caller_awareness"]["pending_outbound"][0]["to_session"],
+            "charlie"
+        );
+        assert_eq!(
+            idle_send["caller_awareness"]["pending_outbound"][0]["age_seconds"],
+            0
+        );
+        assert!(
+            !idle_send["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("Unread outbound"),
+            "0s idle send must suppress rendered footer under default 30s min_age: {:?}",
+            idle_send["rendered"]
+        );
+
+        clock.advance_secs(30);
+        let aged_send = call_ok(
+            &alice,
+            "send",
+            json!({ "to_session": "charlie", "body": "follow up" }),
+        )
+        .await;
+        assert_eq!(aged_send["caller_awareness"]["pending_outbound_total"], 2);
+        let aged_rendered = aged_send["rendered"].as_str().unwrap();
+        assert!(
+            aged_rendered.contains("⏳ Unread outbound (1): #2 → charlie: later (idle, 30s ago"),
+            "expected only the 30s-old message in rendered footer, got: {aged_rendered:?}"
         );
     }
 }

@@ -423,6 +423,7 @@ fn format_query_envelope_renders_table_awareness_footer_and_pretty_json() {
             unread_alert_in_seconds: None,
         }],
         pending_outbound_total: 1,
+        pending_outbound_aged_total: None,
         pending_inbound_count: 2,
     };
     let envelope = CommandEnvelope::with_awareness(response, Some(awareness));

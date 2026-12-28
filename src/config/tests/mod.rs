@@ -53,7 +53,7 @@ fn shipped_defaults_parse_cleanly() {
     assert_eq!(effective.config.messages, MessagesConfig::default());
     assert_eq!(effective.config.display.unread_alert_prefix, "⏳ ❯");
     assert!(effective.config.display.outbound_unread_footer);
-    assert_eq!(effective.config.display.outbound_unread_min_age_seconds, 0);
+    assert_eq!(effective.config.display.outbound_unread_min_age_seconds, 30);
     assert_eq!(effective.config.display.outbound_unread_max_items, 5);
     assert!(effective.config.display.inbound_unread_footer);
 }
@@ -191,6 +191,17 @@ display:
     assert_eq!(custom.config.display.outbound_unread_min_age_seconds, 15);
     assert_eq!(custom.config.display.outbound_unread_max_items, 3);
     assert!(!custom.config.display.inbound_unread_footer);
+
+    let immediate = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "display:\n  outbound_unread_min_age_seconds: 0\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(immediate.config.display.outbound_unread_min_age_seconds, 0);
 
     let zero_max = load_config(
         Some((

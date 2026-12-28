@@ -95,9 +95,16 @@ fn build_outbound_section(
 
     // `pending_outbound` is ordered oldest-first, so once `min_age_seconds` filters out
     // any entry in the slice, every truncated entry beyond the slice is strictly younger
-    // and also ineligible; clamp `total_count` to `eligible.len()`.
+    // and also ineligible; clamp `total_count` to `eligible.len()`. When all returned
+    // items meet `min_age_seconds > 0`, prefer `pending_outbound_aged_total` when present
+    // so younger truncated messages do not inflate footer totals or `+N more` counts.
     let total_count = if eligible.len() < awareness.pending_outbound.len() {
         eligible.len()
+    } else if fmt.outbound_unread_min_age_seconds > 0 {
+        awareness
+            .pending_outbound_aged_total
+            .unwrap_or(awareness.pending_outbound_total)
+            .max(eligible.len())
     } else {
         awareness.pending_outbound_total.max(eligible.len())
     };
@@ -266,6 +273,7 @@ mod tests {
             pending_outbound: vec![pending(10, "peer-a", None, RecipientStatus::Idle, 30, None)],
             pending_outbound_total: 1,
             pending_inbound_count: 2,
+            ..CallerAwareness::default()
         };
 
         let outbound_off = DisplayFormat {
@@ -339,6 +347,7 @@ mod tests {
             ],
             pending_outbound_total: 3,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
 
         let footer = build_caller_awareness_footer(&awareness, &fmt).unwrap();
@@ -358,6 +367,7 @@ mod tests {
             pending_outbound: vec![pending(4, "peer-d", None, RecipientStatus::Idle, 10, None)],
             pending_outbound_total: 1,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         assert_eq!(build_caller_awareness_footer(&all_young, &fmt), None);
 
@@ -377,7 +387,10 @@ mod tests {
 
     #[test]
     fn truncation_and_store_overflow_compute_accurate_more_counts() {
-        let base_fmt = shipped_display_format();
+        let base_fmt = DisplayFormat {
+            outbound_unread_min_age_seconds: 0,
+            ..shipped_display_format()
+        };
 
         // Local truncation by outbound_unread_max_items.
         let awareness = CallerAwareness {
@@ -388,6 +401,7 @@ mod tests {
             ],
             pending_outbound_total: 3,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         let cap_two = DisplayFormat {
             outbound_unread_max_items: 2,
@@ -410,6 +424,7 @@ mod tests {
             ],
             pending_outbound_total: 7,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         let min_age_fmt = DisplayFormat {
             outbound_unread_min_age_seconds: 10,
@@ -432,6 +447,7 @@ mod tests {
             ],
             pending_outbound_total: 7,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         let all_old_footer =
             build_caller_awareness_footer(&pre_truncated_all_old, &min_age_fmt).unwrap();
@@ -440,11 +456,32 @@ mod tests {
         assert_eq!(all_old_outbound.items.len(), 2);
         assert_eq!(all_old_outbound.overflow_count, 5);
 
+        // When `pending_outbound_aged_total` is present alongside a non-zero `min_age_seconds`,
+        // footer totals and `+N more` exclude younger truncated messages, while `min_age_seconds: 0`
+        // still displays the full `pending_outbound_total`.
+        let pre_truncated_mixed_tail = CallerAwareness {
+            pending_outbound_aged_total: Some(3),
+            ..pre_truncated_all_old
+        };
+        let aged_footer =
+            build_caller_awareness_footer(&pre_truncated_mixed_tail, &min_age_fmt).unwrap();
+        let aged_outbound = aged_footer.outbound.unwrap();
+        assert_eq!(aged_outbound.total_count, 3);
+        assert_eq!(aged_outbound.items.len(), 2);
+        assert_eq!(aged_outbound.overflow_count, 1);
+
+        let immediate_footer =
+            build_caller_awareness_footer(&pre_truncated_mixed_tail, &base_fmt).unwrap();
+        let immediate_outbound = immediate_footer.outbound.unwrap();
+        assert_eq!(immediate_outbound.total_count, 7);
+        assert_eq!(immediate_outbound.overflow_count, 5);
+
         // Count-only fallback when pending_outbound is empty but pending_outbound_total > 0.
         let count_only = CallerAwareness {
             pending_outbound: Vec::new(),
             pending_outbound_total: 4,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         let count_footer = build_caller_awareness_footer(&count_only, &base_fmt).unwrap();
         assert_eq!(
@@ -463,7 +500,12 @@ mod tests {
 
     #[test]
     fn projects_compact_outbound_alert_overflow_and_inbound_footer_lines() {
-        let fmt = shipped_display_format();
+        let default_fmt = shipped_display_format();
+        assert_eq!(default_fmt.outbound_unread_min_age_seconds, 30);
+        let fmt = DisplayFormat {
+            outbound_unread_min_age_seconds: 0,
+            ..default_fmt.clone()
+        };
 
         let basic = CallerAwareness {
             pending_outbound: vec![
@@ -479,12 +521,18 @@ mod tests {
             ],
             pending_outbound_total: 2,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
         assert_eq!(
             format_caller_awareness_footer(&basic, &fmt).as_deref(),
             Some(
                 "⏳ Unread outbound (2): #225 → peer-a: research (idle, 42s ago) · #228 → peer-b (listening, 5s ago)"
             )
+        );
+        // Under the shipped 30s default, item #228 (5s ago) is suppressed from the footer while #225 (42s ago) renders.
+        assert_eq!(
+            format_caller_awareness_footer(&basic, &default_fmt).as_deref(),
+            Some("⏳ Unread outbound (1): #225 → peer-a: research (idle, 42s ago)")
         );
 
         let rich = CallerAwareness {
@@ -501,6 +549,7 @@ mod tests {
             ],
             pending_outbound_total: 5,
             pending_inbound_count: 1,
+            ..CallerAwareness::default()
         };
         assert_eq!(
             format_caller_awareness_footer(&rich, &fmt).as_deref(),
@@ -512,7 +561,10 @@ mod tests {
 
     #[test]
     fn caller_awareness_ir_and_projection_surface_unread_alert_countdowns_cleanly() {
-        let fmt = shipped_display_format();
+        let fmt = DisplayFormat {
+            outbound_unread_min_age_seconds: 0,
+            ..shipped_display_format()
+        };
         let awareness = CallerAwareness {
             pending_outbound: vec![
                 pending(101, "peer-a", None, RecipientStatus::Idle, 10, Some(290)),
@@ -528,6 +580,7 @@ mod tests {
             ],
             pending_outbound_total: 3,
             pending_inbound_count: 0,
+            ..CallerAwareness::default()
         };
 
         let footer = build_caller_awareness_footer(&awareness, &fmt).unwrap();
@@ -557,6 +610,7 @@ mod tests {
             pending_outbound: Vec::new(),
             pending_outbound_total: 0,
             pending_inbound_count: 1,
+            ..CallerAwareness::default()
         };
         assert_eq!(
             append_awareness_footer(card, Some(&inbound_only), &fmt),
