@@ -1,0 +1,6 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: AppConfigGoExtensions
+description: Coexistence Draft 2020-12 schema extensions merged on top of config/schema.yaml by the Go config loader.
+type: object
+properties: {}
+$defs: {}

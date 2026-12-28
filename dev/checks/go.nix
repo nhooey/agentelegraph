@@ -1,0 +1,46 @@
+{
+  pkgs,
+  goBuild,
+}:
+{
+  agentelegraph-go = goBuild.package;
+
+  go-test = pkgs.stdenv.mkDerivation {
+    name = "agentelegraph-go-test";
+    src = goBuild.src;
+    nativeBuildInputs = [ pkgs.go ];
+    dontConfigure = true;
+    dontInstall = true;
+    buildPhase = ''
+      export HOME="$TMPDIR"
+      export GOCACHE="$TMPDIR/go-build"
+      export GOPATH="$TMPDIR/gopath"
+      cp -r "${goBuild.package.goModules}" vendor
+      chmod -R u+w vendor
+      CGO_ENABLED=1 go test -race -mod=vendor ./...
+      touch "$out"
+    '';
+  };
+
+  go-lint = pkgs.stdenv.mkDerivation {
+    name = "agentelegraph-go-lint";
+    src = goBuild.src;
+    nativeBuildInputs = [
+      pkgs.go
+      pkgs.golangci-lint
+    ];
+    dontConfigure = true;
+    dontInstall = true;
+    buildPhase = ''
+      export HOME="$TMPDIR"
+      export GOCACHE="$TMPDIR/go-build"
+      export GOPATH="$TMPDIR/gopath"
+      export GOLANGCI_LINT_CACHE="$TMPDIR/golangci-lint"
+      export GOFLAGS="-mod=vendor"
+      cp -r "${goBuild.package.goModules}" vendor
+      chmod -R u+w vendor
+      golangci-lint run --config .golangci.yml ./...
+      touch "$out"
+    '';
+  };
+}

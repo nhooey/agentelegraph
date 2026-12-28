@@ -2,6 +2,7 @@
   pkgs,
   craneLib,
   craneBuild,
+  goBuild,
   agentelegraph,
   muxE2eApp,
   checkAgyWorkaroundsApp,
@@ -13,6 +14,9 @@
 let
   rustChecks = import ./rust.nix {
     inherit pkgs craneLib craneBuild;
+  };
+  goChecks = import ./go.nix {
+    inherit pkgs goBuild;
   };
   shellChecks = import ./shell.nix {
     inherit
@@ -85,5 +89,6 @@ in
   plugin-proxy-wiring = pluginProxyWiringCheck;
 }
 // rustChecks
+// goChecks
 // shellChecks
 // moduleChecks

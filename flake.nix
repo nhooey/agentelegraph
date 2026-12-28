@@ -108,8 +108,12 @@
             inherit pkgs lib craneLib;
             inherit (inputs) cli-plugins;
           };
+          goBuild = import ./nix/go.nix {
+            inherit pkgs lib;
+          };
 
           agentelegraph = craneBuild.package;
+          agentelegraph-go = goBuild.package;
 
           agentelegraphBin = pkgs.lib.getExe agentelegraph;
 
@@ -214,7 +218,7 @@
           };
 
           packages = {
-            inherit agentelegraph;
+            inherit agentelegraph agentelegraph-go;
             agentelegraph-mux-e2e = muxE2eApp;
             default = agentelegraph;
           };
