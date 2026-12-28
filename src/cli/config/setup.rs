@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::setup::{
     McpTransportMode, SetupClient, SetupPlanInput, apply_plan, detect_installed_clients,
-    is_temporary_build_path, launchd_plist_path, plan_setup_from_disk,
+    direct_http_fallback_notices, is_temporary_build_path, launchd_plist_path,
+    plan_setup_from_disk, supported_client_cli_names,
 };
 use agentelegraph::util::shell_quote;
 
@@ -66,16 +67,14 @@ pub fn run(
             xdg_config_home.as_deref(),
         )
     });
-    if direct_http && selected.contains(&SetupClient::ClaudeDesktop) {
-        eprintln!(
-            "warning: Claude Desktop only supports stdio MCP servers; writing `agentelegraph mcp-proxy` instead of --direct-http for claude-desktop"
-        );
-    }
     let transport = if direct_http {
         McpTransportMode::DirectHttp
     } else {
         McpTransportMode::StdioProxy
     };
+    for notice in direct_http_fallback_notices(&selected, transport) {
+        eprintln!("{notice}");
+    }
     let files = match plan_setup_from_disk(&SetupPlanInput {
         clients: &selected,
         install_service: service,
@@ -97,9 +96,7 @@ pub fn run(
         }
     };
     if files.is_empty() {
-        println!(
-            "No clients detected or selected; pass --clients claude,claude-desktop,agy,codex,opencode or --service."
-        );
+        println!("{}", empty_selection_help_message());
         return ExitCode::SUCCESS;
     }
     for file in &files {
@@ -120,6 +117,60 @@ pub fn run(
         Err(err) => {
             eprintln!("setup error: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn empty_selection_help_message() -> String {
+    format!(
+        "No clients detected or selected; pass --clients {} or --service.",
+        supported_client_cli_names().join(",")
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use clap::ValueEnum;
+
+    use super::*;
+    use crate::cli::args::SetupClientArg;
+
+    #[test]
+    fn empty_selection_help_message_lists_supported_clients() {
+        assert_eq!(
+            empty_selection_help_message(),
+            "No clients detected or selected; pass --clients agy,claude,claude-desktop,codex,opencode or --service."
+        );
+    }
+
+    #[test]
+    fn setup_client_arg_variants_match_supported_client_cli_names() {
+        let arg_names: BTreeSet<String> = SetupClientArg::value_variants()
+            .iter()
+            .map(|variant| {
+                variant
+                    .to_possible_value()
+                    .expect("SetupClientArg variant must have a CLI name")
+                    .get_name()
+                    .to_owned()
+            })
+            .collect();
+        let registry_names: BTreeSet<String> = supported_client_cli_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(arg_names, registry_names);
+
+        for variant in SetupClientArg::value_variants() {
+            let expected = variant
+                .to_possible_value()
+                .expect("SetupClientArg variant must have a CLI name")
+                .get_name()
+                .to_owned();
+            assert_eq!(SetupClient::from(*variant).cli_name(), expected);
         }
     }
 }

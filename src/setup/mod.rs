@@ -1,5 +1,6 @@
 //! Non-Nix installer (`agentelegraph setup`) embedding plugin, skill, and launchd assets.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -25,6 +26,167 @@ impl From<Harness> for SetupClient {
     fn from(value: Harness) -> Self {
         Self::Harness(value)
     }
+}
+
+/// Transport capabilities supported by a desktop `mcpServers` JSON client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopTransportPolicy {
+    /// Client only supports local stdio MCP servers (`command` + `args`), ignoring `--direct-http`.
+    StdioOnly,
+    /// Client supports both local stdio (`command` + `args`) and Streamable HTTP (`type: "http"` + `url`).
+    StdioOrDirectHttp,
+}
+
+impl DesktopTransportPolicy {
+    /// Resolves the effective transport written to disk given the user's requested mode.
+    #[must_use]
+    pub const fn resolve_transport(self, requested: McpTransportMode) -> McpTransportMode {
+        match self {
+            Self::StdioOnly => McpTransportMode::StdioProxy,
+            Self::StdioOrDirectHttp => requested,
+        }
+    }
+}
+
+/// Declarative specification for a desktop client configured via an `mcpServers` JSON file.
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopJsonClientSpec {
+    pub client: SetupClient,
+    pub cli_name: &'static str,
+    pub display_name: &'static str,
+    pub resolve_config_dir: fn(&Path, Option<&Path>) -> PathBuf,
+    pub config_file_name: &'static str,
+    pub server_key: &'static str,
+    pub transport_policy: DesktopTransportPolicy,
+}
+
+impl DesktopJsonClientSpec {
+    /// Returns the resolved configuration directory for this client.
+    #[must_use]
+    pub fn config_dir(&self, home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+        (self.resolve_config_dir)(home_dir, xdg_config_home)
+    }
+
+    /// Returns the resolved JSON configuration file path for this client.
+    #[must_use]
+    pub fn config_path(&self, home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+        self.config_dir(home_dir, xdg_config_home)
+            .join(self.config_file_name)
+    }
+}
+
+const CLAUDE_DESKTOP_SPEC: DesktopJsonClientSpec = DesktopJsonClientSpec {
+    client: SetupClient::ClaudeDesktop,
+    cli_name: "claude-desktop",
+    display_name: "Claude Desktop",
+    resolve_config_dir: claude_desktop_config_dir,
+    config_file_name: "claude_desktop_config.json",
+    server_key: "agentelegraph_broker",
+    transport_policy: DesktopTransportPolicy::StdioOnly,
+};
+
+/// All supported desktop `mcpServers` JSON clients in canonical order.
+pub const DESKTOP_JSON_CLIENTS: &[DesktopJsonClientSpec] = &[CLAUDE_DESKTOP_SPEC];
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedSetupClient {
+    Harness(Harness),
+    DesktopJson(&'static DesktopJsonClientSpec),
+}
+
+impl SetupClient {
+    const fn resolve(self) -> ResolvedSetupClient {
+        match self {
+            Self::Harness(harness) => ResolvedSetupClient::Harness(harness),
+            Self::ClaudeDesktop => ResolvedSetupClient::DesktopJson(&CLAUDE_DESKTOP_SPEC),
+        }
+    }
+
+    /// Canonical `--clients` CLI flag value for this setup target (e.g. `"agy"`, `"claude-desktop"`).
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self.resolve() {
+            ResolvedSetupClient::Harness(harness) => harness.binary_name(),
+            ResolvedSetupClient::DesktopJson(spec) => spec.cli_name,
+        }
+    }
+
+    /// Returns the desktop JSON client specification when this target is a desktop JSON client.
+    #[must_use]
+    pub const fn desktop_json_spec(self) -> Option<&'static DesktopJsonClientSpec> {
+        match self.resolve() {
+            ResolvedSetupClient::Harness(_) => None,
+            ResolvedSetupClient::DesktopJson(spec) => Some(spec),
+        }
+    }
+
+    /// Returns the existing JSON config file path merged for this client, if any.
+    #[must_use]
+    pub fn merge_target_path(
+        self,
+        home_dir: &Path,
+        xdg_config_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        match self.resolve() {
+            ResolvedSetupClient::Harness(harness) => match harness.adapter().setup_kind() {
+                HarnessSetupKind::PluginBundle { .. } => None,
+                HarnessSetupKind::OpenCodeConfig {
+                    config_dir_rel: _,
+                    config_file_name,
+                    plugin_script_rel: _,
+                } => Some(opencode_config_dir(home_dir, xdg_config_home).join(config_file_name)),
+            },
+            ResolvedSetupClient::DesktopJson(spec) => {
+                Some(spec.config_path(home_dir, xdg_config_home))
+            }
+        }
+    }
+}
+
+/// Returns all supported setup clients (CLI harnesses followed by desktop JSON clients).
+#[must_use]
+pub fn all_setup_clients() -> Vec<SetupClient> {
+    Harness::ALL
+        .into_iter()
+        .map(SetupClient::Harness)
+        .chain(DESKTOP_JSON_CLIENTS.iter().map(|spec| spec.client))
+        .collect()
+}
+
+/// Returns the sorted `--clients` CLI labels for all supported setup clients.
+#[must_use]
+pub fn supported_client_cli_names() -> Vec<&'static str> {
+    all_setup_clients()
+        .into_iter()
+        .map(SetupClient::cli_name)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Returns warning notices for selected clients that ignore `--direct-http` because they only
+/// support stdio MCP servers.
+#[must_use]
+pub fn direct_http_fallback_notices(
+    clients: &[SetupClient],
+    transport: McpTransportMode,
+) -> Vec<String> {
+    if transport != McpTransportMode::DirectHttp {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    clients
+        .iter()
+        .filter_map(|client| client.desktop_json_spec())
+        .filter(|spec| spec.transport_policy == DesktopTransportPolicy::StdioOnly)
+        .filter(|spec| seen.insert(spec.cli_name))
+        .map(|spec| {
+            format!(
+                "warning: {} only supports stdio MCP servers; writing `agentelegraph mcp-proxy` instead of --direct-http for {}",
+                spec.display_name, spec.cli_name
+            )
+        })
+        .collect()
 }
 
 /// Transport mode rendered into generated harness MCP configs by `agentelegraph setup`.
@@ -77,40 +239,33 @@ pub struct SetupPlanInput<'a> {
 /// Purely computes the deterministic list of files `agentelegraph setup` will write
 /// with zero filesystem I/O.
 ///
-/// Callers pass any existing `opencode.json` and `claude_desktop_config.json` contents
-/// via `existing_opencode_json` and `existing_claude_desktop_json` (or use
-/// [`plan_setup_from_disk`] as the thin filesystem shell).
+/// Callers pass any existing JSON config file contents keyed by their target path via
+/// `existing_files` (or use [`plan_setup_from_disk`] as the thin filesystem shell).
 pub fn plan_setup(
     input: &SetupPlanInput<'_>,
-    existing_opencode_json: Option<&str>,
-    existing_claude_desktop_json: Option<&str>,
+    existing_files: &BTreeMap<PathBuf, String>,
 ) -> Result<Vec<PlannedFile>, SetupError> {
     let bin_str = input.bin_path.display().to_string();
     let mut files = Vec::new();
 
     for &client in input.clients {
-        match client {
-            SetupClient::Harness(harness) => {
+        match client.resolve() {
+            ResolvedSetupClient::Harness(harness) => {
                 plan_harness_setup(
                     harness.adapter(),
                     input,
                     &bin_str,
-                    existing_opencode_json,
+                    existing_files,
                     &mut files,
                 )?;
             }
-            SetupClient::ClaudeDesktop => {
-                let config_path = claude_desktop_config_path(input.home_dir, input.xdg_config_home);
-                let contents = merge_claude_desktop_mcp_config(
-                    &config_path,
-                    existing_claude_desktop_json,
+            ResolvedSetupClient::DesktopJson(spec) => {
+                files.push(plan_desktop_json_setup(
+                    spec,
+                    input,
                     &bin_str,
-                    input.broker_url,
-                )?;
-                files.push(PlannedFile {
-                    path: config_path,
-                    contents,
-                });
+                    existing_files,
+                )?);
             }
         }
     }
@@ -129,6 +284,29 @@ pub fn plan_setup(
     Ok(files)
 }
 
+fn plan_desktop_json_setup(
+    spec: &DesktopJsonClientSpec,
+    input: &SetupPlanInput<'_>,
+    bin_str: &str,
+    existing_files: &BTreeMap<PathBuf, String>,
+) -> Result<PlannedFile, SetupError> {
+    let config_path = spec.config_path(input.home_dir, input.xdg_config_home);
+    let existing = existing_files.get(&config_path).map(String::as_str);
+    let effective_transport = spec.transport_policy.resolve_transport(input.transport);
+    let contents = merge_mcp_servers_json(
+        &config_path,
+        existing,
+        spec.server_key,
+        bin_str,
+        input.broker_url,
+        effective_transport,
+    )?;
+    Ok(PlannedFile {
+        path: config_path,
+        contents,
+    })
+}
+
 fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
     segments
         .iter()
@@ -139,7 +317,7 @@ fn plan_harness_setup(
     adapter: &dyn HarnessAdapter,
     input: &SetupPlanInput<'_>,
     bin_str: &str,
-    existing_opencode_json: Option<&str>,
+    existing_files: &BTreeMap<PathBuf, String>,
     files: &mut Vec<PlannedFile>,
 ) -> Result<(), SetupError> {
     let assets = adapter.plugin_assets();
@@ -193,9 +371,10 @@ fn plan_harness_setup(
         } => {
             let config_dir = opencode_config_dir(input.home_dir, input.xdg_config_home);
             let config_path = config_dir.join(config_file_name);
+            let existing = existing_files.get(&config_path).map(String::as_str);
             let contents = merge_opencode_mcp_config(
                 &config_path,
-                existing_opencode_json,
+                existing,
                 bin_str,
                 input.broker_url,
                 input.transport,
@@ -222,30 +401,23 @@ fn plan_harness_setup(
     Ok(())
 }
 
-/// Thin filesystem shell around [`plan_setup`]: reads existing OpenCode and Claude Desktop
-/// JSON files when those clients are selected, then delegates purely to [`plan_setup`].
+/// Thin filesystem shell around [`plan_setup`]: reads existing JSON configuration files for
+/// selected clients that have merge targets, then delegates purely to [`plan_setup`].
 pub fn plan_setup_from_disk(input: &SetupPlanInput<'_>) -> Result<Vec<PlannedFile>, SetupError> {
-    let existing_opencode = if input
+    let merge_paths: BTreeSet<PathBuf> = input
         .clients
-        .contains(&SetupClient::Harness(Harness::OpenCode))
-    {
-        read_optional_config(&opencode_config_path(input.home_dir, input.xdg_config_home))?
-    } else {
-        None
-    };
-    let existing_claude_desktop = if input.clients.contains(&SetupClient::ClaudeDesktop) {
-        read_optional_config(&claude_desktop_config_path(
-            input.home_dir,
-            input.xdg_config_home,
-        ))?
-    } else {
-        None
-    };
-    plan_setup(
-        input,
-        existing_opencode.as_deref(),
-        existing_claude_desktop.as_deref(),
-    )
+        .iter()
+        .filter_map(|client| client.merge_target_path(input.home_dir, input.xdg_config_home))
+        .collect();
+    let existing_files: BTreeMap<PathBuf, String> = merge_paths
+        .into_iter()
+        .filter_map(|path| match read_optional_config(&path) {
+            Ok(Some(raw)) => Some(Ok((path, raw))),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<_, _>>()?;
+    plan_setup(input, &existing_files)
 }
 
 /// Returns the OpenCode configuration directory, honoring `xdg_config_home` when set.
@@ -299,7 +471,7 @@ fn claude_desktop_config_dir_for_os(
 
 /// Returns the Claude Desktop `claude_desktop_config.json` path for the current OS.
 pub fn claude_desktop_config_path(home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
-    claude_desktop_config_dir(home_dir, xdg_config_home).join("claude_desktop_config.json")
+    CLAUDE_DESKTOP_SPEC.config_path(home_dir, xdg_config_home)
 }
 
 /// Returns the user `launchd` plist destination under `home_dir`.
@@ -344,6 +516,32 @@ fn parse_existing_json_object(
     }
 }
 
+fn merge_json_object_section(
+    config_path: &Path,
+    mut root: serde_json::Map<String, Value>,
+    section_key: &str,
+    entry_key: &str,
+    entry_value: Value,
+) -> Result<String, SetupError> {
+    let section_entry = root
+        .entry(section_key)
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(section_obj) = section_entry.as_object_mut() else {
+        return Err(SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: format!("expected `{section_key}` to be a JSON object"),
+        });
+    };
+    section_obj.insert(entry_key.to_owned(), entry_value);
+
+    serde_json::to_string_pretty(&Value::Object(root))
+        .map(|s| format!("{s}\n"))
+        .map_err(|err| SetupError::InvalidExistingConfig {
+            path: config_path.display().to_string(),
+            reason: format!("failed to serialize JSON: {err}"),
+        })
+}
+
 fn merge_opencode_mcp_config(
     config_path: &Path,
     existing: Option<&str>,
@@ -351,7 +549,7 @@ fn merge_opencode_mcp_config(
     broker_url: &str,
     transport: McpTransportMode,
 ) -> Result<String, SetupError> {
-    let mut root = match existing {
+    let root = match existing {
         Some(raw) => parse_existing_json_object(config_path, raw)?,
         None => {
             let mut map = serde_json::Map::new();
@@ -361,16 +559,6 @@ fn merge_opencode_mcp_config(
             );
             map
         }
-    };
-
-    let mcp_entry = root
-        .entry("mcp")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let Some(mcp_obj) = mcp_entry.as_object_mut() else {
-        return Err(SetupError::InvalidExistingConfig {
-            path: config_path.display().to_string(),
-            reason: "expected `mcp` to be a JSON object".to_owned(),
-        });
     };
     let server_entry = match transport {
         McpTransportMode::StdioProxy => {
@@ -391,50 +579,34 @@ fn merge_opencode_mcp_config(
             })
         }
     };
-    mcp_obj.insert("agentelegraph".to_owned(), server_entry);
-
-    serde_json::to_string_pretty(&Value::Object(root))
-        .map(|s| format!("{s}\n"))
-        .map_err(|err| SetupError::InvalidExistingConfig {
-            path: config_path.display().to_string(),
-            reason: format!("failed to serialize JSON: {err}"),
-        })
+    merge_json_object_section(config_path, root, "mcp", "agentelegraph", server_entry)
 }
 
-fn merge_claude_desktop_mcp_config(
+/// Non-destructively merges a single `mcpServers.<server_key>` entry into a JSON config file,
+/// preserving unrelated top-level keys and sibling MCP servers.
+pub fn merge_mcp_servers_json(
     config_path: &Path,
     existing: Option<&str>,
+    server_key: &str,
     bin_path: &str,
     broker_url: &str,
+    transport: McpTransportMode,
 ) -> Result<String, SetupError> {
-    let mut root = match existing {
+    let root = match existing {
         Some(raw) => parse_existing_json_object(config_path, raw)?,
         None => serde_json::Map::new(),
     };
-
-    let servers_entry = root
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let Some(servers_obj) = servers_entry.as_object_mut() else {
-        return Err(SetupError::InvalidExistingConfig {
-            path: config_path.display().to_string(),
-            reason: "expected `mcpServers` to be a JSON object".to_owned(),
-        });
-    };
-    servers_obj.insert(
-        "agentelegraph_broker".to_owned(),
-        serde_json::json!({
+    let server_entry = match transport {
+        McpTransportMode::StdioProxy => serde_json::json!({
             "command": bin_path,
             "args": proxy_args_for_broker_url(broker_url),
         }),
-    );
-
-    serde_json::to_string_pretty(&Value::Object(root))
-        .map(|s| format!("{s}\n"))
-        .map_err(|err| SetupError::InvalidExistingConfig {
-            path: config_path.display().to_string(),
-            reason: format!("failed to serialize JSON: {err}"),
-        })
+        McpTransportMode::DirectHttp => serde_json::json!({
+            "type": "http",
+            "url": broker_url,
+        }),
+    };
+    merge_json_object_section(config_path, root, "mcpServers", server_key, server_entry)
 }
 
 /// Builds extra `agentelegraph serve` CLI arguments for custom `--config`, `--host`,
@@ -697,26 +869,26 @@ fn check_not_nix_managed(path: &Path) -> Result<(), SetupError> {
 }
 
 /// Detects which supported CLI harnesses are currently present as executables on `PATH`,
-/// plus Claude Desktop when its configuration directory already exists.
+/// plus desktop JSON clients whose configuration directory already exists.
 pub fn detect_installed_clients(
     path_env: Option<&std::ffi::OsStr>,
     home_dir: &Path,
     xdg_config_home: Option<&Path>,
 ) -> Vec<SetupClient> {
-    let mut detected: Vec<SetupClient> = Harness::ALL
+    let cli_clients = Harness::ALL
         .into_iter()
         .filter(|client| {
             crate::util::path::find_on_path_in(client.adapter().binary_name(), path_env, home_dir)
                 .is_some()
         })
-        .map(SetupClient::Harness)
-        .collect();
+        .map(SetupClient::Harness);
 
-    if claude_desktop_config_dir(home_dir, xdg_config_home).is_dir() {
-        detected.push(SetupClient::ClaudeDesktop);
-    }
+    let desktop_clients = DESKTOP_JSON_CLIENTS
+        .iter()
+        .filter(|spec| spec.config_dir(home_dir, xdg_config_home).is_dir())
+        .map(|spec| spec.client);
 
-    detected
+    cli_clients.chain(desktop_clients).collect()
 }
 
 #[cfg(test)]
@@ -820,6 +992,7 @@ mod tests {
     fn agy_setup_installs_sidecar_and_preserves_mcp_options_in_stdio_and_direct_http_modes() {
         let home = Path::new("/virtual/home");
         let bin = Path::new("/opt/local/bin/agentelegraph");
+        let empty = BTreeMap::new();
 
         // Default stdio proxy mode with custom port and path.
         let stdio_files = plan_setup(
@@ -827,8 +1000,7 @@ mod tests {
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
                 ..test_plan_input(&[SetupClient::Harness(Harness::Antigravity)], home, bin)
             },
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let agy_stdio = stdio_files
@@ -874,8 +1046,7 @@ mod tests {
                 transport: McpTransportMode::DirectHttp,
                 ..test_plan_input(&[], home, bin)
             },
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let agy_http = http_files
@@ -941,8 +1112,7 @@ mod tests {
                 home,
                 bin,
             ),
-            None,
-            None,
+            &BTreeMap::new(),
         )
         .unwrap();
 
@@ -1009,14 +1179,14 @@ mod tests {
         )
         .unwrap();
 
+        let empty = BTreeMap::new();
         let files = plan_setup(
             &test_plan_input(
                 &[SetupClient::Harness(Harness::OpenCode)],
                 home.path(),
                 Path::new("/usr/local/bin/agentelegraph"),
             ),
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let err = apply_plan(&files, false).unwrap_err();
@@ -1040,8 +1210,7 @@ mod tests {
                 home.path(),
                 Path::new("/usr/local/bin/agentelegraph"),
             ),
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let ancestor_err = apply_plan(&agy_files, false).unwrap_err();
@@ -1063,6 +1232,7 @@ mod tests {
         let home = Path::new("/nonexistent/virtual/home");
         let xdg = Path::new("/virtual/xdg-config");
         let bin = Path::new("/usr/local/bin/agentelegraph");
+        let empty = BTreeMap::new();
 
         // Fresh install honors XDG_CONFIG_HOME and writes local stdio mcp-proxy by default.
         let fresh_files = plan_setup(
@@ -1071,8 +1241,7 @@ mod tests {
                 broker_url: "http://127.0.0.1:8444/custom-mcp",
                 ..test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin)
             },
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let config_file = fresh_files
@@ -1113,8 +1282,7 @@ mod tests {
                 transport: McpTransportMode::DirectHttp,
                 ..test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin)
             },
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         let direct_cfg = direct_files
@@ -1136,10 +1304,11 @@ mod tests {
     "other": { "type": "local", "command": ["other-mcp"] }
   }
 }"#;
+        let existing_opencode =
+            BTreeMap::from([(opencode_config_path(home, None), existing_json.to_owned())]);
         let merged_files = plan_setup(
             &test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin),
-            Some(existing_json),
-            None,
+            &existing_opencode,
         )
         .unwrap();
         let merged = merged_files
@@ -1161,10 +1330,11 @@ mod tests {
             r#"{"mcp": "not-an-object"}"#,
             "[]",
         ] {
+            let existing_bad =
+                BTreeMap::from([(opencode_config_path(home, None), bad_json.to_owned())]);
             let err = plan_setup(
                 &test_plan_input(&[SetupClient::Harness(Harness::OpenCode)], home, bin),
-                Some(bad_json),
-                None,
+                &existing_bad,
             )
             .unwrap_err();
             assert!(
@@ -1243,6 +1413,8 @@ mod tests {
     fn claude_desktop_setup_creates_merges_and_surfaces_malformed_json() {
         let home = tempdir().unwrap();
         let bin = Path::new("/opt/local/bin/agentelegraph");
+        let empty = BTreeMap::new();
+        let desktop_config_path = claude_desktop_config_path(home.path(), None);
 
         // Fresh install writes claude_desktop_config.json with mcp-proxy command/args,
         // even when DirectHttp is requested because Claude Desktop only supports stdio MCP.
@@ -1252,16 +1424,12 @@ mod tests {
                 transport: McpTransportMode::DirectHttp,
                 ..test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin)
             },
-            None,
-            None,
+            &empty,
         )
         .unwrap();
         assert_eq!(fresh_files.len(), 1);
         let config_file = &fresh_files[0];
-        assert_eq!(
-            config_file.path,
-            claude_desktop_config_path(home.path(), None)
-        );
+        assert_eq!(config_file.path, desktop_config_path);
         let parsed: Value = serde_json::from_str(&config_file.contents).unwrap();
         assert_eq!(
             parsed["mcpServers"]["agentelegraph_broker"]["command"],
@@ -1291,10 +1459,11 @@ mod tests {
     }
   }
 }"#;
+        let existing_map =
+            BTreeMap::from([(desktop_config_path.clone(), existing_desktop.to_owned())]);
         let merged_files = plan_setup(
             &test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin),
-            None,
-            Some(existing_desktop),
+            &existing_map,
         )
         .unwrap();
         let merged = &merged_files[0];
@@ -1312,10 +1481,10 @@ mod tests {
 
         // Invalid JSON or non-object mcpServers returns SetupError::InvalidExistingConfig.
         for bad_json in ["{ invalid json", r#"{"mcpServers": "not-an-object"}"#, "[]"] {
+            let existing_bad = BTreeMap::from([(desktop_config_path.clone(), bad_json.to_owned())]);
             let err = plan_setup(
                 &test_plan_input(&[SetupClient::ClaudeDesktop], home.path(), bin),
-                None,
-                Some(bad_json),
+                &existing_bad,
             )
             .unwrap_err();
             assert!(
@@ -1395,5 +1564,201 @@ mod tests {
         std::fs::create_dir_all(claude_desktop_config_dir(home.path(), None)).unwrap();
         let after = detect_installed_clients(None, home.path(), None);
         assert_eq!(after, vec![SetupClient::ClaudeDesktop]);
+    }
+
+    #[test]
+    fn merge_mcp_servers_json_preserves_unrelated_keys_in_stdio_and_direct_http_modes() {
+        let config_path = Path::new("/virtual/desktop/mcp.json");
+        let existing = r#"{
+  "theme": "dark",
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"]
+    }
+  }
+}"#;
+
+        let merged_stdio = merge_mcp_servers_json(
+            config_path,
+            Some(existing),
+            "agentelegraph_broker",
+            "/opt/bin/agentelegraph",
+            "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::StdioProxy,
+        )
+        .unwrap();
+        let parsed_stdio: Value = serde_json::from_str(&merged_stdio).unwrap();
+        assert_eq!(parsed_stdio["theme"], "dark");
+        assert_eq!(parsed_stdio["mcpServers"]["github"]["command"], "npx");
+        assert_eq!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]["command"],
+            "/opt/bin/agentelegraph"
+        );
+        assert_eq!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]
+                .get("url")
+                .is_none()
+        );
+        assert!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]
+                .get("type")
+                .is_none()
+        );
+
+        // Switching the same config to DirectHttp replaces the broker entry cleanly while
+        // keeping unrelated top-level keys and sibling MCP servers intact.
+        let merged_http = merge_mcp_servers_json(
+            config_path,
+            Some(&merged_stdio),
+            "agentelegraph_broker",
+            "/opt/bin/agentelegraph",
+            "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::DirectHttp,
+        )
+        .unwrap();
+        let parsed_http: Value = serde_json::from_str(&merged_http).unwrap();
+        assert_eq!(parsed_http["theme"], "dark");
+        assert_eq!(parsed_http["mcpServers"]["github"]["command"], "npx");
+        assert_eq!(
+            parsed_http["mcpServers"]["agentelegraph_broker"]["type"],
+            "http"
+        );
+        assert_eq!(
+            parsed_http["mcpServers"]["agentelegraph_broker"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+        assert!(
+            parsed_http["mcpServers"]["agentelegraph_broker"]
+                .get("command")
+                .is_none()
+        );
+        assert!(
+            parsed_http["mcpServers"]["agentelegraph_broker"]
+                .get("args")
+                .is_none()
+        );
+
+        // Fresh creation with no existing file produces a clean object in DirectHttp mode.
+        let fresh_http = merge_mcp_servers_json(
+            config_path,
+            None,
+            "agentelegraph_broker",
+            "/opt/bin/agentelegraph",
+            "http://127.0.0.1:7337/mcp",
+            McpTransportMode::DirectHttp,
+        )
+        .unwrap();
+        let parsed_fresh: Value = serde_json::from_str(&fresh_http).unwrap();
+        assert_eq!(
+            parsed_fresh,
+            serde_json::json!({
+                "mcpServers": {
+                    "agentelegraph_broker": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:7337/mcp"
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn merge_mcp_servers_json_rejects_non_object_json_and_invalid_mcp_servers() {
+        let config_path = Path::new("/virtual/desktop/mcp.json");
+        for bad_json in [
+            "[]",
+            "\"not-an-object\"",
+            "42",
+            "true",
+            "null",
+            "{ // jsonc comment }",
+            r#"{"mcpServers": "not-an-object"}"#,
+            r#"{"mcpServers": []}"#,
+            r#"{"mcpServers": null}"#,
+            r#"{"mcpServers": 123}"#,
+        ] {
+            for transport in [McpTransportMode::StdioProxy, McpTransportMode::DirectHttp] {
+                let err = merge_mcp_servers_json(
+                    config_path,
+                    Some(bad_json),
+                    "agentelegraph_broker",
+                    "/opt/bin/agentelegraph",
+                    "http://127.0.0.1:7337/mcp",
+                    transport,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, SetupError::InvalidExistingConfig { .. }),
+                    "expected InvalidExistingConfig for {bad_json:?} ({transport:?}), got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_registry_transport_policy_and_direct_http_notices_stay_consistent() {
+        let home = Path::new("/users/alice");
+
+        assert_eq!(
+            DesktopTransportPolicy::StdioOnly.resolve_transport(McpTransportMode::DirectHttp),
+            McpTransportMode::StdioProxy
+        );
+        assert_eq!(
+            DesktopTransportPolicy::StdioOrDirectHttp
+                .resolve_transport(McpTransportMode::DirectHttp),
+            McpTransportMode::DirectHttp
+        );
+        assert_eq!(
+            DesktopTransportPolicy::StdioOrDirectHttp
+                .resolve_transport(McpTransportMode::StdioProxy),
+            McpTransportMode::StdioProxy
+        );
+
+        for spec in DESKTOP_JSON_CLIENTS {
+            let resolved = spec
+                .client
+                .desktop_json_spec()
+                .expect("desktop registry entry must resolve via SetupClient::desktop_json_spec");
+            assert_eq!(resolved.cli_name, spec.cli_name);
+            assert_eq!(spec.client.cli_name(), spec.cli_name);
+            assert_eq!(
+                spec.client.merge_target_path(home, None),
+                Some(spec.config_path(home, None))
+            );
+        }
+
+        assert_eq!(
+            supported_client_cli_names(),
+            vec!["agy", "claude", "claude-desktop", "codex", "opencode"]
+        );
+
+        // StdioProxy emits no fallback notices even when ClaudeDesktop is selected.
+        assert!(
+            direct_http_fallback_notices(
+                &[SetupClient::ClaudeDesktop],
+                McpTransportMode::StdioProxy
+            )
+            .is_empty()
+        );
+
+        // DirectHttp emits the exact Claude Desktop warning once even on duplicate selection.
+        assert_eq!(
+            direct_http_fallback_notices(
+                &[
+                    SetupClient::Harness(Harness::ClaudeCode),
+                    SetupClient::ClaudeDesktop,
+                    SetupClient::ClaudeDesktop,
+                ],
+                McpTransportMode::DirectHttp
+            ),
+            vec![
+                "warning: Claude Desktop only supports stdio MCP servers; writing `agentelegraph mcp-proxy` instead of --direct-http for claude-desktop".to_owned()
+            ]
+        );
     }
 }
