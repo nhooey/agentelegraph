@@ -17,6 +17,7 @@ let
       ../config/go-extensions.yaml
       ../config/go-extensions.schema.yaml
       ../migrations
+      ../schemas
       ../skills/agentelegraph/SKILL.md
     ];
   };
@@ -26,7 +27,7 @@ let
     version = "0.3.0";
     inherit src;
     subPackages = [ "cmd/agentelegraph" ];
-    vendorHash = "sha256-QSoR8xelNf9oU5tMEQIeUSC8lGLac2UMVFEVtPeX5a8=";
+    vendorHash = "sha256-GlBMsv5Xi5hx22xU/WJI2hAV1VJNqfLF1UvJ9r7WZy0=";
     env.CGO_ENABLED = 0;
     flags = [ "-trimpath" ];
     ldflags = [
