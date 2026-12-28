@@ -1090,32 +1090,45 @@ impl BrokerState {
         }
     }
 
-    /// Prunes ephemeral sessions whose heartbeat is older than `ttl_seconds`, keeping active
-    /// sessions, static identities, and their messages intact.
+    /// Prunes ephemeral sessions whose heartbeat is older than `ttl_seconds`, deleting only
+    /// messages addressed to that exact pruned local session set while keeping active sessions,
+    /// protected static identities, and messages whose `to_session` is absent from `sessions`
+    /// (such as remote `session@node` outbound records) intact.
     pub fn prune_expired(&self, now: TimestampMs, ttl_seconds: u64) -> Self {
         let cutoff = now.saturating_sub_secs(ttl_seconds);
-        let sessions: BTreeMap<SessionId, SessionRecord> = self
+        let expired_session_ids: BTreeSet<SessionId> = self
             .sessions
             .iter()
             .filter(|(id, session)| {
-                session.last_seen_at >= cutoff
-                    || session.vendor.as_label() == "static"
-                    || self.protected_sessions.contains(*id)
+                session.last_seen_at < cutoff
+                    && session.vendor.as_label() != "static"
+                    && !self.protected_sessions.contains(*id)
             })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        if expired_session_ids.is_empty() {
+            return self.clone();
+        }
+
+        let sessions: BTreeMap<SessionId, SessionRecord> = self
+            .sessions
+            .iter()
+            .filter(|(id, _)| !expired_session_ids.contains(*id))
             .map(|(id, session)| (id.clone(), session.clone()))
             .collect();
 
         let messages: BTreeMap<MessageId, MessageRecord> = self
             .messages
             .iter()
-            .filter(|(_, msg)| sessions.contains_key(&msg.to_session))
+            .filter(|(_, msg)| !expired_session_ids.contains(&msg.to_session))
             .map(|(id, msg)| (*id, msg.clone()))
             .collect();
 
         let session_secrets = self
             .session_secrets
             .iter()
-            .filter(|(id, _)| sessions.contains_key(*id))
+            .filter(|(id, _)| !expired_session_ids.contains(*id))
             .map(|(id, sec)| (id.clone(), sec.clone()))
             .collect();
 
@@ -1149,4 +1162,260 @@ fn touch_session_activity(
             (id.clone(), updated)
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod prune_tests {
+    use super::*;
+    use crate::core::harness::Harness;
+    use crate::core::model::{RegisterMode, StaticIdentityPolicy};
+
+    fn sid(raw: &str) -> SessionId {
+        SessionId::parse(raw).unwrap()
+    }
+
+    fn ts(ms: i64) -> TimestampMs {
+        TimestampMs::new(ms).unwrap()
+    }
+
+    fn sec(raw: &str) -> SessionSecret {
+        SessionSecret::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn prune_expired_deletes_only_expired_local_sessions_and_preserves_unregistered_targets() {
+        let static_secret = sec("sec-static");
+        let mut state = BrokerState::new()
+            .register(RegisterInput {
+                session_id: sid("stale"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-stale"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("static-protected"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: Some(static_secret.clone()),
+                generated_secret: static_secret.clone(),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: Some(StaticIdentityPolicy {
+                    secret: static_secret,
+                    allow_takeover: true,
+                    dormant_seed: false,
+                }),
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("dormant-static"),
+                vendor: ClientVendor::parse("static").unwrap(),
+                workspace: "/".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-dormant"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap()
+            .state
+            .register(RegisterInput {
+                session_id: sid("active"),
+                vendor: ClientVendor::Known(Harness::OpenCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-active"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(50_000),
+            })
+            .unwrap()
+            .state;
+
+        let msg_to_stale_pending = state
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("stale"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "pending to stale".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_100),
+            })
+            .unwrap();
+        state = msg_to_stale_pending.state;
+
+        let msg_to_stale_revoked = state
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("stale"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "revoked to stale".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_200),
+            })
+            .unwrap();
+        state = msg_to_stale_revoked
+            .state
+            .revoke_message(&sid("active"), msg_to_stale_revoked.message.id, ts(50_250))
+            .unwrap()
+            .state;
+
+        let msg_from_stale_to_active = state
+            .send_message(SendMessageInput {
+                from_session: sid("stale"),
+                to_session: sid("active"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "from stale to active".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(1_500),
+            })
+            .unwrap();
+        state = msg_from_stale_to_active.state;
+
+        let msg_to_static = state
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("static-protected"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "keep for static".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_300),
+            })
+            .unwrap();
+        state = msg_to_static.state;
+
+        let msg_to_dormant = state
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("dormant-static"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "keep for dormant".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_400),
+            })
+            .unwrap();
+        state = msg_to_dormant.state;
+
+        // Simulate a future remote outbound message whose `to_session` is absent from `sessions`.
+        let remote_msg_id = MessageId::new(state.next_message_id).unwrap();
+        state.next_message_id += 1;
+        state.messages.insert(
+            remote_msg_id,
+            MessageRecord {
+                id: remote_msg_id,
+                from_session: sid("active"),
+                to_session: sid("remote-peer@node-2"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "queued for remote peer".to_owned(),
+                metadata: BTreeMap::new(),
+                status: DeliveryStatus::Pending,
+                created_at: ts(50_500),
+                ack_state: AckState::Unacked,
+                ack_updated_at_ms: None,
+                ack_note: None,
+                require_ack: false,
+                ack_timeout_seconds: None,
+                ack_deadline_at_ms: None,
+                delivery_attempts: 0,
+                ack_expired: false,
+                unread_alert_at: None,
+                unread_alert_sent_at: None,
+                ack_expiry_alert_sent_at: None,
+                unread_surfaced_at: None,
+                unread_resolved_notified_at: None,
+            },
+        );
+
+        // When no local session is expired, everything (including remote target) stays intact.
+        let unpruned = state.prune_expired(ts(20_000), 30);
+        assert_eq!(unpruned, state);
+
+        // At now = 60_000, ttl = 30s (cutoff = 30_000): only `stale` expires.
+        let pruned = state.prune_expired(ts(60_000), 30);
+        assert!(!pruned.sessions.contains_key(&sid("stale")));
+        assert!(!pruned.session_secrets.contains_key(&sid("stale")));
+        assert!(pruned.sessions.contains_key(&sid("static-protected")));
+        assert!(pruned.sessions.contains_key(&sid("dormant-static")));
+        assert!(pruned.sessions.contains_key(&sid("active")));
+
+        // Messages addressed to expired local session `stale` are removed; all others survive.
+        assert!(
+            !pruned
+                .messages
+                .contains_key(&msg_to_stale_pending.message.id)
+        );
+        assert!(
+            !pruned
+                .messages
+                .contains_key(&msg_to_stale_revoked.message.id)
+        );
+        assert!(
+            pruned
+                .messages
+                .contains_key(&msg_from_stale_to_active.message.id)
+        );
+        assert!(pruned.messages.contains_key(&msg_to_static.message.id));
+        assert!(pruned.messages.contains_key(&msg_to_dormant.message.id));
+        assert!(
+            pruned.messages.contains_key(&remote_msg_id),
+            "messages whose to_session is absent from local sessions must survive prune_expired"
+        );
+    }
 }

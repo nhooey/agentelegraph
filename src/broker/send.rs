@@ -30,6 +30,55 @@ use crate::storage::{StorageError, StorageQueryContext};
 use super::hub::DeliveryGuard;
 use super::service::{BrokerError, BrokerService};
 use super::wait::wait_heartbeat_interval;
+use super::wake::WakeDispatchStatus;
+
+/// Recipient state and dispatch flags for [`BrokerService::notify_local_arrival`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalArrivalContext {
+    /// Whether this message was deduplicated (skipping waiter wakeups, pushes, and `wake_command`).
+    pub deduplicated: bool,
+    /// Whether a matching waiter was observed before releasing the storage lock (for handoff tracking).
+    pub had_matching_waiter: bool,
+    /// Recipient's last recorded activity timestamp for [`RecipientStatus`] classification.
+    pub recipient_last_seen_at: TimestampMs,
+    /// Whether the recipient was already exited or pre-classified stale when no listener is active.
+    pub recipient_exited_or_stale: bool,
+    /// Session liveness TTL in seconds used to classify [`RecipientStatus`].
+    pub effective_ttl_seconds: u64,
+    /// Current broker timestamp in Unix milliseconds.
+    pub now: TimestampMs,
+}
+
+/// Result of fanning out a newly persisted local message to waiters, push channels, and wake hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalArrivalOutcome {
+    /// Whether at least one matching scoped `wait_reply_seconds` reply waiter was woken.
+    pub woke_reply_waiter: bool,
+    /// Whether a general `wait_for_message` waiter was woken (mutually exclusive with `woke_reply_waiter`).
+    pub woke_general_waiter: bool,
+    /// Outcome of dispatching through [`crate::channels::PushChannelRegistry`].
+    pub push_outcome: PushOutcome,
+    /// Whether the recipient had any active waiter or push channel subscriber during fan-out.
+    pub has_listener: bool,
+    /// Outcome of evaluating per-identity `wake_command` (`None` when `deduplicated` is `true`).
+    pub wake_status: Option<WakeDispatchStatus>,
+    /// Live recipient delivery readiness classification computed after fan-out.
+    pub recipient_status: RecipientStatus,
+}
+
+impl LocalArrivalOutcome {
+    /// Returns `true` when either a scoped reply waiter or a general waiter was woken.
+    #[must_use]
+    pub(crate) const fn woke_waiter(self) -> bool {
+        self.woke_reply_waiter || self.woke_general_waiter
+    }
+
+    /// Returns `true` when the message was pushed over Claude Code MCP Channels.
+    #[must_use]
+    pub(crate) const fn pushed_via_claude_channel(self) -> bool {
+        self.push_outcome.pushed_via_claude_channel()
+    }
+}
 
 /// Maximum wall-clock duration a foreground `send_message(..., wait_reply_seconds)` call may block.
 pub const MAX_SYNC_REPLY_WAIT_SECONDS: u64 = 300;
@@ -255,6 +304,83 @@ impl BrokerService {
         }
     }
 
+    /// Fans out a newly persisted local message to active in-process waiters, push channel
+    /// subscribers, and per-identity `wake_command` hooks, returning the structured arrival
+    /// outcome and live [`RecipientStatus`] classification.
+    ///
+    /// Scoped `wait_reply_seconds` reply waiters take strict precedence over both general
+    /// `wait_for_message` listeners and [`crate::channels::PushChannelRegistry`] subscribers so
+    /// synchronous replies are not raced or double-delivered. When `ctx.deduplicated` is `true`,
+    /// no waiter wakeups, push notifications, or wake commands fire, while live listener presence
+    /// and [`RecipientStatus`] are still classified accurately.
+    pub(crate) async fn notify_local_arrival(
+        &self,
+        message: &MessageRecord,
+        ctx: LocalArrivalContext,
+    ) -> LocalArrivalOutcome {
+        let to_session = &message.to_session;
+        let had_waiter = self.hub.has_active_waiter(to_session);
+        let (woke_reply_waiter, woke_general_waiter, push_outcome) = if ctx.deduplicated {
+            (false, false, PushOutcome::NoSubscriber)
+        } else {
+            // Prefer waking a matching scoped reply waiter on the target before its general listener.
+            let woke_reply = self.hub.notify_reply_waiters(
+                to_session,
+                &message.from_session,
+                message.thread_id.as_deref(),
+            );
+            let woke_general = if woke_reply {
+                false
+            } else {
+                self.hub.notify(to_session)
+            };
+            // Dispatch through the target's active push driver (if any) when no scoped
+            // reply waiter is already claiming this reply synchronously.
+            let push_outcome = if woke_reply {
+                PushOutcome::NoSubscriber
+            } else {
+                self.channels.push_message(message).await
+            };
+            (woke_reply, woke_general, push_outcome)
+        };
+
+        let has_listener = ctx.had_matching_waiter
+            || had_waiter
+            || woke_reply_waiter
+            || woke_general_waiter
+            || push_outcome.is_pushed()
+            || self.channels.has_subscriber(to_session);
+
+        let wake_status = if ctx.deduplicated {
+            None
+        } else {
+            Some(
+                self.maybe_wake_recipient(message, has_listener, ctx.now)
+                    .await,
+            )
+        };
+
+        let recipient_status = if !has_listener && ctx.recipient_exited_or_stale {
+            RecipientStatus::Stale
+        } else {
+            RecipientStatus::classify(
+                has_listener,
+                ctx.recipient_last_seen_at,
+                ctx.now,
+                ctx.effective_ttl_seconds,
+            )
+        };
+
+        LocalArrivalOutcome {
+            woke_reply_waiter,
+            woke_general_waiter,
+            push_outcome,
+            has_listener,
+            wake_status,
+            recipient_status,
+        }
+    }
+
     /// Awaits delivery of one or more newly enqueued messages whose in-process waiters were
     /// woken, sharing a single bounded [`SEND_HANDOFF_TIMEOUT`] across the entire `send` call.
     async fn await_delivery_handoff(
@@ -444,7 +570,6 @@ impl BrokerService {
         };
         let mut message = stored.message;
         let deduplicated = stored.deduplicated;
-        let had_matching_waiter = delivery_handoff.is_some();
 
         // Register our scoped reply waiter BEFORE waking the recipient so an immediate reply
         // routes directly to this synchronous call instead of racing a parked background listener.
@@ -457,39 +582,21 @@ impl BrokerService {
             )
         });
 
-        let had_waiter = self.hub.has_active_waiter(&to_session);
-        let (woke_reply, woke_general, push_outcome) = if deduplicated {
-            (false, false, PushOutcome::NoSubscriber)
-        } else {
-            // Prefer waking a matching scoped reply waiter on the target before its general listener.
-            let woke_reply = self.hub.notify_reply_waiters(
-                &to_session,
-                &message.from_session,
-                message.thread_id.as_deref(),
-            );
-            let woke_general = if woke_reply {
-                false
-            } else {
-                self.hub.notify(&to_session)
-            };
-            // Dispatch through the target's active push driver (if any) when no scoped
-            // reply waiter is already claiming this reply synchronously.
-            let push_outcome = if woke_reply {
-                PushOutcome::NoSubscriber
-            } else {
-                self.channels.push_message(&message).await
-            };
-            (woke_reply, woke_general, push_outcome)
-        };
-        let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
-        let has_listener = had_matching_waiter
-            || had_waiter
-            || woke_reply
-            || woke_general
-            || push_outcome.is_pushed()
-            || self.channels.has_subscriber(&to_session);
+        let arrival = self
+            .notify_local_arrival(
+                &message,
+                LocalArrivalContext {
+                    deduplicated,
+                    had_matching_waiter: delivery_handoff.is_some(),
+                    recipient_last_seen_at,
+                    recipient_exited_or_stale: recipient_exited,
+                    effective_ttl_seconds: self.sessions_config.ttl_seconds,
+                    now,
+                },
+            )
+            .await;
         if let Some(handoff) = delivery_handoff
-            && (woke_reply || woke_general)
+            && arrival.woke_waiter()
         {
             let mut refreshed = BTreeMap::new();
             self.await_delivery_handoff(
@@ -503,19 +610,8 @@ impl BrokerService {
                 message = updated;
             }
         }
-        if !deduplicated {
-            let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
-        }
-        let recipient_status = if !has_listener && recipient_exited {
-            RecipientStatus::Stale
-        } else {
-            RecipientStatus::classify(
-                has_listener,
-                recipient_last_seen_at,
-                now,
-                self.sessions_config.ttl_seconds,
-            )
-        };
+        let pushed_via_claude_channel = arrival.pushed_via_claude_channel();
+        let recipient_status = arrival.recipient_status;
         let recipient_warning = format_recipient_warning(
             message.to_session.as_str(),
             recipient_status,
@@ -897,41 +993,25 @@ impl BrokerService {
         let mut pending_handoffs = Vec::new();
         let mut warnings = Vec::new();
         for (message, recipient_last_seen_at, initial_status, handoff) in enqueued {
-            let had_matching_waiter = handoff.is_some();
-            let had_waiter = self.hub.has_active_waiter(&message.to_session);
-            let woke_reply = self.hub.notify_reply_waiters(
-                &message.to_session,
-                &message.from_session,
-                message.thread_id.as_deref(),
-            );
-            let woke_general = if woke_reply {
-                false
-            } else {
-                self.hub.notify(&message.to_session)
-            };
+            let arrival = self
+                .notify_local_arrival(
+                    &message,
+                    LocalArrivalContext {
+                        deduplicated: false,
+                        had_matching_waiter: handoff.is_some(),
+                        recipient_last_seen_at,
+                        recipient_exited_or_stale: initial_status == RecipientStatus::Stale,
+                        effective_ttl_seconds: effective_ttl,
+                        now,
+                    },
+                )
+                .await;
             if let Some(pending_handoff) = handoff
-                && (woke_reply || woke_general)
+                && arrival.woke_waiter()
             {
                 pending_handoffs.push(pending_handoff);
             }
-            let push_outcome = if woke_reply {
-                PushOutcome::NoSubscriber
-            } else {
-                self.channels.push_message(&message).await
-            };
-            let pushed_via_claude_channel = push_outcome.pushed_via_claude_channel();
-            let has_listener = had_matching_waiter
-                || had_waiter
-                || woke_reply
-                || woke_general
-                || push_outcome.is_pushed()
-                || self.channels.has_subscriber(&message.to_session);
-            let _ = self.maybe_wake_recipient(&message, has_listener, now).await;
-            let recipient_status = if !has_listener && initial_status == RecipientStatus::Stale {
-                RecipientStatus::Stale
-            } else {
-                RecipientStatus::classify(has_listener, recipient_last_seen_at, now, effective_ttl)
-            };
+            let recipient_status = arrival.recipient_status;
             let recipient_warning = format_recipient_warning(
                 message.to_session.as_str(),
                 recipient_status,
@@ -944,7 +1024,7 @@ impl BrokerService {
             }
             deliveries.push(RecipientDelivery {
                 message: SentMessageSummary::from(message),
-                pushed_via_claude_channel,
+                pushed_via_claude_channel: arrival.pushed_via_claude_channel(),
                 recipient_status,
                 recipient_last_seen_at,
                 recipient_warning,
