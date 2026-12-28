@@ -1572,7 +1572,7 @@ fn ack_timeout_alert_ir_covers_structured_multiline_and_fallback_metadata() {
         original_message_id: MessageId::new(42).unwrap(),
         original_to_session: SessionId::parse("agnes").unwrap(),
         ack_state: AckState::Started,
-        recipient_status: RecipientStatus::Stale,
+        recipient_status: Some(RecipientStatus::Stale),
         waited_seconds: 120,
     };
     let mut msg = sample_message(
@@ -2189,5 +2189,68 @@ fn partition_aware_send_confirmation_and_unread_alert_cards_omit_false_stale_war
     assert_eq!(
         format_unread_alert(&remote_pending_alert, &fmt, RenderTarget::Plain),
         "⏳ ❯ Unread after 2m: 🤖·agnes@laptop-2  🔖·43 (still pending on peer laptop-2)"
+    );
+}
+
+#[test]
+fn remote_ack_timeout_alert_and_best_effort_revoke_cards_render_honestly() {
+    use crate::core::model::AckTimeoutAlertMeta;
+
+    let fmt = shipped_display_format();
+    let now_ms = 1_796_574_012_000_i64;
+
+    // 1. Remote `AckTimeoutAlertMeta` omits `recipient_status` and renders peer-aware wording.
+    let remote_ack_meta = AckTimeoutAlertMeta {
+        original_message_id: MessageId::new(77).unwrap(),
+        original_to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+        ack_state: AckState::Started,
+        recipient_status: None,
+        waited_seconds: 120,
+    };
+    let encoded = remote_ack_meta.to_metadata();
+    assert!(!encoded.contains_key("agentelegraph.recipient_status"));
+    assert_eq!(
+        AckTimeoutAlertMeta::from_metadata(&encoded),
+        Some(remote_ack_meta)
+    );
+
+    let mut alert_msg = sample_message(
+        101,
+        BROKER_SYSTEM_SESSION_ID,
+        Some("Deploy"),
+        "Ack lease expired after 2m: message #77 to \"agnes@laptop-2\" is still started on peer laptop-2.",
+    );
+    alert_msg.metadata = encoded;
+    let ack_card = build_ack_timeout_alert_card(&alert_msg, &fmt);
+    assert_eq!(
+        ack_card.suffix.as_deref(),
+        Some("(still started on peer laptop-2)")
+    );
+    assert_eq!(
+        format_broker_alert_plain_with_style(&alert_msg, &fmt),
+        "⏳ ❯ Ack lease expired after 2m: 🤖·agnes@laptop-2  🧵·\"Deploy\"  🔖·77 (still started on peer laptop-2)"
+    );
+
+    // 2. `revoke` cards distinguish guaranteed local revoke vs best-effort remote revoke queued.
+    assert_eq!(
+        format_revoke_with_remote_style("agnes", 42, false, &fmt, RenderTarget::Plain),
+        "↩️ ❯ 🤖·agnes  🔖·42 revoked"
+    );
+    assert_eq!(
+        format_revoke_with_remote_style("agnes@laptop-2", 42, true, &fmt, RenderTarget::Plain),
+        "↩️ ❯ 🤖·agnes@laptop-2  🔖·42 remote revoke queued (best-effort)"
+    );
+    assert_eq!(
+        format_tool_result_card(
+            "revoke",
+            &json!({
+                "message": { "id": 42, "to_session": "agnes@laptop-2" },
+                "remote_revoke_queued": true
+            }),
+            &fmt,
+            RenderTarget::Markdown,
+            now_ms,
+        ),
+        Some("↩️ ❯ 🤖·`agnes@laptop-2`  🔖·`42` remote revoke queued (best-effort)".to_owned())
     );
 }

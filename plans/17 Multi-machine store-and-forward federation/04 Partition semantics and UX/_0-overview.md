@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - partition-aware-query-awareness-and-alerts
   - remote-revoke-tombstones-and-reverse-ack-sync

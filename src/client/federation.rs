@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::broker::ResolvedFederationPeer;
-use crate::core::{MessageId, NodeId};
+use crate::core::{DeliveryState, MessageId, NodeId, TimestampMs};
 use crate::protocol::http::{
     ApiErrorResponse, FederationEnvelope, HEADER_FEDERATION_NODE_ID, IngestRequest, IngestResponse,
     PullAckRequest, PullAckResponse, PullRequest, PullResponse,
@@ -39,10 +39,14 @@ const MAX_PREALLOC_RESPONSE_BYTES: usize = 64 * 1024;
 /// Never includes raw bearer secrets in `Display`, `Debug`, or error reasons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestDeliveryOutcome {
-    /// Destination node confirmed local inbox ingestion (`200 OK` with `relayed == false`).
+    /// Destination node confirmed local inbox ingestion (or relay cancelled a buffered message
+    /// on `revoke`, returning `200 OK` with `relayed == false`).
     Accepted {
         deduplicated: bool,
         remote_message_id: Option<MessageId>,
+        revoked: Option<bool>,
+        state: Option<DeliveryState>,
+        delivered_at: Option<TimestampMs>,
     },
     /// Relay node confirmed durable custody (`202 Accepted` or `relayed == true`).
     Relayed { deduplicated: bool },
@@ -386,6 +390,9 @@ pub(crate) fn classify_ingest_response(status: StatusCode, body: &[u8]) -> Inges
             Ok(resp) => IngestDeliveryOutcome::Accepted {
                 deduplicated: resp.deduplicated,
                 remote_message_id: resp.remote_message_id,
+                revoked: resp.revoked,
+                state: resp.state,
+                delivered_at: resp.delivered_at,
             },
             Err(err) => IngestDeliveryOutcome::Retryable {
                 status: Some(code),
@@ -587,6 +594,9 @@ mod tests {
             IngestDeliveryOutcome::Accepted {
                 deduplicated: false,
                 remote_message_id: Some(msg_id),
+                revoked: None,
+                state: None,
+                delivered_at: None,
             }
         );
 
@@ -619,6 +629,9 @@ mod tests {
             relayed: false,
             deduplicated: false,
             remote_message_id: None,
+            revoked: None,
+            state: None,
+            delivered_at: None,
         })
         .unwrap();
         assert!(matches!(
@@ -793,6 +806,9 @@ mod tests {
             IngestDeliveryOutcome::Accepted {
                 deduplicated: false,
                 remote_message_id: Some(MessageId::new(7).unwrap()),
+                revoked: None,
+                state: None,
+                delivered_at: None,
             }
         );
 

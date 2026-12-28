@@ -153,6 +153,14 @@ impl BrokerStore for FaultyExitStore {
         self.0.ack_message(input)
     }
 
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&agentelegraph::core::ReverseSyncContext>,
+    ) -> Result<agentelegraph::storage::StoredAck, StorageError> {
+        self.0.ack_message_with_reverse_sync(input, reverse_sync)
+    }
+
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
         self.0.register(input)
     }
@@ -255,6 +263,50 @@ impl BrokerStore for FaultyExitStore {
         self.0.list_outbox_entries(state, limit)
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: agentelegraph::core::ApplyDeliveryReceiptInput,
+    ) -> Result<agentelegraph::core::ApplyDeliveryReceiptStatus, StorageError> {
+        self.0.apply_federated_delivery_receipt(input)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: agentelegraph::core::ApplyFederatedAckInput,
+    ) -> Result<agentelegraph::core::ApplyFederatedAckStatus, StorageError> {
+        self.0.apply_federated_ack(input)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: agentelegraph::core::ApplyRemoteRevokeRequestInput,
+    ) -> Result<agentelegraph::core::ApplyRemoteRevokeStatus, StorageError> {
+        self.0.apply_remote_revoke_request(input)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: agentelegraph::core::ReconcileOriginRevokeInput,
+    ) -> Result<agentelegraph::core::ReconcileOriginRevokeStatus, StorageError> {
+        self.0.reconcile_origin_revoke(input)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: agentelegraph::core::RelayRevokeInput,
+    ) -> Result<agentelegraph::core::RelayRevokeStatus, StorageError> {
+        self.0.cancel_relay_message_or_enqueue_revoke(input)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: agentelegraph::core::OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.0
+            .settle_aborted_send_with_queued_revoke(message_outbox_id, now)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -262,6 +314,17 @@ impl BrokerStore for FaultyExitStore {
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.drain_unread(session_id, now, redelivery)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&agentelegraph::core::ReverseSyncContext>,
+    ) -> Result<agentelegraph::storage::StoredDrainUnread, StorageError> {
+        self.0
+            .drain_unread_with_reverse_sync(session_id, now, redelivery, reverse_sync)
     }
 
     fn drain_matching_reply(
@@ -277,6 +340,27 @@ impl BrokerStore for FaultyExitStore {
             .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
     }
 
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&agentelegraph::core::ReverseSyncContext>,
+    ) -> Result<agentelegraph::storage::StoredDrainReply, StorageError> {
+        self.0.drain_matching_reply_with_reverse_sync(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            reverse_sync,
+        )
+    }
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
@@ -284,6 +368,13 @@ impl BrokerStore for FaultyExitStore {
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
         self.0.revoke_message(from_session, message_id, now)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: agentelegraph::core::RevokeMessageInput,
+    ) -> Result<agentelegraph::storage::StoredRevoke, StorageError> {
+        self.0.revoke_message_with_routing(input)
     }
 
     fn claim_due_unread_alerts(
@@ -505,6 +596,7 @@ fn partition_aware_query_awareness_and_alerts_match_across_local_and_queued_mess
         StoreOp::MarkOutboxDelivered {
             target: OutboxTarget::Latest,
             destination_confirmed: true,
+            next_hop_node_idx: None,
         },
         // Advance past unread_alert_after_seconds (5s) and ack_timeout_seconds (5s).
         StoreOp::AdvanceClock { delta_ms: 6_000 },
@@ -562,6 +654,350 @@ fn partition_aware_query_awareness_and_alerts_match_across_local_and_queued_mess
             default_exclude_self: false,
             active_listener_mask: 0,
         },
+    ];
+
+    let mut reference = InMemoryStore::new();
+    let mut candidate = TempSqliteStore::new(SqliteSynchronous::Normal);
+    run_differential_sequence(&mut reference, &mut candidate, &ops).unwrap();
+}
+
+#[test]
+fn federated_revoke_tombstones_and_reverse_ack_sync_match_with_restarts() {
+    use agentelegraph::core::{AckStatus, ClientVendor, Harness, RegisterMode};
+    use std::collections::BTreeMap;
+
+    use self::ops::{MessageTarget, OutboxTarget, RecipientChoice, SecretChoice, StoreOp};
+
+    // NODE_IDS = ["node-a", "node-b", "relay-1"]
+    // REMOTE_SESSIONS = ["rem-1@node-b", "rem-2@node-a", "rem-3@relay-1"]
+    let ops = vec![
+        StoreOp::Register {
+            session_idx: 0,
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/a".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            secret_choice: SecretChoice::None,
+            has_active_listener: false,
+            ttl_seconds: 60,
+        },
+        // 1. Pre-handoff queued_for_peer send -> guaranteed local revoke cancels outbox atomically.
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 0, // rem-1@node-b
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 1,
+            thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
+            body: "cancel locally".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_after_seconds: None,
+            payload_json: r#"{"kind":"message","body":"cancel locally"}"#.to_owned(),
+        },
+        StoreOp::RevokeMessageWithRouting {
+            caller_idx: 0,
+            target: MessageTarget::Latest,
+            remote_next_hop_idx: Some(1),
+            relayed_next_hop_idx: Some(2),
+            paired_outbox_in_flight: false,
+        },
+        // 1b. Origin in-flight revoke (`paired_outbox_in_flight: true`) + aborted send settlement (F1).
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 0,
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 8,
+            thread_id: None,
+            idempotency_key: None,
+            body: "in flight then failed".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_after_seconds: None,
+            payload_json: r#"{"kind":"message","body":"in flight then failed"}"#.to_owned(),
+        },
+        StoreOp::RevokeMessageWithRouting {
+            caller_idx: 0,
+            target: MessageTarget::Latest,
+            remote_next_hop_idx: Some(1),
+            relayed_next_hop_idx: Some(2),
+            paired_outbox_in_flight: true,
+        },
+        StoreOp::SettleAbortedSendWithQueuedRevoke {
+            target: OutboxTarget::ByIndex(1),
+        },
+        StoreOp::Restart,
+        // 2. Post-handoff relayed send -> revoke enqueues remote revoke tombstone targeting relay,
+        //    and dead-lettering + re-revoking re-arms the tombstone back to Pending (F6).
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 0, // rem-1@node-b
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 2,
+            thread_id: Some("t2".to_owned()),
+            idempotency_key: None,
+            body: "cancel after relay".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_after_seconds: None,
+            payload_json: r#"{"kind":"message","body":"cancel after relay"}"#.to_owned(),
+        },
+        StoreOp::MarkOutboxDelivered {
+            target: OutboxTarget::Latest,
+            destination_confirmed: false,
+            next_hop_node_idx: Some(2),
+        },
+        StoreOp::RevokeMessageWithRouting {
+            caller_idx: 0,
+            target: MessageTarget::Latest,
+            remote_next_hop_idx: Some(1),
+            relayed_next_hop_idx: Some(2),
+            paired_outbox_in_flight: false,
+        },
+        StoreOp::MarkOutboxFailed {
+            target: OutboxTarget::Latest,
+            last_error: "temporary misconfig".to_owned(),
+        },
+        StoreOp::RevokeMessageWithRouting {
+            caller_idx: 0,
+            target: MessageTarget::Latest,
+            remote_next_hop_idx: Some(1),
+            relayed_next_hop_idx: Some(2),
+            paired_outbox_in_flight: false,
+        },
+        StoreOp::Restart,
+        // Reconcile revoke confirmation (spoofed node-c / relay-1 rejected; real node-b succeeds).
+        StoreOp::ReconcileOriginRevoke {
+            local_node_idx: 0,
+            reporting_node_idx: Some(2), // relay-1 != node-b -> SpoofedFederationOrigin
+            envelope_counter: 2,
+            revoke_outbox: None,
+        },
+        StoreOp::ReconcileOriginRevoke {
+            local_node_idx: 0,
+            reporting_node_idx: Some(1), // node-b == target -> Revoked
+            envelope_counter: 2,
+            revoke_outbox: Some(OutboxTarget::Latest),
+        },
+        // 3. Outbound require_ack send + out-of-order reverse ack + late delivery_receipt + terminal replay.
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 0, // rem-1@node-b
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 3,
+            thread_id: Some("t3".to_owned()),
+            idempotency_key: None,
+            body: "reverse ack sync".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_after_seconds: None,
+            payload_json: r#"{"kind":"message","body":"reverse ack sync"}"#.to_owned(),
+        },
+        // Spoofed receipt from relay-1 must fail closed.
+        StoreOp::ApplyDeliveryReceipt {
+            local_node_idx: 0,
+            reporting_node_idx: 2,
+            envelope_counter: 3,
+            revoke_outbox: None,
+            delivered_back_ms: 0,
+        },
+        // Out-of-order `Started` ack before `DeliveryReceipt` advances delivery + ack_deadline_at_ms.
+        StoreOp::ApplyFederatedAck {
+            local_node_idx: 0,
+            reporting_node_idx: 1,
+            envelope_counter: 3,
+            ack_status: AckStatus::Started,
+            ack_note: Some("working".to_owned()),
+            updated_back_ms: 0,
+            delivered_back_ms: Some(500),
+        },
+        StoreOp::Restart,
+        // Late `Accepted` and late `DeliveryReceipt` are idempotent no-ops.
+        StoreOp::ApplyFederatedAck {
+            local_node_idx: 0,
+            reporting_node_idx: 1,
+            envelope_counter: 3,
+            ack_status: AckStatus::Accepted,
+            ack_note: Some("late accepted".to_owned()),
+            updated_back_ms: 1_000,
+            delivered_back_ms: Some(1_000),
+        },
+        StoreOp::ApplyDeliveryReceipt {
+            local_node_idx: 0,
+            reporting_node_idx: 1,
+            envelope_counter: 3,
+            revoke_outbox: None,
+            delivered_back_ms: 500,
+        },
+        StoreOp::AdvanceClock { delta_ms: 2_000 },
+        // Terminal `Finished` clears ack_deadline_at_ms; subsequent `Failed` does not regress.
+        StoreOp::ApplyFederatedAck {
+            local_node_idx: 0,
+            reporting_node_idx: 1,
+            envelope_counter: 3,
+            ack_status: AckStatus::Finished,
+            ack_note: Some("all good".to_owned()),
+            updated_back_ms: 0,
+            delivered_back_ms: Some(2_500),
+        },
+        StoreOp::ApplyFederatedAck {
+            local_node_idx: 0,
+            reporting_node_idx: 1,
+            envelope_counter: 3,
+            ack_status: AckStatus::Failed,
+            ack_note: Some("should not regress".to_owned()),
+            updated_back_ms: 0,
+            delivered_back_ms: Some(2_500),
+        },
+        // 4. Destination ingest + drain_unread with reverse_sync + ack with reverse_sync + replayed revoke race (F5 dedup).
+        StoreOp::IngestFederatedMessage {
+            origin_node_idx: 1,
+            origin_message_id: Some(99),
+            envelope_counter: 4,
+            remote_from_idx: 0,
+            to: RecipientChoice::Pool(0),
+            thread_id: Some("t4".to_owned()),
+            body: "inbound to drain".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(15),
+        },
+        StoreOp::DrainUnread {
+            session_idx: 0,
+            backdate_ms: 0,
+            redelivery: RedeliveryPolicy::DISABLED,
+            verify_immediate_redrain_empty: true,
+            reverse_sync_node_idx: Some(0),
+        },
+        StoreOp::AckMessage {
+            caller_idx: 0,
+            target: MessageTarget::Latest,
+            status: AckStatus::Finished,
+            note: Some("handled".to_owned()),
+            reverse_sync_node_idx: Some(0),
+        },
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx: 1,
+            envelope_counter: 4,
+            local_node_idx: Some(0),
+            next_hop_idx: 1,
+            enqueue_reverse_confirm: true,
+        },
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx: 1,
+            envelope_counter: 4,
+            local_node_idx: Some(0),
+            next_hop_idx: 1,
+            enqueue_reverse_confirm: true,
+        },
+        // 4b. Destination direct revoke (`enqueue_reverse_confirm = false`) followed by relayed replay (`true`) -> F2 + F5.
+        StoreOp::IngestFederatedMessage {
+            origin_node_idx: 1,
+            origin_message_id: Some(100),
+            envelope_counter: 6,
+            remote_from_idx: 0,
+            to: RecipientChoice::Pool(0),
+            thread_id: None,
+            body: "direct revoke then relay replay".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+        },
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx: 1,
+            envelope_counter: 6,
+            local_node_idx: Some(0),
+            next_hop_idx: 1,
+            enqueue_reverse_confirm: false,
+        },
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx: 1,
+            envelope_counter: 6,
+            local_node_idx: Some(0),
+            next_hop_idx: 2,
+            enqueue_reverse_confirm: true,
+        },
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx: 1,
+            envelope_counter: 6,
+            local_node_idx: Some(0),
+            next_hop_idx: 2,
+            enqueue_reverse_confirm: true,
+        },
+        // 5. Relay revoke: (a) non-pulled buffered message cancels cleanly, (b) pulled/in-flight buffered
+        //    message cancels buffered row AND enqueues forward Revoke (F1), replay returns EnqueuedForward!
+        StoreOp::EnqueueRelayEnvelope {
+            envelope_kind: agentelegraph::core::FederationEnvelopeKind::Message,
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            origin_message_id: Some(77),
+            envelope_counter: 5,
+            payload_json: r#"{"kind":"message","body":"buffered on relay"}"#.to_owned(),
+        },
+        StoreOp::CancelRelayMessageOrEnqueueRevoke {
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            original_envelope_counter: 5,
+            revoke_envelope_counter: 5,
+            origin_message_id: Some(77),
+            payload_json: r#"{"kind":"revoke"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+        },
+        StoreOp::Restart,
+        StoreOp::CancelRelayMessageOrEnqueueRevoke {
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            original_envelope_counter: 5,
+            revoke_envelope_counter: 5,
+            origin_message_id: Some(77),
+            payload_json: r#"{"kind":"revoke"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+        },
+        StoreOp::EnqueueRelayEnvelope {
+            envelope_kind: agentelegraph::core::FederationEnvelopeKind::Message,
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            origin_message_id: Some(78),
+            envelope_counter: 7,
+            payload_json: r#"{"kind":"message","body":"pulled unacked on relay"}"#.to_owned(),
+        },
+        StoreOp::CancelRelayMessageOrEnqueueRevoke {
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            original_envelope_counter: 7,
+            revoke_envelope_counter: 7,
+            origin_message_id: Some(78),
+            payload_json: r#"{"kind":"revoke"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: true,
+        },
+        StoreOp::CancelRelayMessageOrEnqueueRevoke {
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            original_envelope_counter: 7,
+            revoke_envelope_counter: 7,
+            origin_message_id: Some(78),
+            payload_json: r#"{"kind":"revoke"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+        },
+        StoreOp::Restart,
     ];
 
     let mut reference = InMemoryStore::new();

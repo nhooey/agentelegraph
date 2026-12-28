@@ -49,10 +49,10 @@ pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
     build_multi_message_card, build_outbound_confirmation_card,
     build_outbound_confirmation_card_with_state, build_registration_card, build_revoke_card,
-    format_message_card, format_message_with_style, format_multi_message_card,
-    format_multi_message_with_style, format_outbound_confirmation_with_state,
-    format_outbound_confirmation_with_style, render_card, render_markdown, render_plain,
-    render_terminal,
+    build_revoke_card_with_remote, format_message_card, format_message_with_style,
+    format_multi_message_card, format_multi_message_with_style,
+    format_outbound_confirmation_with_state, format_outbound_confirmation_with_style, render_card,
+    render_markdown, render_plain, render_terminal,
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,
@@ -317,8 +317,20 @@ pub fn format_revoke_with_style(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
+    format_revoke_with_remote_style(to_session, id, false, fmt, target)
+}
+
+/// Formats a message revocation confirmation line using [`DisplayFormat`] and [`RenderTarget`],
+/// distinguishing guaranteed local revocation from best-effort queued remote revocation.
+pub fn format_revoke_with_remote_style(
+    to_session: &str,
+    id: i64,
+    remote_revoke_queued: bool,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
     render_card(
-        &build_revoke_card(to_session, id, fmt),
+        &build_revoke_card_with_remote(to_session, id, remote_revoke_queued, fmt),
         &CardRenderContext {
             fmt,
             target,

@@ -27,17 +27,21 @@ use rusqlite::Connection;
 use crate::config::SqliteSynchronous;
 use crate::core::{
     AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome,
+    ApplyDeliveryReceiptInput, ApplyDeliveryReceiptStatus, ApplyFederatedAckInput,
+    ApplyFederatedAckStatus, ApplyRemoteRevokeRequestInput, ApplyRemoteRevokeStatus,
     ClaimOutboxEntriesInput, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput,
     FederationOutboxEntry, FederationOutboxState, IngestFederatedMessageInput,
     MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, MessageHistoryQuery,
     MessageId, MessageRecord, OutboxId, PeerSummary, PullRelayEnvelopesInput, Query, QueryResponse,
-    RedeliveryPolicy, RegisterInput, ResolvedOutboundSummary, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs,
+    ReconcileOriginRevokeInput, ReconcileOriginRevokeStatus, RedeliveryPolicy, RegisterInput,
+    RelayRevokeInput, RelayRevokeStatus, ResolvedOutboundSummary, ReverseSyncContext,
+    RevokeMessageInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 use crate::storage::{
     AlertSweepContext, BrokerStore, CallerAwarenessRequest, OutboxDeliveryOutcome,
-    RawCallerAwareness, StorageError, StorageQueryContext, StoredFederatedSend, StoredMcpSession,
-    StoredMessage, StoredOutboxEntry, StoredRegistration,
+    RawCallerAwareness, StorageError, StorageQueryContext, StoredAck, StoredDrainReply,
+    StoredDrainUnread, StoredFederatedSend, StoredMcpSession, StoredMessage, StoredOutboxEntry,
+    StoredRegistration, StoredRevoke,
 };
 
 /// WAL-mode SQLite implementation of `BrokerStore`.
@@ -198,7 +202,15 @@ impl BrokerStore for SqliteStore {
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
-        self.ack_message_sql(input)
+        Ok(self.ack_message_with_reverse_sync_sql(input, None)?.message)
+    }
+
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError> {
+        self.ack_message_with_reverse_sync_sql(input, reverse_sync)
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
@@ -302,13 +314,68 @@ impl BrokerStore for SqliteStore {
         self.list_outbox_entries_sql(state, limit)
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: ApplyDeliveryReceiptInput,
+    ) -> Result<ApplyDeliveryReceiptStatus, StorageError> {
+        self.apply_federated_delivery_receipt_sql(input)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: ApplyFederatedAckInput,
+    ) -> Result<ApplyFederatedAckStatus, StorageError> {
+        self.apply_federated_ack_sql(input)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: ApplyRemoteRevokeRequestInput,
+    ) -> Result<ApplyRemoteRevokeStatus, StorageError> {
+        self.apply_remote_revoke_request_sql(input)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: ReconcileOriginRevokeInput,
+    ) -> Result<ReconcileOriginRevokeStatus, StorageError> {
+        self.reconcile_origin_revoke_sql(input)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: RelayRevokeInput,
+    ) -> Result<RelayRevokeStatus, StorageError> {
+        self.cancel_relay_message_or_enqueue_revoke_sql(input)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.settle_aborted_send_with_queued_revoke_sql(message_outbox_id, now)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        self.drain_unread_sql(session_id, now, redelivery)
+        Ok(self
+            .drain_unread_with_reverse_sync_sql(session_id, now, redelivery, None)?
+            .delivered)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError> {
+        self.drain_unread_with_reverse_sync_sql(session_id, now, redelivery, reverse_sync)
     }
 
     fn drain_matching_reply(
@@ -320,7 +387,38 @@ impl BrokerStore for SqliteStore {
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
-        self.drain_matching_reply_sql(to_session, from_session, thread_id, since, now, redelivery)
+        Ok(self
+            .drain_matching_reply_with_reverse_sync_sql(
+                to_session,
+                from_session,
+                thread_id,
+                since,
+                now,
+                redelivery,
+                None,
+            )?
+            .reply)
+    }
+
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError> {
+        self.drain_matching_reply_with_reverse_sync_sql(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            reverse_sync,
+        )
     }
 
     fn revoke_message(
@@ -329,7 +427,23 @@ impl BrokerStore for SqliteStore {
         message_id: MessageId,
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
-        self.revoke_message_sql(from_session, message_id, now)
+        Ok(self
+            .revoke_message_with_routing_sql(RevokeMessageInput {
+                from_session: from_session.clone(),
+                message_id,
+                now,
+                remote_revoke_next_hop: None,
+                relayed_revoke_next_hop: None,
+                paired_outbox_in_flight: false,
+            })?
+            .message)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError> {
+        self.revoke_message_with_routing_sql(input)
     }
 
     fn claim_due_unread_alerts(

@@ -267,6 +267,22 @@ pub fn build_multi_message_card(card: &MultiMessageCard<'_>, fmt: &DisplayFormat
 
 /// Builds a pure [`DisplayCard`] IR for a message revocation confirmation.
 pub fn build_revoke_card(to_session: &str, id: i64, fmt: &DisplayFormat) -> DisplayCard {
+    build_revoke_card_with_remote(to_session, id, false, fmt)
+}
+
+/// Builds a pure [`DisplayCard`] IR for a message revocation confirmation, distinguishing
+/// guaranteed local revocation from best-effort queued remote revocation tombstones.
+pub fn build_revoke_card_with_remote(
+    to_session: &str,
+    id: i64,
+    remote_revoke_queued: bool,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let suffix = if remote_revoke_queued {
+        "remote revoke queued (best-effort)"
+    } else {
+        "revoked"
+    };
     DisplayCard {
         prefix: "↩️ ❯".to_owned(),
         badges: vec![
@@ -281,7 +297,7 @@ pub fn build_revoke_card(to_session: &str, id: i64, fmt: &DisplayFormat) -> Disp
                 style: BadgeStyle::Code,
             },
         ],
-        suffix: Some("revoked".to_owned()),
+        suffix: Some(suffix.to_owned()),
         recipients: None,
         body_lines: Vec::new(),
         warnings: Vec::new(),

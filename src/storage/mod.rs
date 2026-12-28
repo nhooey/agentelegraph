@@ -8,13 +8,16 @@ mod contract_tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
-    AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome, BrokerState,
+    AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome,
+    ApplyDeliveryReceiptInput, ApplyDeliveryReceiptStatus, ApplyFederatedAckInput,
+    ApplyFederatedAckStatus, ApplyRemoteRevokeRequestInput, ApplyRemoteRevokeStatus, BrokerState,
     ClaimOutboxEntriesInput, DomainError, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput,
     FederationOutboxEntry, FederationOutboxState, IngestFederatedMessageInput,
     MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, MessageHistoryQuery,
     MessageId, MessageRecord, OutboxId, PeerSummary, PullRelayEnvelopesInput, Query, QueryResponse,
-    RedeliveryPolicy, RegisterInput, ResolvedOutboundSummary, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs,
+    ReconcileOriginRevokeInput, ReconcileOriginRevokeStatus, RedeliveryPolicy, RegisterInput,
+    RelayRevokeInput, RelayRevokeStatus, ResolvedOutboundSummary, ReverseSyncContext,
+    RevokeMessageInput, SendMessageInput, SessionId, SessionRecord, SessionSecret, TimestampMs,
 };
 pub use crate::core::{
     CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, RawPendingOutbound,
@@ -76,6 +79,38 @@ pub struct StoredOutboxEntry {
 pub struct OutboxDeliveryOutcome {
     pub entry: FederationOutboxEntry,
     pub local_message: Option<MessageRecord>,
+}
+
+/// Result of revoking a message, distinguishing guaranteed local cancellation from best-effort
+/// remote `revoke` tombstone queueing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRevoke {
+    pub message: MessageRecord,
+    pub remote_revoke_queued: bool,
+    pub revoke_outbox: Option<FederationOutboxEntry>,
+}
+
+/// Result of draining pending unread messages alongside any atomically enqueued reverse
+/// `delivery_receipt` outbox entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDrainUnread {
+    pub delivered: Vec<MessageRecord>,
+    pub reverse_outbox: Vec<FederationOutboxEntry>,
+}
+
+/// Result of claiming a matching correlated reply alongside any atomically enqueued reverse
+/// `delivery_receipt` outbox entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDrainReply {
+    pub reply: Option<MessageRecord>,
+    pub reverse_outbox: Option<FederationOutboxEntry>,
+}
+
+/// Result of acknowledging a message alongside any atomically enqueued reverse `ack` outbox entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAck {
+    pub message: MessageRecord,
+    pub reverse_outbox: Option<FederationOutboxEntry>,
 }
 
 /// Evaluation context passed to [`BrokerStore::claim_and_enqueue_due_alerts`].
@@ -179,6 +214,14 @@ pub trait BrokerStore: Send {
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError>;
 
+    /// Atomically acknowledges a message and, when acknowledging an inbound federated message
+    /// with `reverse_sync` supplied, enqueues its reverse `ack` envelope in `federation_outbox`.
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError>;
+
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError>;
 
     fn mark_session_exited(
@@ -271,12 +314,61 @@ pub trait BrokerStore: Send {
         limit: usize,
     ) -> Result<Vec<FederationOutboxEntry>, StorageError>;
 
+    /// Idempotently applies an inbound reverse `delivery_receipt` on the origin node.
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: ApplyDeliveryReceiptInput,
+    ) -> Result<ApplyDeliveryReceiptStatus, StorageError>;
+
+    /// Idempotently and monotonically applies an inbound reverse `ack` on the origin node.
+    fn apply_federated_ack(
+        &mut self,
+        input: ApplyFederatedAckInput,
+    ) -> Result<ApplyFederatedAckStatus, StorageError>;
+
+    /// Applies an inbound forward `revoke` tombstone on the destination node.
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: ApplyRemoteRevokeRequestInput,
+    ) -> Result<ApplyRemoteRevokeStatus, StorageError>;
+
+    /// Reconciles an origin outbound message after receiving revoke confirmation.
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: ReconcileOriginRevokeInput,
+    ) -> Result<ReconcileOriginRevokeStatus, StorageError>;
+
+    /// Cancels a still-buffered `message` on a `relay` or forwards the `revoke` tombstone onward.
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: RelayRevokeInput,
+    ) -> Result<RelayRevokeStatus, StorageError>;
+
+    /// Atomically settles an aborted origin `Message` send (`Retry` or `DeadLetter`, never handed
+    /// off) when a concurrent `revoke_message` queued a `Pending` `Revoke` tombstone while the
+    /// send was in flight.
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError>;
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError>;
+
+    /// Atomically drains pending messages and enqueues reverse `delivery_receipt` outbox entries
+    /// for drained inbound federated messages when `reverse_sync` is supplied.
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError>;
 
     fn drain_matching_reply(
         &mut self,
@@ -288,12 +380,33 @@ pub trait BrokerStore: Send {
         redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError>;
 
+    /// Atomically claims a matching correlated reply and enqueues its reverse `delivery_receipt`
+    /// outbox entry when the claimed reply is an inbound federated message.
+    #[allow(clippy::too_many_arguments)]
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError>;
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
         message_id: MessageId,
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError>;
+
+    /// Revokes an outbound message locally when pre-handoff or atomically enqueues a best-effort
+    /// remote `revoke` tombstone when post-handoff.
+    fn revoke_message_with_routing(
+        &mut self,
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError>;
 
     /// Atomically selects up to `limit` pending messages whose `unread_alert_at <= now` and
     /// `unread_alert_sent_at` is `None`, ordered by `(unread_alert_at ASC, id ASC)`, records
@@ -459,9 +572,22 @@ impl BrokerStore for InMemoryStore {
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
-        let outcome = self.state.ack_message(input)?;
+        Ok(self.ack_message_with_reverse_sync(input, None)?.message)
+    }
+
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError> {
+        let outcome = self
+            .state
+            .ack_message_with_reverse_sync(input, reverse_sync)?;
         self.state = outcome.state;
-        Ok(outcome.message)
+        Ok(StoredAck {
+            message: outcome.message,
+            reverse_outbox: outcome.reverse_outbox,
+        })
     }
 
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
@@ -622,15 +748,89 @@ impl BrokerStore for InMemoryStore {
         Ok(self.state.list_outbox_entries(state, limit))
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: ApplyDeliveryReceiptInput,
+    ) -> Result<ApplyDeliveryReceiptStatus, StorageError> {
+        let outcome = self.state.apply_federated_delivery_receipt(input)?;
+        self.state = outcome.state;
+        Ok(outcome.status)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: ApplyFederatedAckInput,
+    ) -> Result<ApplyFederatedAckStatus, StorageError> {
+        let outcome = self.state.apply_federated_ack(input)?;
+        self.state = outcome.state;
+        Ok(outcome.status)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: ApplyRemoteRevokeRequestInput,
+    ) -> Result<ApplyRemoteRevokeStatus, StorageError> {
+        let outcome = self.state.apply_remote_revoke_request(input)?;
+        self.state = outcome.state;
+        Ok(outcome.status)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: ReconcileOriginRevokeInput,
+    ) -> Result<ReconcileOriginRevokeStatus, StorageError> {
+        let outcome = self.state.reconcile_origin_revoke(input)?;
+        self.state = outcome.state;
+        Ok(outcome.status)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: RelayRevokeInput,
+    ) -> Result<RelayRevokeStatus, StorageError> {
+        let outcome = self.state.cancel_relay_message_or_enqueue_revoke(input)?;
+        self.state = outcome.state;
+        Ok(outcome.status)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        let outcome = self
+            .state
+            .settle_aborted_send_with_queued_revoke(message_outbox_id, now)?;
+        self.state = outcome.state;
+        Ok(outcome.revoked_message)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
-        let outcome = self.state.drain_unread(session_id, now, redelivery);
+        Ok(self
+            .drain_unread_with_reverse_sync(session_id, now, redelivery, None)?
+            .delivered)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError> {
+        let outcome =
+            self.state
+                .drain_unread_with_reverse_sync(session_id, now, redelivery, reverse_sync)?;
         self.state = outcome.state;
-        Ok(outcome.delivered)
+        Ok(StoredDrainUnread {
+            delivered: outcome.delivered,
+            reverse_outbox: outcome.reverse_outbox,
+        })
     }
 
     fn drain_matching_reply(
@@ -642,16 +842,43 @@ impl BrokerStore for InMemoryStore {
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> Result<Option<MessageRecord>, StorageError> {
-        let outcome = self.state.drain_matching_reply(
+        Ok(self
+            .drain_matching_reply_with_reverse_sync(
+                to_session,
+                from_session,
+                thread_id,
+                since,
+                now,
+                redelivery,
+                None,
+            )?
+            .reply)
+    }
+
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError> {
+        let outcome = self.state.drain_matching_reply_with_reverse_sync(
             to_session,
             from_session,
             thread_id,
             since,
             now,
             redelivery,
-        );
+            reverse_sync,
+        )?;
         self.state = outcome.state;
-        Ok(outcome.reply)
+        Ok(StoredDrainReply {
+            reply: outcome.reply,
+            reverse_outbox: outcome.reverse_outbox,
+        })
     }
 
     fn revoke_message(
@@ -660,9 +887,29 @@ impl BrokerStore for InMemoryStore {
         message_id: MessageId,
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
-        let outcome = self.state.revoke_message(from_session, message_id, now)?;
+        Ok(self
+            .revoke_message_with_routing(RevokeMessageInput {
+                from_session: from_session.clone(),
+                message_id,
+                now,
+                remote_revoke_next_hop: None,
+                relayed_revoke_next_hop: None,
+                paired_outbox_in_flight: false,
+            })?
+            .message)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError> {
+        let outcome = self.state.revoke_message_with_routing(input)?;
         self.state = outcome.state;
-        Ok(outcome.message)
+        Ok(StoredRevoke {
+            message: outcome.message,
+            remote_revoke_queued: outcome.remote_revoke_queued,
+            revoke_outbox: outcome.revoke_outbox,
+        })
     }
 
     fn claim_due_unread_alerts(

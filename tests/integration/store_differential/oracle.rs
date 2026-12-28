@@ -8,17 +8,22 @@ use std::path::PathBuf;
 use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
     AckMessageInput, AckRelayEnvelopesInput, AlertSweepKind, AlertSweepOutcome,
+    ApplyDeliveryReceiptInput, ApplyDeliveryReceiptStatus, ApplyFederatedAckInput,
+    ApplyFederatedAckStatus, ApplyRemoteRevokeRequestInput, ApplyRemoteRevokeStatus,
     ClaimOutboxEntriesInput, DeliveryStatus, DomainError, EnqueueFederatedSendInput,
-    EnqueueRelayEnvelopeInput, FederationOutboxEntry, IngestFederatedMessageInput,
+    EnqueueRelayEnvelopeInput, EnvelopeId, FederationOutboxEntry, IngestFederatedMessageInput,
     MAX_HISTORY_LIMIT, MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput,
     MessageFilter, MessageHistoryQuery, MessageId, MessageRecord, OutboxId,
-    PullRelayEnvelopesInput, Query, QueryResponse, QueryView, RedeliveryPolicy, RegisterInput,
-    ResolvedOutboundState, SendMessageInput, SessionId, SessionSecret, SummaryGroupBy, TimestampMs,
+    PullRelayEnvelopesInput, Query, QueryResponse, QueryView, ReconcileOriginRevokeInput,
+    ReconcileOriginRevokeStatus, RedeliveryPolicy, RegisterInput, RelayRevokeInput,
+    RelayRevokeStatus, ResolvedOutboundState, ReverseRevokeReplyConfig, ReverseSyncContext,
+    RevokeMessageInput, SendMessageInput, SessionId, SessionSecret, SummaryGroupBy, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{
     AlertSweepContext, BrokerStore, CallerAwarenessOrder, CallerAwarenessRequest, InMemoryStore,
-    RawCallerAwareness, StorageError, StorageQueryContext, StoredMcpSession, StoredMessage,
+    RawCallerAwareness, StorageError, StorageQueryContext, StoredAck, StoredDrainReply,
+    StoredDrainUnread, StoredMcpSession, StoredMessage, StoredRevoke,
 };
 use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
@@ -133,6 +138,14 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.ack_message(input)
     }
 
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError> {
+        self.0.ack_message_with_reverse_sync(input, reverse_sync)
+    }
+
     fn register(
         &mut self,
         input: RegisterInput,
@@ -237,6 +250,50 @@ impl BrokerStore for InMemorySqliteStore {
         self.0.list_outbox_entries(state, limit)
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: ApplyDeliveryReceiptInput,
+    ) -> Result<ApplyDeliveryReceiptStatus, StorageError> {
+        self.0.apply_federated_delivery_receipt(input)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: ApplyFederatedAckInput,
+    ) -> Result<ApplyFederatedAckStatus, StorageError> {
+        self.0.apply_federated_ack(input)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: ApplyRemoteRevokeRequestInput,
+    ) -> Result<ApplyRemoteRevokeStatus, StorageError> {
+        self.0.apply_remote_revoke_request(input)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: ReconcileOriginRevokeInput,
+    ) -> Result<ReconcileOriginRevokeStatus, StorageError> {
+        self.0.reconcile_origin_revoke(input)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: RelayRevokeInput,
+    ) -> Result<RelayRevokeStatus, StorageError> {
+        self.0.cancel_relay_message_or_enqueue_revoke(input)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.0
+            .settle_aborted_send_with_queued_revoke(message_outbox_id, now)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -244,6 +301,17 @@ impl BrokerStore for InMemorySqliteStore {
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.0.drain_unread(session_id, now, redelivery)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError> {
+        self.0
+            .drain_unread_with_reverse_sync(session_id, now, redelivery, reverse_sync)
     }
 
     fn drain_matching_reply(
@@ -259,6 +327,27 @@ impl BrokerStore for InMemorySqliteStore {
             .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
     }
 
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError> {
+        self.0.drain_matching_reply_with_reverse_sync(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            reverse_sync,
+        )
+    }
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
@@ -266,6 +355,13 @@ impl BrokerStore for InMemorySqliteStore {
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
         self.0.revoke_message(from_session, message_id, now)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError> {
+        self.0.revoke_message_with_routing(input)
     }
 
     fn claim_due_unread_alerts(
@@ -464,6 +560,15 @@ impl BrokerStore for TempSqliteStore {
         self.inner_mut().ack_message(input)
     }
 
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError> {
+        self.inner_mut()
+            .ack_message_with_reverse_sync(input, reverse_sync)
+    }
+
     fn register(
         &mut self,
         input: RegisterInput,
@@ -568,6 +673,51 @@ impl BrokerStore for TempSqliteStore {
         self.inner().list_outbox_entries(state, limit)
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: ApplyDeliveryReceiptInput,
+    ) -> Result<ApplyDeliveryReceiptStatus, StorageError> {
+        self.inner_mut().apply_federated_delivery_receipt(input)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: ApplyFederatedAckInput,
+    ) -> Result<ApplyFederatedAckStatus, StorageError> {
+        self.inner_mut().apply_federated_ack(input)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: ApplyRemoteRevokeRequestInput,
+    ) -> Result<ApplyRemoteRevokeStatus, StorageError> {
+        self.inner_mut().apply_remote_revoke_request(input)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: ReconcileOriginRevokeInput,
+    ) -> Result<ReconcileOriginRevokeStatus, StorageError> {
+        self.inner_mut().reconcile_origin_revoke(input)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: RelayRevokeInput,
+    ) -> Result<RelayRevokeStatus, StorageError> {
+        self.inner_mut()
+            .cancel_relay_message_or_enqueue_revoke(input)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.inner_mut()
+            .settle_aborted_send_with_queued_revoke(message_outbox_id, now)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -575,6 +725,17 @@ impl BrokerStore for TempSqliteStore {
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner_mut().drain_unread(session_id, now, redelivery)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError> {
+        self.inner_mut()
+            .drain_unread_with_reverse_sync(session_id, now, redelivery, reverse_sync)
     }
 
     fn drain_matching_reply(
@@ -596,6 +757,27 @@ impl BrokerStore for TempSqliteStore {
         )
     }
 
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError> {
+        self.inner_mut().drain_matching_reply_with_reverse_sync(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            reverse_sync,
+        )
+    }
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
@@ -604,6 +786,13 @@ impl BrokerStore for TempSqliteStore {
     ) -> Result<MessageRecord, StorageError> {
         self.inner_mut()
             .revoke_message(from_session, message_id, now)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError> {
+        self.inner_mut().revoke_message_with_routing(input)
     }
 
     fn claim_due_unread_alerts(
@@ -760,6 +949,7 @@ struct OracleTracker {
     previous_secrets: BTreeMap<SessionId, SessionSecret>,
     seen_message_ids: Vec<MessageId>,
     seen_outbox_ids: Vec<OutboxId>,
+    next_reverse_seed: u64,
 }
 
 impl OracleTracker {
@@ -770,7 +960,34 @@ impl OracleTracker {
             previous_secrets: BTreeMap::new(),
             seen_message_ids: Vec::new(),
             seen_outbox_ids: Vec::new(),
+            next_reverse_seed: 1,
         }
+    }
+
+    fn next_reverse_context(&mut self, local_node_idx: usize) -> ReverseSyncContext {
+        let seed_counter = self.next_reverse_seed;
+        self.next_reverse_seed = self.next_reverse_seed.saturating_add(16);
+        let mut envelope_seed = [0u8; 10];
+        envelope_seed[2..10].copy_from_slice(&seed_counter.to_be_bytes());
+        let local_node = parse_node_id(NODE_IDS[local_node_idx]);
+        let peer_next_hops = NODE_IDS
+            .iter()
+            .map(|raw| parse_node_id(raw))
+            .filter(|n| n != &local_node)
+            .map(|n| (n.clone(), n))
+            .collect();
+        ReverseSyncContext {
+            local_node,
+            peer_next_hops,
+            default_relay: Some(parse_node_id("relay-1")),
+            envelope_seed,
+        }
+    }
+
+    fn next_reverse_envelope_id(&mut self, now: TimestampMs) -> EnvelopeId {
+        let counter = self.next_reverse_seed;
+        self.next_reverse_seed = self.next_reverse_seed.saturating_add(1);
+        EnvelopeId::from_timestamp_and_counter(now, counter).unwrap()
     }
 
     fn now(&self) -> TimestampMs {
@@ -987,14 +1204,35 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             backdate_ms,
             redelivery,
             verify_immediate_redrain_empty,
+            reverse_sync_node_idx,
         } => {
             let session_id = parse_session_id(ALL_SESSIONS[*session_idx]);
             let drain_now = tracker.timestamp_minus(*backdate_ms);
-            let ref_res = reference.drain_unread(&session_id, drain_now, *redelivery);
-            let cand_res = candidate.drain_unread(&session_id, drain_now, *redelivery);
-            compare_results("drain_unread", step, &ref_res, &cand_res)?;
-            if let Ok(ref drained) = ref_res {
-                assert_fifo_delivered(step, "drain_unread", &session_id, drain_now, drained)?;
+            let reverse_ctx = reverse_sync_node_idx.map(|idx| tracker.next_reverse_context(idx));
+            let ref_res = reference.drain_unread_with_reverse_sync(
+                &session_id,
+                drain_now,
+                *redelivery,
+                reverse_ctx.as_ref(),
+            );
+            let cand_res = candidate.drain_unread_with_reverse_sync(
+                &session_id,
+                drain_now,
+                *redelivery,
+                reverse_ctx.as_ref(),
+            );
+            compare_results("drain_unread_with_reverse_sync", step, &ref_res, &cand_res)?;
+            if let Ok(ref outcome) = ref_res {
+                assert_fifo_delivered(
+                    step,
+                    "drain_unread",
+                    &session_id,
+                    drain_now,
+                    &outcome.delivered,
+                )?;
+                for entry in &outcome.reverse_outbox {
+                    tracker.record_outbox_id(entry.id);
+                }
             }
             if *verify_immediate_redrain_empty {
                 let ref_again = reference.drain_unread(&session_id, drain_now, *redelivery);
@@ -1017,36 +1255,50 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             since_back_ms,
             backdate_ms,
             redelivery,
+            reverse_sync_node_idx,
         } => {
             let to_session = parse_session_id(ALL_SESSIONS[*to_idx]);
             let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
             let since = tracker.timestamp_minus(*since_back_ms);
             let drain_now = tracker.timestamp_minus(*backdate_ms);
-            let ref_res = reference.drain_matching_reply(
+            let reverse_ctx = reverse_sync_node_idx.map(|idx| tracker.next_reverse_context(idx));
+            let ref_res = reference.drain_matching_reply_with_reverse_sync(
                 &to_session,
                 &from_session,
                 thread_id.as_deref(),
                 since,
                 drain_now,
                 *redelivery,
+                reverse_ctx.as_ref(),
             );
-            let cand_res = candidate.drain_matching_reply(
+            let cand_res = candidate.drain_matching_reply_with_reverse_sync(
                 &to_session,
                 &from_session,
                 thread_id.as_deref(),
                 since,
                 drain_now,
                 *redelivery,
+                reverse_ctx.as_ref(),
             );
-            compare_results("drain_matching_reply", step, &ref_res, &cand_res)?;
-            if let Ok(Some(ref reply)) = ref_res {
-                assert_fifo_delivered(
-                    step,
-                    "drain_matching_reply",
-                    &to_session,
-                    drain_now,
-                    std::slice::from_ref(reply),
-                )?;
+            compare_results(
+                "drain_matching_reply_with_reverse_sync",
+                step,
+                &ref_res,
+                &cand_res,
+            )?;
+            if let Ok(ref outcome) = ref_res {
+                if let Some(ref reply) = outcome.reply {
+                    assert_fifo_delivered(
+                        step,
+                        "drain_matching_reply",
+                        &to_session,
+                        drain_now,
+                        std::slice::from_ref(reply),
+                    )?;
+                }
+                if let Some(ref entry) = outcome.reverse_outbox {
+                    tracker.record_outbox_id(entry.id);
+                }
             }
         }
         StoreOp::ListMessages {
@@ -1091,10 +1343,12 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             target,
             status,
             note,
+            reverse_sync_node_idx,
         } => {
             let caller = parse_session_id(ALL_SESSIONS[*caller_idx]);
             let message_id = tracker.resolve_message_target(*target);
             let now = tracker.now();
+            let reverse_ctx = reverse_sync_node_idx.map(|idx| tracker.next_reverse_context(idx));
             let input = AckMessageInput {
                 caller_session: caller.clone(),
                 message_id,
@@ -1102,10 +1356,15 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
                 note: note.clone(),
                 now,
             };
-            let ref_res = reference.ack_message(input.clone());
-            let cand_res = candidate.ack_message(input);
-            compare_results("ack_message", step, &ref_res, &cand_res)?;
-            if let Ok(ref msg) = ref_res {
+            let ref_res =
+                reference.ack_message_with_reverse_sync(input.clone(), reverse_ctx.as_ref());
+            let cand_res = candidate.ack_message_with_reverse_sync(input, reverse_ctx.as_ref());
+            compare_results("ack_message_with_reverse_sync", step, &ref_res, &cand_res)?;
+            if let Ok(ref stored) = ref_res {
+                let msg = &stored.message;
+                if let Some(ref entry) = stored.reverse_outbox {
+                    tracker.record_outbox_id(entry.id);
+                }
                 if msg.to_session != caller {
                     return Err(TestCaseError::fail(format!(
                         "step {step} (ack_message): allowed non-recipient {caller} to ack message {} addressed to {}",
@@ -1521,10 +1780,12 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
         StoreOp::MarkOutboxDelivered {
             target,
             destination_confirmed,
+            next_hop_node_idx,
         } => {
             let input = MarkOutboxDeliveredInput {
                 outbox_id: tracker.resolve_outbox_target(*target),
                 destination_confirmed: *destination_confirmed,
+                next_hop_node: next_hop_node_idx.map(|i| parse_node_id(NODE_IDS[i])),
                 now: tracker.now(),
             };
             let ref_res = reference.mark_outbox_delivered(input.clone());
@@ -1588,6 +1849,182 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             let ref_res = reference.ack_relay_envelopes(input.clone());
             let cand_res = candidate.ack_relay_envelopes(input);
             compare_results("ack_relay_envelopes", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::RevokeMessageWithRouting {
+            caller_idx,
+            target,
+            remote_next_hop_idx,
+            relayed_next_hop_idx,
+            paired_outbox_in_flight,
+        } => {
+            let input = RevokeMessageInput {
+                from_session: parse_session_id(ALL_SESSIONS[*caller_idx]),
+                message_id: tracker.resolve_message_target(*target),
+                now: tracker.now(),
+                remote_revoke_next_hop: remote_next_hop_idx.map(|i| parse_node_id(NODE_IDS[i])),
+                relayed_revoke_next_hop: relayed_next_hop_idx.map(|i| parse_node_id(NODE_IDS[i])),
+                paired_outbox_in_flight: *paired_outbox_in_flight,
+            };
+            let ref_res = reference.revoke_message_with_routing(input.clone());
+            let cand_res = candidate.revoke_message_with_routing(input);
+            compare_results("revoke_message_with_routing", step, &ref_res, &cand_res)?;
+            if let Ok(ref stored) = ref_res
+                && let Some(ref entry) = stored.revoke_outbox
+            {
+                tracker.record_outbox_id(entry.id);
+            }
+        }
+        StoreOp::ApplyDeliveryReceipt {
+            local_node_idx,
+            reporting_node_idx,
+            envelope_counter,
+            revoke_outbox,
+            delivered_back_ms,
+        } => {
+            let now = tracker.now();
+            let input = ApplyDeliveryReceiptInput {
+                local_node: parse_node_id(NODE_IDS[*local_node_idx]),
+                reporting_node: parse_node_id(NODE_IDS[*reporting_node_idx]),
+                original_envelope_id: make_envelope_id(*envelope_counter),
+                revoke_outbox_id: revoke_outbox.map(|t| tracker.resolve_outbox_target(t)),
+                delivered_at: tracker.timestamp_minus(*delivered_back_ms),
+                now,
+            };
+            let ref_res = reference.apply_federated_delivery_receipt(input.clone());
+            let cand_res = candidate.apply_federated_delivery_receipt(input);
+            compare_results(
+                "apply_federated_delivery_receipt",
+                step,
+                &ref_res,
+                &cand_res,
+            )?;
+        }
+        StoreOp::ApplyFederatedAck {
+            local_node_idx,
+            reporting_node_idx,
+            envelope_counter,
+            ack_status,
+            ack_note,
+            updated_back_ms,
+            delivered_back_ms,
+        } => {
+            let now = tracker.now();
+            let input = ApplyFederatedAckInput {
+                local_node: parse_node_id(NODE_IDS[*local_node_idx]),
+                reporting_node: parse_node_id(NODE_IDS[*reporting_node_idx]),
+                original_envelope_id: make_envelope_id(*envelope_counter),
+                ack_status: *ack_status,
+                ack_note: ack_note.clone(),
+                updated_at: tracker.timestamp_minus(*updated_back_ms),
+                delivered_at: delivered_back_ms.map(|b| tracker.timestamp_minus(b)),
+                now,
+            };
+            let ref_res = reference.apply_federated_ack(input.clone());
+            let cand_res = candidate.apply_federated_ack(input);
+            compare_results("apply_federated_ack", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::ApplyRemoteRevokeRequest {
+            origin_node_idx,
+            envelope_counter,
+            local_node_idx,
+            next_hop_idx,
+            enqueue_reverse_confirm,
+        } => {
+            let now = tracker.now();
+            let reverse_reply = local_node_idx.map(|local_idx| ReverseRevokeReplyConfig {
+                local_node: parse_node_id(NODE_IDS[local_idx]),
+                next_hop_node: parse_node_id(NODE_IDS[*next_hop_idx]),
+                reverse_envelope_id: tracker.next_reverse_envelope_id(now),
+                enqueue_reverse_confirm: *enqueue_reverse_confirm,
+            });
+            let input = ApplyRemoteRevokeRequestInput {
+                origin_node: parse_node_id(NODE_IDS[*origin_node_idx]),
+                original_envelope_id: make_envelope_id(*envelope_counter),
+                now,
+                reverse_reply,
+            };
+            let ref_res = reference.apply_remote_revoke_request(input.clone());
+            let cand_res = candidate.apply_remote_revoke_request(input);
+            compare_results("apply_remote_revoke_request", step, &ref_res, &cand_res)?;
+            if let Ok(
+                ApplyRemoteRevokeStatus::Revoked {
+                    reverse_outbox: Some(ref entry),
+                    ..
+                }
+                | ApplyRemoteRevokeStatus::AlreadyRevoked {
+                    reverse_outbox: Some(ref entry),
+                    ..
+                }
+                | ApplyRemoteRevokeStatus::AlreadyDelivered {
+                    reverse_outbox: Some(ref entry),
+                    ..
+                },
+            ) = ref_res
+            {
+                tracker.record_outbox_id(entry.id);
+            }
+        }
+        StoreOp::ReconcileOriginRevoke {
+            local_node_idx,
+            reporting_node_idx,
+            envelope_counter,
+            revoke_outbox,
+        } => {
+            let now = tracker.now();
+            let input = ReconcileOriginRevokeInput {
+                local_node: parse_node_id(NODE_IDS[*local_node_idx]),
+                reporting_node: reporting_node_idx.map(|i| parse_node_id(NODE_IDS[i])),
+                original_envelope_id: make_envelope_id(*envelope_counter),
+                revoke_outbox_id: revoke_outbox.map(|t| tracker.resolve_outbox_target(t)),
+                revoked_at: now,
+                now,
+            };
+            let ref_res = reference.reconcile_origin_revoke(input.clone());
+            let cand_res = candidate.reconcile_origin_revoke(input);
+            compare_results("reconcile_origin_revoke", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::CancelRelayMessageOrEnqueueRevoke {
+            origin_node_idx,
+            target_node_idx,
+            original_envelope_counter,
+            revoke_envelope_counter,
+            origin_message_id,
+            payload_json,
+            buffered_message_in_flight_or_pulled,
+        } => {
+            let input = RelayRevokeInput {
+                origin_node: parse_node_id(NODE_IDS[*origin_node_idx]),
+                target_node: parse_node_id(NODE_IDS[*target_node_idx]),
+                original_envelope_id: make_envelope_id(*original_envelope_counter),
+                revoke_envelope_id: make_envelope_id(*revoke_envelope_counter),
+                origin_message_id: origin_message_id.map(|id| MessageId::new(id).unwrap()),
+                payload_json: payload_json.clone(),
+                buffered_message_in_flight_or_pulled: *buffered_message_in_flight_or_pulled,
+                now: tracker.now(),
+            };
+            let ref_res = reference.cancel_relay_message_or_enqueue_revoke(input.clone());
+            let cand_res = candidate.cancel_relay_message_or_enqueue_revoke(input);
+            compare_results(
+                "cancel_relay_message_or_enqueue_revoke",
+                step,
+                &ref_res,
+                &cand_res,
+            )?;
+            if let Ok(RelayRevokeStatus::EnqueuedForward { ref entry, .. }) = ref_res {
+                tracker.record_outbox_id(entry.id);
+            }
+        }
+        StoreOp::SettleAbortedSendWithQueuedRevoke { target } => {
+            let outbox_id = tracker.resolve_outbox_target(*target);
+            let now = tracker.now();
+            let ref_res = reference.settle_aborted_send_with_queued_revoke(outbox_id, now);
+            let cand_res = candidate.settle_aborted_send_with_queued_revoke(outbox_id, now);
+            compare_results(
+                "settle_aborted_send_with_queued_revoke",
+                step,
+                &ref_res,
+                &cand_res,
+            )?;
         }
         StoreOp::Restart => {
             let ref_res = reference.restart();

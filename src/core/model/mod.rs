@@ -36,11 +36,14 @@ pub use delivery::{
     validate_send_ack_lease,
 };
 pub use federation::{
-    AckRelayEnvelopesInput, ClaimOutboxEntriesInput, EnqueueFederatedSendInput,
-    EnqueueRelayEnvelopeInput, FederationEnvelopeKind, FederationOutboxEntry,
-    FederationOutboxState, IngestFederatedMessageInput, MAX_OUTBOX_PAYLOAD_BYTES,
+    AckRelayEnvelopesInput, ApplyDeliveryReceiptInput, ApplyFederatedAckInput,
+    ApplyRemoteRevokeRequestInput, ClaimOutboxEntriesInput, EnqueueFederatedSendInput,
+    EnqueueRelayEnvelopeInput, FederationAckPayload, FederationDeliveryReceiptPayload,
+    FederationEnvelopeKind, FederationOutboxEntry, FederationOutboxState, FederationRevokeAction,
+    FederationRevokePayload, IngestFederatedMessageInput, MAX_OUTBOX_PAYLOAD_BYTES,
     MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, OutboxId,
-    PullRelayEnvelopesInput, validate_outbox_payload_json,
+    PullRelayEnvelopesInput, ReconcileOriginRevokeInput, RelayRevokeInput,
+    ReverseRevokeReplyConfig, ReverseSyncContext, RevokeMessageInput, validate_outbox_payload_json,
 };
 pub use ids::{
     EnvelopeId, IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
@@ -124,6 +127,10 @@ pub enum DomainError {
     DuplicateEnvelope {
         origin_node: NodeId,
         envelope_id: EnvelopeId,
+    },
+    SpoofedFederationOrigin {
+        reporting_node: NodeId,
+        expected_node: NodeId,
     },
     InvalidTimestamp {
         value: i64,
@@ -299,6 +306,13 @@ impl fmt::Display for DomainError {
             } => write!(
                 f,
                 "federation envelope ({origin_node}, {envelope_id}) already exists"
+            ),
+            Self::SpoofedFederationOrigin {
+                reporting_node,
+                expected_node,
+            } => write!(
+                f,
+                "federation node \"{reporting_node}\" is not authorized to report delivery or ack state for target node \"{expected_node}\""
             ),
             Self::InvalidTimestamp { value } => write!(f, "invalid timestamp_ms: {value}"),
             Self::InvalidVendor { reason } => write!(f, "invalid vendor: {reason}"),

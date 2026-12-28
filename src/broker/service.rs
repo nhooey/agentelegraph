@@ -5,8 +5,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use rmcp::service::{Peer, RoleServer};
 use tokio::sync::{Mutex, Notify};
@@ -16,8 +16,8 @@ use crate::channels::{PushChannelRegistry, PushDriver, PushDriverKind};
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
     BROKER_SYSTEM_SESSION_ID, ClientVendor, DeliveryState, DisplayFormat, DomainError, Harness,
-    MAX_QUERY_LIMIT, MessageFilter, NodeId, ProgrammaticRenderPolicy, Query, QueryResponse,
-    QueryView, RedeliveryPolicy, RoleBindings, SessionId, SummaryGroupBy,
+    MAX_QUERY_LIMIT, MessageFilter, NodeId, OutboxId, ProgrammaticRenderPolicy, Query,
+    QueryResponse, QueryView, RedeliveryPolicy, RoleBindings, SessionId, SummaryGroupBy,
 };
 use crate::storage::{BrokerStore, StorageError, StorageQueryContext, StoredMcpSession};
 
@@ -66,6 +66,41 @@ pub struct HealthMetrics {
     pub mcp_tools_listed_count: u64,
 }
 
+#[derive(Debug, Default)]
+struct FederationInFlightState {
+    /// Outbox IDs currently claimed by the background push forwarder and in flight over HTTP.
+    push_in_flight: BTreeSet<OutboxId>,
+    /// Relay outbox IDs handed out to a peer via `POST /federation/pull` that have not yet been
+    /// acknowledged via `POST /federation/pull/ack` (or cancelled).
+    relay_pulled_unacked: BTreeMap<OutboxId, NodeId>,
+}
+
+/// Shared non-async tracker synchronizing in-flight forwarder push attempts and unacknowledged
+/// relay pulls with concurrent `revoke` operations (never held across `.await`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct FederationInFlightTracker {
+    state: Arc<StdMutex<FederationInFlightState>>,
+}
+
+/// RAII drop guard removing an outbox ID from `push_in_flight` once delivery persistence finishes
+/// or the forwarder task is cancelled.
+#[derive(Debug)]
+pub(super) struct OutboxInFlightGuard {
+    tracker: FederationInFlightTracker,
+    outbox_id: OutboxId,
+}
+
+impl Drop for OutboxInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push_in_flight.remove(&self.outbox_id);
+    }
+}
+
 /// Shared broker service coordinating storage, in-process wakeups, and multi-driver push channels.
 ///
 /// # Storage locking invariants (Design It Twice)
@@ -108,6 +143,7 @@ pub struct BrokerService {
     pub(super) shutdown_token: CancellationToken,
     pub(super) wake_dispatcher: WakeDispatcher,
     pub(super) federation_outbox_notify: Arc<Notify>,
+    pub(super) federation_in_flight: FederationInFlightTracker,
 }
 
 struct BrokerWakeProbe {
@@ -241,6 +277,7 @@ impl BrokerService {
             shutdown_token,
             wake_dispatcher,
             federation_outbox_notify: Arc::new(Notify::new()),
+            federation_in_flight: FederationInFlightTracker::default(),
         }
     }
 
@@ -316,6 +353,88 @@ impl BrokerService {
         &self.messages_config
     }
 
+    /// Marks `outbox_id` as in flight for an outbound HTTP push attempt and returns an RAII guard
+    /// that clears it upon completion or task cancellation.
+    pub(super) fn mark_outbox_push_in_flight(&self, outbox_id: OutboxId) -> OutboxInFlightGuard {
+        let mut guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push_in_flight.insert(outbox_id);
+        drop(guard);
+        OutboxInFlightGuard {
+            tracker: self.federation_in_flight.clone(),
+            outbox_id,
+        }
+    }
+
+    /// Snapshots all outbox IDs currently in flight via the outbound push forwarder.
+    pub(super) fn snapshot_push_in_flight(&self) -> BTreeSet<OutboxId> {
+        let guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push_in_flight.clone()
+    }
+
+    /// Records relay outbox IDs handed to `target_node` via `POST /federation/pull` until acked.
+    pub(super) fn record_relay_pulled(
+        &self,
+        target_node: &NodeId,
+        ids: impl IntoIterator<Item = OutboxId>,
+    ) {
+        let mut guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            guard.relay_pulled_unacked.insert(id, target_node.clone());
+        }
+    }
+
+    /// Clears pulled-unacked tracking for `ids` acknowledged by `target_node`.
+    pub(super) fn clear_relay_pulled(&self, target_node: &NodeId, ids: &[OutboxId]) {
+        let mut guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            if guard.relay_pulled_unacked.get(id) == Some(target_node) {
+                guard.relay_pulled_unacked.remove(id);
+            }
+        }
+    }
+
+    /// Clears a single cancelled relay outbox ID from pulled-unacked tracking.
+    pub(super) fn clear_relay_pulled_id(&self, id: OutboxId) {
+        let mut guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.relay_pulled_unacked.remove(&id);
+    }
+
+    /// Snapshots all relay outbox IDs that may already be in flight (either pushed over HTTP or
+    /// handed out via an unacknowledged `POST /federation/pull`).
+    pub(super) fn snapshot_relay_live_outbox_ids(&self) -> BTreeSet<OutboxId> {
+        let guard = self
+            .federation_in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .push_in_flight
+            .iter()
+            .copied()
+            .chain(guard.relay_pulled_unacked.keys().copied())
+            .collect()
+    }
+
     /// Projects the configured [`RedeliveryPolicy`] passed into storage drain operations.
     pub(super) const fn redelivery_policy(&self) -> RedeliveryPolicy {
         if self.messages_config.redeliver_on_ack_timeout {
@@ -356,6 +475,44 @@ impl BrokerService {
     /// Signals any waiting federation outbox forwarder that new queued work is ready.
     pub fn notify_federation_outbox(&self) {
         self.federation_outbox_notify.notify_one();
+    }
+
+    /// Builds a caller-injected [`crate::core::ReverseSyncContext`] carrying a fresh CSPRNG
+    /// envelope seed and pre-resolved reverse routes when federation is enabled, or `Ok(None)` in
+    /// single-host mode.
+    pub(super) fn reverse_sync_context(
+        &self,
+        now: crate::core::TimestampMs,
+    ) -> Result<Option<crate::core::ReverseSyncContext>, BrokerError> {
+        let Some(federation) = self.federation() else {
+            return Ok(None);
+        };
+        let seed_envelope = crate::core::EnvelopeId::generate_at(now)?;
+        let raw = seed_envelope.as_bytes();
+        let envelope_seed = [
+            raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ];
+
+        let mut peer_next_hops = BTreeMap::new();
+        for peer in federation.peers.values() {
+            if peer.trusted_relay {
+                for origin in &peer.relay_for_nodes {
+                    peer_next_hops
+                        .entry(origin.clone())
+                        .or_insert_with(|| peer.node_id.clone());
+                }
+            }
+        }
+        for peer in federation.peers.values() {
+            peer_next_hops.insert(peer.node_id.clone(), peer.node_id.clone());
+        }
+
+        Ok(Some(crate::core::ReverseSyncContext {
+            local_node: federation.local_node.clone(),
+            peer_next_hops,
+            default_relay: federation.default_relay.clone(),
+            envelope_seed,
+        }))
     }
 
     /// Evaluates per-identity `wake_command` eligibility for `message` and spawns a supervised

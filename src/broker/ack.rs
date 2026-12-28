@@ -27,16 +27,20 @@ impl BrokerService {
             .await?;
         let message_id = MessageId::new(params.message_id)?;
         let now = self.clock.now_ms()?;
+        let reverse_sync = self.reverse_sync_context(now)?;
 
-        let (message, awareness) = {
+        let (stored_ack, awareness) = {
             let mut store = self.store.lock().await;
-            let message = store.ack_message(AckMessageInput {
-                caller_session: caller_session.clone(),
-                message_id,
-                status: params.status,
-                note: params.note,
-                now,
-            })?;
+            let stored_ack = store.ack_message_with_reverse_sync(
+                AckMessageInput {
+                    caller_session: caller_session.clone(),
+                    message_id,
+                    status: params.status,
+                    note: params.note,
+                    now,
+                },
+                reverse_sync.as_ref(),
+            )?;
             let active_listeners = self.active_listeners();
             let awareness = self.take_caller_awareness_locked(
                 &mut **store,
@@ -45,12 +49,17 @@ impl BrokerService {
                 &active_listeners,
                 true,
             )?;
-            (message, awareness)
+            (stored_ack, awareness)
         };
         self.hub.notify_delivery(&caller_session);
+        if stored_ack.reverse_outbox.is_some() {
+            self.notify_federation_outbox();
+        }
 
         Ok(CommandEnvelope::with_awareness(
-            AckMessageResponse { message },
+            AckMessageResponse {
+                message: stored_ack.message,
+            },
             awareness,
         ))
     }

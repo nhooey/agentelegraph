@@ -6,12 +6,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    AckStatus, DomainError, EnvelopeId, FederationOutboxEntry, MessageId, MessageRecord, NodeId,
-    OutboxId, SessionId,
+    AckStatus, DeliveryState, DomainError, EnvelopeId, FederationOutboxEntry, MessageId,
+    MessageRecord, NodeId, OutboxId, SessionId, TimestampMs,
 };
 pub use crate::core::{
-    CallerAwareness, CommandEnvelope, FederationEnvelopeKind, MAX_MESSAGE_METADATA_ENTRIES,
-    MAX_MESSAGE_METADATA_KEY_BYTES, MAX_MESSAGE_METADATA_TOTAL_BYTES,
+    CallerAwareness, CommandEnvelope, FederationAckPayload, FederationDeliveryReceiptPayload,
+    FederationEnvelopeKind, FederationRevokeAction, FederationRevokePayload,
+    MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES, MAX_MESSAGE_METADATA_TOTAL_BYTES,
     MAX_MESSAGE_METADATA_VALUE_BYTES, Query, QueryResponse, validate_message_metadata,
 };
 pub use crate::protocol::mcp::{
@@ -312,9 +313,9 @@ pub struct FederationMessagePayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FederationEnvelopePayload {
     Message(FederationMessagePayload),
-    DeliveryReceipt(serde_json::Value),
-    Ack(serde_json::Value),
-    Revoke(serde_json::Value),
+    DeliveryReceipt(FederationDeliveryReceiptPayload),
+    Ack(FederationAckPayload),
+    Revoke(FederationRevokePayload),
 }
 
 /// Version-stable federation envelope exchanged over `POST /federation/ingest`
@@ -354,6 +355,73 @@ impl FederationEnvelope {
         })
     }
 
+    /// Constructs a `delivery_receipt` federation envelope from a typed
+    /// [`FederationDeliveryReceiptPayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if serializing `payload` fails.
+    pub fn for_delivery_receipt(
+        envelope_id: EnvelopeId,
+        origin_node: NodeId,
+        target_node: NodeId,
+        origin_message_id: Option<MessageId>,
+        payload: &FederationDeliveryReceiptPayload,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            envelope_id,
+            origin_node,
+            target_node,
+            origin_message_id,
+            kind: FederationEnvelopeKind::DeliveryReceipt,
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
+    /// Constructs an `ack` federation envelope from a typed [`FederationAckPayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if serializing `payload` fails.
+    pub fn for_ack(
+        envelope_id: EnvelopeId,
+        origin_node: NodeId,
+        target_node: NodeId,
+        origin_message_id: Option<MessageId>,
+        payload: &FederationAckPayload,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            envelope_id,
+            origin_node,
+            target_node,
+            origin_message_id,
+            kind: FederationEnvelopeKind::Ack,
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
+    /// Constructs a `revoke` federation envelope from a typed [`FederationRevokePayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if serializing `payload` fails.
+    pub fn for_revoke(
+        envelope_id: EnvelopeId,
+        origin_node: NodeId,
+        target_node: NodeId,
+        origin_message_id: Option<MessageId>,
+        payload: &FederationRevokePayload,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            envelope_id,
+            origin_node,
+            target_node,
+            origin_message_id,
+            kind: FederationEnvelopeKind::Revoke,
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
     /// Reconstructs a wire [`FederationEnvelope`] from a stored [`FederationOutboxEntry`].
     ///
     /// # Errors
@@ -375,20 +443,25 @@ impl FederationEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns a `serde_json::Error` when a `message` payload does not match
-    /// [`FederationMessagePayload`].
+    /// Returns a `serde_json::Error` when `self.payload` does not match the typed schema for
+    /// `self.kind`.
     pub fn decode_payload(&self) -> Result<FederationEnvelopePayload, serde_json::Error> {
         match self.kind {
             FederationEnvelopeKind::Message => {
                 serde_json::from_value::<FederationMessagePayload>(self.payload.clone())
                     .map(FederationEnvelopePayload::Message)
             }
-            FederationEnvelopeKind::DeliveryReceipt => Ok(
-                FederationEnvelopePayload::DeliveryReceipt(self.payload.clone()),
-            ),
-            FederationEnvelopeKind::Ack => Ok(FederationEnvelopePayload::Ack(self.payload.clone())),
+            FederationEnvelopeKind::DeliveryReceipt => {
+                serde_json::from_value::<FederationDeliveryReceiptPayload>(self.payload.clone())
+                    .map(FederationEnvelopePayload::DeliveryReceipt)
+            }
+            FederationEnvelopeKind::Ack => {
+                serde_json::from_value::<FederationAckPayload>(self.payload.clone())
+                    .map(FederationEnvelopePayload::Ack)
+            }
             FederationEnvelopeKind::Revoke => {
-                Ok(FederationEnvelopePayload::Revoke(self.payload.clone()))
+                serde_json::from_value::<FederationRevokePayload>(self.payload.clone())
+                    .map(FederationEnvelopePayload::Revoke)
             }
         }
     }
@@ -417,8 +490,8 @@ impl From<FederationEnvelope> for IngestRequest {
     }
 }
 
-/// Response payload for `POST /federation/ingest` (`200 OK` for local destination ingest,
-/// `202 Accepted` for relay custody).
+/// Response payload for `POST /federation/ingest` (`200 OK` for local destination ingest or
+/// relay-cancelled revoke, `202 Accepted` for relay custody).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestResponse {
@@ -427,10 +500,16 @@ pub struct IngestResponse {
     pub deduplicated: bool,
     #[serde(default)]
     pub remote_message_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<DeliveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<TimestampMs>,
 }
 
 impl IngestResponse {
-    /// Builds a `200 OK` local destination ingest response.
+    /// Builds a `200 OK` local destination ingest response for a message.
     #[must_use]
     pub const fn accepted_local(remote_message_id: MessageId, deduplicated: bool) -> Self {
         Self {
@@ -438,6 +517,64 @@ impl IngestResponse {
             relayed: false,
             deduplicated,
             remote_message_id: Some(remote_message_id),
+            revoked: None,
+            state: None,
+            delivered_at: None,
+        }
+    }
+
+    /// Builds a `200 OK` local ingest response for a control envelope (`delivery_receipt`, `ack`,
+    /// or idempotent unknown `revoke`).
+    #[must_use]
+    pub const fn accepted_control(
+        remote_message_id: Option<MessageId>,
+        deduplicated: bool,
+    ) -> Self {
+        Self {
+            accepted: true,
+            relayed: false,
+            deduplicated,
+            remote_message_id,
+            revoked: None,
+            state: None,
+            delivered_at: None,
+        }
+    }
+
+    /// Builds a `200 OK` response confirming that a `revoke` tombstone succeeded (either on the
+    /// destination or by cancelling a still-buffered message on a relay).
+    #[must_use]
+    pub const fn revoked_confirmed(
+        remote_message_id: Option<MessageId>,
+        deduplicated: bool,
+    ) -> Self {
+        Self {
+            accepted: true,
+            relayed: false,
+            deduplicated,
+            remote_message_id,
+            revoked: Some(true),
+            state: Some(DeliveryState::Revoked),
+            delivered_at: None,
+        }
+    }
+
+    /// Builds a `200 OK` response reporting that a `revoke` tombstone lost a race against
+    /// recipient delivery, returning the honest `delivered` state and timestamp so the origin
+    /// reconciles without data loss.
+    #[must_use]
+    pub const fn revoke_raced_delivered(
+        remote_message_id: Option<MessageId>,
+        delivered_at: TimestampMs,
+    ) -> Self {
+        Self {
+            accepted: true,
+            relayed: false,
+            deduplicated: false,
+            remote_message_id,
+            revoked: Some(false),
+            state: Some(DeliveryState::Delivered),
+            delivered_at: Some(delivered_at),
         }
     }
 
@@ -449,6 +586,9 @@ impl IngestResponse {
             relayed: true,
             deduplicated,
             remote_message_id: None,
+            revoked: None,
+            state: None,
+            delivered_at: None,
         }
     }
 }
@@ -991,6 +1131,123 @@ mod tests {
                 "to_session": "agnes",
                 "body": "Hello",
                 "extra": true
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn federation_control_envelope_dtos_and_ingest_responses_round_trip() {
+        use crate::core::TimestampMs;
+
+        let now = TimestampMs::new(1_700_000_000_000).unwrap();
+        let orig_env = EnvelopeId::from_timestamp_and_counter(now, 1).unwrap();
+        let receipt_env_id = EnvelopeId::from_timestamp_and_counter(now, 2).unwrap();
+        let ack_env_id = EnvelopeId::from_timestamp_and_counter(now, 3).unwrap();
+        let revoke_env_id = EnvelopeId::from_timestamp_and_counter(now, 4).unwrap();
+
+        let receipt = FederationDeliveryReceiptPayload {
+            original_envelope_id: orig_env.clone(),
+            delivered_at: TimestampMs::new(1_700_000_001_000).unwrap(),
+        };
+        let receipt_env = FederationEnvelope::for_delivery_receipt(
+            receipt_env_id,
+            NodeId::parse("laptop-2").unwrap(),
+            NodeId::parse("laptop-1").unwrap(),
+            Some(MessageId::new(10).unwrap()),
+            &receipt,
+        )
+        .unwrap();
+        assert_eq!(
+            receipt_env.decode_payload().unwrap(),
+            FederationEnvelopePayload::DeliveryReceipt(receipt)
+        );
+
+        let ack = FederationAckPayload {
+            original_envelope_id: orig_env.clone(),
+            ack_status: AckStatus::Finished,
+            ack_note: Some("verified".to_owned()),
+            updated_at: TimestampMs::new(1_700_000_002_000).unwrap(),
+            delivered_at: Some(TimestampMs::new(1_700_000_001_000).unwrap()),
+        };
+        let ack_env = FederationEnvelope::for_ack(
+            ack_env_id,
+            NodeId::parse("laptop-2").unwrap(),
+            NodeId::parse("laptop-1").unwrap(),
+            Some(MessageId::new(10).unwrap()),
+            &ack,
+        )
+        .unwrap();
+        assert_eq!(
+            ack_env.decode_payload().unwrap(),
+            FederationEnvelopePayload::Ack(ack)
+        );
+
+        let revoke = FederationRevokePayload {
+            original_envelope_id: orig_env,
+            revoked_at: TimestampMs::new(1_700_000_003_000).unwrap(),
+            action: FederationRevokeAction::Confirm,
+        };
+        let revoke_env = FederationEnvelope::for_revoke(
+            revoke_env_id,
+            NodeId::parse("laptop-2").unwrap(),
+            NodeId::parse("laptop-1").unwrap(),
+            Some(MessageId::new(10).unwrap()),
+            &revoke,
+        )
+        .unwrap();
+        assert_eq!(
+            revoke_env.decode_payload().unwrap(),
+            FederationEnvelopePayload::Revoke(revoke)
+        );
+
+        let confirmed = IngestResponse::revoked_confirmed(Some(MessageId::new(10).unwrap()), false);
+        assert_eq!(
+            serde_json::to_value(&confirmed).unwrap(),
+            serde_json::json!({
+                "accepted": true,
+                "relayed": false,
+                "deduplicated": false,
+                "remote_message_id": 10,
+                "revoked": true,
+                "state": "revoked"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<IngestResponse>(serde_json::to_value(&confirmed).unwrap())
+                .unwrap(),
+            confirmed
+        );
+
+        let raced = IngestResponse::revoke_raced_delivered(
+            Some(MessageId::new(10).unwrap()),
+            TimestampMs::new(1_700_000_001_000).unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_value(&raced).unwrap(),
+            serde_json::json!({
+                "accepted": true,
+                "relayed": false,
+                "deduplicated": false,
+                "remote_message_id": 10,
+                "revoked": false,
+                "state": "delivered",
+                "delivered_at": 1_700_000_001_000_i64
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<IngestResponse>(serde_json::to_value(&raced).unwrap())
+                .unwrap(),
+            raced
+        );
+
+        // Unknown fields on strict control payloads must be rejected.
+        assert!(
+            serde_json::from_value::<FederationRevokePayload>(serde_json::json!({
+                "original_envelope_id": "0194f000-0000-7000-8000-000000000001",
+                "revoked_at": 1_700_000_003_000_i64,
+                "action": "request",
+                "extra": 1
             }))
             .is_err()
         );
