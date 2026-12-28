@@ -654,6 +654,9 @@ impl BrokerService {
             _ => ReplyWaitOutcome::NotRequested,
         };
 
+        let cancelled = matches!(reply_outcome, ReplyWaitOutcome::Cancelled)
+            || cancel.is_cancelled()
+            || self.shutdown_token.is_cancelled();
         let (reply, reply_timed_out, rendered) = match reply_outcome {
             ReplyWaitOutcome::NotRequested => (None, false, outbound_rendered),
             ReplyWaitOutcome::TimedOut => (None, true, outbound_rendered),
@@ -686,26 +689,24 @@ impl BrokerService {
         };
 
         let awareness_now = self.clock.now_ms()?;
-        let must_refresh_status = !deduplicated
-            && message.status.is_pending()
-            && (had_matching_waiter || woke_reply || woke_general || wait_reply_duration.is_some());
-        let (message, awareness) = if must_refresh_status || self.awareness_enabled() {
+        let (message, awareness) = if cancelled {
+            (message, None)
+        } else {
             let active_listeners = self.active_listeners();
-            let store = self.store.lock().await;
+            let mut store = self.store.lock().await;
             let refreshed = if !deduplicated && message.status.is_pending() {
                 store.get_message(&message.from_session, message.id)?
             } else {
                 message
             };
-            let awareness = self.compute_caller_awareness_locked(
-                &**store,
+            let awareness = self.take_caller_awareness_locked(
+                &mut **store,
                 &refreshed.from_session,
                 awareness_now,
                 &active_listeners,
+                true,
             )?;
             (refreshed, awareness)
-        } else {
-            (message, None)
         };
         let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
 
@@ -791,11 +792,12 @@ impl BrokerService {
             check_recipient_count_guard(&matched_ids, min_recipients, max_recipients)?;
 
             if dry_run {
-                let awareness = self.compute_caller_awareness_locked(
-                    &**store,
+                let awareness = self.take_caller_awareness_locked(
+                    &mut **store,
                     &from_session,
                     now,
                     &active_listeners,
+                    true,
                 )?;
                 (matched_ids, Vec::new(), awareness)
             } else {
@@ -893,11 +895,8 @@ impl BrokerService {
 
         let mut deliveries = Vec::with_capacity(enqueued.len());
         let mut pending_handoffs = Vec::new();
-        let mut refresh_indices = Vec::new();
         let mut warnings = Vec::new();
-        for (idx, (message, recipient_last_seen_at, initial_status, handoff)) in
-            enqueued.into_iter().enumerate()
-        {
+        for (message, recipient_last_seen_at, initial_status, handoff) in enqueued {
             let had_matching_waiter = handoff.is_some();
             let had_waiter = self.hub.has_active_waiter(&message.to_session);
             let woke_reply = self.hub.notify_reply_waiters(
@@ -914,9 +913,6 @@ impl BrokerService {
                 && (woke_reply || woke_general)
             {
                 pending_handoffs.push(pending_handoff);
-            }
-            if had_matching_waiter || woke_reply || woke_general {
-                refresh_indices.push(idx);
             }
             let push_outcome = if woke_reply {
                 PushOutcome::NoSubscriber
@@ -966,29 +962,26 @@ impl BrokerService {
             }
         }
 
+        let cancelled = cancel.is_cancelled() || self.shutdown_token.is_cancelled();
         let awareness_now = self.clock.now_ms()?;
-        let must_refresh_any = refresh_indices.iter().any(|&idx| {
-            deliveries
-                .get(idx)
-                .is_some_and(|delivery| delivery.message.status.is_pending())
-        });
-        let awareness = if must_refresh_any || self.awareness_enabled() {
+        let awareness = if cancelled {
+            None
+        } else {
             let active_listeners = self.active_listeners();
-            let store = self.store.lock().await;
+            let mut store = self.store.lock().await;
             for delivery in &mut deliveries {
                 if delivery.message.status.is_pending() {
                     let refreshed = store.get_message(&from_session, delivery.message.id)?;
                     delivery.message = SentMessageSummary::from(refreshed);
                 }
             }
-            self.compute_caller_awareness_locked(
-                &**store,
+            self.take_caller_awareness_locked(
+                &mut **store,
                 &from_session,
                 awareness_now,
                 &active_listeners,
+                true,
             )?
-        } else {
-            None
         };
         let rendered = echo_rendered.then(|| {
             let items: Vec<MultiRecipientItem<'_>> = deliveries
@@ -1057,11 +1050,12 @@ impl BrokerService {
             let mut store = self.store.lock().await;
             let message = store.revoke_message(&from_session, message_id, now)?;
             let active_listeners = self.active_listeners();
-            let awareness = self.compute_caller_awareness_locked(
-                &**store,
+            let awareness = self.take_caller_awareness_locked(
+                &mut **store,
                 &from_session,
                 now,
                 &active_listeners,
+                true,
             )?;
             let echo_rendered = store
                 .get_session(&from_session)?

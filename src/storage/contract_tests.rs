@@ -80,6 +80,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_revoke_message(make_store);
     contract_claim_due_unread_alerts_parity(make_store);
     contract_claim_and_enqueue_due_alerts_parity(make_store);
+    contract_closed_loop_unread_resolution_parity(make_store);
     contract_prune_expired(make_store);
     contract_mcp_sessions_round_trip(make_store);
     contract_session_epoch_and_activity_refresh(make_store);
@@ -3658,6 +3659,455 @@ fn contract_session_epoch_and_activity_refresh<S: BrokerStore>(make_store: fn() 
         .collect();
     assert!(active_ids.contains(&"sender".to_owned()));
     assert!(active_ids.contains(&"receiver".to_owned()));
+}
+
+fn contract_closed_loop_unread_resolution_parity<S: BrokerStore>(make_store: fn() -> S) {
+    use crate::core::{ResolvedOutboundState, ResolvedOutboundSummary};
+
+    let mut store = make_store();
+    store
+        .register(register_input("alice", Harness::Codex, "sec-a", 1_000, 300))
+        .unwrap();
+    store
+        .register(register_input(
+            "bob",
+            Harness::ClaudeCode,
+            "sec-b",
+            1_000,
+            300,
+        ))
+        .unwrap();
+    store
+        .register(RegisterInput {
+            mode: RegisterMode::SendOnly,
+            ..register_input("send-only", Harness::Codex, "sec-s", 1_000, 300)
+        })
+        .unwrap();
+
+    // 1. Silently delivered and silently revoked messages (never surfaced) emit zero resolutions.
+    let silent_delivered = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("silent".to_owned()),
+            idempotency_key: None,
+            body: "silent read".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(10_000),
+        })
+        .unwrap()
+        .message;
+    let silent_revoked = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "silent revoke".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(11_000),
+        })
+        .unwrap()
+        .message;
+    store
+        .revoke_message(&sid("alice"), silent_revoked.id, ts(12_000))
+        .unwrap();
+    store
+        .drain_unread(&sid("bob"), ts(13_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+
+    // Marking already-delivered / already-revoked / foreign-owned / unknown IDs is a no-op.
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(
+                &sid("alice"),
+                &[
+                    silent_delivered.id,
+                    silent_revoked.id,
+                    MessageId::new(999_999).unwrap()
+                ],
+                ts(14_000),
+            )
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("alice"), ts(15_000))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Footer-surfaced pending messages: idempotent mark, ownership guard, deterministic order.
+    let m_read = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("thread-1".to_owned()),
+            idempotency_key: None,
+            body: "surfaced read".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(20_000),
+        })
+        .unwrap()
+        .message;
+    let m_revoked = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "surfaced revoke".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(21_000),
+        })
+        .unwrap()
+        .message;
+    let m_still_pending = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "still pending".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(22_000),
+        })
+        .unwrap()
+        .message;
+
+    // Non-owner cannot mark alice's messages.
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(&sid("bob"), &[m_read.id, m_revoked.id], ts(25_000))
+            .unwrap(),
+        0
+    );
+    // Owner marks with duplicate IDs -> deduplicated count and idempotent timestamp.
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(
+                &sid("alice"),
+                &[m_read.id, m_read.id, m_revoked.id],
+                ts(30_000),
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(&sid("alice"), &[m_read.id, m_revoked.id], ts(40_000))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), m_read.id)
+            .unwrap()
+            .unread_surfaced_at,
+        Some(ts(30_000))
+    );
+
+    // Still pending -> zero resolutions yet.
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("alice"), ts(41_000))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Revoke m_revoked, drain m_read (and m_still_pending which wasn't surfaced!).
+    store
+        .revoke_message(&sid("alice"), m_revoked.id, ts(45_000))
+        .unwrap();
+    store
+        .drain_unread(&sid("bob"), ts(122_500), RedeliveryPolicy::DISABLED)
+        .unwrap();
+
+    // Read-only `query` reflects unread_surfaced_at without consuming unread_resolved_notified_at.
+    let alice_id = sid("alice");
+    let query_ctx = StorageQueryContext::new(ts(123_000), 300).with_caller(Some(&alice_id));
+    let QueryResponse::Messages(rows) = store
+        .query(
+            &Query {
+                sort: Some(QuerySort::IdAsc),
+                ..Query::messages(MessageFilter {
+                    from_session: Some("alice".to_owned()),
+                    ..MessageFilter::default()
+                })
+            },
+            &query_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected Messages response");
+    };
+    let read_row = rows.iter().find(|r| r.id == m_read.id).unwrap();
+    assert_eq!(read_row.unread_surfaced_at, Some(ts(30_000)));
+    assert_eq!(read_row.unread_resolved_notified_at, None);
+    let unsurfaced_row = rows.iter().find(|r| r.id == m_still_pending.id).unwrap();
+    assert_eq!(unsurfaced_row.unread_surfaced_at, None);
+
+    // Atomic one-time resolution claim returns m_read (after 102s) and m_revoked in id ASC order.
+    let claimed = store
+        .claim_resolved_outbound_unreads(&sid("alice"), ts(125_000))
+        .unwrap();
+    assert_eq!(
+        claimed,
+        vec![
+            ResolvedOutboundSummary {
+                message_id: m_read.id,
+                to_session: sid("bob"),
+                thread_id: Some("thread-1".to_owned()),
+                state: ResolvedOutboundState::Delivered,
+                waited_seconds: Some(102),
+            },
+            ResolvedOutboundSummary {
+                message_id: m_revoked.id,
+                to_session: sid("bob"),
+                thread_id: None,
+                state: ResolvedOutboundState::Revoked,
+                waited_seconds: None,
+            },
+        ]
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), m_read.id)
+            .unwrap()
+            .unread_resolved_notified_at,
+        Some(ts(125_000))
+    );
+    // Second claim is strictly empty.
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("alice"), ts(126_000))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. `claim_and_enqueue_due_alerts`: enqueued UnreadTimeout marks surfaced; suppressed does not;
+    //    AckExpiry does not.
+    let m_alerted = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("alerted".to_owned()),
+            idempotency_key: None,
+            body: "will alert".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(150_000)),
+            now: ts(130_000),
+        })
+        .unwrap()
+        .message;
+    let m_suppressed = store
+        .send_message(SendMessageInput {
+            from_session: sid("send-only"),
+            to_session: sid("bob"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "suppressed sender".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: Some(ts(150_000)),
+            now: ts(130_000),
+        })
+        .unwrap()
+        .message;
+
+    let listeners = BTreeSet::new();
+    let sweep = store
+        .claim_and_enqueue_due_alerts(
+            AlertSweepKind::UnreadTimeout,
+            &AlertSweepContext {
+                now: ts(160_000),
+                limit: 10,
+                session_ttl_seconds: 300,
+                active_listeners: &listeners,
+            },
+        )
+        .unwrap();
+    assert_eq!(sweep.enqueued.len(), 1);
+    assert_eq!(sweep.suppressed.len(), 1);
+    assert_eq!(
+        store
+            .get_message(&sid("alice"), m_alerted.id)
+            .unwrap()
+            .unread_surfaced_at,
+        Some(ts(160_000))
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("send-only"), m_suppressed.id)
+            .unwrap()
+            .unread_surfaced_at,
+        None
+    );
+
+    store
+        .drain_unread(&sid("bob"), ts(190_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    let alerted_res = store
+        .claim_resolved_outbound_unreads(&sid("alice"), ts(195_000))
+        .unwrap();
+    assert_eq!(
+        alerted_res,
+        vec![ResolvedOutboundSummary {
+            message_id: m_alerted.id,
+            to_session: sid("bob"),
+            thread_id: Some("alerted".to_owned()),
+            state: ResolvedOutboundState::Delivered,
+            waited_seconds: Some(60),
+        }]
+    );
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("send-only"), ts(195_000))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. `redeliver_on_ack_timeout` interaction preserves exact-once invariants in both
+    //    claimed-before-redelivery and claimed-after-redelivery orderings.
+    let redeliver_policy = RedeliveryPolicy {
+        redeliver_on_ack_timeout: true,
+        max_delivery_attempts: 3,
+    };
+    let m_redeliv_claimed = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("lease-1".to_owned()),
+            idempotency_key: None,
+            body: "lease claimed first".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(200_000),
+        })
+        .unwrap()
+        .message;
+    let m_redeliv_unclaimed = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("lease-2".to_owned()),
+            idempotency_key: None,
+            body: "lease claimed after redelivery".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(200_000),
+        })
+        .unwrap()
+        .message;
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(
+                &sid("alice"),
+                &[m_redeliv_claimed.id, m_redeliv_unclaimed.id],
+                ts(205_000),
+            )
+            .unwrap(),
+        2
+    );
+
+    // Deliver m_redeliv_claimed + m_redeliv_unclaimed at t=210_000 (lease expires at 220_000).
+    let d1 = store
+        .drain_unread(&sid("bob"), ts(210_000), redeliver_policy)
+        .unwrap();
+    assert_eq!(d1.len(), 2);
+
+    // Claim resolution for both at t=212_000, then let lease expire and redeliver at t=225_000.
+    let first_claim = store
+        .claim_resolved_outbound_unreads(&sid("alice"), ts(212_000))
+        .unwrap();
+    assert_eq!(first_claim.len(), 2);
+    assert_eq!(first_claim[0].waited_seconds, Some(10));
+
+    let d2 = store
+        .drain_unread(&sid("bob"), ts(225_000), redeliver_policy)
+        .unwrap();
+    assert_eq!(d2.len(), 2);
+    assert_eq!(d2[0].delivery_attempts, 2);
+    // Already notified -> redelivery must NOT re-emit `✅ Read`.
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("alice"), ts(226_000))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Second redelivery scenario: never claimed before redelivery -> claims once after redelivery
+    // with the updated delivery timestamp and zero duplicates afterwards.
+    let m_late_claim = store
+        .send_message(SendMessageInput {
+            from_session: sid("alice"),
+            to_session: sid("bob"),
+            thread_id: Some("lease-late".to_owned()),
+            idempotency_key: None,
+            body: "claimed after redelivery".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(10),
+            unread_alert_at: None,
+            now: ts(230_000),
+        })
+        .unwrap()
+        .message;
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(&sid("alice"), &[m_late_claim.id], ts(232_000))
+            .unwrap(),
+        1
+    );
+    store
+        .drain_unread(&sid("bob"), ts(235_000), redeliver_policy)
+        .unwrap();
+    // Redeliver at t=250_000 (lease expired at 245_000) before sender ever checked.
+    store
+        .drain_unread(&sid("bob"), ts(250_000), redeliver_policy)
+        .unwrap();
+    let late_claimed = store
+        .claim_resolved_outbound_unreads(&sid("alice"), ts(251_000))
+        .unwrap();
+    assert_eq!(
+        late_claimed,
+        vec![ResolvedOutboundSummary {
+            message_id: m_late_claim.id,
+            to_session: sid("bob"),
+            thread_id: Some("lease-late".to_owned()),
+            state: ResolvedOutboundState::Delivered,
+            waited_seconds: Some(20),
+        }]
+    );
+    assert!(
+        store
+            .claim_resolved_outbound_unreads(&sid("alice"), ts(252_000))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn make_in_memory_store() -> InMemoryStore {

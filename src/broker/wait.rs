@@ -262,7 +262,7 @@ impl BrokerService {
                     let vendor = params.vendor.unwrap_or_default();
                     let workspace = params.workspace.unwrap_or_default();
                     let reg = self
-                        .register_with_mcp_session(
+                        .register_with_awareness_mode(
                             RegisterParams {
                                 session_id: params.session_id,
                                 vendor,
@@ -277,6 +277,7 @@ impl BrokerService {
                             None,
                             peer,
                             mcp_session_id,
+                            false,
                         )
                         .await?
                         .data;
@@ -315,7 +316,7 @@ impl BrokerService {
                         let vendor = params.vendor.unwrap_or_default();
                         let workspace = params.workspace.unwrap_or_default();
                         let reg = self
-                            .register_with_mcp_session(
+                            .register_with_awareness_mode(
                                 RegisterParams {
                                     session_id: Some(missing.as_str().to_owned()),
                                     vendor,
@@ -330,6 +331,7 @@ impl BrokerService {
                                 None,
                                 peer,
                                 mcp_session_id,
+                                false,
                             )
                             .await?
                             .data;
@@ -454,7 +456,17 @@ impl BrokerService {
 
         drop(waiter);
         let finished_now = self.clock.now_ms()?;
-        let attach_awareness = matches!(outcome, WaitOutcome::Delivered(_) | WaitOutcome::TimedOut);
+        let awareness = match &outcome {
+            WaitOutcome::Delivered(_) => {
+                self.take_caller_awareness(&session_id, finished_now, true)
+                    .await?
+            }
+            WaitOutcome::TimedOut => {
+                self.compute_caller_awareness(&session_id, finished_now)
+                    .await?
+            }
+            WaitOutcome::Cancelled | WaitOutcome::BrokerRestarting => None,
+        };
         let mut response = outcome.into_response_with_body_mode(
             &self.display,
             echo_rendered,
@@ -462,12 +474,6 @@ impl BrokerService {
             auto_secret,
             finished_now,
         );
-        let awareness = if attach_awareness {
-            self.compute_caller_awareness(&session_id, finished_now)
-                .await?
-        } else {
-            None
-        };
         response.rendered = self.attach_awareness_footer(response.rendered, awareness.as_ref());
         Ok((
             session_id,

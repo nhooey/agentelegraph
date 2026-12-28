@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - in-broker-send-handoff-and-min-age-default
 touches:

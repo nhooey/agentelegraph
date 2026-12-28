@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - unread-awareness-and-handoff-goal
   - antigravity-hooks-top-level-naming
@@ -16,12 +16,6 @@ Eliminate false `0s ago` unread-outbound footers on `send` while keeping the age
 | `plugins/antigravity/hooks.json` wraps events under Claude-style top-level `"hooks"`, triggering an `agy plugin validate --strict` warning | `plugins/antigravity/hooks.json` declares a top-level `"agentelegraph"` hook group passing `agy plugin validate --strict` cleanly |
 
 **Scope:** UX reliability, broker/storage contract refinement, and plugin validation hygiene · Targets `nhooey/agentelegraph` broker, SQLite/in-memory stores (reserving migration `0016`), display IR, defaults/docs, and `plugins/antigravity/` · Fully independent of Plan 15.
-
-## Decisions needed
-
-| Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
-| --- | --- | --- | --- |
-| Active read-receipt notification when a full `⏳ ❯` unread-timeout alert is later read | Piggybacked one-time resolution in `caller_awareness` by default (zero extra LLM turns), with no active idle-wakeup push unless opted in later | `closed-loop-unread-resolution-tracking` | [Piggybacked versus active unread resolution delivery](_1-decisions.md#piggybacked-versus-active-unread-resolution-delivery) |
 
 ## Desired state
 
@@ -63,4 +57,4 @@ flowchart LR
 | 01 Unread awareness and handoff | Bounded `WakeupHub` delivery handoff, `display.outbound_unread_min_age_seconds: 30` default, migration `0016`, `resolved_outbound` DTO/IR, and `store_differential` parity | [01 Unread awareness and handoff](01%20Unread%20awareness%20and%20handoff/_0-overview.md) |
 | 02 Antigravity plugin strict validation | Top-level named `"agentelegraph"` hook group in `plugins/antigravity/hooks.json`, setup test parity, and strict validation | [01 Antigravity hooks top-level naming](02%20Antigravity%20plugin%20strict%20validation/01%20Antigravity%20hooks%20top-level%20naming.md) |
 
-- **Settled ADRs, reuse-ladder verification, and open decisions:** [`_1-decisions.md`](_1-decisions.md)
+- **Settled ADRs and reuse-ladder verification:** [`_1-decisions.md`](_1-decisions.md)

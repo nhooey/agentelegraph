@@ -38,11 +38,12 @@ impl BrokerService {
                 now,
             })?;
             let active_listeners = self.active_listeners();
-            let awareness = self.compute_caller_awareness_locked(
-                &**store,
+            let awareness = self.take_caller_awareness_locked(
+                &mut **store,
                 &caller_session,
                 now,
                 &active_listeners,
+                true,
             )?;
             (message, awareness)
         };

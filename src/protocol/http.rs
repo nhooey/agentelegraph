@@ -42,6 +42,11 @@ pub const HEADER_SESSION_SECRET: &str = "x-agentelegraph-session-secret";
 /// HTTP header carrying the operator admin token for `POST /waiters/cancel` with `all: true`.
 pub const HEADER_ADMIN_TOKEN: &str = "x-agentelegraph-admin-token";
 
+/// Internal HTTP header sent by `agentelegraph mcp-proxy` on transparent reconnect
+/// rebinding `query` / `register` JSON-RPC calls so the broker binds the session
+/// without consuming `resolved_outbound` or stamping `unread_surfaced_at`.
+pub const HEADER_INTERNAL_REBIND: &str = "x-agentelegraph-internal-rebind";
+
 /// Request payload for `POST /messages/{id}/status`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMessageStatusRequest {
@@ -526,6 +531,8 @@ mod tests {
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
                 ack_expiry_alert_sent_at: None,
+                unread_surfaced_at: None,
+                unread_resolved_notified_at: None,
             },
         };
         let status_json = serde_json::to_value(&status_resp).unwrap();
@@ -583,6 +590,7 @@ mod tests {
             pending_outbound_total: 1,
             pending_outbound_aged_total: None,
             pending_inbound_count: 3,
+            resolved_outbound: Vec::new(),
         };
         let aware_envelope = CommandEnvelope::with_awareness(payload, Some(awareness));
         let aware_json = serde_json::to_value(&aware_envelope).unwrap();

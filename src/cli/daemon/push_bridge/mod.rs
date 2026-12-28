@@ -28,9 +28,10 @@ use agentelegraph::client::mcp::McpHttpClient;
 use agentelegraph::client::{BrokerClient, DEFAULT_CLIENT_TIMEOUT};
 use agentelegraph::config::{FlagOverrides, load_from_environment};
 use agentelegraph::core::{
-    BROKER_SYSTEM_SESSION_ID, CardRenderContext, DisplayFormat, Query, QueryResponse,
-    RecipientStatus, RegisterMode, RenderTarget, SessionId, SessionQueryRow, SessionSelector,
-    build_broker_alert_card_parts, is_broker_alert_metadata, render_card,
+    BROKER_SYSTEM_SESSION_ID, CallerAwareness, CardRenderContext, DisplayFormat, Query,
+    QueryResponse, RecipientStatus, RegisterMode, RenderTarget, SessionId, SessionQueryRow,
+    SessionSelector, append_awareness_footer, build_broker_alert_card_parts,
+    is_broker_alert_metadata, render_card,
 };
 use agentelegraph::hooks::antigravity::{
     AntigravityConversationState, AntigravityHostRuntime, antigravity_app_data_dir_from_env,
@@ -728,7 +729,15 @@ pub fn format_bridge_payload(wait_result: &Value, display: &DisplayFormat) -> Op
     if cards.is_empty() {
         None
     } else {
-        Some(cards.join("\n\n"))
+        let joined = cards.join("\n\n");
+        let awareness = wait_result
+            .get("caller_awareness")
+            .and_then(|val| serde_json::from_value::<CallerAwareness>(val.clone()).ok());
+        Some(append_awareness_footer(
+            &joined,
+            awareness.as_ref(),
+            display,
+        ))
     }
 }
 

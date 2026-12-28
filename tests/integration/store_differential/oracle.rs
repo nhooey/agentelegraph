@@ -9,8 +9,8 @@ use agentelegraph::config::SqliteSynchronous;
 use agentelegraph::core::{
     AckMessageInput, AlertSweepKind, AlertSweepOutcome, DeliveryStatus, DomainError,
     MAX_HISTORY_LIMIT, MessageFilter, MessageHistoryQuery, MessageId, MessageRecord, Query,
-    QueryResponse, QueryView, RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId,
-    SessionSecret, SummaryGroupBy, TimestampMs,
+    QueryResponse, QueryView, RedeliveryPolicy, RegisterInput, ResolvedOutboundState,
+    SendMessageInput, SessionId, SessionSecret, SummaryGroupBy, TimestampMs,
 };
 use agentelegraph::storage::sqlite::SqliteStore;
 use agentelegraph::storage::{
@@ -105,6 +105,24 @@ impl BrokerStore for InMemorySqliteStore {
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError> {
         self.0.caller_awareness(request)
+    }
+
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        self.0
+            .mark_outbound_unread_surfaced(from_session, message_ids, now)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<agentelegraph::core::ResolvedOutboundSummary>, StorageError> {
+        self.0.claim_resolved_outbound_unreads(from_session, now)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -339,6 +357,25 @@ impl BrokerStore for TempSqliteStore {
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError> {
         self.inner().caller_awareness(request)
+    }
+
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        self.inner_mut()
+            .mark_outbound_unread_surfaced(from_session, message_ids, now)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<agentelegraph::core::ResolvedOutboundSummary>, StorageError> {
+        self.inner_mut()
+            .claim_resolved_outbound_unreads(from_session, now)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
@@ -1019,6 +1056,92 @@ fn apply_op<R: RestartableStore, C: RestartableStore>(
             compare_results("claim_due_ack_expiry_alerts", step, &ref_res, &cand_res)?;
             if let Ok(ref claimed) = ref_res {
                 assert_claimed_ack_expiry_alerts_invariants(step, now, *limit, claimed)?;
+            }
+        }
+        StoreOp::ClaimAndEnqueueDueAlerts {
+            kind,
+            limit,
+            session_ttl_seconds,
+            active_listener_mask,
+        } => {
+            let now = tracker.now();
+            let active_listeners = active_listeners_from_mask(*active_listener_mask);
+            let ctx = AlertSweepContext {
+                now,
+                limit: *limit,
+                session_ttl_seconds: *session_ttl_seconds,
+                active_listeners: &active_listeners,
+            };
+            let ref_res = reference.claim_and_enqueue_due_alerts(*kind, &ctx);
+            let cand_res = candidate.claim_and_enqueue_due_alerts(*kind, &ctx);
+            compare_results("claim_and_enqueue_due_alerts", step, &ref_res, &cand_res)?;
+            if let Ok(ref outcome) = ref_res {
+                for alert in &outcome.enqueued {
+                    tracker.record_message_id(alert.id);
+                }
+            }
+        }
+        StoreOp::MarkOutboundUnreadSurfaced { from_idx, targets } => {
+            let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
+            let ids: Vec<MessageId> = targets
+                .iter()
+                .map(|target| tracker.resolve_message_target(*target))
+                .collect();
+            let now = tracker.now();
+            let ref_res = reference.mark_outbound_unread_surfaced(&from_session, &ids, now);
+            let cand_res = candidate.mark_outbound_unread_surfaced(&from_session, &ids, now);
+            compare_results("mark_outbound_unread_surfaced", step, &ref_res, &cand_res)?;
+        }
+        StoreOp::ClaimResolvedOutboundUnreads { from_idx } => {
+            let from_session = parse_session_id(ALL_SESSIONS[*from_idx]);
+            let now = tracker.now();
+            let ref_res = reference.claim_resolved_outbound_unreads(&from_session, now);
+            let cand_res = candidate.claim_resolved_outbound_unreads(&from_session, now);
+            compare_results("claim_resolved_outbound_unreads", step, &ref_res, &cand_res)?;
+            if let Ok(ref resolved) = ref_res {
+                for pair in resolved.windows(2) {
+                    if pair[0].message_id >= pair[1].message_id {
+                        return Err(TestCaseError::fail(format!(
+                            "step {step} (claim_resolved_outbound_unreads): non-ascending IDs {:?} >= {:?}",
+                            pair[0].message_id, pair[1].message_id
+                        )));
+                    }
+                }
+                for item in resolved {
+                    match item.state {
+                        ResolvedOutboundState::Delivered => {
+                            if item.waited_seconds.is_none() {
+                                return Err(TestCaseError::fail(format!(
+                                    "step {step} (claim_resolved_outbound_unreads): delivered message {} missing waited_seconds",
+                                    item.message_id
+                                )));
+                            }
+                        }
+                        ResolvedOutboundState::Revoked => {
+                            if item.waited_seconds.is_some() {
+                                return Err(TestCaseError::fail(format!(
+                                    "step {step} (claim_resolved_outbound_unreads): revoked message {} must omit waited_seconds",
+                                    item.message_id
+                                )));
+                            }
+                        }
+                    }
+                }
+                if !resolved.is_empty() {
+                    let ref_again = reference.claim_resolved_outbound_unreads(&from_session, now);
+                    let cand_again = candidate.claim_resolved_outbound_unreads(&from_session, now);
+                    compare_results(
+                        "claim_resolved_outbound_unreads.redrain",
+                        step,
+                        &ref_again,
+                        &cand_again,
+                    )?;
+                    if !ref_again.as_ref().is_ok_and(Vec::is_empty) {
+                        return Err(TestCaseError::fail(format!(
+                            "step {step} (claim_resolved_outbound_unreads): immediate re-claim returned duplicates: {ref_again:?}"
+                        )));
+                    }
+                }
             }
         }
         StoreOp::PruneExpired { ttl_seconds } => {

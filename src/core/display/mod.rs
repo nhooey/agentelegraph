@@ -42,8 +42,8 @@ pub use self::alert::{
 };
 pub use self::awareness::{
     CallerAwarenessFooter, MAX_AWARENESS_THREAD_WIDTH, OutboundAwarenessItem,
-    OutboundAwarenessSection, append_awareness_footer, build_caller_awareness_footer,
-    format_caller_awareness_footer, render_caller_awareness_footer,
+    OutboundAwarenessSection, ResolvedOutboundAwarenessItem, append_awareness_footer,
+    build_caller_awareness_footer, format_caller_awareness_footer, render_caller_awareness_footer,
 };
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,

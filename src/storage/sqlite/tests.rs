@@ -2191,3 +2191,84 @@ fn sqlite_prune_expired_preserves_static_identities_and_their_message_history() 
     assert_eq!(dormant_msgs.len(), 1);
     assert_eq!(dormant_msgs[0].body, "keep for dormant-bot");
 }
+
+#[test]
+fn sqlite_migration_0015_to_0016_adds_unread_surfaced_columns_and_partial_index() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("upgrade_15_to_16.sqlite3");
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        for &(version, sql) in &MIGRATIONS[..15] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 100)",
+                params![version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (session_id, vendor, workspace, description, supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, session_secret, metadata_json, session_epoch)
+             VALUES ('legacy-15', 'codex', '/repo/15', NULL, 0, 'listen', 1000, 1000, 'sec-15', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (from_session, to_session, thread_id, body, metadata_json, delivery_state, created_at_ms, delivered_at_ms)
+             VALUES ('sender-15', 'legacy-15', 't15', 'pre-0016 message', '{}', 'pending', 1100, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let msg = store
+        .get_message(&sid("sender-15"), crate::core::MessageId::new(1).unwrap())
+        .unwrap();
+    assert_eq!(msg.body, "pre-0016 message");
+    assert_eq!(msg.unread_surfaced_at, None);
+    assert_eq!(msg.unread_resolved_notified_at, None);
+
+    let index_exists: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_pending_unread_resolutions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_exists, 1);
+
+    // Newly surfaced message resolves once across reopen.
+    assert_eq!(
+        store
+            .mark_outbound_unread_surfaced(&sid("sender-15"), &[msg.id], ts(2_000))
+            .unwrap(),
+        1
+    );
+    store
+        .drain_unread(&sid("legacy-15"), ts(5_000), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    drop(store);
+
+    let mut reopened = SqliteStore::open(&db_path, 5_000, SqliteSynchronous::Full).unwrap();
+    let resolved = reopened
+        .claim_resolved_outbound_unreads(&sid("sender-15"), ts(6_000))
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].message_id, msg.id);
+    assert_eq!(resolved[0].waited_seconds, Some(3));
+    assert!(
+        reopened
+            .claim_resolved_outbound_unreads(&sid("sender-15"), ts(7_000))
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -197,6 +197,8 @@ mod tests {
                 unread_alert_at: None,
                 unread_alert_sent_at: None,
                 ack_expiry_alert_sent_at: None,
+                unread_surfaced_at: None,
+                unread_resolved_notified_at: None,
             },
         };
         let rendered = format_message_status(&resp);

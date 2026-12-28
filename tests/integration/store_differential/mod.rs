@@ -131,6 +131,24 @@ impl BrokerStore for FaultyExitStore {
         self.0.caller_awareness(request)
     }
 
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        self.0
+            .mark_outbound_unread_surfaced(from_session, message_ids, now)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<agentelegraph::core::ResolvedOutboundSummary>, StorageError> {
+        self.0.claim_resolved_outbound_unreads(from_session, now)
+    }
+
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
         self.0.ack_message(input)
     }

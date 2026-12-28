@@ -24,6 +24,7 @@ use crate::client::mcp::unwrap_tool_call_result;
 use crate::config::load_shipped_defaults;
 use crate::core::{DisplayFormat, Harness, SessionId};
 use crate::hooks::state_store::{SessionCredentialRecord, harness_state_dir, load_credential};
+use crate::protocol::http::HEADER_INTERNAL_REBIND;
 use crate::util::now_unix_ms;
 use crate::util::sse::{decode_sse_json, sse_stream_from_response};
 use crate::util::xdg::{app_state_dir, read_non_empty_env};
@@ -924,6 +925,7 @@ impl ProxyRuntime {
         identity_secret: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<(), UpstreamFailure> {
+        let internal_rebind_headers = [(HEADER_INTERNAL_REBIND, "1")];
         let register_args = if let Some(args) = rebind_args {
             Some(args)
         } else if let (Some(sid), Some(secret)) = (identity_sid, identity_secret) {
@@ -947,7 +949,12 @@ impl ProxyRuntime {
             });
             let query_res = self
                 .transport
-                .post_jsonrpc(mcp_session_id, &query_payload, cancel)
+                .post_jsonrpc_with_headers(
+                    mcp_session_id,
+                    &query_payload,
+                    &internal_rebind_headers,
+                    cancel,
+                )
                 .await?;
             let tool_result = extract_successful_tool_result(query_res.envelope, "query")?;
             let mut guard = self.state.lock().await;
@@ -970,7 +977,12 @@ impl ProxyRuntime {
             });
             let reg_res = self
                 .transport
-                .post_jsonrpc(mcp_session_id, &reg_payload, cancel)
+                .post_jsonrpc_with_headers(
+                    mcp_session_id,
+                    &reg_payload,
+                    &internal_rebind_headers,
+                    cancel,
+                )
                 .await?;
             let tool_result = extract_successful_tool_result(reg_res.envelope, "register")?;
             self.state

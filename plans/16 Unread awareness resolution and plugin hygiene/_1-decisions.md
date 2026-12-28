@@ -38,8 +38,8 @@
 
 ## Piggybacked versus active unread resolution delivery
 
-- **Status:** Open (blocks `closed-loop-unread-resolution-tracking`).
-- **Recommended default:** Deliver `resolved_outbound` strictly via piggybacked `caller_awareness` (attached once to the sender's next broker response or `wait` wakeup and rendered in the footer as `✅ Read: #<id> → <peer> (after <duration>)` or `↩️ Revoked: #<id> → <peer>`), incurring zero extra LLM turns across all harnesses; defer any opt-in active push (`messages.notify_on_alerted_read`) until proven necessary in dogfooding.
+- **Decision:** Deliver `resolved_outbound` strictly via piggybacked `caller_awareness` (attached once to the sender's next broker response or `wait` wakeup and rendered in the footer as `✅ Read: #<id> → <peer> (after <duration>)` or `↩️ Revoked: #<id> → <peer>`), incurring zero extra LLM turns across all harnesses, with no active idle-wakeup push (`messages.notify_on_alerted_read`) unless explicitly opted into in a future plan.
+- **Drivers:** Closes every surfaced unread warning cleanly at zero token cost across all interactive harnesses without burning an extra LLM turn solely to acknowledge a read receipt.
 
 ### Alternatives Considered
 

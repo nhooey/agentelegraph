@@ -43,6 +43,12 @@ pub(super) struct AwarenessQueryPlans {
 }
 
 #[cfg(test)]
+pub(super) struct ResolutionQueryPlans {
+    pub(super) has_pending: Vec<String>,
+    pub(super) select_pending: Vec<String>,
+}
+
+#[cfg(test)]
 impl SqliteStore {
     fn explain_built_sql(
         &self,
@@ -100,6 +106,27 @@ impl SqliteStore {
             outbound_count: self.explain_built_sql(&out_count_sql, &out_count_vals)?,
             outbound_rows: self.explain_built_sql(&out_rows_sql, &out_rows_vals)?,
             inbound_count: self.explain_built_sql(&in_count_sql, &in_count_vals)?,
+        })
+    }
+
+    pub(super) fn explain_pending_unread_resolutions(
+        &self,
+        from_session: &crate::core::SessionId,
+    ) -> Result<ResolutionQueryPlans, StorageError> {
+        use rusqlite::params;
+
+        let explain_raw = |sql: &str| -> Result<Vec<String>, StorageError> {
+            let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = self.conn.prepare(&explain_sql)?;
+            let rows = stmt.query_map(params![from_session.as_str()], |row| {
+                row.get::<_, String>(3)
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+
+        Ok(ResolutionQueryPlans {
+            has_pending: explain_raw(super::messages::SQL_HAS_PENDING_UNREAD_RESOLUTIONS)?,
+            select_pending: explain_raw(super::messages::SQL_SELECT_PENDING_UNREAD_RESOLUTIONS)?,
         })
     }
 }

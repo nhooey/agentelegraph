@@ -10,7 +10,10 @@ pub use self::context::{
     CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, RawPendingOutbound,
     StorageQueryContext, age_cutoff_ms, max_age_cutoff_ms,
 };
-pub use self::envelope::{CallerAwareness, CommandEnvelope, PendingOutboundSummary};
+pub use self::envelope::{
+    CallerAwareness, CommandEnvelope, PendingOutboundSummary, ResolvedOutboundState,
+    ResolvedOutboundSummary,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -797,6 +800,10 @@ pub struct MessageQueryRow {
     pub unread_alert_sent_at: Option<TimestampMs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack_expiry_alert_sent_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_surfaced_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_resolved_notified_at: Option<TimestampMs>,
 }
 
 impl MessageQueryRow {
@@ -841,6 +848,8 @@ impl MessageQueryRow {
             unread_alert_at: msg.unread_alert_at,
             unread_alert_sent_at: msg.unread_alert_sent_at,
             ack_expiry_alert_sent_at: msg.ack_expiry_alert_sent_at,
+            unread_surfaced_at: msg.unread_surfaced_at,
+            unread_resolved_notified_at: msg.unread_resolved_notified_at,
         }
     }
 }

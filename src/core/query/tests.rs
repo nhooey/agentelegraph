@@ -196,6 +196,8 @@ fn query_and_response_round_trip_json_and_generate_schemas() {
         unread_alert_at: Some(ts(470_000)),
         unread_alert_sent_at: None,
         ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
     };
     let redacted = MessageQueryRow::from_record(
         &record,
@@ -354,6 +356,7 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
         pending_outbound_total: 2,
         pending_outbound_aged_total: None,
         pending_inbound_count: 1,
+        resolved_outbound: Vec::new(),
     };
     assert!(!awareness.is_empty());
 
@@ -390,11 +393,63 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
     );
 
     let decoded_enriched: CommandEnvelope<SamplePayload> =
-        serde_json::from_value(enriched_json).unwrap();
+        serde_json::from_value(enriched_json.clone()).unwrap();
     assert_eq!(decoded_enriched, enriched);
+    assert!(
+        enriched_json["caller_awareness"]
+            .get("resolved_outbound")
+            .is_none(),
+        "empty resolved_outbound must be omitted from JSON"
+    );
+
+    // CallerAwareness with ONLY resolved_outbound is non-empty and survives `with_awareness`.
+    let resolved_only = CallerAwareness {
+        resolved_outbound: vec![
+            ResolvedOutboundSummary {
+                message_id: MessageId::new(3023).unwrap(),
+                to_session: sid("github-config"),
+                thread_id: Some("sync".to_owned()),
+                state: ResolvedOutboundState::Delivered,
+                waited_seconds: Some(102),
+            },
+            ResolvedOutboundSummary {
+                message_id: MessageId::new(3024).unwrap(),
+                to_session: sid("peer-b"),
+                thread_id: None,
+                state: ResolvedOutboundState::Revoked,
+                waited_seconds: None,
+            },
+        ],
+        ..CallerAwareness::default()
+    };
+    assert!(!resolved_only.is_empty());
+    let resolved_env =
+        CommandEnvelope::with_awareness(SamplePayload { ok: true, count: 4 }, resolved_only);
+    let resolved_json = serde_json::to_value(&resolved_env).unwrap();
+    assert_eq!(
+        resolved_json["caller_awareness"]["resolved_outbound"][0]["state"],
+        "delivered"
+    );
+    assert_eq!(
+        resolved_json["caller_awareness"]["resolved_outbound"][0]["waited_seconds"],
+        102
+    );
+    assert_eq!(
+        resolved_json["caller_awareness"]["resolved_outbound"][1]["state"],
+        "revoked"
+    );
+    assert!(
+        resolved_json["caller_awareness"]["resolved_outbound"][1]
+            .get("waited_seconds")
+            .is_none()
+    );
+    let decoded_resolved: CommandEnvelope<SamplePayload> =
+        serde_json::from_value(resolved_json).unwrap();
+    assert_eq!(decoded_resolved, resolved_env);
 
     let _envelope_schema = schemars::schema_for!(CommandEnvelope<SamplePayload>);
     let _awareness_schema = schemars::schema_for!(CallerAwareness);
+    let _resolved_schema = schemars::schema_for!(ResolvedOutboundSummary);
 }
 
 #[test]
@@ -599,6 +654,8 @@ fn since_id_defaults_to_id_asc_rejects_incompatible_sorts_and_redacts_row_fields
         unread_alert_at: None,
         unread_alert_sent_at: None,
         ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
     };
     let redacted = MessageQueryRow::from_record(&record, ts(3_000), None, None, false);
     assert_eq!(redacted.body, None);

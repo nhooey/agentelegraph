@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::core::{
     AckMessageInput, AlertSweepKind, AlertSweepOutcome, BrokerState, DomainError,
     MessageHistoryQuery, MessageId, MessageRecord, PeerSummary, Query, QueryResponse,
-    RedeliveryPolicy, RegisterInput, SendMessageInput, SessionId, SessionRecord, SessionSecret,
-    TimestampMs,
+    RedeliveryPolicy, RegisterInput, ResolvedOutboundSummary, SendMessageInput, SessionId,
+    SessionRecord, SessionSecret, TimestampMs,
 };
 pub use crate::core::{
     CallerAwarenessOrder, CallerAwarenessRequest, RawCallerAwareness, RawPendingOutbound,
@@ -127,6 +127,28 @@ pub trait BrokerStore: Send {
         &self,
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError>;
+
+    /// Idempotently stamps `unread_surfaced_at = Some(now)` on still-`pending` outbound
+    /// messages owned by `from_session` whose `id` is in `message_ids` and whose
+    /// `unread_surfaced_at` is currently `None`.
+    ///
+    /// Returns the number of newly marked rows.
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError>;
+
+    /// Atomically selects all previously surfaced outbound messages sent by `from_session`
+    /// (`unread_surfaced_at IS NOT NULL`, `unread_resolved_notified_at IS NULL`) that have
+    /// reached `delivered` or `revoked`, ordered by `id ASC`, stamps
+    /// `unread_resolved_notified_at = Some(now)` on those rows, and returns their summaries.
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<ResolvedOutboundSummary>, StorageError>;
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError>;
 
@@ -309,6 +331,31 @@ impl BrokerStore for InMemoryStore {
         request: &CallerAwarenessRequest<'_>,
     ) -> Result<RawCallerAwareness, StorageError> {
         Ok(self.state.caller_awareness(request))
+    }
+
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        let outcome = self
+            .state
+            .mark_outbound_unread_surfaced(from_session, message_ids, now);
+        self.state = outcome.state;
+        Ok(outcome.marked_count)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<ResolvedOutboundSummary>, StorageError> {
+        let outcome = self
+            .state
+            .claim_resolved_outbound_unreads(from_session, now);
+        self.state = outcome.state;
+        Ok(outcome.resolved)
     }
 
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {

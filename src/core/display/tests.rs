@@ -46,6 +46,8 @@ fn sample_message(id: i64, from: &str, thread_id: Option<&str>, body: &str) -> M
         unread_alert_at: None,
         unread_alert_sent_at: None,
         ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
     }
 }
 
@@ -1876,6 +1878,7 @@ fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfa
         pending_outbound_total: 1,
         pending_outbound_aged_total: None,
         pending_inbound_count: 0,
+        resolved_outbound: Vec::new(),
     };
     let footer_ir = build_caller_awareness_footer(&awareness, &fmt).unwrap();
     let thread = footer_ir.outbound.as_ref().unwrap().items[0]
@@ -1966,4 +1969,46 @@ fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfa
     assert!(!detect_terminal_table_target(false, false).uses_color());
     assert!(!RenderTarget::Markdown.uses_color());
     assert!(!RenderTarget::Plain.uses_color());
+
+    // 5. tool_card appends resolved_outbound footer even when pending_outbound is empty
+    //    and outbound_unread_footer is disabled (e.g. after an `⏳ ❯` unread-timeout alert).
+    let outbound_disabled = DisplayFormat {
+        outbound_unread_footer: false,
+        ..fmt.clone()
+    };
+    let card_with_resolved = format_tool_result_card(
+        "send",
+        &json!({
+            "message": { "id": 60, "to_session": "peer-b" },
+            "caller_awareness": {
+                "pending_outbound": [],
+                "pending_outbound_total": 0,
+                "pending_inbound_count": 0,
+                "resolved_outbound": [
+                    {
+                        "message_id": 51,
+                        "to_session": "github-config",
+                        "thread_id": "\x1b[32mline1\nline2\x1b[0m",
+                        "state": "delivered",
+                        "waited_seconds": 102
+                    },
+                    {
+                        "message_id": 52,
+                        "to_session": "peer-c",
+                        "state": "revoked"
+                    }
+                ]
+            }
+        }),
+        &outbound_disabled,
+        RenderTarget::Plain,
+        1_700_000_000_000,
+    )
+    .unwrap();
+    assert!(
+        card_with_resolved.ends_with(
+            "\n\n✅ Read: #51 → github-config: line1 line2 (after 1m 42s) | ↩️ Revoked: #52 → peer-c"
+        ),
+        "unexpected rendered card: {card_with_resolved:?}"
+    );
 }

@@ -2,7 +2,9 @@
 //! piggybacked [`CallerAwareness`] footers.
 
 use crate::core::model::{MessageId, RecipientStatus, SessionId};
-use crate::core::query::{CallerAwareness, PendingOutboundSummary};
+use crate::core::query::{
+    CallerAwareness, PendingOutboundSummary, ResolvedOutboundState, ResolvedOutboundSummary,
+};
 use crate::util::ansi::strip_ansi;
 
 use super::format::{DisplayFormat, format_duration_seconds};
@@ -34,9 +36,21 @@ pub struct OutboundAwarenessSection {
     pub overflow_count: usize,
 }
 
+/// One previously surfaced unread outbound message that has since been delivered
+/// or revoked, projected for the caller awareness footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOutboundAwarenessItem {
+    pub message_id: MessageId,
+    pub to_session: SessionId,
+    pub thread_id: Option<String>,
+    pub state: ResolvedOutboundState,
+    pub waited_seconds: Option<u64>,
+}
+
 /// Pure structured IR for the compact caller awareness footer appended below `rendered`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerAwarenessFooter {
+    pub resolved: Vec<ResolvedOutboundAwarenessItem>,
     pub outbound: Option<OutboundAwarenessSection>,
     pub pending_inbound_count: Option<usize>,
 }
@@ -44,7 +58,12 @@ pub struct CallerAwarenessFooter {
 fn normalize_awareness_thread_id(thread_id: Option<&str>) -> Option<String> {
     let raw = thread_id?;
     let stripped = strip_ansi(raw);
-    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sanitized: String = stripped
+        .chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         None
     } else {
@@ -63,6 +82,20 @@ fn project_outbound_item(item: &PendingOutboundSummary) -> OutboundAwarenessItem
         recipient_status: item.recipient_status,
         age_seconds: item.age_seconds,
         unread_alert_in_seconds: item.unread_alert_in_seconds,
+    }
+}
+
+fn project_resolved_item(item: &ResolvedOutboundSummary) -> ResolvedOutboundAwarenessItem {
+    let waited_seconds = match item.state {
+        ResolvedOutboundState::Delivered => item.waited_seconds,
+        ResolvedOutboundState::Revoked => None,
+    };
+    ResolvedOutboundAwarenessItem {
+        message_id: item.message_id,
+        to_session: item.to_session.clone(),
+        thread_id: normalize_awareness_thread_id(item.thread_id.as_deref()),
+        state: item.state,
+        waited_seconds,
     }
 }
 
@@ -121,6 +154,10 @@ fn build_outbound_section(
 
 /// Builds a pure [`CallerAwarenessFooter`] IR from `awareness` and `fmt`, returning `None`
 /// when awareness is empty, disabled by config, or completely filtered out by min-age settings.
+///
+/// One-time `resolved_outbound` items always pass through regardless of `outbound_unread_footer`,
+/// `outbound_unread_min_age_seconds`, or `inbound_unread_footer` so previously surfaced warnings
+/// (including `⏳ ❯` unread-timeout alerts) still close cleanly.
 #[must_use]
 pub fn build_caller_awareness_footer(
     awareness: &CallerAwareness,
@@ -130,25 +167,53 @@ pub fn build_caller_awareness_footer(
         return None;
     }
 
+    let resolved: Vec<ResolvedOutboundAwarenessItem> = awareness
+        .resolved_outbound
+        .iter()
+        .map(project_resolved_item)
+        .collect();
     let outbound = build_outbound_section(awareness, fmt);
     let pending_inbound_count = (fmt.inbound_unread_footer && awareness.pending_inbound_count > 0)
         .then_some(awareness.pending_inbound_count);
 
-    if outbound.is_none() && pending_inbound_count.is_none() {
+    if resolved.is_empty() && outbound.is_none() && pending_inbound_count.is_none() {
         return None;
     }
 
     Some(CallerAwarenessFooter {
+        resolved,
         outbound,
         pending_inbound_count,
     })
 }
 
+fn format_awareness_target(
+    message_id: MessageId,
+    to_session: &SessionId,
+    thread_id: Option<&str>,
+) -> String {
+    match thread_id {
+        Some(thread) => format!("#{message_id} → {to_session}: {thread}"),
+        None => format!("#{message_id} → {to_session}"),
+    }
+}
+
+fn render_resolved_delivered_item(item: &ResolvedOutboundAwarenessItem) -> String {
+    let target =
+        format_awareness_target(item.message_id, &item.to_session, item.thread_id.as_deref());
+    match item.waited_seconds {
+        Some(waited) => format!("{target} (after {})", format_duration_seconds(waited)),
+        None => target,
+    }
+}
+
+fn render_resolved_revoked_item(item: &ResolvedOutboundAwarenessItem) -> String {
+    format_awareness_target(item.message_id, &item.to_session, item.thread_id.as_deref())
+}
+
 fn render_outbound_item(item: &OutboundAwarenessItem) -> String {
-    let target = match item.thread_id.as_deref() {
-        Some(thread) => format!("#{} → {}: {thread}", item.message_id, item.to_session),
-        None => format!("#{} → {}", item.message_id, item.to_session),
-    };
+    let target =
+        format_awareness_target(item.message_id, &item.to_session, item.thread_id.as_deref());
     let status = item.recipient_status.as_str();
     let age = format_duration_seconds(item.age_seconds);
     match item.unread_alert_in_seconds {
@@ -181,7 +246,26 @@ fn render_outbound_section(section: &OutboundAwarenessSection) -> String {
 /// Projects a [`CallerAwarenessFooter`] IR into a single compact footer line.
 #[must_use]
 pub fn render_caller_awareness_footer(footer: &CallerAwarenessFooter) -> String {
-    let mut segments = Vec::with_capacity(2);
+    let mut delivered_parts = Vec::new();
+    let mut revoked_parts = Vec::new();
+    for item in &footer.resolved {
+        match item.state {
+            ResolvedOutboundState::Delivered => {
+                delivered_parts.push(render_resolved_delivered_item(item));
+            }
+            ResolvedOutboundState::Revoked => {
+                revoked_parts.push(render_resolved_revoked_item(item));
+            }
+        }
+    }
+
+    let mut segments = Vec::with_capacity(4);
+    if !delivered_parts.is_empty() {
+        segments.push(format!("✅ Read: {}", delivered_parts.join(" · ")));
+    }
+    if !revoked_parts.is_empty() {
+        segments.push(format!("↩️ Revoked: {}", revoked_parts.join(" · ")));
+    }
     if let Some(outbound) = footer.outbound.as_ref() {
         segments.push(render_outbound_section(outbound));
     }
@@ -283,6 +367,7 @@ mod tests {
         assert_eq!(
             build_caller_awareness_footer(&populated, &outbound_off),
             Some(CallerAwarenessFooter {
+                resolved: Vec::new(),
                 outbound: None,
                 pending_inbound_count: Some(2),
             })
@@ -295,6 +380,7 @@ mod tests {
         assert_eq!(
             build_caller_awareness_footer(&populated, &inbound_off),
             Some(CallerAwarenessFooter {
+                resolved: Vec::new(),
                 outbound: Some(OutboundAwarenessSection {
                     total_count: 1,
                     items: vec![OutboundAwarenessItem {
@@ -379,6 +465,7 @@ mod tests {
         assert_eq!(
             build_caller_awareness_footer(&young_with_inbound, &fmt),
             Some(CallerAwarenessFooter {
+                resolved: Vec::new(),
                 outbound: None,
                 pending_inbound_count: Some(1),
             })
@@ -620,5 +707,146 @@ mod tests {
             append_awareness_footer("", Some(&inbound_only), &fmt),
             "📬 1 unread inbound waiting"
         );
+    }
+
+    #[test]
+    fn resolved_outbound_ir_and_rendering_handle_delivered_revoked_escaping_and_disabled_footers() {
+        let fmt = shipped_display_format();
+
+        // 1. Delivered + revoked items render even when pending_outbound is empty and BOTH
+        //    outbound/inbound footers are disabled (e.g. after an `⏳ ❯` unread-timeout alert).
+        let both_off = DisplayFormat {
+            outbound_unread_footer: false,
+            inbound_unread_footer: false,
+            ..fmt.clone()
+        };
+        let resolved_only = CallerAwareness {
+            resolved_outbound: vec![
+                ResolvedOutboundSummary {
+                    message_id: mid(3023),
+                    to_session: sid("github-config"),
+                    thread_id: Some("\x1b[31m  release\nplan  \x1b[0m".to_owned()),
+                    state: ResolvedOutboundState::Delivered,
+                    waited_seconds: Some(102),
+                },
+                ResolvedOutboundSummary {
+                    message_id: mid(3024),
+                    to_session: sid("peer-b"),
+                    thread_id: Some("   ".to_owned()),
+                    state: ResolvedOutboundState::Revoked,
+                    waited_seconds: Some(99), // ignored for revoked
+                },
+            ],
+            ..CallerAwareness::default()
+        };
+        let footer = build_caller_awareness_footer(&resolved_only, &both_off).unwrap();
+        assert_eq!(
+            footer,
+            CallerAwarenessFooter {
+                resolved: vec![
+                    ResolvedOutboundAwarenessItem {
+                        message_id: mid(3023),
+                        to_session: sid("github-config"),
+                        thread_id: Some("release plan".to_owned()),
+                        state: ResolvedOutboundState::Delivered,
+                        waited_seconds: Some(102),
+                    },
+                    ResolvedOutboundAwarenessItem {
+                        message_id: mid(3024),
+                        to_session: sid("peer-b"),
+                        thread_id: None,
+                        state: ResolvedOutboundState::Revoked,
+                        waited_seconds: None,
+                    },
+                ],
+                outbound: None,
+                pending_inbound_count: None,
+            }
+        );
+        assert_eq!(
+            render_caller_awareness_footer(&footer),
+            "✅ Read: #3023 → github-config: release plan (after 1m 42s) | ↩️ Revoked: #3024 → peer-b"
+        );
+
+        // 2. Multiple delivered items group with ` · ` alongside remaining pending outbound and inbound.
+        let combined = CallerAwareness {
+            pending_outbound: vec![pending(
+                400,
+                "peer-c",
+                None,
+                RecipientStatus::Idle,
+                45,
+                None,
+            )],
+            pending_outbound_total: 1,
+            pending_outbound_aged_total: None,
+            pending_inbound_count: 2,
+            resolved_outbound: vec![
+                ResolvedOutboundSummary {
+                    message_id: mid(398),
+                    to_session: sid("peer-a"),
+                    thread_id: None,
+                    state: ResolvedOutboundState::Delivered,
+                    waited_seconds: Some(0),
+                },
+                ResolvedOutboundSummary {
+                    message_id: mid(399),
+                    to_session: sid("peer-b"),
+                    thread_id: Some("sync".to_owned()),
+                    state: ResolvedOutboundState::Delivered,
+                    waited_seconds: Some(75),
+                },
+            ],
+        };
+        assert_eq!(
+            format_caller_awareness_footer(&combined, &fmt).as_deref(),
+            Some(
+                "✅ Read: #398 → peer-a (after 0s) · #399 → peer-b: sync (after 1m 15s) | ⏳ Unread outbound (1): #400 → peer-c (idle, 45s ago) | 📬 2 unread inbound waiting"
+            )
+        );
+
+        // 3. Non-whitespace control characters (e.g. BEL `\x07`, BS `\x08`, DEL `\x7f`) are
+        //    stripped from both pending and resolved thread labels while newlines still collapse
+        //    to spaces, and control-only labels collapse cleanly to `None`.
+        let with_controls = CallerAwareness {
+            pending_outbound: vec![pending(
+                501,
+                "peer-a",
+                Some("alert\x07\x08\nnext\x7f"),
+                RecipientStatus::Idle,
+                40,
+                None,
+            )],
+            pending_outbound_total: 1,
+            resolved_outbound: vec![
+                ResolvedOutboundSummary {
+                    message_id: mid(500),
+                    to_session: sid("peer-b"),
+                    thread_id: Some("\x07\x08\u{0085}ok\x00\tdone".to_owned()),
+                    state: ResolvedOutboundState::Delivered,
+                    waited_seconds: Some(35),
+                },
+                ResolvedOutboundSummary {
+                    message_id: mid(502),
+                    to_session: sid("peer-c"),
+                    thread_id: Some("\x07\x08\x7f".to_owned()),
+                    state: ResolvedOutboundState::Revoked,
+                    waited_seconds: None,
+                },
+            ],
+            ..CallerAwareness::default()
+        };
+        let sanitized_footer = build_caller_awareness_footer(&with_controls, &fmt).unwrap();
+        assert_eq!(
+            sanitized_footer.outbound.as_ref().unwrap().items[0]
+                .thread_id
+                .as_deref(),
+            Some("alert next")
+        );
+        assert_eq!(
+            sanitized_footer.resolved[0].thread_id.as_deref(),
+            Some("ok done")
+        );
+        assert_eq!(sanitized_footer.resolved[1].thread_id, None);
     }
 }

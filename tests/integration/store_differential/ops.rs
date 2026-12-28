@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use agentelegraph::core::{
-    AckState, AckStatus, ClientVendor, DeliveryState, Harness, IdempotencyKey, MAX_ACK_NOTE_BYTES,
-    MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MAX_SESSION_METADATA_ENTRIES,
-    MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES, MessageFilter, QuerySort,
-    QueryView, RecipientStatus, RedeliveryPolicy, RegisterMode, SessionId, SessionSecret,
-    SessionSelector, StaticIdentityPolicy, SummaryGroupBy,
+    AckState, AckStatus, AlertSweepKind, ClientVendor, DeliveryState, Harness, IdempotencyKey,
+    MAX_ACK_NOTE_BYTES, MAX_CONVERSATION_ID_BYTES, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT,
+    MAX_SESSION_METADATA_ENTRIES, MAX_SESSION_METADATA_KEY_BYTES, MAX_SESSION_METADATA_VALUE_BYTES,
+    MessageFilter, QuerySort, QueryView, RecipientStatus, RedeliveryPolicy, RegisterMode,
+    SessionId, SessionSecret, SessionSelector, StaticIdentityPolicy, SummaryGroupBy,
 };
 use agentelegraph::storage::CallerAwarenessOrder;
 use proptest::prelude::*;
@@ -229,6 +229,19 @@ pub enum StoreOp {
     },
     ClaimDueAckExpiryAlerts {
         limit: usize,
+    },
+    ClaimAndEnqueueDueAlerts {
+        kind: AlertSweepKind,
+        limit: usize,
+        session_ttl_seconds: u64,
+        active_listener_mask: u8,
+    },
+    MarkOutboundUnreadSurfaced {
+        from_idx: usize,
+        targets: Vec<MessageTarget>,
+    },
+    ClaimResolvedOutboundUnreads {
+        from_idx: usize,
     },
     PruneExpired {
         ttl_seconds: u64,
@@ -593,6 +606,33 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
     let claim_due_ack_expiry_alerts = prop::sample::select(&[0_usize, 1, 2, 5, 50][..])
         .prop_map(|limit| StoreOp::ClaimDueAckExpiryAlerts { limit });
 
+    let claim_and_enqueue_due_alerts = (
+        prop_oneof![
+            Just(AlertSweepKind::UnreadTimeout),
+            Just(AlertSweepKind::AckExpiry),
+        ],
+        prop::sample::select(&[0_usize, 1, 2, 5, 20][..]),
+        arb_ttl_seconds(),
+        any::<u8>(),
+    )
+        .prop_map(|(kind, limit, session_ttl_seconds, active_listener_mask)| {
+            StoreOp::ClaimAndEnqueueDueAlerts {
+                kind,
+                limit,
+                session_ttl_seconds,
+                active_listener_mask,
+            }
+        });
+
+    let mark_outbound_unread_surfaced = (
+        arb_session_idx(),
+        prop::collection::vec(arb_message_target(), 0..=4),
+    )
+        .prop_map(|(from_idx, targets)| StoreOp::MarkOutboundUnreadSurfaced { from_idx, targets });
+
+    let claim_resolved_outbound_unreads =
+        arb_session_idx().prop_map(|from_idx| StoreOp::ClaimResolvedOutboundUnreads { from_idx });
+
     let get_message = (arb_session_idx(), arb_message_target())
         .prop_map(|(caller_idx, target)| StoreOp::GetMessage { caller_idx, target });
 
@@ -677,6 +717,9 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (6, revoke.boxed()),
         (8, claim_due_alerts.boxed()),
         (8, claim_due_ack_expiry_alerts.boxed()),
+        (8, claim_and_enqueue_due_alerts.boxed()),
+        (10, mark_outbound_unread_surfaced.boxed()),
+        (10, claim_resolved_outbound_unreads.boxed()),
         (6, advance.boxed()),
         (4, exit.boxed()),
         (4, list_sessions.boxed()),

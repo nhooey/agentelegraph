@@ -720,6 +720,7 @@ fn command_envelope_flattens_query_response_and_omits_empty_awareness() {
             pending_outbound_total: 1,
             pending_outbound_aged_total: None,
             pending_inbound_count: 3,
+            resolved_outbound: Vec::new(),
         }),
     );
     let aware_json = serde_json::to_value(&with_awareness).unwrap();

@@ -1233,6 +1233,25 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.caller_awareness(request)
     }
 
+    fn mark_outbound_unread_surfaced(
+        &mut self,
+        from_session: &SessionId,
+        message_ids: &[MessageId],
+        now: TimestampMs,
+    ) -> Result<usize, StorageError> {
+        self.inner
+            .mark_outbound_unread_surfaced(from_session, message_ids, now)
+    }
+
+    fn claim_resolved_outbound_unreads(
+        &mut self,
+        from_session: &SessionId,
+        now: TimestampMs,
+    ) -> Result<Vec<crate::core::ResolvedOutboundSummary>, StorageError> {
+        self.inner
+            .claim_resolved_outbound_unreads(from_session, now)
+    }
+
     fn ack_message(&mut self, input: AckMessageInput) -> Result<MessageRecord, StorageError> {
         self.inner.ack_message(input)
     }
