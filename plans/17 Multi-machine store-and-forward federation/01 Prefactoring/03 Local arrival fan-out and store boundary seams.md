@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 touches:
   - src/broker/send.rs
   - src/broker/service.rs

@@ -22,7 +22,7 @@
 
 ## Store-and-forward SQLite outbox versus NATS JetStream Leaf Nodes and Raft
 
-- **Decision:** Implement federation directly inside `agentelegraph` using a transactional SQLite `federation_outbox` table, authenticated HTTP `POST /federation/ingest` (plus optional `POST /federation/pull` against a relay), and an optional always-on `agentelegraph` daemon running in `federation.mode: relay`.
+- **Decision:** Implement federation directly inside `agentelegraph` using a transactional SQLite `federation_outbox` table, authenticated HTTP `POST /federation/ingest` (plus `POST /federation/pull` against a configured relay), and an optional always-on `agentelegraph` daemon running in `federation.mode: relay`.
 - **Drivers:** Preserves `agentelegraph`'s single-binary SQLite-only deployment model on macOS and Linux, guarantees every host stays 100% available for local agent traffic during offline or sleep windows, and keeps `send`, `revoke`, `query`, `caller_awareness`, `WakeupHub`, `PushChannelRegistry`, and `wake_command` inside one atomic database transaction per host.
 
 ### Alternatives Considered
@@ -64,31 +64,31 @@
 
 ## Sandboxed `runNixOSTest` containers versus standalone host `systemd-nspawn` runner
 
-- **Decision:** Run the six-scenario multi-node chaos suite using NixOS's native Tier 1 `pkgs.testers.runNixOSTest` with `containers.<name>` (`relay`, `laptop1`, `laptop2`) and a standalone tracked `tests/nspawn/federation_chaos.py` driver exposed under `checks.<linux-system>.federation-nspawn-test`.
+- **Decision:** Run the six-scenario multi-node chaos suite using NixOS's native Tier 1 `pkgs.testers.runNixOSTest` with `containers.<name>` (`relay`, `laptop1`, `laptop2`) and a standalone tracked `tests/nspawn/federation_chaos.py` driver exposed as an opt-in Linux flake output under `legacyPackages.<linux-system>.tests.federation-nspawn` (run via `nix build .#legacyPackages.aarch64-linux.tests.federation-nspawn` or `x86_64-linux`) rather than default `checks.<linux-system>`.
 - **Drivers:** Live verification on an `aarch64-linux` OrbStack NixOS builder (configured with `nixos-test`, `uid-range`, and `devnet` system features) proved a multi-container `runNixOSTest` runs full `ip link set <node>-eth1 down/up`, asymmetric `nft bridge` drop, and `tc qdisc ... netem delay 100ms loss 20%` inside the Nix sandbox's private netns in `5.00s` with zero `sudo`, zero host bridge mutation, zero teardown code, and zero `/dev/kvm` requirement.
+  Exposing the chaos suite under opt-in `legacyPackages.<linux-system>.tests.federation-nspawn` (partitioned into `dev/` via `flake.nix` and `dev/flake-module.nix`) instead of `checks.<linux-system>` ensures stock Linux hosts without `uid-range`/`devnet` daemon features still pass `nix flake check` cleanly.
   Because NixOS test `/etc/hosts` populates dual-stack IPv4 and IPv6 addresses, asymmetric `nft bridge` drop rules match `ether type { ip, ip6 }` so IPv6 fallback never bypasses a partition rule.
 
 ### Alternatives Considered
 
+- **Wire `federation-nspawn` into default `checks.<linux-system>`:** Rejected because `pkgs.testers.runNixOSTest` (`containers.<name>`) requires `uid-range` and `devnet` Nix daemon features that are absent on stock Linux hosts, which would break default `nix flake check` where those features are not enabled.
 - **Custom Rust `src/bin/federation_nspawn_e2e/` binary managing host bridges and `systemd-nspawn --ephemeral`:** Rejected for MVP because Tier 1 `pkgs.testers.runNixOSTest` (`containers.<name>`) already handles container lifecycle, private netns isolation, and teardown with zero custom root plumbing; host-level `systemd-nspawn` with `--bind=/dev/net/tun --capability=CAP_NET_ADMIN` remains available if Phase 2 adds interactive debugging or real `headscale` + `tailscaled` E2E containers.
 - **QEMU-backed `testers.runNixOSTest` (`nodes`):** Rejected for local Apple Silicon OrbStack workflows because QEMU without nested `/dev/kvm` falls back to slow software emulation and adds multi-minute boot overhead per run.
 - **In-process Rust HTTP mock tests only:** Rejected as the sole verification tier because loopback mock sockets cannot catch real systemd packaging issues, kernel TCP stall/reset behavior under `nft` asymmetric drops, `tc netem` packet loss, or `SIGKILL` SQLite WAL recovery across separate OS namespaces.
 
 ## Global envelope deduplication key
 
-- **Status:** Open (blocks `migration-0017-outbox-and-envelope-parity`).
-- **Recommended default:** Persist a time-ordered UUIDv7 `envelope_id` (`uuid` `1.29.3` with `"v7"` feature, constructed via `Clock` timestamps for deterministic tests) scoped by `origin_node` (`UNIQUE(origin_node, envelope_id)`) alongside `origin_message_id` for sender-side `#id` lookup and log correlation.
+- **Decision:** Persist a time-ordered UUIDv7 `envelope_id` (`uuid` `1.29.3` with `"v7"` feature, constructed via `Clock` timestamps for deterministic tests) scoped by `origin_node` (`UNIQUE(origin_node, envelope_id)`) alongside `origin_message_id` metadata for sender-side `#id` lookup and log correlation.
 - **Drivers:** Unlike bare `(origin_node, origin_seq)`, a per-message UUIDv7 scoped by `origin_node` remains globally unique even when a laptop wipes and recreates `broker.sqlite3` under the same `node.id` (which resets SQLite `AUTOINCREMENT` back to `1`), preserves monotonic B-tree index locality, and prevents cross-node collision attacks by scoping uniqueness per authenticated `origin_node`.
 
 ### Alternatives Considered
 
-- **Bare `(origin_node, origin_seq)` using `messages.id`:** Rejected as default because recreating `broker.sqlite3` on a laptop resets `origin_seq` to `1`, causing peers and relays to silently drop brand-new messages as duplicates of pre-wipe records.
+- **Bare `(origin_node, origin_seq)` using `messages.id`:** Rejected because recreating `broker.sqlite3` on a laptop resets `origin_seq` to `1`, causing peers and relays to silently drop brand-new messages as duplicates of pre-wipe records.
 - **`(origin_node, origin_incarnation, origin_seq)` with a persisted DB incarnation UUID:** Viable alternative, but requires an extra SQLite metadata table and three-column composite unique index while offering no operational advantage over a single RFC 9562 UUIDv7 `envelope_id` paired with `origin_node`.
 
 ## Relay wake-drain transport
 
-- **Status:** Open (blocks `supervised-outbox-forwarder-and-relay-mode`).
-- **Recommended default:** Run supervised exponential-backoff push from `relay → peer` AND have each peer issue an authenticated `POST /federation/pull` on daemon startup and periodic/reconnect intervals to drain buffered envelopes addressed to its `node.id` in `< 100 ms` on wake.
+- **Decision:** Run supervised exponential-backoff push from `relay → peer` AND have each peer issue an authenticated `POST /federation/pull` on daemon startup and periodic/reconnect intervals to drain buffered envelopes addressed to its `node.id` in `< 100 ms` on wake.
 - **Drivers:** Eliminates 30–60 second backoff waiting when a laptop wakes from sleep and lets a laptop behind asymmetric NAT or outbound-only firewalls still drain buffered relay envelopes without requiring inbound reachability from the relay.
 
 ### Alternatives Considered

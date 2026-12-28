@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - migration-0017-outbox-and-envelope-parity
   - authenticated-ingest-and-anti-spoofing-endpoint

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - host-scoped-routing-and-destination-policy
   - authenticated-ingest-and-anti-spoofing-endpoint
