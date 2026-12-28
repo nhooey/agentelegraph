@@ -867,7 +867,7 @@ async fn e2e_ack_lease_renewal_pre_start_requeue_and_started_lapse_sender_alert(
     assert_eq!(parsed_meta.original_message_id.as_i64(), m_started_id);
     assert_eq!(parsed_meta.original_to_session.as_str(), "agnes");
     assert_eq!(parsed_meta.ack_state, AckState::Started);
-    assert_eq!(parsed_meta.recipient_status, RecipientStatus::Idle);
+    assert_eq!(parsed_meta.recipient_status, Some(RecipientStatus::Idle));
     assert_eq!(parsed_meta.waited_seconds, 15);
 
     let _ = shutdown_tx.send(());

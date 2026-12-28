@@ -8,6 +8,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::DomainError;
+use super::delivery::AckStatus;
 use super::ids::{EnvelopeId, IdempotencyKey, MessageId, NodeId, SessionId, TimestampMs};
 
 /// Maximum UTF-8 byte length permitted for a serialized `federation_outbox.payload_json` entry
@@ -175,7 +176,7 @@ impl FederationOutboxState {
                     | Self::Delivered
                     | Self::Cancelled
                     | Self::DeadLetter
-            ) | (Self::Relayed, Self::Delivered)
+            ) | (Self::Relayed, Self::Delivered | Self::Cancelled)
         );
         if allowed {
             Ok(target)
@@ -308,6 +309,10 @@ pub struct ClaimOutboxEntriesInput {
 pub struct MarkOutboxDeliveredInput {
     pub outbox_id: OutboxId,
     pub destination_confirmed: bool,
+    /// Optional relay hop node that accepted custody (`destination_confirmed == false`); when
+    /// provided, updates the entry's `next_hop_node` and retargets any paired `Pending` `Revoke`
+    /// outbox row for the same `local_message_id` to target that relay first.
+    pub next_hop_node: Option<NodeId>,
     pub now: TimestampMs,
 }
 
@@ -342,5 +347,205 @@ pub struct PullRelayEnvelopesInput {
 pub struct AckRelayEnvelopesInput {
     pub target_node: NodeId,
     pub outbox_ids: Vec<OutboxId>,
+    pub now: TimestampMs,
+}
+
+/// Canonical wire and `federation_outbox.payload_json` payload for a reverse `delivery_receipt`
+/// envelope sent from a destination node back to the original sender node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationDeliveryReceiptPayload {
+    pub original_envelope_id: EnvelopeId,
+    pub delivered_at: TimestampMs,
+}
+
+/// Canonical wire and `federation_outbox.payload_json` payload for a reverse `ack` envelope
+/// sent from a destination node back to the original sender node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationAckPayload {
+    pub original_envelope_id: EnvelopeId,
+    pub ack_status: AckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_note: Option<String>,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<TimestampMs>,
+}
+
+/// Direction and semantics of a `revoke` federation envelope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationRevokeAction {
+    /// Forward revocation tombstone from the origin node to the destination or relay.
+    #[default]
+    Request,
+    /// Reverse revocation confirmation from the destination node back to the origin node.
+    Confirm,
+}
+
+/// Canonical wire and `federation_outbox.payload_json` payload for a `revoke` federation
+/// envelope (both forward tombstones and reverse confirmations).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationRevokePayload {
+    pub original_envelope_id: EnvelopeId,
+    pub revoked_at: TimestampMs,
+    #[serde(default)]
+    pub action: FederationRevokeAction,
+}
+
+/// Caller-injected deterministic context enabling atomic reverse `delivery_receipt` and `ack`
+/// outbox enqueueing inside `drain_unread`, `drain_matching_reply`, and `ack_message` without
+/// wall-clock or CSPRNG calls inside pure core or storage modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseSyncContext {
+    /// Local daemon `node.id` (becomes `origin_node` on emitted reverse envelopes).
+    pub local_node: NodeId,
+    /// Pre-resolved `next_hop_node` per known remote `origin_node` (direct peer or relay).
+    pub peer_next_hops: BTreeMap<NodeId, NodeId>,
+    /// Optional default fallback relay for remote `origin_node`s absent from `peer_next_hops`.
+    pub default_relay: Option<NodeId>,
+    /// Caller-injected 10-byte base entropy combined with the per-transaction sequence index to
+    /// derive globally unique deterministic RFC 9562 UUIDv7 [`EnvelopeId`]s.
+    pub envelope_seed: [u8; 10],
+}
+
+impl ReverseSyncContext {
+    /// Resolves the outbound `next_hop_node` for sending a reverse envelope back to
+    /// `target_origin_node`, returning `None` if `target_origin_node` is local or unroutable.
+    #[must_use]
+    pub fn next_hop_for(&self, target_origin_node: &NodeId) -> Option<NodeId> {
+        if target_origin_node == &self.local_node {
+            return None;
+        }
+        self.peer_next_hops
+            .get(target_origin_node)
+            .cloned()
+            .or_else(|| {
+                self.default_relay
+                    .as_ref()
+                    .filter(|relay| *relay != target_origin_node)
+                    .cloned()
+            })
+    }
+
+    /// Deterministically derives the `index`-th RFC 9562 UUIDv7 [`EnvelopeId`] at `now` from
+    /// `self.envelope_seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidEnvelopeId`] when `now` exceeds [`EnvelopeId::MAX_TIMESTAMP_MS`].
+    pub fn envelope_id_at(&self, now: TimestampMs, index: u64) -> Result<EnvelopeId, DomainError> {
+        let mut bytes = self.envelope_seed;
+        let low = u64::from_be_bytes([
+            bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        ]);
+        let mixed = low.wrapping_add(index).to_be_bytes();
+        bytes[2..10].copy_from_slice(&mixed);
+        EnvelopeId::from_timestamp_and_random(now, bytes)
+    }
+}
+
+/// Input to `revoke_message_with_routing`, supporting both guaranteed local cancellation of
+/// pre-handoff `queued_for_peer` sends and best-effort remote `revoke` tombstone enqueueing for
+/// post-handoff (`relayed` or destination-`pending`) sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeMessageInput {
+    pub from_session: SessionId,
+    pub message_id: MessageId,
+    pub now: TimestampMs,
+    /// Resolved `next_hop_node` for a destination-`pending` federated message when enqueueing a
+    /// remote `revoke` tombstone (`None` falls back to the paired outbox row's `next_hop_node`
+    /// or `target_node`).
+    pub remote_revoke_next_hop: Option<NodeId>,
+    /// Resolved relay `next_hop_node` to target first when the paired `message` outbox row is
+    /// currently in `relayed` custody (`None` falls back to `remote_revoke_next_hop` or the
+    /// paired outbox row).
+    pub relayed_revoke_next_hop: Option<NodeId>,
+    /// `true` when the paired `Pending` `Message` outbox row is currently claimed in flight over
+    /// HTTP by the outbox forwarder, requiring a best-effort remote `Revoke` tombstone rather than
+    /// claiming guaranteed local pre-handoff cancellation.
+    pub paired_outbox_in_flight: bool,
+}
+
+/// Input for idempotently applying an inbound reverse `delivery_receipt` on the origin node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyDeliveryReceiptInput {
+    pub local_node: NodeId,
+    pub reporting_node: NodeId,
+    pub original_envelope_id: EnvelopeId,
+    /// Optional origin `Revoke` outbox ID that discovered the drain race directly (`200 OK
+    /// { revoked: false, state: "delivered", delivered_at }`), settled atomically to `Delivered`
+    /// in the same transaction.
+    pub revoke_outbox_id: Option<OutboxId>,
+    pub delivered_at: TimestampMs,
+    pub now: TimestampMs,
+}
+
+/// Input for idempotently and monotonically applying an inbound reverse `ack` on the origin node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyFederatedAckInput {
+    pub local_node: NodeId,
+    pub reporting_node: NodeId,
+    pub original_envelope_id: EnvelopeId,
+    pub ack_status: AckStatus,
+    pub ack_note: Option<String>,
+    pub updated_at: TimestampMs,
+    pub delivered_at: Option<TimestampMs>,
+    pub now: TimestampMs,
+}
+
+/// Optional reverse-outbox routing configuration supplied to destination `apply_remote_revoke_request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseRevokeReplyConfig {
+    pub local_node: NodeId,
+    pub next_hop_node: NodeId,
+    pub reverse_envelope_id: EnvelopeId,
+    /// When `true` (for example, tombstone arrived via relay), atomically enqueues a reverse
+    /// `Revoke (Confirm)` envelope on `Pending -> Revoked` so the origin reconciles across
+    /// disjoint sleep windows. Reverse `DeliveryReceipt` on an already-`Delivered` race is
+    /// always enqueued whenever `ReverseRevokeReplyConfig` is supplied.
+    pub enqueue_reverse_confirm: bool,
+}
+
+/// Input for applying a forward `revoke` tombstone on the destination node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRemoteRevokeRequestInput {
+    pub origin_node: NodeId,
+    pub original_envelope_id: EnvelopeId,
+    pub now: TimestampMs,
+    pub reverse_reply: Option<ReverseRevokeReplyConfig>,
+}
+
+/// Input for reconciling an origin outbound message after revoke confirmation (either from a
+/// direct/relay `200 OK { revoked: true }` HTTP response or an inbound reverse `Revoke (Confirm)`
+/// envelope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileOriginRevokeInput {
+    pub local_node: NodeId,
+    /// Present for inbound reverse `Revoke (Confirm)` envelopes so target-node ownership is
+    /// verified fail-closed (`403` on mismatch); `None` for trusted local forwarder responses.
+    pub reporting_node: Option<NodeId>,
+    pub original_envelope_id: EnvelopeId,
+    pub revoke_outbox_id: Option<OutboxId>,
+    pub revoked_at: TimestampMs,
+    pub now: TimestampMs,
+}
+
+/// Input for handling a forward `revoke` tombstone on a `relay` node (`target_node != local_node`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRevokeInput {
+    pub origin_node: NodeId,
+    pub target_node: NodeId,
+    pub original_envelope_id: EnvelopeId,
+    pub revoke_envelope_id: EnvelopeId,
+    pub origin_message_id: Option<MessageId>,
+    pub payload_json: String,
+    /// `true` when the matching buffered `Pending` `Message` row on this relay is currently
+    /// in flight via push forwarder or handed out via an unacknowledged `POST /federation/pull`;
+    /// cancels the buffered row AND enqueues the forward `Revoke` tombstone (`202 Relayed`)
+    /// rather than claiming guaranteed relay-side revocation (`200 OK`).
+    pub buffered_message_in_flight_or_pulled: bool,
     pub now: TimestampMs,
 }

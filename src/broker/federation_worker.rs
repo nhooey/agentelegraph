@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{FederationClient, FederationClientError, IngestDeliveryOutcome};
 use crate::core::{
-    ClaimOutboxEntriesInput, DomainError, FederationOutboxEntry, FederationOutboxState,
+    ApplyDeliveryReceiptInput, ClaimOutboxEntriesInput, DeliveryState, DomainError,
+    EnqueueRelayEnvelopeInput, FederationEnvelopeKind, FederationOutboxEntry,
+    FederationOutboxState, FederationRevokeAction, FederationRevokePayload,
     MarkOutboxDeliveredInput, MarkOutboxFailedInput, MarkOutboxRetryInput, NodeId, OutboxId,
-    TimestampMs,
+    ReconcileOriginRevokeInput, TimestampMs,
 };
 use crate::protocol::http::{
     DEFAULT_FEDERATION_PULL_LIMIT, FederationEnvelope, MAX_FEDERATION_PULL_LIMIT, PullAckRequest,
@@ -85,11 +87,27 @@ pub(crate) struct OutboxDispatchPlan {
     pub next_wakeup_at: Option<TimestampMs>,
 }
 
+/// Authoritative origin-side reconciliation derived from a `200 OK` response to an outbound
+/// `revoke` tombstone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevokeReconciliation {
+    /// Destination revoked an unread `pending` message or relay cancelled a buffered message.
+    ConfirmedRevoked,
+    /// Recipient already drained the message before the tombstone arrived.
+    RacedDelivered { delivered_at: TimestampMs },
+}
+
 /// Mutually exclusive durable outbox mutation chosen after attempting delivery hops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EntryDeliveryDecision {
-    /// Mark outbox entry `Delivered` (`destination_confirmed = true`) or `Relayed` (`false`).
-    Delivered { destination_confirmed: bool },
+    /// Mark outbox entry `Delivered` (`destination_confirmed = true`) or `Relayed` (`false`),
+    /// recording the hop node that accepted delivery and optionally reconciling the local origin
+    /// message after a `revoke` tombstone response.
+    Delivered {
+        destination_confirmed: bool,
+        accepted_hop: NodeId,
+        revoke_reconciliation: Option<RevokeReconciliation>,
+    },
     /// Permanently transition outbox entry to `DeadLetter`.
     DeadLetter { reason: String },
     /// Reschedule outbox entry with exponential backoff and optional `next_hop_node` repair.
@@ -206,11 +224,15 @@ pub(crate) fn select_delivery_hops(
 /// Evaluates the outcome of attempting a single [`DeliveryHop`] and decides whether to fall back
 /// to a configured relay or persist a terminal/retry outbox update.
 ///
-/// Only a direct `200 OK` from `entry_target` sets `destination_confirmed: true`.
+/// Only a direct `200 OK` from `entry_target` sets `destination_confirmed: true` (or a relay
+/// `200 OK { revoked: true }` cancelling its own buffered message for a `Revoke` tombstone).
+/// `RacedDelivered` is accepted strictly from a direct `entry_target` hop on a `Revoke` envelope;
+/// relayed drain races must arrive via an authenticated reverse `DeliveryReceipt` envelope.
 /// A permanent error from a fallback relay after a transient direct failure schedules a retry
 /// rather than dead-lettering so direct delivery still succeeds when the destination reconnects.
 #[must_use]
 pub(crate) fn evaluate_hop_outcome(
+    entry_kind: FederationEnvelopeKind,
     entry_target: &NodeId,
     hop: &DeliveryHop,
     outcome: &IngestDeliveryOutcome,
@@ -219,14 +241,40 @@ pub(crate) fn evaluate_hop_outcome(
     repaired_next_hop: Option<NodeId>,
 ) -> HopStep {
     match outcome {
-        IngestDeliveryOutcome::Accepted { .. } => {
-            let destination_confirmed = hop.is_direct() && hop.node_id() == entry_target;
+        IngestDeliveryOutcome::Accepted {
+            revoked,
+            state,
+            delivered_at,
+            ..
+        } => {
+            let is_direct_target = hop.is_direct() && hop.node_id() == entry_target;
+            let revoke_reconciliation = if entry_kind == FederationEnvelopeKind::Revoke {
+                match (revoked, state, delivered_at) {
+                    (Some(true), _, _) => Some(RevokeReconciliation::ConfirmedRevoked),
+                    (Some(false), Some(DeliveryState::Delivered), Some(at)) if is_direct_target => {
+                        Some(RevokeReconciliation::RacedDelivered { delivered_at: *at })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let destination_confirmed = is_direct_target
+                || (entry_kind == FederationEnvelopeKind::Revoke
+                    && matches!(
+                        revoke_reconciliation,
+                        Some(RevokeReconciliation::ConfirmedRevoked)
+                    ));
             HopStep::Done(EntryDeliveryDecision::Delivered {
                 destination_confirmed,
+                accepted_hop: hop.node_id().clone(),
+                revoke_reconciliation,
             })
         }
         IngestDeliveryOutcome::Relayed { .. } => HopStep::Done(EntryDeliveryDecision::Delivered {
             destination_confirmed: false,
+            accepted_hop: hop.node_id().clone(),
+            revoke_reconciliation: None,
         }),
         IngestDeliveryOutcome::Permanent { status, reason } => {
             if prior_direct_retryable {
@@ -659,20 +707,23 @@ async fn sweep_peer_outbox(
         };
         let claimed = {
             let mut store = broker.store.lock().await;
-            store.claim_due_outbox_entries(&ClaimOutboxEntriesInput {
-                next_hop_node: Some(hop.clone()),
-                now,
-                claim_lease_ms,
-                limit: 1,
-            })
+            store
+                .claim_due_outbox_entries(&ClaimOutboxEntriesInput {
+                    next_hop_node: Some(hop.clone()),
+                    now,
+                    claim_lease_ms,
+                    limit: 1,
+                })
+                .map(|mut entries| {
+                    entries.pop().map(|entry| {
+                        let guard = broker.mark_outbox_push_in_flight(entry.id);
+                        (entry, guard)
+                    })
+                })
         };
-        let entry = match claimed {
-            Ok(mut entries) => {
-                let Some(entry) = entries.pop() else {
-                    break;
-                };
-                entry
-            }
+        let (entry, _in_flight_guard) = match claimed {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
             Err(err) => {
                 tracing::warn!(
                     hop = %hop,
@@ -761,6 +812,7 @@ async fn execute_entry_delivery(
         };
         let has_fallback = idx + 1 < hops.len();
         match evaluate_hop_outcome(
+            entry.envelope_kind,
             &entry.target_node,
             hop,
             &outcome,
@@ -800,15 +852,123 @@ async fn persist_entry_decision(
     match decision {
         EntryDeliveryDecision::Delivered {
             destination_confirmed,
+            accepted_hop,
+            revoke_reconciliation,
         } => {
+            if entry.envelope_kind == FederationEnvelopeKind::Revoke
+                && entry.origin_node == federation.local_node
+                && let Some(reconciliation) = revoke_reconciliation
+                && let Ok(payload) =
+                    serde_json::from_str::<FederationRevokePayload>(&entry.payload_json)
+                && payload.action == FederationRevokeAction::Request
+            {
+                let reconcile_result: Result<(), StorageError> = {
+                    let mut store = broker.store.lock().await;
+                    match reconciliation {
+                        RevokeReconciliation::ConfirmedRevoked => store
+                            .reconcile_origin_revoke(ReconcileOriginRevokeInput {
+                                local_node: federation.local_node.clone(),
+                                reporting_node: None,
+                                original_envelope_id: payload.original_envelope_id,
+                                revoke_outbox_id: Some(entry.id),
+                                revoked_at: now,
+                                now,
+                            })
+                            .map(|_| ()),
+                        RevokeReconciliation::RacedDelivered { delivered_at } => store
+                            .apply_federated_delivery_receipt(ApplyDeliveryReceiptInput {
+                                local_node: federation.local_node.clone(),
+                                reporting_node: entry.target_node.clone(),
+                                original_envelope_id: payload.original_envelope_id,
+                                revoke_outbox_id: Some(entry.id),
+                                delivered_at,
+                                now,
+                            })
+                            .map(|_| ()),
+                    }
+                };
+                if let Err(err) = reconcile_result {
+                    tracing::warn!(
+                        outbox_id = entry.id.as_i64(),
+                        target_node = %entry.target_node,
+                        error = %err,
+                        "failed to reconcile origin message after remote revoke response"
+                    );
+                }
+                return None;
+            }
+
+            let mut wake_outbox = false;
             let result = {
                 let mut store = broker.store.lock().await;
-                store.mark_outbox_delivered(MarkOutboxDeliveredInput {
+                let res = store.mark_outbox_delivered(MarkOutboxDeliveredInput {
                     outbox_id: entry.id,
                     destination_confirmed,
+                    next_hop_node: (!destination_confirmed).then_some(accepted_hop.clone()),
                     now,
-                })
+                });
+                match &res {
+                    Ok(_) if entry.envelope_kind == FederationEnvelopeKind::Message => {
+                        if let Some(msg_id) = entry.local_message_id
+                            && store
+                                .list_outbox_entries(
+                                    Some(FederationOutboxState::Pending),
+                                    DEFAULT_OUTBOX_DISCOVERY_LIMIT,
+                                )
+                                .is_ok_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row.local_message_id == Some(msg_id)
+                                            && row.envelope_kind == FederationEnvelopeKind::Revoke
+                                    })
+                                })
+                        {
+                            wake_outbox = true;
+                        }
+                    }
+                    Err(StorageError::Domain(DomainError::InvalidOutboxTransition {
+                        current: FederationOutboxState::Cancelled,
+                        ..
+                    })) if entry.envelope_kind == FederationEnvelopeKind::Message => {
+                        // Defense-in-depth: if a `Message` row was cancelled concurrently after
+                        // its HTTP attempt already succeeded at `accepted_hop`, enqueue a
+                        // compensating `Revoke (Request)` tombstone targeting `accepted_hop`.
+                        let payload = FederationRevokePayload {
+                            original_envelope_id: entry.envelope_id.clone(),
+                            revoked_at: now,
+                            action: FederationRevokeAction::Request,
+                        };
+                        if let Ok(payload_json) = serde_json::to_string(&payload) {
+                            match store.enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+                                envelope_kind: FederationEnvelopeKind::Revoke,
+                                target_node: entry.target_node.clone(),
+                                next_hop_node: accepted_hop.clone(),
+                                origin_node: entry.origin_node.clone(),
+                                origin_message_id: entry.origin_message_id,
+                                envelope_id: entry.envelope_id.clone(),
+                                payload_json,
+                                now,
+                            }) {
+                                Ok(_) => {
+                                    wake_outbox = true;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        outbox_id = entry.id.as_i64(),
+                                        target_node = %entry.target_node,
+                                        error = %err,
+                                        "failed to enqueue compensating revoke tombstone after cancelled in-flight message"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+                res
             };
+            if wake_outbox {
+                broker.notify_federation_outbox();
+            }
             match result {
                 Ok(_) => {
                     tracing::debug!(
@@ -838,6 +998,22 @@ async fn persist_entry_decision(
             None
         }
         EntryDeliveryDecision::DeadLetter { reason } => {
+            if entry.envelope_kind == FederationEnvelopeKind::Message
+                && entry.origin_node == federation.local_node
+            {
+                let settled = {
+                    let mut store = broker.store.lock().await;
+                    store.settle_aborted_send_with_queued_revoke(entry.id, now)
+                };
+                if matches!(settled, Ok(Some(_))) {
+                    tracing::debug!(
+                        outbox_id = entry.id.as_i64(),
+                        target_node = %entry.target_node,
+                        "settled aborted in-flight message locally after concurrent revoke"
+                    );
+                    return None;
+                }
+            }
             let result = {
                 let mut store = broker.store.lock().await;
                 store.mark_outbox_failed(MarkOutboxFailedInput {
@@ -878,6 +1054,22 @@ async fn persist_entry_decision(
             reason,
             next_hop_node,
         } => {
+            if entry.envelope_kind == FederationEnvelopeKind::Message
+                && entry.origin_node == federation.local_node
+            {
+                let settled = {
+                    let mut store = broker.store.lock().await;
+                    store.settle_aborted_send_with_queued_revoke(entry.id, now)
+                };
+                if matches!(settled, Ok(Some(_))) {
+                    tracing::debug!(
+                        outbox_id = entry.id.as_i64(),
+                        target_node = %entry.target_node,
+                        "settled failed in-flight message locally after concurrent revoke"
+                    );
+                    return None;
+                }
+            }
             let next_attempt = entry.attempts.saturating_add(1);
             let delay_ms = compute_retry_backoff_ms(
                 next_attempt,
@@ -1279,14 +1471,18 @@ mod tests {
         let direct_hop = DeliveryHop::Direct(target.clone());
         let relay_hop = DeliveryHop::Relay(node("relay"));
 
-        // Direct 200 OK -> destination_confirmed = true.
+        // Direct 200 OK on Message -> destination_confirmed = true.
         assert_eq!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &direct_hop,
                 &IngestDeliveryOutcome::Accepted {
                     deduplicated: false,
                     remote_message_id: Some(MessageId::new(1).unwrap()),
+                    revoked: None,
+                    state: None,
+                    delivered_at: None,
                 },
                 true,
                 false,
@@ -1294,12 +1490,114 @@ mod tests {
             ),
             HopStep::Done(EntryDeliveryDecision::Delivered {
                 destination_confirmed: true,
+                accepted_hop: target.clone(),
+                revoke_reconciliation: None,
+            })
+        );
+
+        // Relay 200 OK cancelling buffered message on Revoke -> destination_confirmed = true + ConfirmedRevoked.
+        assert_eq!(
+            evaluate_hop_outcome(
+                FederationEnvelopeKind::Revoke,
+                &target,
+                &relay_hop,
+                &IngestDeliveryOutcome::Accepted {
+                    deduplicated: false,
+                    remote_message_id: None,
+                    revoked: Some(true),
+                    state: Some(DeliveryState::Revoked),
+                    delivered_at: None,
+                },
+                false,
+                true,
+                None,
+            ),
+            HopStep::Done(EntryDeliveryDecision::Delivered {
+                destination_confirmed: true,
+                accepted_hop: node("relay"),
+                revoke_reconciliation: Some(RevokeReconciliation::ConfirmedRevoked),
+            })
+        );
+
+        // Negative F3 check: Relay 200 OK carrying `revoked: true` on a `Message` envelope
+        // MUST NOT promote `destination_confirmed` or produce `revoke_reconciliation`!
+        assert_eq!(
+            evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
+                &target,
+                &relay_hop,
+                &IngestDeliveryOutcome::Accepted {
+                    deduplicated: false,
+                    remote_message_id: None,
+                    revoked: Some(true),
+                    state: Some(DeliveryState::Revoked),
+                    delivered_at: None,
+                },
+                false,
+                true,
+                None,
+            ),
+            HopStep::Done(EntryDeliveryDecision::Delivered {
+                destination_confirmed: false,
+                accepted_hop: node("relay"),
+                revoke_reconciliation: None,
+            })
+        );
+
+        // Direct 200 OK revoke racing recipient delivery -> RacedDelivered.
+        let delivered_at = TimestampMs::new(42_000).unwrap();
+        assert_eq!(
+            evaluate_hop_outcome(
+                FederationEnvelopeKind::Revoke,
+                &target,
+                &direct_hop,
+                &IngestDeliveryOutcome::Accepted {
+                    deduplicated: false,
+                    remote_message_id: Some(MessageId::new(2).unwrap()),
+                    revoked: Some(false),
+                    state: Some(DeliveryState::Delivered),
+                    delivered_at: Some(delivered_at),
+                },
+                true,
+                false,
+                None,
+            ),
+            HopStep::Done(EntryDeliveryDecision::Delivered {
+                destination_confirmed: true,
+                accepted_hop: target.clone(),
+                revoke_reconciliation: Some(RevokeReconciliation::RacedDelivered { delivered_at }),
+            })
+        );
+
+        // Negative F3 check: Relay 200 OK carrying `revoked: false, state: "delivered", delivered_at`
+        // on a `Revoke` envelope MUST NOT produce `RacedDelivered` or `destination_confirmed: true`!
+        assert_eq!(
+            evaluate_hop_outcome(
+                FederationEnvelopeKind::Revoke,
+                &target,
+                &relay_hop,
+                &IngestDeliveryOutcome::Accepted {
+                    deduplicated: false,
+                    remote_message_id: None,
+                    revoked: Some(false),
+                    state: Some(DeliveryState::Delivered),
+                    delivered_at: Some(delivered_at),
+                },
+                false,
+                true,
+                None,
+            ),
+            HopStep::Done(EntryDeliveryDecision::Delivered {
+                destination_confirmed: false,
+                accepted_hop: node("relay"),
+                revoke_reconciliation: None,
             })
         );
 
         // Direct permanent 403 -> DeadLetter immediately without trying fallback relay!
         assert_eq!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &direct_hop,
                 &IngestDeliveryOutcome::Permanent {
@@ -1318,6 +1616,7 @@ mod tests {
         // Direct retryable with fallback relay -> TryFallback immediately.
         assert_eq!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &direct_hop,
                 &IngestDeliveryOutcome::Retryable {
@@ -1336,6 +1635,7 @@ mod tests {
         // Fallback relay 202 Accepted -> Delivered { destination_confirmed: false }.
         assert_eq!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &relay_hop,
                 &IngestDeliveryOutcome::Relayed {
@@ -1347,12 +1647,15 @@ mod tests {
             ),
             HopStep::Done(EntryDeliveryDecision::Delivered {
                 destination_confirmed: false,
+                accepted_hop: node("relay"),
+                revoke_reconciliation: None,
             })
         );
 
         // Fallback relay 403 after direct was only transiently unreachable -> Retry (not DeadLetter).
         assert!(matches!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &relay_hop,
                 &IngestDeliveryOutcome::Permanent {
@@ -1369,6 +1672,7 @@ mod tests {
         // Relay-only route (no direct peer) 403 -> DeadLetter immediately.
         assert_eq!(
             evaluate_hop_outcome(
+                FederationEnvelopeKind::Message,
                 &target,
                 &relay_hop,
                 &IngestDeliveryOutcome::Permanent {

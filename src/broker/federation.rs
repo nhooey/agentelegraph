@@ -4,13 +4,16 @@
 use std::collections::BTreeMap;
 
 use crate::core::{
-    AckRelayEnvelopesInput, BROKER_SYSTEM_SESSION_ID, ClientVendor, DomainError,
-    EnqueueRelayEnvelopeInput, FederationEnvelopeKind, FederationOutboxEntry,
-    FederationOutboxState, IngestFederatedMessageInput, MessageBody, NodeId,
-    PullRelayEnvelopesInput, RESERVED_MESSAGE_METADATA_KEYS, RESERVED_MESSAGE_METADATA_PREFIX,
-    RegisterInput, RegisterMode, SessionId, evaluate_direct_send, normalize_optional_text,
-    resolve_ack_lease, validate_ack_timeout_seconds, validate_outbox_payload_json,
-    validate_user_message_metadata,
+    AckRelayEnvelopesInput, ApplyDeliveryReceiptInput, ApplyDeliveryReceiptStatus,
+    ApplyFederatedAckInput, ApplyFederatedAckStatus, ApplyRemoteRevokeRequestInput,
+    ApplyRemoteRevokeStatus, BROKER_SYSTEM_SESSION_ID, ClientVendor, DomainError,
+    EnqueueRelayEnvelopeInput, EnvelopeId, FederationEnvelopeKind, FederationOutboxEntry,
+    FederationOutboxState, FederationRevokeAction, IngestFederatedMessageInput, MessageBody,
+    NodeId, PullRelayEnvelopesInput, RESERVED_MESSAGE_METADATA_KEYS,
+    RESERVED_MESSAGE_METADATA_PREFIX, ReconcileOriginRevokeInput, ReconcileOriginRevokeStatus,
+    RegisterInput, RegisterMode, RelayRevokeInput, RelayRevokeStatus, ReverseRevokeReplyConfig,
+    SessionId, evaluate_direct_send, normalize_optional_text, resolve_ack_lease, validate_ack_note,
+    validate_ack_timeout_seconds, validate_outbox_payload_json, validate_user_message_metadata,
 };
 use crate::protocol::http::{
     DEFAULT_FEDERATION_PULL_LIMIT, FederationEnvelope, FederationEnvelopePayload,
@@ -291,19 +294,31 @@ pub(crate) fn validate_message_payload(
     })
 }
 
-/// Validates a non-message relay-custody payload (`delivery_receipt`, `ack`, `revoke`) as a JSON
-/// object within [`crate::core::MAX_OUTBOX_PAYLOAD_BYTES`], returning its canonical JSON string.
-pub(crate) fn validate_relay_opaque_payload(
-    payload: &serde_json::Value,
-) -> Result<String, FederationIngestError> {
-    if !payload.is_object() {
-        return Err(FederationIngestError::InvalidPayload {
-            reason: "federation envelope payload must be a JSON object".to_owned(),
-        });
+/// Resolves the outbound `next_hop_node` for sending a reverse control envelope back to
+/// `target_node`, preferring a direct peer route, then configured fallback relay, then the
+/// authenticated peer that submitted the triggering envelope.
+fn resolve_reverse_next_hop(
+    federation: &ResolvedFederationConfig,
+    target_node: &NodeId,
+    fallback_peer: &NodeId,
+) -> NodeId {
+    if federation.peer(target_node).is_some() {
+        target_node.clone()
+    } else if let Some(relay) = federation.fallback_relay_for(target_node) {
+        relay.clone()
+    } else {
+        fallback_peer.clone()
     }
+}
+
+/// Serializes a validated control payload to canonical compact JSON within outbox size limits.
+fn serialize_validated_control_payload<T: serde::Serialize>(
+    payload: &T,
+    kind: FederationEnvelopeKind,
+) -> Result<String, FederationIngestError> {
     let json =
         serde_json::to_string(payload).map_err(|err| FederationIngestError::InvalidPayload {
-            reason: format!("failed to serialize envelope payload: {err}"),
+            reason: format!("failed to serialize {kind} payload: {err}"),
         })?;
     validate_outbox_payload_json(&json).map_err(|err| FederationIngestError::InvalidPayload {
         reason: err.to_string(),
@@ -348,13 +363,18 @@ impl BrokerService {
             validate_routing_target(federation, authenticated_peer_node, &envelope.target_node)?;
 
         match route {
-            IngestRoute::LocalDestination => self.ingest_local_envelope(envelope).await,
+            IngestRoute::LocalDestination => {
+                self.ingest_local_envelope(authenticated_peer_node, federation, envelope)
+                    .await
+            }
             IngestRoute::RelayCustody => self.ingest_relay_envelope(envelope).await,
         }
     }
 
     async fn ingest_local_envelope(
         &self,
+        authenticated_peer_node: &NodeId,
+        federation: &ResolvedFederationConfig,
         envelope: FederationEnvelope,
     ) -> Result<FederationIngestOutcome, FederationIngestError> {
         let decoded =
@@ -364,17 +384,174 @@ impl BrokerService {
                     reason: format!("invalid {} payload: {err}", envelope.kind),
                 })?;
 
-        let message_payload = match decoded {
-            FederationEnvelopePayload::Message(payload) => payload,
-            FederationEnvelopePayload::DeliveryReceipt(_)
-            | FederationEnvelopePayload::Ack(_)
-            | FederationEnvelopePayload::Revoke(_) => {
-                return Err(FederationIngestError::UnsupportedEnvelopeKind {
-                    kind: envelope.kind,
-                });
+        match decoded {
+            FederationEnvelopePayload::Message(message_payload) => {
+                self.ingest_local_message_envelope(envelope, message_payload)
+                    .await
             }
-        };
+            FederationEnvelopePayload::DeliveryReceipt(payload) => {
+                let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
+                let status = {
+                    let mut store = self.store.lock().await;
+                    store.apply_federated_delivery_receipt(ApplyDeliveryReceiptInput {
+                        local_node: federation.local_node.clone(),
+                        reporting_node: envelope.origin_node.clone(),
+                        original_envelope_id: payload.original_envelope_id,
+                        revoke_outbox_id: None,
+                        delivered_at: payload.delivered_at,
+                        now,
+                    })
+                }
+                .map_err(|err| map_origin_sync_storage_err(authenticated_peer_node, err))?;
 
+                let response = match status {
+                    ApplyDeliveryReceiptStatus::Applied(msg) => {
+                        IngestResponse::accepted_control(Some(msg.id), false)
+                    }
+                    ApplyDeliveryReceiptStatus::AlreadyApplied(msg) => {
+                        IngestResponse::accepted_control(Some(msg.id), true)
+                    }
+                    ApplyDeliveryReceiptStatus::NotFound => {
+                        IngestResponse::accepted_control(None, true)
+                    }
+                };
+                Ok(FederationIngestOutcome::Local(response))
+            }
+            FederationEnvelopePayload::Ack(payload) => {
+                let _ = validate_ack_note(payload.ack_note.as_deref()).map_err(|err| {
+                    FederationIngestError::InvalidPayload {
+                        reason: err.to_string(),
+                    }
+                })?;
+                let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
+                let status = {
+                    let mut store = self.store.lock().await;
+                    store.apply_federated_ack(ApplyFederatedAckInput {
+                        local_node: federation.local_node.clone(),
+                        reporting_node: envelope.origin_node.clone(),
+                        original_envelope_id: payload.original_envelope_id,
+                        ack_status: payload.ack_status,
+                        ack_note: payload.ack_note,
+                        updated_at: payload.updated_at,
+                        delivered_at: payload.delivered_at,
+                        now,
+                    })
+                }
+                .map_err(|err| map_origin_sync_storage_err(authenticated_peer_node, err))?;
+
+                let response = match status {
+                    ApplyFederatedAckStatus::Applied(msg) => {
+                        IngestResponse::accepted_control(Some(msg.id), false)
+                    }
+                    ApplyFederatedAckStatus::Deduplicated(msg) => {
+                        IngestResponse::accepted_control(Some(msg.id), true)
+                    }
+                    ApplyFederatedAckStatus::NotFound => {
+                        IngestResponse::accepted_control(None, true)
+                    }
+                };
+                Ok(FederationIngestOutcome::Local(response))
+            }
+            FederationEnvelopePayload::Revoke(payload) => match payload.action {
+                FederationRevokeAction::Request => {
+                    let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
+                    let reverse_envelope_id =
+                        EnvelopeId::generate_at(now).map_err(FederationIngestError::Clock)?;
+                    let next_hop_node = resolve_reverse_next_hop(
+                        federation,
+                        &envelope.origin_node,
+                        authenticated_peer_node,
+                    );
+                    let enqueue_reverse_confirm = authenticated_peer_node != &envelope.origin_node;
+
+                    let status = {
+                        let mut store = self.store.lock().await;
+                        store.apply_remote_revoke_request(ApplyRemoteRevokeRequestInput {
+                            origin_node: envelope.origin_node,
+                            original_envelope_id: payload.original_envelope_id,
+                            now,
+                            reverse_reply: Some(ReverseRevokeReplyConfig {
+                                local_node: federation.local_node.clone(),
+                                next_hop_node,
+                                reverse_envelope_id,
+                                enqueue_reverse_confirm,
+                            }),
+                        })?
+                    };
+
+                    let (response, enqueued_reverse) = match status {
+                        ApplyRemoteRevokeStatus::Revoked {
+                            message,
+                            reverse_outbox,
+                        } => (
+                            IngestResponse::revoked_confirmed(Some(message.id), false),
+                            reverse_outbox.is_some(),
+                        ),
+                        ApplyRemoteRevokeStatus::AlreadyRevoked {
+                            message,
+                            reverse_outbox,
+                        } => (
+                            IngestResponse::revoked_confirmed(Some(message.id), true),
+                            reverse_outbox.is_some(),
+                        ),
+                        ApplyRemoteRevokeStatus::AlreadyDelivered {
+                            message,
+                            delivered_at,
+                            reverse_outbox,
+                        } => (
+                            IngestResponse::revoke_raced_delivered(Some(message.id), delivered_at),
+                            reverse_outbox.is_some(),
+                        ),
+                        ApplyRemoteRevokeStatus::NotFound => {
+                            (IngestResponse::accepted_control(None, true), false)
+                        }
+                    };
+                    if enqueued_reverse {
+                        self.notify_federation_outbox();
+                    }
+                    Ok(FederationIngestOutcome::Local(response))
+                }
+                FederationRevokeAction::Confirm => {
+                    let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
+                    let status = {
+                        let mut store = self.store.lock().await;
+                        store.reconcile_origin_revoke(ReconcileOriginRevokeInput {
+                            local_node: federation.local_node.clone(),
+                            reporting_node: Some(envelope.origin_node),
+                            original_envelope_id: payload.original_envelope_id,
+                            revoke_outbox_id: None,
+                            revoked_at: payload.revoked_at,
+                            now,
+                        })
+                    }
+                    .map_err(|err| map_origin_sync_storage_err(authenticated_peer_node, err))?;
+
+                    let response = match status {
+                        ReconcileOriginRevokeStatus::Revoked(msg) => {
+                            IngestResponse::revoked_confirmed(Some(msg.id), false)
+                        }
+                        ReconcileOriginRevokeStatus::AlreadyRevoked(msg) => {
+                            IngestResponse::revoked_confirmed(Some(msg.id), true)
+                        }
+                        ReconcileOriginRevokeStatus::AlreadyDelivered {
+                            message,
+                            delivered_at,
+                        } => IngestResponse::revoke_raced_delivered(Some(message.id), delivered_at),
+                        ReconcileOriginRevokeStatus::NotFound => {
+                            IngestResponse::accepted_control(None, true)
+                        }
+                    };
+                    Ok(FederationIngestOutcome::Local(response))
+                }
+            },
+        }
+    }
+
+    async fn ingest_local_message_envelope(
+        &self,
+        envelope: FederationEnvelope,
+        message_payload: FederationMessagePayload,
+    ) -> Result<FederationIngestOutcome, FederationIngestError> {
         let validated = validate_message_payload(
             &envelope.origin_node,
             &message_payload,
@@ -483,28 +660,86 @@ impl BrokerService {
                     reason: format!("invalid {} payload: {err}", envelope.kind),
                 })?;
 
+        let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
         let payload_json = match decoded {
             FederationEnvelopePayload::Message(payload) => {
                 let validated = validate_message_payload(&envelope.origin_node, &payload, None)?;
                 let canonical = validated.into_canonical_wire_payload();
-                let json = serde_json::to_string(&canonical).map_err(|err| {
-                    FederationIngestError::InvalidPayload {
-                        reason: format!("failed to serialize message payload: {err}"),
-                    }
-                })?;
-                validate_outbox_payload_json(&json).map_err(|err| {
+                serialize_validated_control_payload(&canonical, FederationEnvelopeKind::Message)?
+            }
+            FederationEnvelopePayload::DeliveryReceipt(ref payload) => {
+                serialize_validated_control_payload(
+                    payload,
+                    FederationEnvelopeKind::DeliveryReceipt,
+                )?
+            }
+            FederationEnvelopePayload::Ack(ref payload) => {
+                let _ = validate_ack_note(payload.ack_note.as_deref()).map_err(|err| {
                     FederationIngestError::InvalidPayload {
                         reason: err.to_string(),
                     }
                 })?;
+                serialize_validated_control_payload(payload, FederationEnvelopeKind::Ack)?
+            }
+            FederationEnvelopePayload::Revoke(payload) => {
+                let json =
+                    serialize_validated_control_payload(&payload, FederationEnvelopeKind::Revoke)?;
+                if payload.action == FederationRevokeAction::Request {
+                    let status = {
+                        let mut store = self.store.lock().await;
+                        let live_buffered_id = self
+                            .snapshot_relay_live_outbox_ids()
+                            .into_iter()
+                            .find(|outbox_id| {
+                                store
+                                    .get_outbox_entry(*outbox_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|entry| {
+                                        entry.origin_node == envelope.origin_node
+                                            && entry.envelope_id == payload.original_envelope_id
+                                            && entry.envelope_kind
+                                                == FederationEnvelopeKind::Message
+                                            && entry.target_node == envelope.target_node
+                                            && entry.state.is_pending()
+                                    })
+                            });
+                        let status =
+                            store.cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+                                origin_node: envelope.origin_node,
+                                target_node: envelope.target_node,
+                                original_envelope_id: payload.original_envelope_id,
+                                revoke_envelope_id: envelope.envelope_id,
+                                origin_message_id: envelope.origin_message_id,
+                                payload_json: json,
+                                buffered_message_in_flight_or_pulled: live_buffered_id.is_some(),
+                                now,
+                            })?;
+                        if let Some(cancelled_id) = live_buffered_id {
+                            self.clear_relay_pulled_id(cancelled_id);
+                        }
+                        status
+                    };
+                    return match status {
+                        RelayRevokeStatus::CancelledBuffered { deduplicated, .. } => {
+                            Ok(FederationIngestOutcome::Local(
+                                IngestResponse::revoked_confirmed(None, deduplicated),
+                            ))
+                        }
+                        RelayRevokeStatus::EnqueuedForward { deduplicated, .. } => {
+                            if !deduplicated {
+                                self.notify_federation_outbox();
+                            }
+                            Ok(FederationIngestOutcome::Relayed(IngestResponse::relayed(
+                                deduplicated,
+                            )))
+                        }
+                    };
+                }
                 json
             }
-            FederationEnvelopePayload::DeliveryReceipt(ref value)
-            | FederationEnvelopePayload::Ack(ref value)
-            | FederationEnvelopePayload::Revoke(ref value) => validate_relay_opaque_payload(value)?,
         };
 
-        let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
         let stored = {
             let mut store = self.store.lock().await;
             store.enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
@@ -593,27 +828,33 @@ impl BrokerService {
 
         let effective_limit = clamp_pull_limit(request.limit);
         let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
-        let (acked_count, mut entries) = {
+        let (acked_count, entries, has_more) = {
             let mut store = self.store.lock().await;
             let acked_count = if request.ack_outbox_ids.is_empty() {
                 0
             } else {
-                store.ack_relay_envelopes(AckRelayEnvelopesInput {
+                let ack_ids = request.ack_outbox_ids;
+                let count = store.ack_relay_envelopes(AckRelayEnvelopesInput {
                     target_node: authenticated_peer_node.clone(),
-                    outbox_ids: request.ack_outbox_ids,
+                    outbox_ids: ack_ids.clone(),
                     now,
-                })?
+                })?;
+                self.clear_relay_pulled(authenticated_peer_node, &ack_ids);
+                count
             };
-            let entries = store.pull_relay_envelopes(&PullRelayEnvelopesInput {
+            let mut entries = store.pull_relay_envelopes(&PullRelayEnvelopesInput {
                 target_node: authenticated_peer_node.clone(),
                 after_id: request.after_id,
                 limit: effective_limit.saturating_add(1),
             })?;
-            (acked_count, entries)
+            let has_more = entries.len() > effective_limit;
+            entries.truncate(effective_limit);
+            self.record_relay_pulled(
+                authenticated_peer_node,
+                entries.iter().map(|entry| entry.id),
+            );
+            (acked_count, entries, has_more)
         };
-
-        let has_more = entries.len() > effective_limit;
-        entries.truncate(effective_limit);
 
         let envelopes = entries
             .iter()
@@ -660,11 +901,14 @@ impl BrokerService {
         let now = self.clock.now_ms().map_err(FederationIngestError::Clock)?;
         let acked_count = {
             let mut store = self.store.lock().await;
-            store.ack_relay_envelopes(AckRelayEnvelopesInput {
+            let outbox_ids = request.outbox_ids;
+            let count = store.ack_relay_envelopes(AckRelayEnvelopesInput {
                 target_node: authenticated_peer_node.clone(),
-                outbox_ids: request.outbox_ids,
+                outbox_ids: outbox_ids.clone(),
                 now,
-            })?
+            })?;
+            self.clear_relay_pulled(authenticated_peer_node, &outbox_ids);
+            count
         };
         Ok(PullAckResponse { acked_count })
     }
@@ -678,6 +922,26 @@ impl BrokerService {
     ) -> Result<Vec<FederationOutboxEntry>, BrokerError> {
         let store = self.store.lock().await;
         Ok(store.list_outbox_entries(state, limit)?)
+    }
+}
+
+fn map_origin_sync_storage_err(
+    authenticated_peer_node: &NodeId,
+    err: StorageError,
+) -> FederationIngestError {
+    match err {
+        StorageError::Domain(DomainError::SpoofedFederationOrigin { reporting_node, .. }) => {
+            FederationIngestError::SpoofedOriginNode {
+                authenticated_peer: authenticated_peer_node.clone(),
+                origin_node: reporting_node,
+            }
+        }
+        other @ (StorageError::Domain(_)
+        | StorageError::Sqlite(_)
+        | StorageError::Serialization(_)
+        | StorageError::Io { .. }
+        | StorageError::SchemaVersionTooNew { .. }
+        | StorageError::Unsupported(_)) => FederationIngestError::Storage(other),
     }
 }
 

@@ -1164,7 +1164,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         }
         DomainError::PolicyDenied { .. }
         | DomainError::UnauthorizedAck { .. }
-        | DomainError::ForbiddenMessageBodyScope { .. } => StatusCode::FORBIDDEN,
+        | DomainError::ForbiddenMessageBodyScope { .. }
+        | DomainError::SpoofedFederationOrigin { .. } => StatusCode::FORBIDDEN,
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
         DomainError::UnknownTargetSession { .. }
         | DomainError::UnknownRemoteNode { .. }

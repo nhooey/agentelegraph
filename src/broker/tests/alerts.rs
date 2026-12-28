@@ -1262,6 +1262,15 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.ack_message(input)
     }
 
+    fn ack_message_with_reverse_sync(
+        &mut self,
+        input: AckMessageInput,
+        reverse_sync: Option<&crate::core::ReverseSyncContext>,
+    ) -> Result<crate::storage::StoredAck, StorageError> {
+        self.inner
+            .ack_message_with_reverse_sync(input, reverse_sync)
+    }
+
     fn register(&mut self, input: RegisterInput) -> Result<StoredRegistration, StorageError> {
         self.inner.register(input)
     }
@@ -1363,6 +1372,50 @@ impl BrokerStore for FailOnceClaimStore {
         self.inner.list_outbox_entries(state, limit)
     }
 
+    fn apply_federated_delivery_receipt(
+        &mut self,
+        input: crate::core::ApplyDeliveryReceiptInput,
+    ) -> Result<crate::core::ApplyDeliveryReceiptStatus, StorageError> {
+        self.inner.apply_federated_delivery_receipt(input)
+    }
+
+    fn apply_federated_ack(
+        &mut self,
+        input: crate::core::ApplyFederatedAckInput,
+    ) -> Result<crate::core::ApplyFederatedAckStatus, StorageError> {
+        self.inner.apply_federated_ack(input)
+    }
+
+    fn apply_remote_revoke_request(
+        &mut self,
+        input: crate::core::ApplyRemoteRevokeRequestInput,
+    ) -> Result<crate::core::ApplyRemoteRevokeStatus, StorageError> {
+        self.inner.apply_remote_revoke_request(input)
+    }
+
+    fn reconcile_origin_revoke(
+        &mut self,
+        input: crate::core::ReconcileOriginRevokeInput,
+    ) -> Result<crate::core::ReconcileOriginRevokeStatus, StorageError> {
+        self.inner.reconcile_origin_revoke(input)
+    }
+
+    fn cancel_relay_message_or_enqueue_revoke(
+        &mut self,
+        input: crate::core::RelayRevokeInput,
+    ) -> Result<crate::core::RelayRevokeStatus, StorageError> {
+        self.inner.cancel_relay_message_or_enqueue_revoke(input)
+    }
+
+    fn settle_aborted_send_with_queued_revoke(
+        &mut self,
+        message_outbox_id: crate::core::OutboxId,
+        now: TimestampMs,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.inner
+            .settle_aborted_send_with_queued_revoke(message_outbox_id, now)
+    }
+
     fn drain_unread(
         &mut self,
         session_id: &SessionId,
@@ -1370,6 +1423,17 @@ impl BrokerStore for FailOnceClaimStore {
         redelivery: RedeliveryPolicy,
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.inner.drain_unread(session_id, now, redelivery)
+    }
+
+    fn drain_unread_with_reverse_sync(
+        &mut self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&crate::core::ReverseSyncContext>,
+    ) -> Result<crate::storage::StoredDrainUnread, StorageError> {
+        self.inner
+            .drain_unread_with_reverse_sync(session_id, now, redelivery, reverse_sync)
     }
 
     fn drain_matching_reply(
@@ -1385,6 +1449,27 @@ impl BrokerStore for FailOnceClaimStore {
             .drain_matching_reply(to_session, from_session, thread_id, since, now, redelivery)
     }
 
+    fn drain_matching_reply_with_reverse_sync(
+        &mut self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&crate::core::ReverseSyncContext>,
+    ) -> Result<crate::storage::StoredDrainReply, StorageError> {
+        self.inner.drain_matching_reply_with_reverse_sync(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            reverse_sync,
+        )
+    }
+
     fn revoke_message(
         &mut self,
         from_session: &SessionId,
@@ -1392,6 +1477,13 @@ impl BrokerStore for FailOnceClaimStore {
         now: TimestampMs,
     ) -> Result<MessageRecord, StorageError> {
         self.inner.revoke_message(from_session, message_id, now)
+    }
+
+    fn revoke_message_with_routing(
+        &mut self,
+        input: crate::core::RevokeMessageInput,
+    ) -> Result<crate::storage::StoredRevoke, StorageError> {
+        self.inner.revoke_message_with_routing(input)
     }
 
     fn claim_due_unread_alerts(
@@ -1838,7 +1930,7 @@ async fn started_ack_lease_expiry_emits_single_alert_respects_suppression_and_re
             original_message_id: m_started,
             original_to_session: sid("bob"),
             ack_state: AckState::Started,
-            recipient_status: RecipientStatus::Idle,
+            recipient_status: Some(RecipientStatus::Idle),
             waited_seconds: 10,
         })
     );
@@ -2462,6 +2554,7 @@ async fn run_queued_for_peer_unread_alert_and_deferred_ack_deadline_suite(
             .mark_outbox_delivered(MarkOutboxDeliveredInput {
                 outbox_id: entry.id,
                 destination_confirmed: true,
+                next_hop_node: None,
                 now: ts(200_000),
             })
             .unwrap();
@@ -2476,6 +2569,100 @@ async fn run_queued_for_peer_unread_alert_and_deferred_ack_deadline_suite(
             .await
             .unwrap(),
         0
+    );
+
+    // 7. Once reverse `delivery_receipt` confirms remote recipient drain at t=600_000 and
+    //    reverse `ack (started)` arrives at t=602_000, `ack_deadline_at_ms` activates (610_000)
+    //    then renews (612_000), and ack-expiry sweeper emits an honest remote `AckTimeoutAlertMeta`
+    //    with `recipient_status: None` (never forging local `stale`).
+    let queued_env_id = broker
+        .get_message(Some("hank"), Some(&hank_secret), queued_id.as_i64(), None)
+        .await
+        .unwrap()
+        .message
+        .envelope_id
+        .expect("federated send carries envelope_id");
+    {
+        let mut store = broker.store.lock().await;
+        let receipt_status = store
+            .apply_federated_delivery_receipt(crate::core::ApplyDeliveryReceiptInput {
+                local_node: NodeId::parse("laptop-1").unwrap(),
+                reporting_node: NodeId::parse("laptop-2").unwrap(),
+                original_envelope_id: queued_env_id.clone(),
+                revoke_outbox_id: None,
+                delivered_at: ts(600_000),
+                now: ts(600_000),
+            })
+            .unwrap();
+        assert!(matches!(
+            receipt_status,
+            crate::core::ApplyDeliveryReceiptStatus::Applied(ref msg)
+                if msg.ack_deadline_at_ms == Some(ts(610_000))
+        ));
+        let ack_status = store
+            .apply_federated_ack(crate::core::ApplyFederatedAckInput {
+                local_node: NodeId::parse("laptop-1").unwrap(),
+                reporting_node: NodeId::parse("laptop-2").unwrap(),
+                original_envelope_id: queued_env_id,
+                ack_status: crate::core::AckStatus::Started,
+                ack_note: Some("working remotely".to_owned()),
+                updated_at: ts(602_000),
+                delivered_at: Some(ts(600_000)),
+                now: ts(602_000),
+            })
+            .unwrap();
+        assert!(matches!(
+            ack_status,
+            crate::core::ApplyFederatedAckStatus::Applied(ref msg)
+                if msg.ack_deadline_at_ms == Some(ts(612_000))
+        ));
+    }
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(611_999))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(612_000))
+            .await
+            .unwrap(),
+        1
+    );
+    let ack_alerts = drain_inbox(&broker, "hank", &hank_secret).await;
+    assert_eq!(ack_alerts.len(), 1);
+    let ack_alert = &ack_alerts[0];
+    assert!(
+        !ack_alert
+            .metadata
+            .contains_key(ALERT_META_RECIPIENT_STATUS_KEY),
+        "remote ack-expiry alert must omit local recipient_status"
+    );
+    assert!(
+        !ack_alert.body.contains("stale"),
+        "remote ack-expiry alert must never claim remote peer is locally stale: {}",
+        ack_alert.body
+    );
+    assert_eq!(
+        crate::core::AckTimeoutAlertMeta::from_metadata(&ack_alert.metadata),
+        Some(crate::core::AckTimeoutAlertMeta {
+            original_message_id: queued_id,
+            original_to_session: sid("agnes@laptop-2"),
+            ack_state: crate::core::AckState::Started,
+            recipient_status: None,
+            waited_seconds: 10,
+        })
+    );
+    assert_eq!(
+        crate::core::display::format_broker_alert_plain_with_style(
+            ack_alert,
+            &shipped_display_format(),
+        ),
+        format!(
+            "⏳ ❯ Ack lease expired after 10s: 🤖·agnes@laptop-2  🧵·\"offline-handoff\"  🔖·{queued_id} (still started on peer laptop-2)"
+        )
     );
 }
 

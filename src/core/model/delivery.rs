@@ -779,7 +779,7 @@ pub struct AckTimeoutAlertMeta {
     pub original_message_id: MessageId,
     pub original_to_session: SessionId,
     pub ack_state: AckState,
-    pub recipient_status: RecipientStatus,
+    pub recipient_status: Option<RecipientStatus>,
     pub waited_seconds: u64,
 }
 
@@ -787,7 +787,7 @@ impl AckTimeoutAlertMeta {
     /// Serializes this alert payload into canonical `BTreeMap<String, String>` message metadata.
     #[must_use]
     pub fn to_metadata(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+        let mut metadata = BTreeMap::from([
             (
                 ALERT_META_KIND_KEY.to_owned(),
                 ALERT_KIND_ACK_TIMEOUT.to_owned(),
@@ -805,14 +805,17 @@ impl AckTimeoutAlertMeta {
                 self.ack_state.as_str().to_owned(),
             ),
             (
-                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
-                self.recipient_status.as_str().to_owned(),
-            ),
-            (
                 ALERT_META_WAITED_SECONDS_KEY.to_owned(),
                 self.waited_seconds.to_string(),
             ),
-        ])
+        ]);
+        if let Some(status) = self.recipient_status {
+            metadata.insert(
+                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
+                status.as_str().to_owned(),
+            );
+        }
+        metadata
     }
 
     /// Parses structured ack-timeout alert metadata from a message's metadata map,
@@ -830,8 +833,10 @@ impl AckTimeoutAlertMeta {
         let original_to_session =
             SessionId::parse(metadata.get(ALERT_META_ORIGINAL_TO_SESSION_KEY)?.as_str()).ok()?;
         let ack_state = AckState::parse(metadata.get(ALERT_META_ACK_STATE_KEY)?.as_str()).ok()?;
-        let recipient_status =
-            RecipientStatus::parse(metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str()).ok()?;
+        let recipient_status = match metadata.get(ALERT_META_RECIPIENT_STATUS_KEY) {
+            Some(raw) => Some(RecipientStatus::parse(raw.as_str()).ok()?),
+            None => None,
+        };
         let waited_seconds = metadata
             .get(ALERT_META_WAITED_SECONDS_KEY)?
             .parse::<u64>()

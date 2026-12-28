@@ -196,6 +196,7 @@ pub enum StoreOp {
         backdate_ms: i64,
         redelivery: RedeliveryPolicy,
         verify_immediate_redrain_empty: bool,
+        reverse_sync_node_idx: Option<usize>,
     },
     DrainMatchingReply {
         to_idx: usize,
@@ -204,6 +205,7 @@ pub enum StoreOp {
         since_back_ms: i64,
         backdate_ms: i64,
         redelivery: RedeliveryPolicy,
+        reverse_sync_node_idx: Option<usize>,
     },
     ListMessages {
         caller_idx: usize,
@@ -221,6 +223,7 @@ pub enum StoreOp {
         target: MessageTarget,
         status: AckStatus,
         note: Option<String>,
+        reverse_sync_node_idx: Option<usize>,
     },
     ListSessions {
         ttl_seconds: u64,
@@ -333,6 +336,7 @@ pub enum StoreOp {
     MarkOutboxDelivered {
         target: OutboxTarget,
         destination_confirmed: bool,
+        next_hop_node_idx: Option<usize>,
     },
     MarkOutboxRetry {
         target: OutboxTarget,
@@ -352,6 +356,54 @@ pub enum StoreOp {
     AckRelayEnvelopes {
         target_node_idx: usize,
         targets: Vec<OutboxTarget>,
+    },
+    RevokeMessageWithRouting {
+        caller_idx: usize,
+        target: MessageTarget,
+        remote_next_hop_idx: Option<usize>,
+        relayed_next_hop_idx: Option<usize>,
+        paired_outbox_in_flight: bool,
+    },
+    ApplyDeliveryReceipt {
+        local_node_idx: usize,
+        reporting_node_idx: usize,
+        envelope_counter: u64,
+        revoke_outbox: Option<OutboxTarget>,
+        delivered_back_ms: i64,
+    },
+    ApplyFederatedAck {
+        local_node_idx: usize,
+        reporting_node_idx: usize,
+        envelope_counter: u64,
+        ack_status: AckStatus,
+        ack_note: Option<String>,
+        updated_back_ms: i64,
+        delivered_back_ms: Option<i64>,
+    },
+    ApplyRemoteRevokeRequest {
+        origin_node_idx: usize,
+        envelope_counter: u64,
+        local_node_idx: Option<usize>,
+        next_hop_idx: usize,
+        enqueue_reverse_confirm: bool,
+    },
+    ReconcileOriginRevoke {
+        local_node_idx: usize,
+        reporting_node_idx: Option<usize>,
+        envelope_counter: u64,
+        revoke_outbox: Option<OutboxTarget>,
+    },
+    CancelRelayMessageOrEnqueueRevoke {
+        origin_node_idx: usize,
+        target_node_idx: usize,
+        original_envelope_counter: u64,
+        revoke_envelope_counter: u64,
+        origin_message_id: Option<i64>,
+        payload_json: String,
+        buffered_message_in_flight_or_pulled: bool,
+    },
+    SettleAbortedSendWithQueuedRevoke {
+        target: OutboxTarget,
     },
     Restart,
 }
@@ -690,15 +742,21 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_backdate_ms(),
         arb_redelivery_policy(),
         any::<bool>(),
+        prop::option::of(arb_node_idx()),
     )
         .prop_map(
-            |(session_idx, backdate_ms, redelivery, verify_immediate_redrain_empty)| {
-                StoreOp::DrainUnread {
-                    session_idx,
-                    backdate_ms,
-                    redelivery,
-                    verify_immediate_redrain_empty,
-                }
+            |(
+                session_idx,
+                backdate_ms,
+                redelivery,
+                verify_immediate_redrain_empty,
+                reverse_sync_node_idx,
+            )| StoreOp::DrainUnread {
+                session_idx,
+                backdate_ms,
+                redelivery,
+                verify_immediate_redrain_empty,
+                reverse_sync_node_idx,
             },
         );
 
@@ -709,17 +767,25 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_since_back_ms(),
         arb_backdate_ms(),
         arb_redelivery_policy(),
+        prop::option::of(arb_node_idx()),
     )
         .prop_map(
-            |(to_idx, from_idx, thread_id, since_back_ms, backdate_ms, redelivery)| {
-                StoreOp::DrainMatchingReply {
-                    to_idx,
-                    from_idx,
-                    thread_id,
-                    since_back_ms,
-                    backdate_ms,
-                    redelivery,
-                }
+            |(
+                to_idx,
+                from_idx,
+                thread_id,
+                since_back_ms,
+                backdate_ms,
+                redelivery,
+                reverse_sync_node_idx,
+            )| StoreOp::DrainMatchingReply {
+                to_idx,
+                from_idx,
+                thread_id,
+                since_back_ms,
+                backdate_ms,
+                redelivery,
+                reverse_sync_node_idx,
             },
         );
 
@@ -784,13 +850,17 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         arb_message_target(),
         arb_ack_status(),
         arb_ack_note(),
+        prop::option::of(arb_node_idx()),
     )
-        .prop_map(|(caller_idx, target, status, note)| StoreOp::AckMessage {
-            caller_idx,
-            target,
-            status,
-            note,
-        });
+        .prop_map(
+            |(caller_idx, target, status, note, reverse_sync_node_idx)| StoreOp::AckMessage {
+                caller_idx,
+                target,
+                status,
+                note,
+                reverse_sync_node_idx,
+            },
+        );
 
     let advance = prop::sample::select(CLOCK_DELTAS_MS)
         .prop_map(|delta_ms| StoreOp::AdvanceClock { delta_ms });
@@ -981,11 +1051,16 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
             }
         });
 
-    let mark_outbox_delivered =
-        (arb_outbox_target(), any::<bool>()).prop_map(|(target, destination_confirmed)| {
+    let mark_outbox_delivered = (
+        arb_outbox_target(),
+        any::<bool>(),
+        prop::option::of(arb_node_idx()),
+    )
+        .prop_map(|(target, destination_confirmed, next_hop_node_idx)| {
             StoreOp::MarkOutboxDelivered {
                 target,
                 destination_confirmed,
+                next_hop_node_idx,
             }
         });
 
@@ -1029,6 +1104,157 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
             targets,
         });
 
+    let revoke_with_routing = (
+        arb_session_idx(),
+        arb_message_target(),
+        prop::option::of(arb_node_idx()),
+        prop::option::of(arb_node_idx()),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
+                caller_idx,
+                target,
+                remote_next_hop_idx,
+                relayed_next_hop_idx,
+                paired_outbox_in_flight,
+            )| {
+                StoreOp::RevokeMessageWithRouting {
+                    caller_idx,
+                    target,
+                    remote_next_hop_idx,
+                    relayed_next_hop_idx,
+                    paired_outbox_in_flight,
+                }
+            },
+        );
+
+    let apply_delivery_receipt = (
+        arb_node_idx(),
+        arb_node_idx(),
+        arb_envelope_counter(),
+        prop::option::of(arb_outbox_target()),
+        arb_backdate_ms(),
+    )
+        .prop_map(
+            |(
+                local_node_idx,
+                reporting_node_idx,
+                envelope_counter,
+                revoke_outbox,
+                delivered_back_ms,
+            )| {
+                StoreOp::ApplyDeliveryReceipt {
+                    local_node_idx,
+                    reporting_node_idx,
+                    envelope_counter,
+                    revoke_outbox,
+                    delivered_back_ms,
+                }
+            },
+        );
+
+    let apply_federated_ack = (
+        arb_node_idx(),
+        arb_node_idx(),
+        arb_envelope_counter(),
+        arb_ack_status(),
+        arb_ack_note(),
+        arb_backdate_ms(),
+        prop::option::of(arb_backdate_ms()),
+    )
+        .prop_map(
+            |(
+                local_node_idx,
+                reporting_node_idx,
+                envelope_counter,
+                ack_status,
+                ack_note,
+                updated_back_ms,
+                delivered_back_ms,
+            )| StoreOp::ApplyFederatedAck {
+                local_node_idx,
+                reporting_node_idx,
+                envelope_counter,
+                ack_status,
+                ack_note,
+                updated_back_ms,
+                delivered_back_ms,
+            },
+        );
+
+    let apply_remote_revoke = (
+        arb_node_idx(),
+        arb_envelope_counter(),
+        prop::option::of(arb_node_idx()),
+        arb_node_idx(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
+                origin_node_idx,
+                envelope_counter,
+                local_node_idx,
+                next_hop_idx,
+                enqueue_reverse_confirm,
+            )| StoreOp::ApplyRemoteRevokeRequest {
+                origin_node_idx,
+                envelope_counter,
+                local_node_idx,
+                next_hop_idx,
+                enqueue_reverse_confirm,
+            },
+        );
+
+    let reconcile_origin_revoke = (
+        arb_node_idx(),
+        prop::option::of(arb_node_idx()),
+        arb_envelope_counter(),
+        prop::option::of(arb_outbox_target()),
+    )
+        .prop_map(
+            |(local_node_idx, reporting_node_idx, envelope_counter, revoke_outbox)| {
+                StoreOp::ReconcileOriginRevoke {
+                    local_node_idx,
+                    reporting_node_idx,
+                    envelope_counter,
+                    revoke_outbox,
+                }
+            },
+        );
+
+    let cancel_relay_or_revoke = (
+        arb_node_idx(),
+        arb_node_idx(),
+        arb_envelope_counter(),
+        arb_envelope_counter(),
+        prop::option::of(prop::sample::select(&[1_i64, 9][..])),
+        arb_outbox_payload_json(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
+                origin_node_idx,
+                target_node_idx,
+                original_envelope_counter,
+                revoke_envelope_counter,
+                origin_message_id,
+                payload_json,
+                buffered_message_in_flight_or_pulled,
+            )| StoreOp::CancelRelayMessageOrEnqueueRevoke {
+                origin_node_idx,
+                target_node_idx,
+                original_envelope_counter,
+                revoke_envelope_counter,
+                origin_message_id,
+                payload_json,
+                buffered_message_in_flight_or_pulled,
+            },
+        );
+
+    let settle_aborted_send = arb_outbox_target()
+        .prop_map(|target| StoreOp::SettleAbortedSendWithQueuedRevoke { target });
+
     let restart_weight = if include_restart { 3 } else { 0 };
 
     let mut branches: Vec<(u32, BoxedStrategy<StoreOp>)> = vec![
@@ -1043,6 +1269,13 @@ pub fn arb_store_op(include_restart: bool) -> BoxedStrategy<StoreOp> {
         (4, mark_outbox_failed.boxed()),
         (5, pull_relay.boxed()),
         (5, ack_relay.boxed()),
+        (5, revoke_with_routing.boxed()),
+        (6, apply_delivery_receipt.boxed()),
+        (6, apply_federated_ack.boxed()),
+        (5, apply_remote_revoke.boxed()),
+        (5, reconcile_origin_revoke.boxed()),
+        (5, cancel_relay_or_revoke.boxed()),
+        (4, settle_aborted_send.boxed()),
         (8, drain_unread.boxed()),
         (8, drain_matching.boxed()),
         (8, list_messages.boxed()),

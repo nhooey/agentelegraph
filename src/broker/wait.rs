@@ -399,6 +399,7 @@ impl BrokerService {
             notified.as_mut().enable();
 
             let now = self.clock.now_ms()?;
+            let reverse_sync = self.reverse_sync_context(now)?;
             let drained = {
                 let mut store = self.store.lock().await;
                 if self.shutdown_token.is_cancelled() {
@@ -407,12 +408,20 @@ impl BrokerService {
                 if cancel.is_cancelled() || superseded.is_cancelled() {
                     break WaitOutcome::Cancelled;
                 }
-                store.drain_unread(&session_id, now, self.redelivery_policy())?
+                store.drain_unread_with_reverse_sync(
+                    &session_id,
+                    now,
+                    self.redelivery_policy(),
+                    reverse_sync.as_ref(),
+                )?
             };
 
-            if !drained.is_empty() {
+            if !drained.reverse_outbox.is_empty() {
+                self.notify_federation_outbox();
+            }
+            if !drained.delivered.is_empty() {
                 self.hub.notify_delivery(&session_id);
-                break WaitOutcome::Delivered(drained);
+                break WaitOutcome::Delivered(drained.delivered);
             }
 
             match deadline {

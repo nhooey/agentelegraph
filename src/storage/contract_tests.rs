@@ -7,15 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{
     AckMessageInput, AckRelayEnvelopesInput, AckState, AckStatus, AlertSuppressionReason,
-    AlertSweepKind, BROKER_SYSTEM_SESSION_ID, ClaimOutboxEntriesInput, ClientVendor, DeliveryState,
-    DeliveryStatus, DomainError, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput, EnvelopeId,
+    AlertSweepKind, ApplyDeliveryReceiptInput, ApplyDeliveryReceiptStatus, ApplyFederatedAckInput,
+    ApplyFederatedAckStatus, ApplyRemoteRevokeRequestInput, ApplyRemoteRevokeStatus,
+    BROKER_SYSTEM_SESSION_ID, ClaimOutboxEntriesInput, ClientVendor, DeliveryState, DeliveryStatus,
+    DomainError, EnqueueFederatedSendInput, EnqueueRelayEnvelopeInput, EnvelopeId,
     FederationEnvelopeKind, FederationOutboxState, Harness, IdempotencyKey,
     IngestFederatedMessageInput, MAX_ACK_NOTE_BYTES, MAX_HISTORY_LIMIT, MarkOutboxDeliveredInput,
     MarkOutboxFailedInput, MarkOutboxRetryInput, MessageFilter, MessageHistoryQuery, MessageId,
     NodeId, OutboxId, PullRelayEnvelopesInput, Query, QueryResponse, QuerySort, QueryView,
-    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
-    SessionSecret, SessionSelector, StaticIdentityPolicy, SummaryGroupBy, TimestampMs,
-    is_ack_timeout_alert, is_unread_timeout_alert,
+    RecipientStatus, ReconcileOriginRevokeInput, ReconcileOriginRevokeStatus, RedeliveryPolicy,
+    RegisterInput, RegisterMode, RelayRevokeInput, RelayRevokeStatus, ReverseRevokeReplyConfig,
+    ReverseSyncContext, RevokeMessageInput, SendMessageInput, SessionId, SessionSecret,
+    SessionSelector, StaticIdentityPolicy, SummaryGroupBy, TimestampMs, is_ack_timeout_alert,
+    is_unread_timeout_alert,
 };
 
 use super::sqlite::SqliteStore;
@@ -85,6 +89,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_claim_and_enqueue_due_alerts_parity(make_store);
     contract_closed_loop_unread_resolution_parity(make_store);
     contract_federation_outbox_and_ingest_parity(make_store);
+    contract_federated_revoke_and_reverse_sync_parity(make_store);
     contract_prune_expired(make_store);
     contract_prune_expired_preserves_protected_static_and_non_pruned_targets(make_store);
     contract_mcp_sessions_round_trip(make_store);
@@ -4525,6 +4530,7 @@ fn contract_federation_outbox_and_ingest_parity<S: BrokerStore>(make_store: fn()
         .mark_outbox_delivered(MarkOutboxDeliveredInput {
             outbox_id: first.outbox.id,
             destination_confirmed: false,
+            next_hop_node: None,
             now: ts(7_100),
         })
         .unwrap();
@@ -4540,6 +4546,7 @@ fn contract_federation_outbox_and_ingest_parity<S: BrokerStore>(make_store: fn()
         .mark_outbox_delivered(MarkOutboxDeliveredInput {
             outbox_id: first.outbox.id,
             destination_confirmed: true,
+            next_hop_node: None,
             now: ts(7_500),
         })
         .unwrap();
@@ -4910,6 +4917,957 @@ fn contract_federation_outbox_and_ingest_parity<S: BrokerStore>(make_store: fn()
             .unwrap()
             .len(),
         1
+    );
+}
+
+fn contract_federated_revoke_and_reverse_sync_parity<S: BrokerStore>(make_store: fn() -> S) {
+    let mut store = make_store();
+    let node_a = NodeId::parse("laptop-1").unwrap();
+    let node_b = NodeId::parse("laptop-2").unwrap();
+    let node_c = NodeId::parse("laptop-3").unwrap();
+    let relay = NodeId::parse("relay-1").unwrap();
+
+    for (name, secret) in [("hank", "sec-hank"), ("agnes", "sec-agnes")] {
+        store
+            .register(register_input(name, Harness::Codex, secret, 1_000, 3_600))
+            .unwrap();
+    }
+
+    // 1. Pre-handoff `QueuedForPeer` revoke atomically cancels local message + outbox (`remote_revoke_queued: false`).
+    let env_pre = EnvelopeId::from_timestamp_and_counter(ts(2_000), 1).unwrap();
+    let pre = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "cancel before handoff".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_pre,
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(2_000),
+        })
+        .unwrap();
+    let pre_revoked = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: pre.message.id,
+            now: ts(2_100),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: false,
+        })
+        .unwrap();
+    assert!(!pre_revoked.remote_revoke_queued);
+    assert!(pre_revoked.revoke_outbox.is_none());
+    assert_eq!(
+        pre_revoked.message.status,
+        DeliveryStatus::Revoked { at: ts(2_100) }
+    );
+    assert_eq!(
+        store
+            .get_outbox_entry(pre.outbox.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Cancelled
+    );
+
+    // 2. Post-handoff `Relayed` revoke keeps `QueuedForPeer`, routes tombstone to relay first,
+    //    and deduplicates repeated revoke calls cleanly.
+    let env_relayed = EnvelopeId::from_timestamp_and_counter(ts(2_200), 2).unwrap();
+    let relayed_send = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "buffered on relay".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: relay.clone(),
+            envelope_id: env_relayed.clone(),
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(2_200),
+        })
+        .unwrap();
+    store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: relayed_send.outbox.id,
+            destination_confirmed: false,
+            next_hop_node: Some(relay.clone()),
+            now: ts(2_250),
+        })
+        .unwrap();
+    let relayed_revoke_1 = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: relayed_send.message.id,
+            now: ts(2_300),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: false,
+        })
+        .unwrap();
+    assert!(relayed_revoke_1.remote_revoke_queued);
+    assert_eq!(
+        relayed_revoke_1.message.status,
+        DeliveryStatus::QueuedForPeer
+    );
+    let revoke_entry = relayed_revoke_1.revoke_outbox.expect("tombstone enqueued");
+    assert_eq!(revoke_entry.envelope_kind, FederationEnvelopeKind::Revoke);
+    assert_eq!(revoke_entry.target_node, node_b);
+    assert_eq!(revoke_entry.next_hop_node, relay);
+    assert_eq!(revoke_entry.envelope_id, env_relayed);
+
+    let relayed_revoke_2 = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: relayed_send.message.id,
+            now: ts(2_350),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: false,
+        })
+        .unwrap();
+    assert!(relayed_revoke_2.remote_revoke_queued);
+    assert_eq!(
+        relayed_revoke_2.revoke_outbox.as_ref().map(|e| e.id),
+        Some(revoke_entry.id)
+    );
+
+    // Dead-lettering a `Revoke` row and re-invoking `revoke_message_with_routing` re-arms it to
+    // `Pending` cleanly (F6).
+    let dead_revoke = store
+        .mark_outbox_failed(MarkOutboxFailedInput {
+            outbox_id: revoke_entry.id,
+            last_error: "temporary peer misconfig".to_owned(),
+            now: ts(2_360),
+        })
+        .unwrap();
+    assert_eq!(dead_revoke.state, FederationOutboxState::DeadLetter);
+    let rearmed_revoke = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: relayed_send.message.id,
+            now: ts(2_370),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: false,
+        })
+        .unwrap();
+    let rearmed_entry = rearmed_revoke.revoke_outbox.expect("rearmed revoke row");
+    assert_eq!(rearmed_entry.id, revoke_entry.id);
+    assert_eq!(rearmed_entry.state, FederationOutboxState::Pending);
+    assert_eq!(rearmed_entry.attempts, 0);
+    assert_eq!(rearmed_entry.last_error, None);
+
+    // Origin reconciliation confirms revocation, transitions `QueuedForPeer -> Revoked`, and settles
+    // both the relayed `Message` outbox (`Cancelled`) and the `Revoke` outbox (`Delivered`).
+    assert!(matches!(
+        store.reconcile_origin_revoke(ReconcileOriginRevokeInput {
+            local_node: node_a.clone(),
+            reporting_node: Some(node_c.clone()),
+            original_envelope_id: env_relayed.clone(),
+            revoke_outbox_id: Some(revoke_entry.id),
+            revoked_at: ts(2_400),
+            now: ts(2_400),
+        }),
+        Err(StorageError::Domain(
+            DomainError::SpoofedFederationOrigin { .. }
+        ))
+    ));
+    let reconciled = store
+        .reconcile_origin_revoke(ReconcileOriginRevokeInput {
+            local_node: node_a.clone(),
+            reporting_node: Some(node_b.clone()),
+            original_envelope_id: env_relayed.clone(),
+            revoke_outbox_id: Some(revoke_entry.id),
+            revoked_at: ts(2_400),
+            now: ts(2_400),
+        })
+        .unwrap();
+    assert!(matches!(
+        reconciled,
+        ReconcileOriginRevokeStatus::Revoked(ref msg)
+            if msg.id == relayed_send.message.id
+                && msg.status == DeliveryStatus::Revoked { at: ts(2_400) }
+    ));
+    assert_eq!(
+        store
+            .get_outbox_entry(relayed_send.outbox.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Cancelled
+    );
+    assert_eq!(
+        store
+            .get_outbox_entry(revoke_entry.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Delivered
+    );
+    // Replay is idempotent.
+    assert!(matches!(
+        store
+            .reconcile_origin_revoke(ReconcileOriginRevokeInput {
+                local_node: node_a.clone(),
+                reporting_node: Some(node_b.clone()),
+                original_envelope_id: env_relayed,
+                revoke_outbox_id: None,
+                revoked_at: ts(2_450),
+                now: ts(2_450),
+            })
+            .unwrap(),
+        ReconcileOriginRevokeStatus::AlreadyRevoked(_)
+    ));
+
+    // 3. Post-handoff destination-`Pending` revoke + reverse DeliveryReceipt & Ack monotonic sync.
+    let env_acked = EnvelopeId::from_timestamp_and_counter(ts(3_000), 3).unwrap();
+    let acked_send = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: Some("deploy".to_owned()),
+            idempotency_key: None,
+            body: "needs ack".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(30),
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_acked.clone(),
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(3_000),
+        })
+        .unwrap();
+    store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: acked_send.outbox.id,
+            destination_confirmed: true,
+            next_hop_node: None,
+            now: ts(3_050),
+        })
+        .unwrap();
+    let pending_revoke = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: acked_send.message.id,
+            now: ts(3_100),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: false,
+        })
+        .unwrap();
+    assert!(pending_revoke.remote_revoke_queued);
+    assert_eq!(pending_revoke.message.status, DeliveryStatus::Pending);
+    let pending_revoke_outbox = pending_revoke.revoke_outbox.unwrap();
+    assert_eq!(pending_revoke_outbox.next_hop_node, node_b);
+
+    // Spoofed reverse receipt and ack from laptop-3 are rejected fail-closed.
+    assert!(matches!(
+        store.apply_federated_delivery_receipt(ApplyDeliveryReceiptInput {
+            local_node: node_a.clone(),
+            reporting_node: node_c.clone(),
+            original_envelope_id: env_acked.clone(),
+            revoke_outbox_id: None,
+            delivered_at: ts(3_200),
+            now: ts(3_210),
+        }),
+        Err(StorageError::Domain(
+            DomainError::SpoofedFederationOrigin { .. }
+        ))
+    ));
+    assert!(matches!(
+        store.apply_federated_ack(ApplyFederatedAckInput {
+            local_node: node_a.clone(),
+            reporting_node: node_c,
+            original_envelope_id: env_acked.clone(),
+            ack_status: AckStatus::Accepted,
+            ack_note: None,
+            updated_at: ts(3_220),
+            delivered_at: Some(ts(3_200)),
+            now: ts(3_220),
+        }),
+        Err(StorageError::Domain(
+            DomainError::SpoofedFederationOrigin { .. }
+        ))
+    ));
+
+    // Legitimate reverse `DeliveryReceipt` with `revoke_outbox_id` atomically marks the racing
+    // `Revoke` row `Delivered` and advances `Pending -> Delivered` with `ack_deadline_at_ms` (F4).
+    let applied_receipt = store
+        .apply_federated_delivery_receipt(ApplyDeliveryReceiptInput {
+            local_node: node_a.clone(),
+            reporting_node: node_b.clone(),
+            original_envelope_id: env_acked.clone(),
+            revoke_outbox_id: Some(pending_revoke_outbox.id),
+            delivered_at: ts(3_200),
+            now: ts(3_210),
+        })
+        .unwrap();
+    assert!(matches!(
+        applied_receipt,
+        ApplyDeliveryReceiptStatus::Applied(ref msg)
+            if msg.status == DeliveryStatus::Delivered { at: ts(3_200) }
+                && msg.ack_deadline_at_ms == Some(ts(33_200))
+                && msg.delivery_attempts == 1
+    ));
+    assert_eq!(
+        store
+            .get_outbox_entry(pending_revoke_outbox.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Delivered
+    );
+    // Replay is idempotent.
+    assert!(matches!(
+        store
+            .apply_federated_delivery_receipt(ApplyDeliveryReceiptInput {
+                local_node: node_a.clone(),
+                reporting_node: node_b.clone(),
+                original_envelope_id: env_acked.clone(),
+                revoke_outbox_id: None,
+                delivered_at: ts(3_200),
+                now: ts(3_215),
+            })
+            .unwrap(),
+        ApplyDeliveryReceiptStatus::AlreadyApplied(_)
+    ));
+    // Late revoke confirmation NEVER regresses `Delivered -> Revoked`.
+    assert!(matches!(
+        store
+            .reconcile_origin_revoke(ReconcileOriginRevokeInput {
+                local_node: node_a.clone(),
+                reporting_node: Some(node_b.clone()),
+                original_envelope_id: env_acked.clone(),
+                revoke_outbox_id: None,
+                revoked_at: ts(3_218),
+                now: ts(3_218),
+            })
+            .unwrap(),
+        ReconcileOriginRevokeStatus::AlreadyDelivered { delivered_at, .. }
+            if delivered_at == ts(3_200)
+    ));
+
+    // Reverse monotonic acks: Started -> duplicate/stale Accepted ignored -> Finished -> late Failed ignored.
+    let ack_started = store
+        .apply_federated_ack(ApplyFederatedAckInput {
+            local_node: node_a.clone(),
+            reporting_node: node_b.clone(),
+            original_envelope_id: env_acked.clone(),
+            ack_status: AckStatus::Started,
+            ack_note: Some("running".to_owned()),
+            updated_at: ts(3_300),
+            delivered_at: Some(ts(3_200)),
+            now: ts(3_305),
+        })
+        .unwrap();
+    assert!(matches!(
+        ack_started,
+        ApplyFederatedAckStatus::Applied(ref msg)
+            if msg.ack_state == AckState::Started
+                && msg.ack_note.as_deref() == Some("running")
+                && msg.ack_deadline_at_ms == Some(ts(33_300))
+    ));
+    assert!(matches!(
+        store
+            .apply_federated_ack(ApplyFederatedAckInput {
+                local_node: node_a.clone(),
+                reporting_node: node_b.clone(),
+                original_envelope_id: env_acked.clone(),
+                ack_status: AckStatus::Accepted,
+                ack_note: Some("stale".to_owned()),
+                updated_at: ts(3_250),
+                delivered_at: Some(ts(3_200)),
+                now: ts(3_310),
+            })
+            .unwrap(),
+        ApplyFederatedAckStatus::Deduplicated(ref msg) if msg.ack_state == AckState::Started
+    ));
+    let ack_finished = store
+        .apply_federated_ack(ApplyFederatedAckInput {
+            local_node: node_a.clone(),
+            reporting_node: node_b.clone(),
+            original_envelope_id: env_acked.clone(),
+            ack_status: AckStatus::Finished,
+            ack_note: Some("deployed".to_owned()),
+            updated_at: ts(3_400),
+            delivered_at: Some(ts(3_200)),
+            now: ts(3_405),
+        })
+        .unwrap();
+    assert!(matches!(
+        ack_finished,
+        ApplyFederatedAckStatus::Applied(ref msg)
+            if msg.ack_state == AckState::Finished
+                && msg.ack_note.as_deref() == Some("deployed")
+                && msg.ack_deadline_at_ms.is_none()
+    ));
+    assert!(matches!(
+        store
+            .apply_federated_ack(ApplyFederatedAckInput {
+                local_node: node_a.clone(),
+                reporting_node: node_b.clone(),
+                original_envelope_id: env_acked,
+                ack_status: AckStatus::Failed,
+                ack_note: Some("late failure".to_owned()),
+                updated_at: ts(3_500),
+                delivered_at: Some(ts(3_200)),
+                now: ts(3_505),
+            })
+            .unwrap(),
+        ApplyFederatedAckStatus::Deduplicated(ref msg) if msg.ack_state == AckState::Finished
+    ));
+
+    // 4. Relay `cancel_relay_message_or_enqueue_revoke`: cancels buffered Pending vs forwards after Delivered.
+    let relay_msg_pending = EnvelopeId::from_timestamp_and_counter(ts(4_000), 10).unwrap();
+    let relay_buffered = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(50).unwrap()),
+            envelope_id: relay_msg_pending.clone(),
+            payload_json: r#"{"body":"still buffered"}"#.to_owned(),
+            now: ts(4_000),
+        })
+        .unwrap();
+    let cancelled = store
+        .cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            original_envelope_id: relay_msg_pending.clone(),
+            revoke_envelope_id: relay_msg_pending.clone(),
+            origin_message_id: Some(MessageId::new(50).unwrap()),
+            payload_json: r#"{"action":"request"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+            now: ts(4_100),
+        })
+        .unwrap();
+    assert_eq!(
+        cancelled,
+        RelayRevokeStatus::CancelledBuffered {
+            cancelled_outbox_id: relay_buffered.entry.id,
+            deduplicated: false,
+        }
+    );
+    let cancelled_replay = store
+        .cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            original_envelope_id: relay_msg_pending.clone(),
+            revoke_envelope_id: relay_msg_pending,
+            origin_message_id: Some(MessageId::new(50).unwrap()),
+            payload_json: r#"{"action":"request"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+            now: ts(4_150),
+        })
+        .unwrap();
+    assert_eq!(
+        cancelled_replay,
+        RelayRevokeStatus::CancelledBuffered {
+            cancelled_outbox_id: relay_buffered.entry.id,
+            deduplicated: true,
+        }
+    );
+
+    // Relay revoke while buffered `Message` is in-flight/pulled-unacked cancels buffered `Message`
+    // AND enqueues forward `Revoke`, and subsequent replay returns `EnqueuedForward { deduplicated: true }` (F1).
+    let relay_msg_pulled = EnvelopeId::from_timestamp_and_counter(ts(4_160), 12).unwrap();
+    let relay_pulled_row = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(52).unwrap()),
+            envelope_id: relay_msg_pulled.clone(),
+            payload_json: r#"{"body":"pulled unacked"}"#.to_owned(),
+            now: ts(4_160),
+        })
+        .unwrap();
+    let pulled_revoked = store
+        .cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            original_envelope_id: relay_msg_pulled.clone(),
+            revoke_envelope_id: relay_msg_pulled.clone(),
+            origin_message_id: Some(MessageId::new(52).unwrap()),
+            payload_json: r#"{"action":"request"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: true,
+            now: ts(4_170),
+        })
+        .unwrap();
+    let forwarded_id = match pulled_revoked {
+        RelayRevokeStatus::EnqueuedForward {
+            ref entry,
+            deduplicated: false,
+        } => entry.id,
+        other @ (RelayRevokeStatus::CancelledBuffered { .. }
+        | RelayRevokeStatus::EnqueuedForward { .. }) => {
+            panic!("expected EnqueuedForward for pulled message, got {other:?}")
+        }
+    };
+    assert_eq!(
+        store
+            .get_outbox_entry(relay_pulled_row.entry.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Cancelled
+    );
+    let pulled_replay = store
+        .cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            original_envelope_id: relay_msg_pulled.clone(),
+            revoke_envelope_id: relay_msg_pulled,
+            origin_message_id: Some(MessageId::new(52).unwrap()),
+            payload_json: r#"{"action":"request"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+            now: ts(4_180),
+        })
+        .unwrap();
+    assert!(matches!(
+        pulled_replay,
+        RelayRevokeStatus::EnqueuedForward {
+            ref entry,
+            deduplicated: true,
+        } if entry.id == forwarded_id
+    ));
+
+    let relay_msg_delivered = EnvelopeId::from_timestamp_and_counter(ts(4_200), 11).unwrap();
+    let relay_done = store
+        .enqueue_relay_envelope(EnqueueRelayEnvelopeInput {
+            envelope_kind: FederationEnvelopeKind::Message,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(51).unwrap()),
+            envelope_id: relay_msg_delivered.clone(),
+            payload_json: r#"{"body":"already pulled"}"#.to_owned(),
+            now: ts(4_200),
+        })
+        .unwrap();
+    store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: relay_done.entry.id,
+            destination_confirmed: true,
+            next_hop_node: None,
+            now: ts(4_250),
+        })
+        .unwrap();
+    let forwarded = store
+        .cancel_relay_message_or_enqueue_revoke(RelayRevokeInput {
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            original_envelope_id: relay_msg_delivered.clone(),
+            revoke_envelope_id: relay_msg_delivered,
+            origin_message_id: Some(MessageId::new(51).unwrap()),
+            payload_json: r#"{"action":"request"}"#.to_owned(),
+            buffered_message_in_flight_or_pulled: false,
+            now: ts(4_300),
+        })
+        .unwrap();
+    assert!(matches!(
+        forwarded,
+        RelayRevokeStatus::EnqueuedForward {
+            ref entry,
+            deduplicated: false
+        } if entry.envelope_kind == FederationEnvelopeKind::Revoke && entry.target_node == node_b
+    ));
+
+    // 5. Destination `drain_unread_with_reverse_sync`, `drain_matching_reply_with_reverse_sync`,
+    //    `ack_message_with_reverse_sync`, and `apply_remote_revoke_request` (revoke + delivered race).
+    let reverse_ctx = ReverseSyncContext {
+        local_node: node_b.clone(),
+        peer_next_hops: BTreeMap::from([(node_a.clone(), relay.clone())]),
+        default_relay: Some(relay.clone()),
+        envelope_seed: [7, 6, 5, 4, 3, 2, 1, 0, 9, 8],
+    };
+
+    let in_env_1 = EnvelopeId::from_timestamp_and_counter(ts(5_000), 20).unwrap();
+    let in_env_2 = EnvelopeId::from_timestamp_and_counter(ts(5_010), 21).unwrap();
+    let in_env_reply = EnvelopeId::from_timestamp_and_counter(ts(5_020), 22).unwrap();
+    let in_msg_1 = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(60).unwrap()),
+            envelope_id: in_env_1.clone(),
+            from_session: sid("hank@laptop-1"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            body: "revoke me before drain".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(5_000),
+        })
+        .unwrap()
+        .message;
+    let in_msg_2 = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(61).unwrap()),
+            envelope_id: in_env_2.clone(),
+            from_session: sid("hank@laptop-1"),
+            to_session: sid("agnes"),
+            thread_id: Some("work".to_owned()),
+            body: "drain and ack me".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(60),
+            now: ts(5_010),
+        })
+        .unwrap()
+        .message;
+    // Also enqueue one local message to ensure reverse sync skips local messages.
+    let local_msg = store
+        .send_message(SendMessageInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "local only".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(5_015),
+        })
+        .unwrap()
+        .message;
+
+    // Destination revokes unread `in_msg_1` directly (`enqueue_reverse_confirm = false`), then a
+    // fallback relayed replay (`enqueue_reverse_confirm = true`) hits `AlreadyRevoked` and enqueues
+    // a reverse `Revoke (Confirm)` (F2), and a second replay reuses that `Pending` row without
+    // outbox amplification (F5).
+    let confirm_env_1 = EnvelopeId::from_timestamp_and_counter(ts(5_050), 30).unwrap();
+    let confirm_env_2 = EnvelopeId::from_timestamp_and_counter(ts(5_055), 32).unwrap();
+    let confirm_env_3 = EnvelopeId::from_timestamp_and_counter(ts(5_060), 33).unwrap();
+    let dest_revoked = store
+        .apply_remote_revoke_request(ApplyRemoteRevokeRequestInput {
+            origin_node: node_a.clone(),
+            original_envelope_id: in_env_1.clone(),
+            now: ts(5_050),
+            reverse_reply: Some(ReverseRevokeReplyConfig {
+                local_node: node_b.clone(),
+                next_hop_node: node_a.clone(),
+                reverse_envelope_id: confirm_env_1,
+                enqueue_reverse_confirm: false,
+            }),
+        })
+        .unwrap();
+    assert!(matches!(
+        dest_revoked,
+        ApplyRemoteRevokeStatus::Revoked {
+            ref message,
+            reverse_outbox: None,
+        } if message.id == in_msg_1.id
+            && message.status == DeliveryStatus::Revoked { at: ts(5_050) }
+    ));
+    let relayed_replay = store
+        .apply_remote_revoke_request(ApplyRemoteRevokeRequestInput {
+            origin_node: node_a.clone(),
+            original_envelope_id: in_env_1.clone(),
+            now: ts(5_055),
+            reverse_reply: Some(ReverseRevokeReplyConfig {
+                local_node: node_b.clone(),
+                next_hop_node: relay.clone(),
+                reverse_envelope_id: confirm_env_2,
+                enqueue_reverse_confirm: true,
+            }),
+        })
+        .unwrap();
+    let confirm_outbox_id = match relayed_replay {
+        ApplyRemoteRevokeStatus::AlreadyRevoked {
+            ref message,
+            reverse_outbox: Some(ref outbox),
+        } => {
+            assert_eq!(message.id, in_msg_1.id);
+            assert_eq!(outbox.envelope_kind, FederationEnvelopeKind::Revoke);
+            assert_eq!(outbox.origin_node, node_b);
+            assert_eq!(outbox.target_node, node_a);
+            assert_eq!(outbox.next_hop_node, relay);
+            outbox.id
+        }
+        other @ (ApplyRemoteRevokeStatus::Revoked { .. }
+        | ApplyRemoteRevokeStatus::AlreadyRevoked { .. }
+        | ApplyRemoteRevokeStatus::AlreadyDelivered { .. }
+        | ApplyRemoteRevokeStatus::NotFound) => {
+            panic!("expected AlreadyRevoked with reverse confirm, got {other:?}")
+        }
+    };
+    // Replaying again with a fresh envelope_id reuses `confirm_outbox_id` instead of amplifying outbox!
+    let relayed_replay_dup = store
+        .apply_remote_revoke_request(ApplyRemoteRevokeRequestInput {
+            origin_node: node_a.clone(),
+            original_envelope_id: in_env_1,
+            now: ts(5_060),
+            reverse_reply: Some(ReverseRevokeReplyConfig {
+                local_node: node_b.clone(),
+                next_hop_node: relay.clone(),
+                reverse_envelope_id: confirm_env_3,
+                enqueue_reverse_confirm: true,
+            }),
+        })
+        .unwrap();
+    assert!(matches!(
+        relayed_replay_dup,
+        ApplyRemoteRevokeStatus::AlreadyRevoked {
+            reverse_outbox: Some(ref outbox),
+            ..
+        } if outbox.id == confirm_outbox_id
+    ));
+
+    // Drain `agnes`: delivers `in_msg_2` + `local_msg`, enqueues ONLY 1 reverse `DeliveryReceipt`.
+    let drained = store
+        .drain_unread_with_reverse_sync(
+            &sid("agnes"),
+            ts(5_100),
+            RedeliveryPolicy::DISABLED,
+            Some(&reverse_ctx),
+        )
+        .unwrap();
+    assert_eq!(
+        drained.delivered.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![in_msg_2.id, local_msg.id]
+    );
+    assert_eq!(drained.reverse_outbox.len(), 1);
+    assert_eq!(
+        drained.reverse_outbox[0].envelope_kind,
+        FederationEnvelopeKind::DeliveryReceipt
+    );
+    assert_eq!(drained.reverse_outbox[0].origin_node, node_b);
+    assert_eq!(drained.reverse_outbox[0].target_node, node_a);
+    assert_eq!(drained.reverse_outbox[0].next_hop_node, relay);
+
+    // Racing revoke on already-delivered `in_msg_2` leaves it intact and reuses the existing
+    // `Pending` reverse `DeliveryReceipt` created by `drain_unread_with_reverse_sync` (F5).
+    let race_receipt_env = EnvelopeId::from_timestamp_and_counter(ts(5_150), 31).unwrap();
+    let raced = store
+        .apply_remote_revoke_request(ApplyRemoteRevokeRequestInput {
+            origin_node: node_a.clone(),
+            original_envelope_id: in_env_2,
+            now: ts(5_150),
+            reverse_reply: Some(ReverseRevokeReplyConfig {
+                local_node: node_b.clone(),
+                next_hop_node: relay.clone(),
+                reverse_envelope_id: race_receipt_env,
+                enqueue_reverse_confirm: false,
+            }),
+        })
+        .unwrap();
+    assert!(matches!(
+        raced,
+        ApplyRemoteRevokeStatus::AlreadyDelivered {
+            ref message,
+            delivered_at,
+            reverse_outbox: Some(ref outbox),
+        } if message.id == in_msg_2.id
+            && delivered_at == ts(5_100)
+            && outbox.id == drained.reverse_outbox[0].id
+            && outbox.envelope_kind == FederationEnvelopeKind::DeliveryReceipt
+    ));
+
+    // Acking `in_msg_2` enqueues a reverse `Ack` outbox row; acking `local_msg` enqueues none.
+    let remote_ack = store
+        .ack_message_with_reverse_sync(
+            AckMessageInput {
+                caller_session: sid("agnes"),
+                message_id: in_msg_2.id,
+                status: AckStatus::Finished,
+                note: Some("complete".to_owned()),
+                now: ts(5_200),
+            },
+            Some(&reverse_ctx),
+        )
+        .unwrap();
+    let ack_outbox = remote_ack
+        .reverse_outbox
+        .expect("remote ack must enqueue reverse outbox");
+    assert_eq!(ack_outbox.envelope_kind, FederationEnvelopeKind::Ack);
+    assert_eq!(ack_outbox.origin_node, node_b);
+    assert_eq!(ack_outbox.target_node, node_a);
+
+    let local_ack = store
+        .ack_message_with_reverse_sync(
+            AckMessageInput {
+                caller_session: sid("agnes"),
+                message_id: local_msg.id,
+                status: AckStatus::Accepted,
+                note: None,
+                now: ts(5_210),
+            },
+            Some(&reverse_ctx),
+        )
+        .unwrap();
+    assert!(local_ack.reverse_outbox.is_none());
+
+    // `drain_matching_reply_with_reverse_sync` atomically enqueues a reverse `DeliveryReceipt`.
+    let in_reply = store
+        .ingest_federated_message(IngestFederatedMessageInput {
+            origin_node: node_a.clone(),
+            origin_message_id: Some(MessageId::new(62).unwrap()),
+            envelope_id: in_env_reply,
+            from_session: sid("hank@laptop-1"),
+            to_session: sid("agnes"),
+            thread_id: Some("sync-reply".to_owned()),
+            body: "here is the reply".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            now: ts(5_300),
+        })
+        .unwrap()
+        .message;
+    let claimed_reply = store
+        .drain_matching_reply_with_reverse_sync(
+            &sid("agnes"),
+            &sid("hank@laptop-1"),
+            Some("sync-reply"),
+            ts(5_250),
+            ts(5_310),
+            RedeliveryPolicy::DISABLED,
+            Some(&reverse_ctx),
+        )
+        .unwrap();
+    assert_eq!(
+        claimed_reply.reply.as_ref().map(|m| m.id),
+        Some(in_reply.id)
+    );
+    let reply_receipt = claimed_reply
+        .reverse_outbox
+        .expect("remote reply claim must enqueue reverse delivery receipt");
+    assert_eq!(
+        reply_receipt.envelope_kind,
+        FederationEnvelopeKind::DeliveryReceipt
+    );
+    assert_eq!(reply_receipt.target_node, node_a);
+
+    // 6. Origin in-flight revoke (`paired_outbox_in_flight: true`) + aborted send settlement +
+    //    fallback relay retargeting of paired `Pending` `Revoke` row (F1).
+    let env_inflight_abort = EnvelopeId::from_timestamp_and_counter(ts(6_000), 40).unwrap();
+    let inflight_abort = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "abort while in flight".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a.clone(),
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_inflight_abort,
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(6_000),
+        })
+        .unwrap();
+    let inflight_rev = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: inflight_abort.message.id,
+            now: ts(6_050),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: true,
+        })
+        .unwrap();
+    assert!(inflight_rev.remote_revoke_queued);
+    assert_eq!(inflight_rev.message.status, DeliveryStatus::QueuedForPeer);
+    let inflight_rev_entry = inflight_rev.revoke_outbox.unwrap();
+    let settled = store
+        .settle_aborted_send_with_queued_revoke(inflight_abort.outbox.id, ts(6_100))
+        .unwrap()
+        .expect("aborted in-flight send with queued revoke must settle locally");
+    assert_eq!(settled.status, DeliveryStatus::Revoked { at: ts(6_100) });
+    assert_eq!(
+        store
+            .get_outbox_entry(inflight_abort.outbox.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Cancelled
+    );
+    assert_eq!(
+        store
+            .get_outbox_entry(inflight_rev_entry.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        FederationOutboxState::Cancelled
+    );
+
+    let env_inflight_relay = EnvelopeId::from_timestamp_and_counter(ts(6_200), 41).unwrap();
+    let inflight_relay = store
+        .enqueue_federated_send(EnqueueFederatedSendInput {
+            from_session: sid("hank"),
+            to_session: sid("agnes@laptop-2"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "fallback to relay while in flight".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            origin_node: node_a,
+            target_node: node_b.clone(),
+            next_hop_node: node_b.clone(),
+            envelope_id: env_inflight_relay,
+            payload_json: r#"{"kind":"message"}"#.to_owned(),
+            now: ts(6_200),
+        })
+        .unwrap();
+    let inflight_relay_rev = store
+        .revoke_message_with_routing(RevokeMessageInput {
+            from_session: sid("hank"),
+            message_id: inflight_relay.message.id,
+            now: ts(6_250),
+            remote_revoke_next_hop: Some(node_b.clone()),
+            relayed_revoke_next_hop: Some(relay.clone()),
+            paired_outbox_in_flight: true,
+        })
+        .unwrap();
+    let inflight_relay_rev_entry = inflight_relay_rev.revoke_outbox.unwrap();
+    assert_eq!(inflight_relay_rev_entry.next_hop_node, node_b);
+    let relayed_outcome = store
+        .mark_outbox_delivered(MarkOutboxDeliveredInput {
+            outbox_id: inflight_relay.outbox.id,
+            destination_confirmed: false,
+            next_hop_node: Some(relay.clone()),
+            now: ts(6_300),
+        })
+        .unwrap();
+    assert_eq!(relayed_outcome.entry.next_hop_node, relay);
+    assert_eq!(
+        store
+            .get_outbox_entry(inflight_relay_rev_entry.id)
+            .unwrap()
+            .unwrap()
+            .next_hop_node,
+        relay,
+        "paired Pending Revoke row must be retargeted to fallback relay that accepted custody"
     );
 }
 

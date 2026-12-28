@@ -16,11 +16,12 @@ use crate::core::{
     EnvelopeId, IdempotencyKey, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MessageBody,
     MessageHistoryQuery, MessageId, MessageRecord, MultiRecipientItem, NodeId, PeerAddress, Query,
     QueryResponse, QueryView, RecipientStatus, RegisterInput, RegisterMode, RenderTarget,
-    SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
+    RevokeMessageInput, SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
     check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
     evaluate_outbound_federated_send, format_inbound_message_with_style,
-    format_multi_message_with_style, format_outbound_confirmation_with_style,
-    format_recipient_warning, format_revoke_with_style, normalize_optional_text, resolve_ack_lease,
+    format_multi_message_with_style, format_outbound_confirmation_with_state,
+    format_outbound_confirmation_with_style, format_recipient_warning,
+    format_revoke_with_remote_style, normalize_optional_text, resolve_ack_lease,
     resolve_send_target_for_node, resolve_unread_alert_deadline, validate_idempotency_key,
     validate_local_session_id, validate_user_message_metadata, validate_wait_reply_seconds,
 };
@@ -881,11 +882,12 @@ impl BrokerService {
 
         let echo_rendered = self.echo_rendered_for(&message.from_session).await?;
         let outbound_rendered = echo_rendered.then(|| {
-            format_outbound_confirmation_with_style(
+            format_outbound_confirmation_with_state(
                 &self.display.outbound_prefix,
                 message.to_session.as_str(),
                 message.thread_id.as_deref(),
                 message.id.as_i64(),
+                message.status.state(),
                 &self.display,
                 RenderTarget::Markdown,
             )
@@ -981,6 +983,7 @@ impl BrokerService {
             notified.as_mut().enable();
 
             let drain_now = self.clock.now_ms()?;
+            let reverse_sync = self.reverse_sync_context(drain_now)?;
             let claimed = {
                 let mut store = self.store.lock().await;
                 if self.shutdown_token.is_cancelled()
@@ -989,17 +992,21 @@ impl BrokerService {
                 {
                     break ReplyWaitOutcome::Cancelled;
                 }
-                store.drain_matching_reply(
+                store.drain_matching_reply_with_reverse_sync(
                     &message.from_session,
                     &message.to_session,
                     message.thread_id.as_deref(),
                     message.created_at,
                     drain_now,
                     self.redelivery_policy(),
+                    reverse_sync.as_ref(),
                 )?
             };
 
-            if let Some(reply_record) = claimed {
+            if claimed.reverse_outbox.is_some() {
+                self.notify_federation_outbox();
+            }
+            if let Some(reply_record) = claimed.reply {
                 self.hub.notify_delivery(&reply_record.to_session);
                 break ReplyWaitOutcome::Received(Box::new(reply_record));
             }
@@ -1392,7 +1399,12 @@ impl BrokerService {
         ))
     }
 
-    /// Revokes a pending message previously sent by the authorized caller.
+    /// Revokes a pending or `queued_for_peer` message previously sent by the authorized caller.
+    ///
+    /// Local messages and pre-handoff `queued_for_peer` federated messages are revoked atomically
+    /// with `remote_revoke_queued: false`; post-handoff federated messages (`relayed` or
+    /// destination-`pending`) enqueue a durable best-effort `revoke` tombstone in
+    /// `federation_outbox`, wake the forwarder, and return `remote_revoke_queued: true`.
     pub async fn revoke_message(
         &self,
         params: RevokeMessageParams,
@@ -1408,9 +1420,43 @@ impl BrokerService {
         let message_id = MessageId::new(params.message_id)?;
         let now = self.clock.now_ms()?;
 
-        let (message, awareness, echo_rendered) = {
+        let (stored_revoke, awareness, echo_rendered) = {
             let mut store = self.store.lock().await;
-            let message = store.revoke_message(&from_session, message_id, now)?;
+            let (remote_revoke_next_hop, relayed_revoke_next_hop) = if let Some(federation) =
+                self.federation()
+                && let Ok(existing) = store.get_message(&from_session, message_id)
+                && let Ok(PeerAddress::Remote {
+                    node: target_node, ..
+                }) = PeerAddress::parse(existing.to_session.as_str())
+            {
+                (
+                    resolve_remote_next_hop(federation, &target_node).ok(),
+                    federation.fallback_relay_for(&target_node).cloned(),
+                )
+            } else {
+                (None, None)
+            };
+            let paired_outbox_in_flight =
+                self.snapshot_push_in_flight().into_iter().any(|outbox_id| {
+                    store
+                        .get_outbox_entry(outbox_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|entry| {
+                            entry.local_message_id == Some(message_id)
+                                && entry.envelope_kind
+                                    == crate::core::FederationEnvelopeKind::Message
+                                && entry.state.is_pending()
+                        })
+                });
+            let stored_revoke = store.revoke_message_with_routing(RevokeMessageInput {
+                from_session: from_session.clone(),
+                message_id,
+                now,
+                remote_revoke_next_hop,
+                relayed_revoke_next_hop,
+                paired_outbox_in_flight,
+            })?;
             let active_listeners = self.active_listeners();
             let awareness = self.take_caller_awareness_locked(
                 &mut **store,
@@ -1422,12 +1468,16 @@ impl BrokerService {
             let echo_rendered = store
                 .get_session(&from_session)?
                 .is_none_or(|session| self.should_echo_rendered_for_vendor(&session.vendor));
-            (message, awareness, echo_rendered)
+            (stored_revoke, awareness, echo_rendered)
         };
+        if stored_revoke.remote_revoke_queued {
+            self.notify_federation_outbox();
+        }
         let rendered = echo_rendered.then(|| {
-            format_revoke_with_style(
-                message.to_session.as_str(),
-                message.id.as_i64(),
+            format_revoke_with_remote_style(
+                stored_revoke.message.to_session.as_str(),
+                stored_revoke.message.id.as_i64(),
+                stored_revoke.remote_revoke_queued,
                 &self.display,
                 RenderTarget::Markdown,
             )
@@ -1435,7 +1485,8 @@ impl BrokerService {
         let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
         Ok(CommandEnvelope::with_awareness(
             RevokeMessageResponse {
-                message,
+                message: stored_revoke.message,
+                remote_revoke_queued: stored_revoke.remote_revoke_queued,
                 echo_rendered,
                 rendered,
             },

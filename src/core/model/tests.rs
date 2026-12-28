@@ -1704,12 +1704,12 @@ mod prop_tests {
             assert!(!policy.should_requeue(&terminal, t(99_000)));
         }
 
-        // AckTimeoutAlertMeta round-trips through metadata cleanly.
+        // AckTimeoutAlertMeta round-trips through metadata cleanly (both local and remote/None).
         let ack_meta = AckTimeoutAlertMeta {
             original_message_id: MessageId::new(42).unwrap(),
             original_to_session: SessionId::parse("agnes").unwrap(),
             ack_state: AckState::Started,
-            recipient_status: RecipientStatus::Stale,
+            recipient_status: Some(RecipientStatus::Stale),
             waited_seconds: 90,
         };
         let encoded = ack_meta.to_metadata();
@@ -1717,6 +1717,20 @@ mod prop_tests {
         assert!(is_broker_alert_metadata(&encoded));
         assert!(!is_unread_timeout_alert_metadata(&encoded));
         assert_eq!(AckTimeoutAlertMeta::from_metadata(&encoded), Some(ack_meta));
+
+        let remote_ack_meta = AckTimeoutAlertMeta {
+            original_message_id: MessageId::new(43).unwrap(),
+            original_to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+            ack_state: AckState::Started,
+            recipient_status: None,
+            waited_seconds: 120,
+        };
+        let remote_encoded = remote_ack_meta.to_metadata();
+        assert!(!remote_encoded.contains_key(ALERT_META_RECIPIENT_STATUS_KEY));
+        assert_eq!(
+            AckTimeoutAlertMeta::from_metadata(&remote_encoded),
+            Some(remote_ack_meta)
+        );
 
         // Re-queueing clears delivered_at and ack_deadline_at_ms while keeping delivery_attempts = 1.
         let requeued = delivered.requeue_expired().unwrap();

@@ -491,7 +491,7 @@ mod tests {
             original_message_id: MessageId::new(42).unwrap(),
             original_to_session: SessionId::parse("reviewer").unwrap(),
             ack_state: AckState::Started,
-            recipient_status: RecipientStatus::Stale,
+            recipient_status: Some(RecipientStatus::Stale),
             waited_seconds: 120,
         }
         .to_metadata();

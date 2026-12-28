@@ -38,11 +38,7 @@ impl AlertSweepKind {
             Self::UnreadTimeout => {
                 build_unread_timeout_alert_input(original, recipient_status, now)
             }
-            Self::AckExpiry => build_ack_timeout_alert_input(
-                original,
-                recipient_status.unwrap_or(RecipientStatus::Stale),
-                now,
-            ),
+            Self::AckExpiry => build_ack_timeout_alert_input(original, recipient_status, now),
         }
     }
 
@@ -256,7 +252,7 @@ pub fn build_unread_timeout_alert_input(
 /// follow-up alerts or collide with peer messages.
 pub fn build_ack_timeout_alert_input(
     original: &MessageRecord,
-    recipient_status: RecipientStatus,
+    recipient_status: Option<RecipientStatus>,
     now: TimestampMs,
 ) -> Result<SendMessageInput, DomainError> {
     let since = original
@@ -273,13 +269,32 @@ pub fn build_ack_timeout_alert_input(
         waited_seconds,
     };
     let waited_label = format_humantime_ms(waited_ms);
-    let body = format!(
-        "Ack lease expired after {waited_label}: message #{} to \"{}\" is still {} (recipient status: {}).",
-        original.id,
-        original.to_session,
-        original.ack_state.as_str(),
-        recipient_status.as_str(),
-    );
+    let remote_node = PeerAddress::parse(original.to_session.as_str())
+        .ok()
+        .and_then(|addr| addr.node().cloned());
+    let body = match recipient_status {
+        Some(status) => format!(
+            "Ack lease expired after {waited_label}: message #{} to \"{}\" is still {} (recipient status: {}).",
+            original.id,
+            original.to_session,
+            original.ack_state.as_str(),
+            status.as_str(),
+        ),
+        None => match remote_node {
+            Some(node) => format!(
+                "Ack lease expired after {waited_label}: message #{} to \"{}\" is still {} on peer {node}.",
+                original.id,
+                original.to_session,
+                original.ack_state.as_str(),
+            ),
+            None => format!(
+                "Ack lease expired after {waited_label}: message #{} to \"{}\" is still {}.",
+                original.id,
+                original.to_session,
+                original.ack_state.as_str(),
+            ),
+        },
+    };
 
     Ok(SendMessageInput {
         from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID)?,

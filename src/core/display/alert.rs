@@ -282,14 +282,21 @@ fn build_structured_ack_timeout_alert_card(
         Vec::new()
     };
 
+    let remote_node = PeerAddress::parse(meta.original_to_session.as_str())
+        .ok()
+        .and_then(|addr| addr.node().cloned());
+    let suffix = match meta.recipient_status {
+        Some(status) => format!("(still {}, {})", meta.ack_state.as_str(), status.as_str()),
+        None => match remote_node {
+            Some(node) => format!("(still {} on peer {node})", meta.ack_state.as_str()),
+            None => format!("(still {})", meta.ack_state.as_str()),
+        },
+    };
+
     DisplayCard {
         prefix,
         badges,
-        suffix: Some(format!(
-            "(still {}, {})",
-            meta.ack_state.as_str(),
-            meta.recipient_status.as_str()
-        )),
+        suffix: Some(suffix),
         recipients: None,
         body_lines,
         warnings: Vec::new(),

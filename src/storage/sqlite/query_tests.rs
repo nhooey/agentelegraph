@@ -2632,6 +2632,7 @@ fn partition_aware_query_awareness_and_unread_alerts_match_between_sqlite_and_in
             .mark_outbox_delivered(MarkOutboxDeliveredInput {
                 outbox_id: promoted_send.outbox.id,
                 destination_confirmed: true,
+                next_hop_node: None,
                 now: ts(966_000),
             })
             .unwrap();

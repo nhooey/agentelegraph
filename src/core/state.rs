@@ -7,8 +7,10 @@ use crate::core::alerts::{
 
 use crate::core::model::{
     AckMessageInput, AckState, ClientVendor, DeliveryStatus, DomainError, ExistingSession,
-    FederationOutboxEntry, FederationOutboxState, MessageBody, MessageHistoryQuery, MessageId,
-    MessageRecord, OutboxId, PeerSummary, RedeliveryPolicy, RegisterInput, SendMessageInput,
+    FederationAckPayload, FederationDeliveryReceiptPayload, FederationEnvelopeKind,
+    FederationOutboxEntry, FederationOutboxState, FederationRevokeAction, FederationRevokePayload,
+    MessageBody, MessageHistoryQuery, MessageId, MessageRecord, OutboxId, PeerAddress, PeerSummary,
+    RedeliveryPolicy, RegisterInput, ReverseSyncContext, RevokeMessageInput, SendMessageInput,
     SessionId, SessionRecord, SessionSecret, TimestampMs, Workspace, elapsed_ms_since,
     next_ack_deadline_on_ack, normalize_optional_text, resolve_registration,
     resolve_session_attributes, validate_ack_note, validate_ack_transition,
@@ -24,9 +26,13 @@ mod query;
 mod tests;
 
 pub use federation::{
-    AckRelayEnvelopesOutcome, ClaimOutboxOutcome, EnqueueFederatedSendOutcome,
-    EnqueueOutboxOutcome, MarkOutboxDeliveredOutcome, UpdateOutboxOutcome,
+    AckRelayEnvelopesOutcome, ApplyDeliveryReceiptOutcome, ApplyDeliveryReceiptStatus,
+    ApplyFederatedAckOutcome, ApplyFederatedAckStatus, ApplyRemoteRevokeOutcome,
+    ApplyRemoteRevokeStatus, ClaimOutboxOutcome, EnqueueFederatedSendOutcome, EnqueueOutboxOutcome,
+    MarkOutboxDeliveredOutcome, ReconcileOriginRevokeOutcome, ReconcileOriginRevokeStatus,
+    RelayRevokeOutcome, RelayRevokeStatus, SettleAbortedSendOutcome, UpdateOutboxOutcome,
 };
+pub(crate) use federation::{insert_or_dedup_outbox, verify_outbound_target_node};
 
 /// Pure in-memory representation of the broker's sessions and durable message queue.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -84,6 +90,7 @@ pub struct ClaimAndEnqueueAlertsOutcome {
 pub struct DeliverOutcome {
     pub state: BrokerState,
     pub delivered: Vec<MessageRecord>,
+    pub reverse_outbox: Vec<FederationOutboxEntry>,
 }
 
 /// Result of atomically claiming a single correlated reply for a session.
@@ -91,13 +98,16 @@ pub struct DeliverOutcome {
 pub struct ClaimReplyOutcome {
     pub state: BrokerState,
     pub reply: Option<MessageRecord>,
+    pub reverse_outbox: Option<FederationOutboxEntry>,
 }
 
-/// Result of revoking a pending outbound message.
+/// Result of revoking a pending or `queued_for_peer` outbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeOutcome {
     pub state: BrokerState,
     pub message: MessageRecord,
+    pub remote_revoke_queued: bool,
+    pub revoke_outbox: Option<FederationOutboxEntry>,
 }
 
 /// Result of transitioning a message's recipient acknowledgment status.
@@ -105,6 +115,7 @@ pub struct RevokeOutcome {
 pub struct AckOutcome {
     pub state: BrokerState,
     pub message: MessageRecord,
+    pub reverse_outbox: Option<FederationOutboxEntry>,
 }
 
 /// Result of atomically claiming due unread-timeout alert messages.
@@ -445,6 +456,24 @@ impl BrokerState {
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> DeliverOutcome {
+        self.drain_unread_with_reverse_sync(session_id, now, redelivery, None)
+            .unwrap_or_else(|_| DeliverOutcome {
+                state: self.clone(),
+                delivered: Vec::new(),
+                reverse_outbox: Vec::new(),
+            })
+    }
+
+    /// Variant of [`Self::drain_unread`] that atomically enqueues reverse `delivery_receipt`
+    /// entries in `federation_outbox` for every drained inbound federated message when
+    /// `reverse_sync` is supplied.
+    pub fn drain_unread_with_reverse_sync(
+        &self,
+        session_id: &SessionId,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<DeliverOutcome, DomainError> {
         let mut delivered = Vec::new();
         let messages = self
             .messages
@@ -470,20 +499,61 @@ impl BrokerState {
             })
             .collect();
 
+        let mut federation_outbox = self.federation_outbox.clone();
+        let mut next_outbox_id = self.next_outbox_id;
+        let mut reverse_outbox = Vec::new();
+
+        if let Some(ctx) = reverse_sync {
+            let mut seq: u64 = 0;
+            for msg in &delivered {
+                if let (Some(orig_node), Some(orig_env_id)) = (&msg.origin_node, &msg.envelope_id)
+                    && let Some(next_hop) = ctx.next_hop_for(orig_node)
+                {
+                    let delivered_at = msg.status.delivered_at().unwrap_or(now);
+                    let payload = FederationDeliveryReceiptPayload {
+                        original_envelope_id: orig_env_id.clone(),
+                        delivered_at,
+                    };
+                    let payload_json = serde_json::to_string(&payload).map_err(|err| {
+                        DomainError::InvalidOutboxPayload {
+                            reason: format!("failed to serialize delivery_receipt payload: {err}"),
+                        }
+                    })?;
+                    let envelope_id = ctx.envelope_id_at(now, seq)?;
+                    seq = seq.saturating_add(1);
+                    let (entry, _dedup) = insert_or_dedup_outbox(
+                        &mut federation_outbox,
+                        &mut next_outbox_id,
+                        FederationEnvelopeKind::DeliveryReceipt,
+                        orig_node.clone(),
+                        next_hop,
+                        ctx.local_node.clone(),
+                        msg.origin_message_id,
+                        envelope_id,
+                        Some(msg.id),
+                        payload_json,
+                        now,
+                    )?;
+                    reverse_outbox.push(entry);
+                }
+            }
+        }
+
         let sessions = touch_session_activity(&self.sessions, session_id, now);
 
-        DeliverOutcome {
+        Ok(DeliverOutcome {
             state: Self {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
-                federation_outbox: self.federation_outbox.clone(),
+                federation_outbox,
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
-                next_outbox_id: self.next_outbox_id,
+                next_outbox_id,
             },
             delivered,
-        }
+            reverse_outbox,
+        })
     }
 
     /// Atomically claims the earliest pending (or eligible expired `require_ack` when `redelivery`
@@ -499,6 +569,36 @@ impl BrokerState {
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
     ) -> ClaimReplyOutcome {
+        self.drain_matching_reply_with_reverse_sync(
+            to_session,
+            from_session,
+            thread_id,
+            since,
+            now,
+            redelivery,
+            None,
+        )
+        .unwrap_or_else(|_| ClaimReplyOutcome {
+            state: self.clone(),
+            reply: None,
+            reverse_outbox: None,
+        })
+    }
+
+    /// Variant of [`Self::drain_matching_reply`] that atomically enqueues a reverse
+    /// `delivery_receipt` entry in `federation_outbox` when the claimed reply is an inbound
+    /// federated message and `reverse_sync` is supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain_matching_reply_with_reverse_sync(
+        &self,
+        to_session: &SessionId,
+        from_session: &SessionId,
+        thread_id: Option<&str>,
+        since: TimestampMs,
+        now: TimestampMs,
+        redelivery: RedeliveryPolicy,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<ClaimReplyOutcome, DomainError> {
         let expected_thread = normalize_optional_text(thread_id);
         let matched = self
             .messages
@@ -534,42 +634,270 @@ impl BrokerState {
             })
             .collect();
 
+        let mut federation_outbox = self.federation_outbox.clone();
+        let mut next_outbox_id = self.next_outbox_id;
+        let mut reverse_outbox = None;
+
+        if let (Some(ctx), Some(msg)) = (reverse_sync, matched.as_ref())
+            && let (Some(orig_node), Some(orig_env_id)) = (&msg.origin_node, &msg.envelope_id)
+            && let Some(next_hop) = ctx.next_hop_for(orig_node)
+        {
+            let delivered_at = msg.status.delivered_at().unwrap_or(now);
+            let payload = FederationDeliveryReceiptPayload {
+                original_envelope_id: orig_env_id.clone(),
+                delivered_at,
+            };
+            let payload_json = serde_json::to_string(&payload).map_err(|err| {
+                DomainError::InvalidOutboxPayload {
+                    reason: format!("failed to serialize delivery_receipt payload: {err}"),
+                }
+            })?;
+            let envelope_id = ctx.envelope_id_at(now, 0)?;
+            let (entry, _dedup) = insert_or_dedup_outbox(
+                &mut federation_outbox,
+                &mut next_outbox_id,
+                FederationEnvelopeKind::DeliveryReceipt,
+                orig_node.clone(),
+                next_hop,
+                ctx.local_node.clone(),
+                msg.origin_message_id,
+                envelope_id,
+                Some(msg.id),
+                payload_json,
+                now,
+            )?;
+            reverse_outbox = Some(entry);
+        }
+
         let sessions = touch_session_activity(&self.sessions, to_session, now);
 
-        ClaimReplyOutcome {
+        Ok(ClaimReplyOutcome {
             state: Self {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
-                federation_outbox: self.federation_outbox.clone(),
+                federation_outbox,
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
-                next_outbox_id: self.next_outbox_id,
+                next_outbox_id,
             },
             reply: matched,
-        }
+            reverse_outbox,
+        })
     }
 
-    /// Revokes a pending message sent by `from_session`, preserving the record with `DeliveryState::Revoked`.
+    /// Revokes a pending or `queued_for_peer` outbound message sent by `from_session` using
+    /// default routing for any post-handoff remote revoke tombstone.
     pub fn revoke_message(
         &self,
         from_session: &SessionId,
         message_id: MessageId,
         now: TimestampMs,
     ) -> Result<RevokeOutcome, DomainError> {
-        let Some(existing) = self.messages.get(&message_id) else {
-            return Err(DomainError::UnknownMessage { message_id });
+        self.revoke_message_with_routing(RevokeMessageInput {
+            from_session: from_session.clone(),
+            message_id,
+            now,
+            remote_revoke_next_hop: None,
+            relayed_revoke_next_hop: None,
+            paired_outbox_in_flight: false,
+        })
+    }
+
+    /// Revokes an outbound message sent by `from_session`:
+    /// - Local messages and pre-handoff `queued_for_peer` federated messages (paired `message`
+    ///   outbox row still `pending`, `cancelled`, `dead_letter`, or absent) are atomically marked
+    ///   `revoked` with any `pending` paired outbox row cancelled (`remote_revoke_queued = false`).
+    /// - Post-handoff federated messages (`queued_for_peer` with `relayed`/`delivered` outbox row
+    ///   or destination-`pending`) keep their honest current delivery state and atomically enqueue
+    ///   (or deduplicate) a durable `revoke` tombstone in `federation_outbox`
+    ///   (`remote_revoke_queued = true`).
+    pub fn revoke_message_with_routing(
+        &self,
+        input: RevokeMessageInput,
+    ) -> Result<RevokeOutcome, DomainError> {
+        let Some(existing) = self.messages.get(&input.message_id) else {
+            return Err(DomainError::UnknownMessage {
+                message_id: input.message_id,
+            });
         };
-        if existing.from_session != *from_session {
+        if existing.from_session != input.from_session {
             return Err(DomainError::UnauthorizedSession {
-                session_id: from_session.clone(),
+                session_id: input.from_session,
             });
         }
+        let paired_message_outbox = self.federation_outbox.values().find(|entry| {
+            entry.local_message_id == Some(input.message_id)
+                && entry.envelope_kind == FederationEnvelopeKind::Message
+        });
+        let remote_target_node = paired_message_outbox
+            .map(|entry| entry.target_node.clone())
+            .or_else(|| {
+                PeerAddress::parse(existing.to_session.as_str())
+                    .ok()
+                    .and_then(|addr| addr.node().cloned())
+            });
+        let is_outbound_federated = existing.origin_node.is_some()
+            && existing.envelope_id.is_some()
+            && remote_target_node.is_some();
+
+        let needs_remote_tombstone = is_outbound_federated
+            && match existing.status {
+                DeliveryStatus::QueuedForPeer => paired_message_outbox.is_some_and(|entry| {
+                    matches!(
+                        entry.state,
+                        FederationOutboxState::Relayed | FederationOutboxState::Delivered
+                    ) || (entry.state.is_pending() && input.paired_outbox_in_flight)
+                }),
+                DeliveryStatus::Pending => true,
+                DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. } => false,
+            };
+
+        if needs_remote_tombstone {
+            let Some(origin_node) = existing.origin_node.clone() else {
+                return Err(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                });
+            };
+            let Some(envelope_id) = existing.envelope_id.clone() else {
+                return Err(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                });
+            };
+            let Some(target_node) = remote_target_node else {
+                return Err(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                });
+            };
+
+            let next_hop_node = if paired_message_outbox
+                .is_some_and(|entry| entry.state == FederationOutboxState::Relayed)
+            {
+                if let Some(paired) = paired_message_outbox
+                    && paired.next_hop_node != target_node
+                {
+                    paired.next_hop_node.clone()
+                } else {
+                    input
+                        .relayed_revoke_next_hop
+                        .or(input.remote_revoke_next_hop)
+                        .unwrap_or_else(|| target_node.clone())
+                }
+            } else {
+                input
+                    .remote_revoke_next_hop
+                    .or_else(|| paired_message_outbox.map(|entry| entry.next_hop_node.clone()))
+                    .unwrap_or_else(|| target_node.clone())
+            };
+
+            let sessions = touch_session_activity(&self.sessions, &input.from_session, input.now);
+            if let Some(existing_revoke) = self.federation_outbox.values().find(|entry| {
+                entry.origin_node == origin_node
+                    && entry.envelope_id == envelope_id
+                    && entry.envelope_kind == FederationEnvelopeKind::Revoke
+                    && entry.target_node == target_node
+            }) {
+                let (federation_outbox, returned_revoke) = match existing_revoke.state {
+                    FederationOutboxState::Pending | FederationOutboxState::Relayed => {
+                        (self.federation_outbox.clone(), existing_revoke.clone())
+                    }
+                    FederationOutboxState::DeadLetter
+                    | FederationOutboxState::Cancelled
+                    | FederationOutboxState::Delivered => {
+                        let rearmed = FederationOutboxEntry {
+                            state: FederationOutboxState::Pending,
+                            next_hop_node,
+                            attempts: 0,
+                            next_attempt_at: input.now,
+                            last_error: None,
+                            updated_at: input.now,
+                            ..existing_revoke.clone()
+                        };
+                        let updated_outbox = self
+                            .federation_outbox
+                            .iter()
+                            .map(|(id, entry)| {
+                                let next = if *id == rearmed.id {
+                                    rearmed.clone()
+                                } else {
+                                    entry.clone()
+                                };
+                                (*id, next)
+                            })
+                            .collect();
+                        (updated_outbox, rearmed)
+                    }
+                };
+                return Ok(RevokeOutcome {
+                    state: Self {
+                        sessions,
+                        federation_outbox,
+                        ..self.clone()
+                    },
+                    message: existing.clone(),
+                    remote_revoke_queued: true,
+                    revoke_outbox: Some(returned_revoke),
+                });
+            }
+
+            let payload = FederationRevokePayload {
+                original_envelope_id: envelope_id.clone(),
+                revoked_at: input.now,
+                action: FederationRevokeAction::Request,
+            };
+            let payload_json = serde_json::to_string(&payload).map_err(|err| {
+                DomainError::InvalidOutboxPayload {
+                    reason: format!("failed to serialize revoke payload: {err}"),
+                }
+            })?;
+            let outbox_id = OutboxId::new(self.next_outbox_id.max(1))?;
+            let entry = FederationOutboxEntry {
+                id: outbox_id,
+                envelope_kind: FederationEnvelopeKind::Revoke,
+                target_node,
+                next_hop_node,
+                origin_node,
+                origin_message_id: Some(existing.id),
+                envelope_id,
+                local_message_id: Some(existing.id),
+                payload_json,
+                state: FederationOutboxState::Pending,
+                attempts: 0,
+                next_attempt_at: input.now,
+                last_error: None,
+                created_at: input.now,
+                updated_at: input.now,
+            };
+            let federation_outbox = self
+                .federation_outbox
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .chain(std::iter::once((outbox_id, entry.clone())))
+                .collect();
+
+            return Ok(RevokeOutcome {
+                state: Self {
+                    sessions,
+                    federation_outbox,
+                    next_outbox_id: outbox_id.as_i64().saturating_add(1),
+                    ..self.clone()
+                },
+                message: existing.clone(),
+                remote_revoke_queued: true,
+                revoke_outbox: Some(entry),
+            });
+        }
+
         let was_queued_for_peer = existing.status.is_queued_for_peer();
-        let status = existing
-            .status
-            .revoke(now)
-            .map_err(|state| DomainError::MessageNotRevocable { message_id, state })?;
+        let status = existing.status.revoke(input.now).map_err(|state| {
+            DomainError::MessageNotRevocable {
+                message_id: input.message_id,
+                state,
+            }
+        })?;
 
         let revoked = MessageRecord {
             status,
@@ -582,7 +910,7 @@ impl BrokerState {
             .messages
             .iter()
             .map(|(id, msg)| {
-                let updated = if *id == message_id {
+                let updated = if *id == input.message_id {
                     revoked.clone()
                 } else {
                     msg.clone()
@@ -595,16 +923,17 @@ impl BrokerState {
             self.federation_outbox
                 .iter()
                 .map(|(id, entry)| {
-                    let updated =
-                        if entry.local_message_id == Some(message_id) && entry.state.is_pending() {
-                            FederationOutboxEntry {
-                                state: FederationOutboxState::Cancelled,
-                                updated_at: now,
-                                ..entry.clone()
-                            }
-                        } else {
-                            entry.clone()
-                        };
+                    let updated = if entry.local_message_id == Some(input.message_id)
+                        && entry.state.is_pending()
+                    {
+                        FederationOutboxEntry {
+                            state: FederationOutboxState::Cancelled,
+                            updated_at: input.now,
+                            ..entry.clone()
+                        }
+                    } else {
+                        entry.clone()
+                    };
                     (*id, updated)
                 })
                 .collect()
@@ -612,7 +941,7 @@ impl BrokerState {
             self.federation_outbox.clone()
         };
 
-        let sessions = touch_session_activity(&self.sessions, from_session, now);
+        let sessions = touch_session_activity(&self.sessions, &input.from_session, input.now);
 
         Ok(RevokeOutcome {
             state: Self {
@@ -625,6 +954,8 @@ impl BrokerState {
                 next_outbox_id: self.next_outbox_id,
             },
             message: revoked,
+            remote_revoke_queued: false,
+            revoke_outbox: None,
         })
     }
 
@@ -639,6 +970,17 @@ impl BrokerState {
     /// with [`DomainError::InvalidAckTransition`], and validates `note` length
     /// (`<= MAX_ACK_NOTE_BYTES` UTF-8 bytes).
     pub fn ack_message(&self, input: AckMessageInput) -> Result<AckOutcome, DomainError> {
+        self.ack_message_with_reverse_sync(input, None)
+    }
+
+    /// Variant of [`Self::ack_message`] that atomically enqueues a reverse `ack` entry in
+    /// `federation_outbox` when acknowledging an inbound federated message and `reverse_sync`
+    /// is supplied.
+    pub fn ack_message_with_reverse_sync(
+        &self,
+        input: AckMessageInput,
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<AckOutcome, DomainError> {
         let ack_note = validate_ack_note(input.note.as_deref())?;
         let Some(existing) = self.messages.get(&input.message_id) else {
             return Err(DomainError::UnknownMessage {
@@ -704,6 +1046,44 @@ impl BrokerState {
             })
             .collect();
 
+        let mut federation_outbox = self.federation_outbox.clone();
+        let mut next_outbox_id = self.next_outbox_id;
+        let mut reverse_outbox = None;
+
+        if let Some(ctx) = reverse_sync
+            && let (Some(orig_node), Some(orig_env_id)) =
+                (&updated_message.origin_node, &updated_message.envelope_id)
+            && let Some(next_hop) = ctx.next_hop_for(orig_node)
+        {
+            let payload = FederationAckPayload {
+                original_envelope_id: orig_env_id.clone(),
+                ack_status: input.status,
+                ack_note: updated_message.ack_note.clone(),
+                updated_at: input.now,
+                delivered_at: updated_message.status.delivered_at(),
+            };
+            let payload_json = serde_json::to_string(&payload).map_err(|err| {
+                DomainError::InvalidOutboxPayload {
+                    reason: format!("failed to serialize ack payload: {err}"),
+                }
+            })?;
+            let envelope_id = ctx.envelope_id_at(input.now, 0)?;
+            let (entry, _dedup) = insert_or_dedup_outbox(
+                &mut federation_outbox,
+                &mut next_outbox_id,
+                FederationEnvelopeKind::Ack,
+                orig_node.clone(),
+                next_hop,
+                ctx.local_node.clone(),
+                updated_message.origin_message_id,
+                envelope_id,
+                Some(updated_message.id),
+                payload_json,
+                input.now,
+            )?;
+            reverse_outbox = Some(entry);
+        }
+
         let sessions = touch_session_activity(&self.sessions, &input.caller_session, input.now);
 
         Ok(AckOutcome {
@@ -711,12 +1091,13 @@ impl BrokerState {
                 sessions,
                 session_secrets: self.session_secrets.clone(),
                 messages,
-                federation_outbox: self.federation_outbox.clone(),
+                federation_outbox,
                 protected_sessions: self.protected_sessions.clone(),
                 next_message_id: self.next_message_id,
-                next_outbox_id: self.next_outbox_id,
+                next_outbox_id,
             },
             message: updated_message,
+            reverse_outbox,
         })
     }
 

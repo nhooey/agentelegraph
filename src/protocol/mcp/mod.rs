@@ -393,6 +393,8 @@ impl fmt::Debug for RevokeMessageParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeMessageResponse {
     pub message: MessageRecord,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_revoke_queued: bool,
     pub echo_rendered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,

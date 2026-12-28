@@ -779,7 +779,7 @@ fn format_bridge_payload_renders_unread_and_ack_timeout_alerts_when_rendered_is_
         original_message_id: MessageId::new(23).unwrap(),
         original_to_session: SessionId::parse("agy-desktop").unwrap(),
         ack_state: AckState::Unacked,
-        recipient_status: RecipientStatus::Listening,
+        recipient_status: Some(RecipientStatus::Listening),
         waited_seconds: 75,
     }
     .to_metadata();

@@ -6,17 +6,26 @@ use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::core::{
     AckMessageInput, AckState, AlertDecision, AlertSweepKind, AlertSweepOutcome, DeliveryState,
-    DeliveryStatus, DomainError, EnvelopeId, IdempotencyKey, MessageBody, MessageHistoryQuery,
-    MessageId, MessageQueryRow, MessageRecord, NodeId, RecipientStatus, RedeliveryPolicy,
-    ResolvedOutboundState, ResolvedOutboundSummary, SendMessageInput, SessionId, SuppressedAlert,
+    DeliveryStatus, DomainError, EnvelopeId, FederationAckPayload,
+    FederationDeliveryReceiptPayload, FederationEnvelopeKind, FederationOutboxEntry,
+    FederationOutboxState, FederationRevokeAction, FederationRevokePayload, IdempotencyKey,
+    MessageBody, MessageHistoryQuery, MessageId, MessageQueryRow, MessageRecord, NodeId,
+    PeerAddress, RecipientStatus, RedeliveryPolicy, ResolvedOutboundState, ResolvedOutboundSummary,
+    ReverseSyncContext, RevokeMessageInput, SendMessageInput, SessionId, SuppressedAlert,
     TimestampMs, classify_live_session_status, decide_unread_alert, elapsed_ms_since,
     is_ack_lease_expired, is_remote_recipient_session, next_ack_deadline_on_ack,
     normalize_optional_text, validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds,
     validate_ack_transition, validate_delivery_ack_invariants, validate_send_ack_lease,
 };
-use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
+use crate::storage::{
+    AlertSweepContext, StorageError, StoredAck, StoredDrainReply, StoredDrainUnread, StoredMessage,
+    StoredRevoke,
+};
 
 use super::SqliteStore;
+use super::federation::{
+    OutboxInsertParams, insert_outbox_entry_in_tx, select_paired_message_outbox_in_tx,
+};
 use super::sessions::get_session_in_conn;
 
 pub(super) fn decode_ack_timeout_seconds(raw: Option<i64>) -> Result<Option<u64>, DomainError> {
@@ -706,12 +715,13 @@ impl SqliteStore {
         Ok(stored)
     }
 
-    pub(super) fn drain_unread_sql(
+    pub(super) fn drain_unread_with_reverse_sync_sql(
         &mut self,
         session_id: &SessionId,
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
-    ) -> Result<Vec<MessageRecord>, StorageError> {
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainUnread, StorageError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -763,14 +773,52 @@ impl SqliteStore {
             }
         }
 
+        let mut reverse_outbox = Vec::new();
+        if let Some(ctx) = reverse_sync {
+            let mut seq: u64 = 0;
+            for msg in &delivered {
+                if let (Some(orig_node), Some(orig_env_id)) = (&msg.origin_node, &msg.envelope_id)
+                    && let Some(next_hop) = ctx.next_hop_for(orig_node)
+                {
+                    let delivered_at = msg.status.delivered_at().unwrap_or(now);
+                    let payload = FederationDeliveryReceiptPayload {
+                        original_envelope_id: orig_env_id.clone(),
+                        delivered_at,
+                    };
+                    let payload_json = serde_json::to_string(&payload)?;
+                    let envelope_id = ctx.envelope_id_at(now, seq)?;
+                    seq = seq.saturating_add(1);
+                    let (entry, _dedup) = insert_outbox_entry_in_tx(
+                        &tx,
+                        OutboxInsertParams {
+                            envelope_kind: FederationEnvelopeKind::DeliveryReceipt,
+                            target_node: orig_node.clone(),
+                            next_hop_node: next_hop,
+                            origin_node: ctx.local_node.clone(),
+                            origin_message_id: msg.origin_message_id,
+                            envelope_id,
+                            local_message_id: Some(msg.id),
+                            payload_json,
+                            now,
+                        },
+                    )?;
+                    reverse_outbox.push(entry);
+                }
+            }
+        }
+
         touch_session_activity_in_tx(&tx, session_id, now)?;
 
         tx.commit()?;
 
-        Ok(delivered)
+        Ok(StoredDrainUnread {
+            delivered,
+            reverse_outbox,
+        })
     }
 
-    pub(super) fn drain_matching_reply_sql(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drain_matching_reply_with_reverse_sync_sql(
         &mut self,
         to_session: &SessionId,
         from_session: &SessionId,
@@ -778,7 +826,8 @@ impl SqliteStore {
         since: TimestampMs,
         now: TimestampMs,
         redelivery: RedeliveryPolicy,
-    ) -> Result<Option<MessageRecord>, StorageError> {
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredDrainReply, StorageError> {
         let expected_thread = normalize_optional_text(thread_id);
         let redelivery_enabled =
             redelivery.redeliver_on_ack_timeout && redelivery.max_delivery_attempts > 0;
@@ -836,6 +885,7 @@ impl SqliteStore {
             })
             .transpose()?;
 
+        let mut reverse_outbox = None;
         if let Some(ref msg) = delivered {
             tx.execute(
                 "UPDATE messages
@@ -859,21 +909,50 @@ impl SqliteStore {
                     msg.id.as_i64(),
                 ],
             )?;
+
+            if let Some(ctx) = reverse_sync
+                && let (Some(orig_node), Some(orig_env_id)) = (&msg.origin_node, &msg.envelope_id)
+                && let Some(next_hop) = ctx.next_hop_for(orig_node)
+            {
+                let delivered_at = msg.status.delivered_at().unwrap_or(now);
+                let payload = FederationDeliveryReceiptPayload {
+                    original_envelope_id: orig_env_id.clone(),
+                    delivered_at,
+                };
+                let payload_json = serde_json::to_string(&payload)?;
+                let envelope_id = ctx.envelope_id_at(now, 0)?;
+                let (entry, _dedup) = insert_outbox_entry_in_tx(
+                    &tx,
+                    OutboxInsertParams {
+                        envelope_kind: FederationEnvelopeKind::DeliveryReceipt,
+                        target_node: orig_node.clone(),
+                        next_hop_node: next_hop,
+                        origin_node: ctx.local_node.clone(),
+                        origin_message_id: msg.origin_message_id,
+                        envelope_id,
+                        local_message_id: Some(msg.id),
+                        payload_json,
+                        now,
+                    },
+                )?;
+                reverse_outbox = Some(entry);
+            }
         }
 
         touch_session_activity_in_tx(&tx, to_session, now)?;
 
         tx.commit()?;
 
-        Ok(delivered)
+        Ok(StoredDrainReply {
+            reply: delivered,
+            reverse_outbox,
+        })
     }
 
-    pub(super) fn revoke_message_sql(
+    pub(super) fn revoke_message_with_routing_sql(
         &mut self,
-        from_session: &SessionId,
-        message_id: MessageId,
-        now: TimestampMs,
-    ) -> Result<MessageRecord, StorageError> {
+        input: RevokeMessageInput,
+    ) -> Result<StoredRevoke, StorageError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -881,28 +960,164 @@ impl SqliteStore {
         let row = tx
             .query_row(
                 SQL_SELECT_MESSAGE_BY_ID,
-                params![message_id.as_i64()],
+                params![input.message_id.as_i64()],
                 RawMessageRow::from_row,
             )
             .optional()?;
 
         let Some(row) = row else {
             return Err(StorageError::Domain(DomainError::UnknownMessage {
-                message_id,
+                message_id: input.message_id,
             }));
         };
 
-        let row_from = SessionId::parse(&row.from_session)?;
-        if row_from != *from_session {
+        let existing = row.into_record()?;
+        if existing.from_session != input.from_session {
             return Err(StorageError::Domain(DomainError::UnauthorizedSession {
-                session_id: from_session.clone(),
+                session_id: input.from_session,
             }));
         }
 
-        let current_status = row.decode_status()?;
-        let was_queued_for_peer = current_status.is_queued_for_peer();
-        let revoked_status = current_status.revoke(now).map_err(|state| {
-            StorageError::Domain(DomainError::MessageNotRevocable { message_id, state })
+        let paired_message_outbox = select_paired_message_outbox_in_tx(&tx, input.message_id)?;
+        let remote_target_node = paired_message_outbox
+            .as_ref()
+            .map(|entry| entry.target_node.clone())
+            .or_else(|| {
+                PeerAddress::parse(existing.to_session.as_str())
+                    .ok()
+                    .and_then(|addr| addr.node().cloned())
+            });
+        let is_outbound_federated = existing.origin_node.is_some()
+            && existing.envelope_id.is_some()
+            && remote_target_node.is_some();
+
+        let needs_remote_tombstone = is_outbound_federated
+            && match existing.status {
+                DeliveryStatus::QueuedForPeer => {
+                    paired_message_outbox.as_ref().is_some_and(|entry| {
+                        matches!(
+                            entry.state,
+                            FederationOutboxState::Relayed | FederationOutboxState::Delivered
+                        ) || (entry.state.is_pending() && input.paired_outbox_in_flight)
+                    })
+                }
+                DeliveryStatus::Pending => true,
+                DeliveryStatus::Delivered { .. } | DeliveryStatus::Revoked { .. } => false,
+            };
+
+        if needs_remote_tombstone {
+            let Some(origin_node) = existing.origin_node.clone() else {
+                return Err(StorageError::Domain(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                }));
+            };
+            let Some(envelope_id) = existing.envelope_id.clone() else {
+                return Err(StorageError::Domain(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                }));
+            };
+            let Some(target_node) = remote_target_node else {
+                return Err(StorageError::Domain(DomainError::MessageNotRevocable {
+                    message_id: input.message_id,
+                    state: existing.status.state(),
+                }));
+            };
+
+            let next_hop_node = if paired_message_outbox
+                .as_ref()
+                .is_some_and(|entry| entry.state == FederationOutboxState::Relayed)
+            {
+                if let Some(ref paired) = paired_message_outbox
+                    && paired.next_hop_node != target_node
+                {
+                    paired.next_hop_node.clone()
+                } else {
+                    input
+                        .relayed_revoke_next_hop
+                        .or(input.remote_revoke_next_hop)
+                        .unwrap_or_else(|| target_node.clone())
+                }
+            } else {
+                input
+                    .remote_revoke_next_hop
+                    .or_else(|| {
+                        paired_message_outbox
+                            .as_ref()
+                            .map(|entry| entry.next_hop_node.clone())
+                    })
+                    .unwrap_or_else(|| target_node.clone())
+            };
+
+            let payload = FederationRevokePayload {
+                original_envelope_id: envelope_id.clone(),
+                revoked_at: input.now,
+                action: FederationRevokeAction::Request,
+            };
+            let payload_json = serde_json::to_string(&payload)?;
+            let (mut entry, dedup) = insert_outbox_entry_in_tx(
+                &tx,
+                OutboxInsertParams {
+                    envelope_kind: FederationEnvelopeKind::Revoke,
+                    target_node,
+                    next_hop_node: next_hop_node.clone(),
+                    origin_node,
+                    origin_message_id: Some(existing.id),
+                    envelope_id,
+                    local_message_id: Some(existing.id),
+                    payload_json,
+                    now: input.now,
+                },
+            )?;
+            if dedup
+                && matches!(
+                    entry.state,
+                    FederationOutboxState::DeadLetter
+                        | FederationOutboxState::Cancelled
+                        | FederationOutboxState::Delivered
+                )
+            {
+                tx.execute(
+                    "UPDATE federation_outbox
+                     SET state = 'pending',
+                         next_hop_node = ?1,
+                         attempts = 0,
+                         next_attempt_at_ms = ?2,
+                         last_error = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![
+                        next_hop_node.as_str(),
+                        input.now.as_i64(),
+                        entry.id.as_i64(),
+                    ],
+                )?;
+                entry = FederationOutboxEntry {
+                    state: FederationOutboxState::Pending,
+                    next_hop_node,
+                    attempts: 0,
+                    next_attempt_at: input.now,
+                    last_error: None,
+                    updated_at: input.now,
+                    ..entry
+                };
+            }
+            touch_session_activity_in_tx(&tx, &input.from_session, input.now)?;
+            tx.commit()?;
+            return Ok(StoredRevoke {
+                message: existing,
+                remote_revoke_queued: true,
+                revoke_outbox: Some(entry),
+            });
+        }
+
+        let was_queued_for_peer = existing.status.is_queued_for_peer();
+        let revoked_status = existing.status.revoke(input.now).map_err(|state| {
+            StorageError::Domain(DomainError::MessageNotRevocable {
+                message_id: input.message_id,
+                state,
+            })
         })?;
 
         tx.execute(
@@ -911,7 +1126,7 @@ impl SqliteStore {
                  revoked_at_ms = ?1,
                  ack_deadline_at_ms = NULL
              WHERE id = ?2 AND delivery_state IN ('queued_for_peer', 'pending')",
-            params![now.as_i64(), message_id.as_i64()],
+            params![input.now.as_i64(), input.message_id.as_i64()],
         )?;
         if was_queued_for_peer {
             tx.execute(
@@ -920,16 +1135,23 @@ impl SqliteStore {
                      updated_at_ms = ?1
                  WHERE local_message_id = ?2
                    AND state = 'pending'",
-                params![now.as_i64(), message_id.as_i64()],
+                params![input.now.as_i64(), input.message_id.as_i64()],
             )?;
         }
-        touch_session_activity_in_tx(&tx, from_session, now)?;
+        touch_session_activity_in_tx(&tx, &input.from_session, input.now)?;
         tx.commit()?;
 
-        let mut revoked = row.into_record_with_status(row_from, revoked_status)?;
-        revoked.ack_deadline_at_ms = None;
-        revoked.ack_expired = false;
-        Ok(revoked)
+        let revoked = MessageRecord {
+            status: revoked_status,
+            ack_deadline_at_ms: None,
+            ack_expired: false,
+            ..existing
+        };
+        Ok(StoredRevoke {
+            message: revoked,
+            remote_revoke_queued: false,
+            revoke_outbox: None,
+        })
     }
 
     pub(super) fn get_message_sql(
@@ -961,10 +1183,11 @@ impl SqliteStore {
         Ok(record)
     }
 
-    pub(super) fn ack_message_sql(
+    pub(super) fn ack_message_with_reverse_sync_sql(
         &mut self,
         input: AckMessageInput,
-    ) -> Result<MessageRecord, StorageError> {
+        reverse_sync: Option<&ReverseSyncContext>,
+    ) -> Result<StoredAck, StorageError> {
         let ack_note = validate_ack_note(input.note.as_deref())?;
         let tx = self
             .conn
@@ -1044,10 +1267,8 @@ impl SqliteStore {
                 input.message_id.as_i64(),
             ],
         )?;
-        touch_session_activity_in_tx(&tx, &input.caller_session, input.now)?;
-        tx.commit()?;
 
-        Ok(MessageRecord {
+        let updated_message = MessageRecord {
             status: next_status,
             delivery_attempts: next_delivery_attempts,
             ack_state: next_ack_state,
@@ -1057,6 +1278,46 @@ impl SqliteStore {
             ack_expired: false,
             ack_expiry_alert_sent_at,
             ..record
+        };
+
+        let mut reverse_outbox = None;
+        if let Some(ctx) = reverse_sync
+            && let (Some(orig_node), Some(orig_env_id)) =
+                (&updated_message.origin_node, &updated_message.envelope_id)
+            && let Some(next_hop) = ctx.next_hop_for(orig_node)
+        {
+            let payload = FederationAckPayload {
+                original_envelope_id: orig_env_id.clone(),
+                ack_status: input.status,
+                ack_note: updated_message.ack_note.clone(),
+                updated_at: input.now,
+                delivered_at: updated_message.status.delivered_at(),
+            };
+            let payload_json = serde_json::to_string(&payload)?;
+            let envelope_id = ctx.envelope_id_at(input.now, 0)?;
+            let (entry, _dedup) = insert_outbox_entry_in_tx(
+                &tx,
+                OutboxInsertParams {
+                    envelope_kind: FederationEnvelopeKind::Ack,
+                    target_node: orig_node.clone(),
+                    next_hop_node: next_hop,
+                    origin_node: ctx.local_node.clone(),
+                    origin_message_id: updated_message.origin_message_id,
+                    envelope_id,
+                    local_message_id: Some(updated_message.id),
+                    payload_json,
+                    now: input.now,
+                },
+            )?;
+            reverse_outbox = Some(entry);
+        }
+
+        touch_session_activity_in_tx(&tx, &input.caller_session, input.now)?;
+        tx.commit()?;
+
+        Ok(StoredAck {
+            message: updated_message,
+            reverse_outbox,
         })
     }
 

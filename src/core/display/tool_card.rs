@@ -18,7 +18,7 @@ use super::awareness::append_awareness_footer;
 use super::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
     build_multi_message_card, build_outbound_confirmation_card_with_state, build_registration_card,
-    build_revoke_card, render_card,
+    build_revoke_card_with_remote, render_card,
 };
 use super::format::{DisplayFormat, RenderTarget, format_relative_age};
 use super::ir::{BadgeStyle, DisplayBadge, DisplayCard, DisplayView};
@@ -317,7 +317,16 @@ fn build_revoke_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayVie
     let msg = envelope.get("message")?.as_object()?;
     let to_session = non_empty_str(msg.get("to_session"))?;
     let id = msg.get("id").and_then(Value::as_i64)?;
-    Some(DisplayView::Card(build_revoke_card(to_session, id, fmt)))
+    let remote_revoke_queued = envelope
+        .get("remote_revoke_queued")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(DisplayView::Card(build_revoke_card_with_remote(
+        to_session,
+        id,
+        remote_revoke_queued,
+        fmt,
+    )))
 }
 
 fn build_ack_view(envelope: &Value, fmt: &DisplayFormat) -> Option<DisplayView> {
