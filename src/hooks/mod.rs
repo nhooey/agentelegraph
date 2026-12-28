@@ -3,6 +3,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod lifecycle;
 pub mod metadata;
 pub mod patch;
 pub mod state_store;

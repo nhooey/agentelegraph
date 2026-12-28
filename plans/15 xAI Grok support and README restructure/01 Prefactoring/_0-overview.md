@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 needs:
   - data-driven-setup-and-client-registry
   - harness-adapter-launch-and-credential-seams

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::Harness;
+#[cfg(test)]
+use crate::hooks::state_store::{CredentialUpdate, now_unix_ms, save_credential_in_dir};
 use crate::hooks::state_store::{
-    CredentialUpdate, SessionCredentialRecord, default_harness_state_dir,
-    find_credential_in_dir_by_session_id, load_credential_in_dir, now_unix_ms,
-    save_credential_in_dir,
+    SessionCredentialRecord, default_harness_state_dir, find_credential_in_dir_by_session_id,
+    load_credential_in_dir,
 };
 
 /// Resolves `$XDG_STATE_HOME/agentelegraph/secrets` (falling back to `~/.local/state/agentelegraph/secrets`).
@@ -50,6 +51,7 @@ pub fn find_cached_secret_by_session_id(
         .and_then(record_to_cached_state)
 }
 
+#[cfg(test)]
 pub(super) fn save_cached_secret(
     secrets_dir: &Path,
     claude_session_id: &str,

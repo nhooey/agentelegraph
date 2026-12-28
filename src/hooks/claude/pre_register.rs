@@ -8,14 +8,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::core::Harness;
-use crate::hooks::patch::{
-    McpToolKind, PreToolUsePatchContext, apply_tool_input_patch, compute_tool_input_patch,
-};
-use crate::hooks::{HookDecision, HookError, validate_session_name_parity};
-use crate::util::xdg::non_empty_trimmed;
+use crate::hooks::lifecycle::{StandardPreToolUseInput, evaluate_standard_pre_tool_use};
+use crate::hooks::patch::{McpToolKind, PreToolUsePatchContext, compute_tool_input_patch};
+use crate::hooks::{HookDecision, HookError};
 
 use super::ClaudeHookEnv;
-use super::secrets::load_cached_secret;
 
 #[derive(Debug, Deserialize)]
 struct ClaudePreToolUsePayload {
@@ -46,146 +43,24 @@ pub fn evaluate_pre_register_with_env(
     env: &ClaudeHookEnv,
 ) -> Result<HookDecision, HookError> {
     let payload: ClaudePreToolUsePayload = serde_json::from_str(raw_json)?;
-    let Some(tool) = McpToolKind::from_tool_name(&payload.tool_name) else {
-        return Ok(HookDecision::Allow);
-    };
+    let runtime_env = env.to_runtime_env();
 
-    let base_input = payload
-        .tool_input
-        .as_object()
-        .cloned()
-        .unwrap_or_else(Map::new);
-
-    let cached_state = env
-        .secrets_dir
-        .as_deref()
-        .zip(payload.session_id.as_deref())
-        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid));
-
-    let claude = Harness::ClaudeCode.adapter();
-    let is_register = tool == McpToolKind::Register;
-
-    if !matches!(tool, McpToolKind::Register | McpToolKind::Wait) {
-        let effective_sid = cached_state
-            .as_ref()
-            .and_then(|cached| non_empty_trimmed(Some(cached.session_id.as_str())))
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                payload
-                    .transcript_path
-                    .as_deref()
-                    .and_then(|path| non_empty_trimmed(Some(path)))
-                    .and_then(|path| read_transcript_title(Path::new(path)).ok().flatten())
-            })
-            .or_else(|| env.normalized_launch_name().map(ToOwned::to_owned));
-        let cached_secret = cached_state
-            .as_ref()
-            .filter(|cached| effective_sid.as_deref() == Some(cached.session_id.as_str()))
-            .and_then(|cached| non_empty_trimmed(Some(cached.session_secret.as_str())));
-        let patch_ctx = PreToolUsePatchContext {
-            session_id: effective_sid.as_deref(),
-            session_secret: cached_secret,
-            ..PreToolUsePatchContext::default()
-        };
-        let patch = compute_tool_input_patch(tool, &base_input, &patch_ctx);
-        return Ok(match apply_tool_input_patch(&base_input, patch) {
-            Some(updated) => HookDecision::AllowWithUpdatedInput(Value::Object(updated)),
-            None => HookDecision::Allow,
-        });
-    }
-
-    let requested = payload
-        .tool_input
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let native_title = match payload.transcript_path.as_deref() {
-        Some(path) if !path.trim().is_empty() => match read_transcript_title(Path::new(path)) {
-            Ok(title) => title,
-            Err(err) => {
-                return Ok(HookDecision::Deny {
-                    reason: format!("failed to read Claude transcript file \"{path}\": {err}"),
-                });
-            }
+    Ok(evaluate_standard_pre_tool_use(
+        Harness::ClaudeCode,
+        &runtime_env,
+        StandardPreToolUseInput {
+            native_session_id: payload.session_id.as_deref(),
+            tool_name: &payload.tool_name,
+            tool_input: &payload.tool_input,
+            workspace: payload.cwd.as_deref(),
+            transcript_path: payload.transcript_path.as_deref(),
         },
-        _ => None,
-    };
-
-    let effective_title: String = if let Some(title) = native_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(req) = requested
-            && req != title
-        {
-            return Ok(validate_session_name_parity(
-                Some(req),
-                Some(title),
-                claude.rename_hint(),
-            ));
-        }
-        title.to_owned()
-    } else if is_register || has_registration_metadata(&base_input) {
-        return Ok(validate_session_name_parity(
-            requested,
-            None,
-            claude.rename_hint(),
-        ));
-    } else {
-        let Some(cached) = cached_state.as_ref() else {
-            return Ok(HookDecision::Allow);
-        };
-        let Some(cached_sid) = non_empty_trimmed(Some(cached.session_id.as_str())) else {
-            return Ok(HookDecision::Allow);
-        };
-        if let Some(req) = requested
-            && req != cached_sid
-        {
-            return Ok(HookDecision::Allow);
-        }
-        cached_sid.to_owned()
-    };
-
-    let cached_secret = cached_state
-        .as_ref()
-        .filter(|cached| cached.session_id == effective_title)
-        .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)));
-
-    let launch_mode = env.launch_mode.as_deref().or_else(|| {
-        cached_state
-            .as_ref()
-            .filter(|cached| cached.session_id == effective_title)
-            .and_then(|cached| cached.mode.as_deref())
-    });
-
-    let patch_ctx = PreToolUsePatchContext {
-        session_id: Some(effective_title.as_str()),
-        session_secret: cached_secret,
-        vendor: Some(claude.canonical_vendor_label()),
-        workspace: payload.cwd.as_deref(),
-        mode: launch_mode,
-        conversation_id: payload.session_id.as_deref(),
-        transcript_path: payload.transcript_path.as_deref(),
-        metadata: if is_register {
-            env.mux_metadata.clone()
-        } else {
-            BTreeMap::new()
+        || match payload.transcript_path.as_deref() {
+            Some(path) if !path.trim().is_empty() => read_transcript_title(Path::new(path))
+                .map_err(|err| format!("failed to read Claude transcript file \"{path}\": {err}")),
+            _ => Ok(None),
         },
-    };
-    let patch = compute_tool_input_patch(tool, &base_input, &patch_ctx);
-    Ok(match apply_tool_input_patch(&base_input, patch) {
-        Some(updated) => HookDecision::AllowWithUpdatedInput(Value::Object(updated)),
-        None => HookDecision::Allow,
-    })
-}
-
-fn has_registration_metadata(map: &Map<String, Value>) -> bool {
-    ["vendor", "workspace"]
-        .into_iter()
-        .any(|key| !is_missing_string_field(map, key))
+    ))
 }
 
 /// Resolved context inputs used to derive missing fields for a Claude Code `register` call.
@@ -221,13 +96,6 @@ pub fn compute_register_patch(
         metadata: context.metadata.clone(),
     };
     compute_tool_input_patch(McpToolKind::Register, tool_input, &patch_ctx)
-}
-
-fn is_missing_string_field(map: &Map<String, Value>, key: &str) -> bool {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_none_or(str::is_empty)
 }
 
 const TRANSCRIPT_TAIL_WINDOWS: [u64; 3] = [65_536, 262_144, 1_048_576];
