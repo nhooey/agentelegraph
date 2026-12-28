@@ -12,6 +12,7 @@ use super::model::{
     MAX_WAKE_TIMEOUT_SECONDS, MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig,
     PolicyConfig, ServerConfig, StaticIdentityConfig, StorageBackendConfig,
 };
+use super::secret_source::{SecretSource, SecretSourceValidationError};
 
 pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     if let Err(err) = config.server.host.parse::<IpAddr>() {
@@ -152,8 +153,14 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
 }
 
 /// Reserved top-level HTTP route prefixes mounted on the broker Axum router.
-const RESERVED_MCP_PATH_PREFIXES: &[&str] =
-    &["healthz", "query", "sessions", "messages", "waiters"];
+const RESERVED_MCP_PATH_PREFIXES: &[&str] = &[
+    "healthz",
+    "query",
+    "sessions",
+    "messages",
+    "waiters",
+    "federation",
+];
 
 fn validate_mcp_path(mcp_path: &str) -> Result<(), ConfigError> {
     if !mcp_path.starts_with('/') || mcp_path.len() < 2 {
@@ -282,54 +289,95 @@ fn validate_server_security_config(server: &ServerConfig) -> Result<(), ConfigEr
         }
     }
 
-    match (&server.admin_token_env, &server.admin_token_file) {
-        (Some(_), Some(_)) => {
-            return Err(invalid_value(
-                "server",
-                "admin_token_env + admin_token_file",
-                "must specify at most one of `admin_token_env` or `admin_token_file`, not both",
-            ));
-        }
-        (Some(env_var), None) => {
-            if env_var.trim().is_empty() {
-                return Err(invalid_value(
-                    "server.admin_token_env",
-                    env_var.clone(),
-                    "must not be empty",
-                ));
-            }
-            if env_var
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '=')
-            {
-                return Err(invalid_value(
-                    "server.admin_token_env",
-                    env_var.clone(),
-                    "must be a valid environment variable name",
-                ));
-            }
-        }
-        (None, Some(path)) => {
-            if path.as_os_str().is_empty() || path.to_str().is_some_and(|raw| raw.trim().is_empty())
-            {
-                return Err(invalid_value(
-                    "server.admin_token_file",
-                    path.display().to_string(),
-                    "must not be empty",
-                ));
-            }
-            if path.as_os_str().as_encoded_bytes().contains(&0) {
-                return Err(invalid_value(
-                    "server.admin_token_file",
-                    path.display().to_string().replace('\0', "\\0"),
-                    "must not contain NUL bytes",
-                ));
-            }
-        }
-        (None, None) => {}
-    }
+    validate_secret_source(
+        &SecretSourceKeys {
+            parent_key: "server",
+            parent_value: "admin_token_env + admin_token_file",
+            env_field: "admin_token_env",
+            file_field: "admin_token_file",
+            required: false,
+        },
+        server.admin_token_env.as_deref(),
+        server.admin_token_file.as_deref(),
+    )?;
 
     Ok(())
+}
+
+struct SecretSourceKeys<'a> {
+    parent_key: &'a str,
+    parent_value: &'a str,
+    env_field: &'a str,
+    file_field: &'a str,
+    required: bool,
+}
+
+fn validate_secret_source(
+    keys: &SecretSourceKeys<'_>,
+    env_var: Option<&str>,
+    file_path: Option<&std::path::Path>,
+) -> Result<(), ConfigError> {
+    let result = if keys.required {
+        SecretSource::from_required_pair(env_var, file_path).map(Some)
+    } else {
+        SecretSource::from_optional_pair(env_var, file_path)
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) => Err(map_secret_source_validation_error(keys, err)),
+    }
+}
+
+fn map_secret_source_validation_error(
+    keys: &SecretSourceKeys<'_>,
+    err: SecretSourceValidationError,
+) -> ConfigError {
+    match err {
+        SecretSourceValidationError::Missing => invalid_value(
+            keys.parent_key,
+            keys.parent_value,
+            format!(
+                "must specify exactly one of `{}` or `{}`",
+                keys.env_field, keys.file_field
+            ),
+        ),
+        SecretSourceValidationError::Conflicting => {
+            let quantifier = if keys.required { "only" } else { "at most" };
+            invalid_value(
+                keys.parent_key,
+                keys.parent_value,
+                format!(
+                    "must specify {quantifier} one of `{}` or `{}`, not both",
+                    keys.env_field, keys.file_field
+                ),
+            )
+        }
+        SecretSourceValidationError::EmptyEnvVar { value } => invalid_value(
+            format!("{}.{}", keys.parent_key, keys.env_field),
+            value,
+            "must not be empty",
+        ),
+        SecretSourceValidationError::NulInEnvVar { sanitized_value } => invalid_value(
+            format!("{}.{}", keys.parent_key, keys.env_field),
+            sanitized_value,
+            "must not contain NUL bytes",
+        ),
+        SecretSourceValidationError::InvalidEnvVarName { value } => invalid_value(
+            format!("{}.{}", keys.parent_key, keys.env_field),
+            value,
+            "must be a valid environment variable name",
+        ),
+        SecretSourceValidationError::EmptyFilePath { value } => invalid_value(
+            format!("{}.{}", keys.parent_key, keys.file_field),
+            value,
+            "must not be empty",
+        ),
+        SecretSourceValidationError::NulInFilePath { sanitized_value } => invalid_value(
+            format!("{}.{}", keys.parent_key, keys.file_field),
+            sanitized_value,
+            "must not contain NUL bytes",
+        ),
+    }
 }
 
 fn invalid_value(
@@ -539,52 +587,17 @@ fn validate_static_identities(
             ));
         }
 
-        match (&identity.secret_env, &identity.secret_file) {
-            (None, None) => {
-                return Err(invalid_value(
-                    &prefix,
-                    raw_id.clone(),
-                    "must specify exactly one of `secret_env` or `secret_file`",
-                ));
-            }
-            (Some(_), Some(_)) => {
-                return Err(invalid_value(
-                    &prefix,
-                    raw_id.clone(),
-                    "must specify only one of `secret_env` or `secret_file`, not both",
-                ));
-            }
-            (Some(env_var), None) => {
-                if env_var.trim().is_empty() {
-                    return Err(invalid_value(
-                        format!("{prefix}.secret_env"),
-                        env_var.clone(),
-                        "must not be empty",
-                    ));
-                }
-                if env_var
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '=')
-                {
-                    return Err(invalid_value(
-                        format!("{prefix}.secret_env"),
-                        env_var.clone(),
-                        "must be a valid environment variable name",
-                    ));
-                }
-            }
-            (None, Some(path)) => {
-                if path.as_os_str().is_empty()
-                    || path.to_str().is_some_and(|raw| raw.trim().is_empty())
-                {
-                    return Err(invalid_value(
-                        format!("{prefix}.secret_file"),
-                        path.display().to_string(),
-                        "must not be empty",
-                    ));
-                }
-            }
-        }
+        validate_secret_source(
+            &SecretSourceKeys {
+                parent_key: &prefix,
+                parent_value: raw_id,
+                env_field: "secret_env",
+                file_field: "secret_file",
+                required: true,
+            },
+            identity.secret_env.as_deref(),
+            identity.secret_file.as_deref(),
+        )?;
 
         for (role_idx, role_name) in identity.roles.iter().enumerate() {
             if let Err(reason) = validate_role_name(role_name) {

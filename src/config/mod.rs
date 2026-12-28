@@ -16,6 +16,7 @@
 mod legacy;
 mod model;
 mod schema;
+mod secret_source;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -38,6 +39,10 @@ pub use model::{
     StaticIdentityConfig, StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
+pub use secret_source::{
+    SecretResolveError, SecretSource, SecretSourceValidationError, expand_tilde_path,
+    resolve_secret, resolve_secret_with,
+};
 
 use legacy::bridge_legacy_keys;
 use validate::validate_config;

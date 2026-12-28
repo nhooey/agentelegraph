@@ -512,8 +512,8 @@ fn rejects_invalid_static_identity_keys_sources_and_inline_secret_fields() {
         ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities.hank"
     ));
 
-    // 5. Blank or invalid secret_env name.
-    for bad_env in ["", "   ", "HANK=BAD", "HANK SECRET"] {
+    // 5. Blank or invalid secret_env name (including `=`, whitespace, and NUL bytes).
+    for bad_env in ["", "   ", "HANK=BAD", "HANK SECRET", "HANK\0BAD"] {
         let yaml = format!("sessions:\n  identities:\n    hank:\n      secret_env: {bad_env:?}\n");
         let err = load_config(
             Some((Path::new("user.yaml"), &yaml)),
@@ -527,8 +527,8 @@ fn rejects_invalid_static_identity_keys_sources_and_inline_secret_fields() {
         ));
     }
 
-    // 6. Empty or whitespace-only secret_file path.
-    for bad_file in ["", "   "] {
+    // 6. Empty, whitespace-only, or NUL-containing secret_file path.
+    for bad_file in ["", "   ", "/etc/hank\0.secret"] {
         let yaml =
             format!("sessions:\n  identities:\n    hank:\n      secret_file: {bad_file:?}\n");
         let err = load_config(
@@ -975,8 +975,109 @@ sessions:
 }
 
 #[test]
+fn validates_server_admin_token_secret_sources_and_rejects_inline_or_malformed_values() {
+    let env_cfg = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "server:\n  admin_token_env: AGENTELEGRAPH_ADMIN_TOKEN\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        env_cfg.config.server.admin_token_source().unwrap(),
+        Some(SecretSource::Env("AGENTELEGRAPH_ADMIN_TOKEN".to_owned()))
+    );
+
+    let file_cfg = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "server:\n  admin_token_file: \"~/.config/agentelegraph/admin.token\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        file_cfg.config.server.admin_token_source().unwrap(),
+        Some(SecretSource::File(std::path::PathBuf::from(
+            "~/.config/agentelegraph/admin.token"
+        )))
+    );
+
+    let conflicting = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "server:\n  admin_token_env: ADMIN_TOKEN\n  admin_token_file: /etc/admin.token\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        conflicting,
+        ConfigError::InvalidValue { ref key, .. } if key == "server"
+    ));
+
+    for bad_env in ["", "   ", "ADMIN=TOKEN", "ADMIN TOKEN", "ADMIN\0TOKEN"] {
+        let yaml = format!("server:\n  admin_token_env: {bad_env:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "server.admin_token_env"
+            ),
+            "expected server.admin_token_env InvalidValue for {bad_env:?}, got {err:?}"
+        );
+    }
+
+    for bad_file in ["", "   ", "/etc/admin\0.token"] {
+        let yaml = format!("server:\n  admin_token_file: {bad_file:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "server.admin_token_file"
+            ),
+            "expected server.admin_token_file InvalidValue for {bad_file:?}, got {err:?}"
+        );
+    }
+
+    let inline_token = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "server:\n  admin_token: \"inline-not-allowed\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        inline_token,
+        ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+    ));
+}
+
+#[test]
 fn rejects_adversarial_and_reserved_mcp_paths_and_accepts_clean_segments() {
-    for good_path in ["/mcp", "/custom-mcp", "/v1/mcp_2.0", "/api/v2/broker"] {
+    for good_path in [
+        "/mcp",
+        "/custom-mcp",
+        "/federation-mcp",
+        "/v1/mcp_2.0",
+        "/api/v2/broker",
+    ] {
         let effective = load_config(
             None,
             &BTreeMap::new(),
@@ -1015,6 +1116,10 @@ fn rejects_adversarial_and_reserved_mcp_paths_and_accepts_clean_segments() {
         "/messages/send",
         "/waiters",
         "/waiters/cancel",
+        "/federation",
+        "/federation/ingest",
+        "/federation/pull",
+        "/FEDERATION",
         "/HEALTHZ",
     ] {
         let err = load_config(
