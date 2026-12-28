@@ -1163,6 +1163,7 @@ mod tests {
     fn hooks_json_quotes_and_escapes_special_bin_paths() {
         let home = Path::new("/virtual/home");
         let bin = Path::new(r#"/opt/my "dir"/bin/agentelegraph"#);
+        let expected_prefix = "'/opt/my \"dir\"/bin/agentelegraph' hook ";
         let files = plan_setup(
             &test_plan_input(
                 &[
@@ -1176,37 +1177,80 @@ mod tests {
         )
         .unwrap();
 
-        for name in ["hooks.json"] {
-            for file in files.iter().filter(|f| f.path.ends_with(name)) {
-                let parsed: Value = serde_json::from_str(&file.contents)
-                    .expect("rendered hooks.json must remain valid JSON");
-                let cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-                    .as_str()
-                    .unwrap();
-                assert!(cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
-                if file.path.to_string_lossy().contains(".gemini") {
-                    assert_eq!(
-                        parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*[_:/](register|wait|send|revoke|ack|query)$|call_mcp_tool)"
+        let hook_files: Vec<&PlannedFile> = files
+            .iter()
+            .filter(|f| f.path.ends_with("hooks.json"))
+            .collect();
+        assert_eq!(hook_files.len(), 2);
+
+        let agy_file = hook_files
+            .iter()
+            .find(|f| f.path.to_string_lossy().contains(".gemini"))
+            .expect("Antigravity setup must emit hooks.json");
+        let agy_parsed: Value = serde_json::from_str(&agy_file.contents)
+            .expect("rendered Antigravity hooks.json must remain valid JSON");
+        assert!(
+            agy_parsed.get("hooks").is_none(),
+            "Antigravity hooks.json must use top-level \"agentelegraph\", not \"hooks\""
+        );
+        assert_eq!(agy_parsed.as_object().unwrap().len(), 1);
+        let agy_group = &agy_parsed["agentelegraph"];
+        for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            let cmd = agy_group[event][0]["command"].as_str().unwrap();
+            assert!(
+                cmd.starts_with(expected_prefix),
+                "expected Antigravity {event} command to be rewritten, got {cmd:?}"
+            );
+        }
+        assert_eq!(
+            agy_group["PreToolUse"][0]["matcher"],
+            "(.*(agentelegraph|broker).*[_:/](register|wait|send|revoke|ack|query)$|call_mcp_tool)"
+        );
+        assert_eq!(
+            agy_group["PostToolUse"][0]["matcher"],
+            "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)"
+        );
+        for event in ["PreToolUse", "PostToolUse"] {
+            let cmd = agy_group[event][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(
+                cmd.starts_with(expected_prefix),
+                "expected Antigravity {event} command to be rewritten, got {cmd:?}"
+            );
+        }
+
+        let claude_file = hook_files
+            .iter()
+            .find(|f| f.path.to_string_lossy().contains(".claude"))
+            .expect("Claude Code setup must emit hooks.json");
+        let claude_parsed: Value = serde_json::from_str(&claude_file.contents)
+            .expect("rendered Claude Code hooks.json must remain valid JSON");
+        assert!(
+            claude_parsed.get("agentelegraph").is_none(),
+            "Claude Code hooks.json must use top-level \"hooks\""
+        );
+        assert_eq!(claude_parsed.as_object().unwrap().len(), 1);
+        let claude_group = &claude_parsed["hooks"];
+        assert_eq!(
+            claude_group["PreToolUse"][0]["matcher"],
+            "^mcp__.*agentelegraph.*__(register|wait|send|revoke|ack|query)$"
+        );
+        assert_eq!(
+            claude_group["PostToolUse"][0]["matcher"],
+            "^mcp__.*agentelegraph.*__(register|wait)$"
+        );
+        for event in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+        ] {
+            for entry in claude_group[event].as_array().unwrap() {
+                for hook in entry["hooks"].as_array().unwrap() {
+                    let cmd = hook["command"].as_str().unwrap();
+                    assert!(
+                        cmd.starts_with(expected_prefix),
+                        "expected Claude {event} command to be rewritten, got {cmd:?}"
                     );
-                    assert_eq!(
-                        parsed["hooks"]["PostToolUse"][0]["matcher"],
-                        "(.*(agentelegraph|broker).*[_:/](register|wait)$|call_mcp_tool)"
-                    );
-                } else {
-                    assert_eq!(
-                        parsed["hooks"]["PreToolUse"][0]["matcher"],
-                        "^mcp__.*agentelegraph.*__(register|wait|send|revoke|ack|query)$"
-                    );
-                    assert_eq!(
-                        parsed["hooks"]["PostToolUse"][0]["matcher"],
-                        "^mcp__.*agentelegraph.*__(register|wait)$"
-                    );
-                }
-                if let Some(post_cmd) =
-                    parsed["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str()
-                {
-                    assert!(post_cmd.starts_with("'/opt/my \"dir\"/bin/agentelegraph' hook "));
                 }
             }
         }

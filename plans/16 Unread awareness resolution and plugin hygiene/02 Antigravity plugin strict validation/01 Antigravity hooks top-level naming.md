@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - plugins/antigravity/hooks.json
   - plugins/antigravity/plugin.json

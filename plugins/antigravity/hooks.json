@@ -1,5 +1,5 @@
 {
-  "hooks": {
+  "agentelegraph": {
     "SessionStart": [
       {
         "type": "command",

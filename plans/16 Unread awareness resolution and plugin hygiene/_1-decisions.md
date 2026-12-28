@@ -47,9 +47,10 @@
 
 ## Antigravity plugin strict validation and logo
 
-- **Status:** Open (blocks `antigravity-hooks-top-level-naming`).
-- **Recommended default:** Rename the top-level key in `plugins/antigravity/hooks.json` from `"hooks"` to `"agentelegraph"` (fixing the `agy plugin validate --strict` hook-naming warning) and keep `"logo"` optional unless the user wants a small `plugins/antigravity/assets/logo.svg` added in the same PR.
+- **Decision:** Rename the top-level key in `plugins/antigravity/hooks.json` from `"hooks"` to `"agentelegraph"` (eliminating the `agy plugin validate --strict` hook-naming warning) and leave `plugins/antigravity/plugin.json` `"logo"` unset.
+- **Drivers:** Antigravity parses top-level keys in `hooks.json` as named hook groups rather than a Claude-style `"hooks"` wrapper, while `"logo"` is purely cosmetic and optional under strict validation.
 
 ### Alternatives Considered
 
 - **Keep `"hooks"` at the top level for symmetry with `plugins/claude/hooks/hooks.json`:** Rejected because Antigravity parses top-level keys as named hook groups, causing every handler to load under one hook literally named `"hooks"` and failing strict validation hygiene.
+- **Bundle a `plugins/antigravity/assets/logo.svg` icon and `"logo"` field in `plugins/antigravity/plugin.json`:** Deferred as unnecessary for hook schema compliance; can be added independently later if a custom plugin icon is wanted.
