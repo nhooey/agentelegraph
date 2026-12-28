@@ -677,7 +677,7 @@ pub enum Command {
         /// Preview planned writes without modifying disk.
         #[arg(long)]
         dry_run: bool,
-        /// Clients to configure (auto-detects installed CLIs on PATH and Claude Desktop when omitted).
+        /// Clients to configure (auto-detects installed CLIs on PATH and desktop MCP clients when omitted).
         #[arg(long, value_delimiter = ',')]
         clients: Option<Vec<SetupClientArg>>,
         /// Also write ~/Library/LaunchAgents/io.github.nhooey.agentelegraph.plist.
@@ -832,6 +832,8 @@ impl From<HarnessArg> for Harness {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SetupClientArg {
+    #[value(name = "agents-window", alias = "grok-desktop")]
+    AgentsWindow,
     Agy,
     Claude,
     #[value(name = "claude-desktop")]
@@ -843,6 +845,7 @@ pub enum SetupClientArg {
 impl From<SetupClientArg> for SetupClient {
     fn from(value: SetupClientArg) -> Self {
         match value {
+            SetupClientArg::AgentsWindow => Self::AgentsWindow,
             SetupClientArg::Agy => Self::Harness(Harness::Antigravity),
             SetupClientArg::Claude => Self::Harness(Harness::ClaudeCode),
             SetupClientArg::ClaudeDesktop => Self::ClaudeDesktop,

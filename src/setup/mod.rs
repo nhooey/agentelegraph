@@ -18,6 +18,8 @@ const DEFAULT_BROKER_MCP_PATH: &str = "/mcp";
 pub enum SetupClient {
     /// Interactive CLI coding harness (`agy`, `claude`, `codex`, `opencode`).
     Harness(Harness),
+    /// xAI Agents Window desktop app (`~/.cursor/mcp.json`, shared with Cursor).
+    AgentsWindow,
     /// Anthropic Claude Desktop app (`claude_desktop_config.json`).
     ClaudeDesktop,
 }
@@ -75,6 +77,16 @@ impl DesktopJsonClientSpec {
     }
 }
 
+const AGENTS_WINDOW_SPEC: DesktopJsonClientSpec = DesktopJsonClientSpec {
+    client: SetupClient::AgentsWindow,
+    cli_name: "agents-window",
+    display_name: "Agents Window",
+    resolve_config_dir: agents_window_config_dir,
+    config_file_name: "mcp.json",
+    server_key: "agentelegraph_broker",
+    transport_policy: DesktopTransportPolicy::StdioOrDirectHttp,
+};
+
 const CLAUDE_DESKTOP_SPEC: DesktopJsonClientSpec = DesktopJsonClientSpec {
     client: SetupClient::ClaudeDesktop,
     cli_name: "claude-desktop",
@@ -86,7 +98,8 @@ const CLAUDE_DESKTOP_SPEC: DesktopJsonClientSpec = DesktopJsonClientSpec {
 };
 
 /// All supported desktop `mcpServers` JSON clients in canonical order.
-pub const DESKTOP_JSON_CLIENTS: &[DesktopJsonClientSpec] = &[CLAUDE_DESKTOP_SPEC];
+pub const DESKTOP_JSON_CLIENTS: &[DesktopJsonClientSpec] =
+    &[AGENTS_WINDOW_SPEC, CLAUDE_DESKTOP_SPEC];
 
 #[derive(Debug, Clone, Copy)]
 enum ResolvedSetupClient {
@@ -98,6 +111,7 @@ impl SetupClient {
     const fn resolve(self) -> ResolvedSetupClient {
         match self {
             Self::Harness(harness) => ResolvedSetupClient::Harness(harness),
+            Self::AgentsWindow => ResolvedSetupClient::DesktopJson(&AGENTS_WINDOW_SPEC),
             Self::ClaudeDesktop => ResolvedSetupClient::DesktopJson(&CLAUDE_DESKTOP_SPEC),
         }
     }
@@ -444,6 +458,18 @@ fn read_optional_config(path: &Path) -> Result<Option<String>, SetupError> {
             source,
         }),
     }
+}
+
+/// Returns the Agents Window (Cursor-compatible) configuration directory (`~/.cursor`).
+#[must_use]
+pub fn agents_window_config_dir(home_dir: &Path, _xdg_config_home: Option<&Path>) -> PathBuf {
+    home_dir.join(".cursor")
+}
+
+/// Returns the Agents Window (Cursor-compatible) `mcp.json` path (`~/.cursor/mcp.json`).
+#[must_use]
+pub fn agents_window_config_path(home_dir: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    AGENTS_WINDOW_SPEC.config_path(home_dir, xdg_config_home)
 }
 
 /// Returns the Claude Desktop configuration directory for the current OS.
@@ -1734,23 +1760,41 @@ mod tests {
 
         assert_eq!(
             supported_client_cli_names(),
-            vec!["agy", "claude", "claude-desktop", "codex", "opencode"]
+            vec![
+                "agents-window",
+                "agy",
+                "claude",
+                "claude-desktop",
+                "codex",
+                "opencode"
+            ]
         );
 
-        // StdioProxy emits no fallback notices even when ClaudeDesktop is selected.
+        // StdioProxy emits no fallback notices even when desktop clients are selected.
         assert!(
             direct_http_fallback_notices(
-                &[SetupClient::ClaudeDesktop],
+                &[SetupClient::AgentsWindow, SetupClient::ClaudeDesktop],
                 McpTransportMode::StdioProxy
             )
             .is_empty()
         );
 
-        // DirectHttp emits the exact Claude Desktop warning once even on duplicate selection.
+        // AgentsWindow supports DirectHttp natively, so it emits no fallback notice.
+        assert!(
+            direct_http_fallback_notices(
+                &[SetupClient::AgentsWindow],
+                McpTransportMode::DirectHttp
+            )
+            .is_empty()
+        );
+
+        // DirectHttp emits the exact Claude Desktop warning once even on duplicate selection,
+        // while staying silent for AgentsWindow.
         assert_eq!(
             direct_http_fallback_notices(
                 &[
                     SetupClient::Harness(Harness::ClaudeCode),
+                    SetupClient::AgentsWindow,
                     SetupClient::ClaudeDesktop,
                     SetupClient::ClaudeDesktop,
                 ],
@@ -1759,6 +1803,262 @@ mod tests {
             vec![
                 "warning: Claude Desktop only supports stdio MCP servers; writing `agentelegraph mcp-proxy` instead of --direct-http for claude-desktop".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn agents_window_config_dir_uses_dot_cursor_regardless_of_xdg() {
+        let home = Path::new("/users/alice");
+        assert_eq!(
+            agents_window_config_dir(home, None),
+            PathBuf::from("/users/alice/.cursor")
+        );
+        assert_eq!(
+            agents_window_config_dir(home, Some(Path::new("/xdg/cfg"))),
+            PathBuf::from("/users/alice/.cursor")
+        );
+        assert_eq!(
+            agents_window_config_path(home, Some(Path::new("/xdg/cfg"))),
+            PathBuf::from("/users/alice/.cursor/mcp.json")
+        );
+    }
+
+    #[test]
+    fn agents_window_setup_creates_merges_handles_both_transports_and_surfaces_malformed_json() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/opt/local/bin/agentelegraph");
+        let empty = BTreeMap::new();
+        let config_path = agents_window_config_path(home.path(), None);
+
+        // Fresh install in default StdioProxy mode writes ~/.cursor/mcp.json with mcp-proxy.
+        let stdio_files = plan_setup(
+            &SetupPlanInput {
+                broker_url: "http://127.0.0.1:8444/custom-mcp",
+                ..test_plan_input(&[SetupClient::AgentsWindow], home.path(), bin)
+            },
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(stdio_files.len(), 1);
+        assert_eq!(stdio_files[0].path, config_path);
+        let parsed_stdio: Value = serde_json::from_str(&stdio_files[0].contents).unwrap();
+        assert_eq!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]["command"],
+            "/opt/local/bin/agentelegraph"
+        );
+        assert_eq!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]
+                .get("url")
+                .is_none()
+        );
+        assert!(
+            parsed_stdio["mcpServers"]["agentelegraph_broker"]
+                .get("type")
+                .is_none()
+        );
+
+        // Dry run does not touch disk; applying writes ~/.cursor/mcp.json cleanly.
+        apply_plan(&stdio_files, true).unwrap();
+        assert!(!config_path.exists());
+        apply_plan(&stdio_files, false).unwrap();
+        assert!(config_path.exists());
+
+        // Fresh install in DirectHttp mode writes Streamable HTTP (`type: "http"` + `url`).
+        let direct_files = plan_setup(
+            &SetupPlanInput {
+                broker_url: "http://127.0.0.1:8444/custom-mcp",
+                transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[SetupClient::AgentsWindow], home.path(), bin)
+            },
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(direct_files.len(), 1);
+        assert_eq!(direct_files[0].path, config_path);
+        let parsed_direct: Value = serde_json::from_str(&direct_files[0].contents).unwrap();
+        assert_eq!(
+            parsed_direct["mcpServers"]["agentelegraph_broker"]["type"],
+            "http"
+        );
+        assert_eq!(
+            parsed_direct["mcpServers"]["agentelegraph_broker"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+        assert!(
+            parsed_direct["mcpServers"]["agentelegraph_broker"]
+                .get("command")
+                .is_none()
+        );
+        assert!(
+            parsed_direct["mcpServers"]["agentelegraph_broker"]
+                .get("args")
+                .is_none()
+        );
+
+        // Non-destructive merge preserves sibling MCP servers and unrelated top-level keys
+        // across both StdioProxy and DirectHttp transports.
+        let existing_cursor = r#"{
+  "version": 1,
+  "mcpServers": {
+    "linear": {
+      "url": "https://mcp.linear.app/mcp"
+    }
+  }
+}"#;
+        let existing_map = BTreeMap::from([(config_path.clone(), existing_cursor.to_owned())]);
+        let merged_stdio = plan_setup(
+            &test_plan_input(&[SetupClient::AgentsWindow], home.path(), bin),
+            &existing_map,
+        )
+        .unwrap();
+        let merged_stdio_json: Value = serde_json::from_str(&merged_stdio[0].contents).unwrap();
+        assert_eq!(merged_stdio_json["version"], 1);
+        assert_eq!(
+            merged_stdio_json["mcpServers"]["linear"]["url"],
+            "https://mcp.linear.app/mcp"
+        );
+        assert_eq!(
+            merged_stdio_json["mcpServers"]["agentelegraph_broker"]["command"],
+            "/opt/local/bin/agentelegraph"
+        );
+        assert_eq!(
+            merged_stdio_json["mcpServers"]["agentelegraph_broker"]["args"],
+            serde_json::json!(["mcp-proxy"])
+        );
+
+        // Switching an already-merged stdio config to DirectHttp removes stale command/args
+        // while keeping sibling servers and top-level keys intact.
+        let existing_stdio_map =
+            BTreeMap::from([(config_path.clone(), merged_stdio[0].contents.clone())]);
+        let merged_http = plan_setup(
+            &SetupPlanInput {
+                transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[SetupClient::AgentsWindow], home.path(), bin)
+            },
+            &existing_stdio_map,
+        )
+        .unwrap();
+        let merged_http_json: Value = serde_json::from_str(&merged_http[0].contents).unwrap();
+        assert_eq!(merged_http_json["version"], 1);
+        assert_eq!(
+            merged_http_json["mcpServers"]["linear"]["url"],
+            "https://mcp.linear.app/mcp"
+        );
+        assert_eq!(
+            merged_http_json["mcpServers"]["agentelegraph_broker"]["type"],
+            "http"
+        );
+        assert_eq!(
+            merged_http_json["mcpServers"]["agentelegraph_broker"]["url"],
+            "http://127.0.0.1:7337/mcp"
+        );
+        assert!(
+            merged_http_json["mcpServers"]["agentelegraph_broker"]
+                .get("command")
+                .is_none()
+        );
+        assert!(
+            merged_http_json["mcpServers"]["agentelegraph_broker"]
+                .get("args")
+                .is_none()
+        );
+
+        // Invalid JSON or non-object mcpServers returns SetupError::InvalidExistingConfig.
+        for bad_json in ["{ invalid json", r#"{"mcpServers": "not-an-object"}"#, "[]"] {
+            let existing_bad = BTreeMap::from([(config_path.clone(), bad_json.to_owned())]);
+            let err = plan_setup(
+                &test_plan_input(&[SetupClient::AgentsWindow], home.path(), bin),
+                &existing_bad,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SetupError::InvalidExistingConfig { .. }),
+                "expected InvalidExistingConfig for {bad_json:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_window_setup_refuses_nix_store_symlinks_and_propagates_read_errors() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/usr/local/bin/agentelegraph");
+        let config_path = agents_window_config_path(home.path(), None);
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+
+        // Invalid UTF-8 bytes propagate SetupError::ReadIo.
+        crate::util::fs::write_atomic(&config_path, &[0xff_u8, 0xfe, 0xfd]).unwrap();
+        let read_err = plan_setup_from_disk(&test_plan_input(
+            &[SetupClient::AgentsWindow],
+            home.path(),
+            bin,
+        ))
+        .unwrap_err();
+        assert!(matches!(read_err, SetupError::ReadIo { .. }));
+
+        // A /nix/store symlink at ~/.cursor/mcp.json is refused by apply_plan.
+        std::fs::remove_file(&config_path).unwrap();
+        std::os::unix::fs::symlink("/nix/store/fake-hash-agents-window/mcp.json", &config_path)
+            .unwrap();
+        let planned = vec![PlannedFile {
+            path: config_path.clone(),
+            contents: "{}\n".to_owned(),
+        }];
+        let err = apply_plan(&planned, false).unwrap_err();
+        assert!(matches!(err, SetupError::NixManagedPath { .. }));
+
+        // A symlinked ~/.cursor ancestor directory pointing into /nix/store is also refused.
+        let ancestor_home = tempdir().unwrap();
+        let cursor_dir = agents_window_config_dir(ancestor_home.path(), None);
+        std::os::unix::fs::symlink("/nix/store/fake-hash-cursor-dir", &cursor_dir).unwrap();
+        let ancestor_planned = plan_setup(
+            &test_plan_input(&[SetupClient::AgentsWindow], ancestor_home.path(), bin),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let ancestor_err = apply_plan(&ancestor_planned, false).unwrap_err();
+        match ancestor_err {
+            SetupError::NixManagedPath { path, target } => {
+                assert_eq!(path, cursor_dir.display().to_string());
+                assert_eq!(target, "/nix/store/fake-hash-cursor-dir");
+            }
+            SetupError::ReadIo { .. }
+            | SetupError::InvalidExistingConfig { .. }
+            | SetupError::Io { .. } => {
+                panic!("expected NixManagedPath for symlinked ~/.cursor dir, got {ancestor_err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn detect_installed_clients_includes_agents_window_strictly_when_dot_cursor_is_dir() {
+        let home = tempdir().unwrap();
+
+        // Absent ~/.cursor does not auto-detect AgentsWindow.
+        assert!(detect_installed_clients(None, home.path(), None).is_empty());
+
+        // A regular file at ~/.cursor must not trigger directory auto-detection.
+        let cursor_path = agents_window_config_dir(home.path(), None);
+        crate::util::fs::write_atomic(&cursor_path, b"not a directory").unwrap();
+        assert!(detect_installed_clients(None, home.path(), None).is_empty());
+
+        // Creating ~/.cursor as a directory auto-detects AgentsWindow regardless of XDG_CONFIG_HOME.
+        std::fs::remove_file(&cursor_path).unwrap();
+        std::fs::create_dir(&cursor_path).unwrap();
+        assert_eq!(
+            detect_installed_clients(None, home.path(), Some(Path::new("/virtual/xdg"))),
+            vec![SetupClient::AgentsWindow]
+        );
+
+        // When Claude Desktop is also present, both desktop clients are detected in canonical order.
+        std::fs::create_dir_all(claude_desktop_config_dir(home.path(), None)).unwrap();
+        assert_eq!(
+            detect_installed_clients(None, home.path(), None),
+            vec![SetupClient::AgentsWindow, SetupClient::ClaudeDesktop]
         );
     }
 }

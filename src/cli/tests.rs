@@ -2,7 +2,7 @@
 
 use clap::Parser;
 
-use super::args::QueryViewArg;
+use super::args::{QueryViewArg, SetupClientArg};
 use super::*;
 
 #[test]
@@ -270,7 +270,7 @@ fn cli_scopes_server_overrides_per_subcommand() {
             "agentelegraph",
             "setup",
             "--clients",
-            "claude,claude-desktop,agy,codex,opencode"
+            "agents-window,claude,claude-desktop,agy,codex,opencode"
         ])
         .is_ok()
     );
@@ -810,4 +810,47 @@ fn unread_defaults_to_metadata_only_with_opt_in_include_body() {
 fn activity_rejects_zero_limit_at_cli_parse() {
     assert!(Cli::try_parse_from(["agentelegraph", "activity", "--limit", "0"]).is_err());
     assert!(Cli::try_parse_from(["agentelegraph", "activity", "--limit", "1"]).is_ok());
+}
+
+#[test]
+fn setup_clients_parses_agents_window_and_grok_desktop_alias() {
+    use agentelegraph::setup::SetupClient;
+
+    for raw in ["agents-window", "grok-desktop"] {
+        let parsed =
+            Cli::try_parse_from(["agentelegraph", "setup", "--clients", raw, "--direct-http"])
+                .unwrap();
+        let Some(Command::Setup {
+            clients,
+            direct_http,
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected Command::Setup for --clients {raw}");
+        };
+        assert!(direct_http);
+        let clients = clients.expect("expected explicit --clients list");
+        assert_eq!(clients, vec![SetupClientArg::AgentsWindow]);
+        assert_eq!(SetupClient::from(clients[0]), SetupClient::AgentsWindow);
+    }
+
+    let combined = Cli::try_parse_from([
+        "agentelegraph",
+        "setup",
+        "--clients",
+        "grok-desktop,claude-desktop",
+    ])
+    .unwrap();
+    let Some(Command::Setup { clients, .. }) = combined.command else {
+        panic!("expected Command::Setup");
+    };
+    let resolved: Vec<SetupClient> = clients
+        .unwrap()
+        .into_iter()
+        .map(SetupClient::from)
+        .collect();
+    assert_eq!(
+        resolved,
+        vec![SetupClient::AgentsWindow, SetupClient::ClaudeDesktop]
+    );
 }
