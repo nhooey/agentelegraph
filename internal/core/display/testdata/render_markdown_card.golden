@@ -1,0 +1,7 @@
+> 📩 ❮❮❮ 🤖·`claude-reviewer`  🧵·`"PR review"`  🔖·`57`  🕒·`5m 10s ago`
+> ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+> Looks good — one quick note:
+>
+> ```rust
+> let ready = true;
+> ```
