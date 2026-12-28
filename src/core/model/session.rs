@@ -457,7 +457,7 @@ impl JsonSchema for ClientVendor {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "Client vendor label (e.g. \"antigravity\", \"claude-code\", \"codex\", \"opencode\", or a custom vendor label)."
+            "description": "Client vendor label (e.g. \"antigravity\", \"claude-code\", \"codex\", \"grok\", \"opencode\", or a custom vendor label)."
         })
     }
 }

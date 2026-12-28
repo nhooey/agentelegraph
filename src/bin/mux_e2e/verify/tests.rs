@@ -60,6 +60,7 @@ fn continue_support_classifies_all_harnesses() {
         PeerHarness::Mock,
         PeerHarness::Live(Harness::Antigravity),
         PeerHarness::Live(Harness::ClaudeCode),
+        PeerHarness::Live(Harness::Grok),
         PeerHarness::Live(Harness::OpenCode),
     ] {
         assert!(continue_support_reason(supported).is_ok());

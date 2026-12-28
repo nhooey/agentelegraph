@@ -8,8 +8,8 @@ use crate::core::model::RegisterMode;
 
 use super::{
     EmbeddedAsset, Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets,
-    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, MuxE2eLaunchFragment,
-    MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile,
+    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, McpConfigSchema,
+    MuxE2eLaunchFragment, MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile,
 };
 
 const CODEX_PLUGIN_JSON: EmbeddedAsset = EmbeddedAsset {
@@ -69,6 +69,7 @@ impl HarnessAdapter for CodexAdapter {
             root_rel: &[".codex", "plugins", "agentelegraph"],
             manifest_rel: &[".codex-plugin", "plugin.json"],
             mcp_rel: &[".mcp.json"],
+            mcp_schema: McpConfigSchema::LegacyClaude,
             hooks_rel: None,
             sidecar_rel: None,
         }
@@ -150,7 +151,10 @@ impl HarnessAdapter for CodexAdapter {
             },
             MuxE2eStagedFile {
                 destination: xdir.join(".mcp.json"),
-                kind: MuxE2eStagedAssetKind::RenderedMcp(CODEX_MCP_JSON),
+                kind: MuxE2eStagedAssetKind::RenderedMcp {
+                    asset: CODEX_MCP_JSON,
+                    schema: McpConfigSchema::LegacyClaude,
+                },
             },
             MuxE2eStagedFile {
                 destination: xdir.join("skills/agentelegraph/SKILL.md"),

@@ -164,7 +164,7 @@ fn builds_non_listen_prompts_for_all_harnesses() {
                         ]
                     );
                 }
-                Harness::Codex => {
+                Harness::Codex | Harness::Grok => {
                     assert_eq!(
                         spec.args.last().map(String::as_str),
                         Some(explicit_prompt(explicit_name, mode).as_str())
@@ -686,7 +686,7 @@ fn build_launch_spec_from_inputs_applies_overridden_final_name_for_all_harnesses
             Harness::OpenCode => {
                 assert_eq!(spec.args, ["--model", "fast"]);
             }
-            Harness::Codex => {
+            Harness::Codex | Harness::Grok => {
                 assert_eq!(spec.args, ["--model", "fast", &expected_prompt]);
             }
         }

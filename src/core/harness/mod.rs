@@ -4,6 +4,7 @@
 mod antigravity;
 mod claude;
 mod codex;
+mod grok;
 mod opencode;
 #[cfg(test)]
 mod tests;
@@ -13,13 +14,14 @@ use std::path::{Path, PathBuf};
 use crate::core::display::DisplayCapability;
 use crate::core::env::{
     ENV_ANTIGRAVITY_CONVERSATION_ID, ENV_ANTIGRAVITY_LS_ADDRESS, ENV_CLAUDECODE, ENV_CODEX_CI,
-    ENV_OPENCODE,
+    ENV_GROK_SESSION_ID, ENV_OPENCODE,
 };
 use crate::core::model::RegisterMode;
 
 pub use antigravity::{AntigravityAdapter, build_headless_agy_mcp_config};
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
+pub use grok::GrokAdapter;
 pub use opencode::OpenCodeAdapter;
 
 /// Environment variables set inside interactive AI coding agent sessions.
@@ -28,6 +30,7 @@ pub const AGENT_CONTEXT_ENV_VARS: &[&str] = &[
     ENV_ANTIGRAVITY_LS_ADDRESS,
     ENV_CLAUDECODE,
     ENV_CODEX_CI,
+    ENV_GROK_SESSION_ID,
     ENV_OPENCODE,
 ];
 
@@ -55,6 +58,17 @@ pub struct HarnessPluginAssets {
     pub plugin_script: Option<EmbeddedAsset>,
 }
 
+/// Wire schema dialect used when rendering a harness's plugin MCP config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpConfigSchema {
+    /// Legacy Claude/Codex `.mcp.json`: omits `type` on `StdioProxy`, sets `"type": "http"` on `DirectHttp`.
+    LegacyClaude,
+    /// Antigravity `mcp_config.json`: omits `type` in both modes and preserves `timeoutSeconds` / `tools` hints.
+    Antigravity,
+    /// Portable `agent-plugins.org` v1.1.0 `mcp.json`: preserves `"$schema"`, sets `"type": "stdio"` on `StdioProxy` and `"type": "streamable-http"` on `DirectHttp`.
+    AgentPluginsV1,
+}
+
 /// Declarative file-layout specification consumed by `agentelegraph setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessSetupKind {
@@ -63,6 +77,7 @@ pub enum HarnessSetupKind {
         root_rel: &'static [&'static str],
         manifest_rel: &'static [&'static str],
         mcp_rel: &'static [&'static str],
+        mcp_schema: McpConfigSchema,
         hooks_rel: Option<&'static [&'static str]>,
         sidecar_rel: Option<&'static [&'static str]>,
     },
@@ -122,7 +137,10 @@ pub struct LiveHeadlessInvocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuxE2eStagedAssetKind {
     Verbatim(EmbeddedAsset),
-    RenderedMcp(EmbeddedAsset),
+    RenderedMcp {
+        asset: EmbeddedAsset,
+        schema: McpConfigSchema,
+    },
     RewrittenHooks(EmbeddedAsset),
     SkillMd,
     OpenCodeRemoteMcpConfig,
@@ -159,10 +177,10 @@ pub trait HarnessAdapter: Sync {
     /// Canonical [`Harness`] enum variant represented by this adapter.
     fn harness(&self) -> Harness;
 
-    /// Canonical wire and display vendor label (`"antigravity"`, `"claude-code"`, `"codex"`, `"opencode"`).
+    /// Canonical wire and display vendor label (`"antigravity"`, `"claude-code"`, `"codex"`, `"grok"`, `"opencode"`).
     fn canonical_vendor_label(&self) -> &'static str;
 
-    /// Executable binary name on `PATH` (`"agy"`, `"claude"`, `"codex"`, `"opencode"`).
+    /// Executable binary name on `PATH` (`"agy"`, `"claude"`, `"codex"`, `"grok"`, `"opencode"`).
     fn binary_name(&self) -> &'static str;
 
     /// Subdirectory name under `$XDG_STATE_HOME/agentelegraph/` storing this harness's state and credentials.
@@ -281,6 +299,7 @@ pub trait HarnessAdapter: Sync {
 static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
 static CLAUDE_CODE_ADAPTER: ClaudeCodeAdapter = ClaudeCodeAdapter;
 static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
+static GROK_ADAPTER: GrokAdapter = GrokAdapter;
 static OPENCODE_ADAPTER: OpenCodeAdapter = OpenCodeAdapter;
 
 /// Supported interactive AI coding agent CLI harnesses.
@@ -289,15 +308,17 @@ pub enum Harness {
     Antigravity,
     ClaudeCode,
     Codex,
+    Grok,
     OpenCode,
 }
 
 impl Harness {
     /// All supported harnesses in canonical order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Antigravity,
         Self::ClaudeCode,
         Self::Codex,
+        Self::Grok,
         Self::OpenCode,
     ];
 
@@ -308,6 +329,7 @@ impl Harness {
             Self::Antigravity => &ANTIGRAVITY_ADAPTER,
             Self::ClaudeCode => &CLAUDE_CODE_ADAPTER,
             Self::Codex => &CODEX_ADAPTER,
+            Self::Grok => &GROK_ADAPTER,
             Self::OpenCode => &OPENCODE_ADAPTER,
         }
     }
@@ -328,6 +350,7 @@ impl Harness {
             Self::Antigravity => "antigravity",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Grok => "grok",
             Self::OpenCode => "opencode",
         }
     }
@@ -339,6 +362,7 @@ impl Harness {
             Self::Antigravity => "agy",
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
+            Self::Grok => "grok",
             Self::OpenCode => "opencode",
         }
     }
@@ -356,7 +380,7 @@ impl Harness {
             Self::Antigravity => DisplayCapability::ProgrammaticInlineMarkdown,
             Self::ClaudeCode => DisplayCapability::ProgrammaticChannelAndHook,
             Self::OpenCode => DisplayCapability::ProgrammaticTuiToast,
-            Self::Codex => DisplayCapability::SkillEcho,
+            Self::Codex | Self::Grok => DisplayCapability::SkillEcho,
         }
     }
 

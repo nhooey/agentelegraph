@@ -28,6 +28,7 @@ pub(crate) enum HarnessArg {
     Claude,
     Agy,
     Codex,
+    Grok,
     Opencode,
 }
 
@@ -37,6 +38,7 @@ impl From<HarnessArg> for Harness {
             HarnessArg::Claude => Self::ClaudeCode,
             HarnessArg::Agy => Self::Antigravity,
             HarnessArg::Codex => Self::Codex,
+            HarnessArg::Grok => Self::Grok,
             HarnessArg::Opencode => Self::OpenCode,
         }
     }
@@ -78,7 +80,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Also benchmark resuming each supported harness (`agy`, `claude`, `opencode`) via `--continue`.
+    /// Also benchmark resuming each supported harness (`agy`, `claude`, `grok`, `opencode`) via `--continue`.
     #[arg(long)]
     pub(crate) test_continue: bool,
 }
@@ -370,13 +372,28 @@ mod tests {
     fn cli_parses_test_continue_flag_and_continue_support_classifies_harnesses() {
         let default_cli = Cli::try_parse_from(["agentelegraph-live-test"]).unwrap();
         assert!(!default_cli.test_continue);
+        assert_eq!(
+            default_cli.agents,
+            vec![
+                HarnessArg::Claude,
+                HarnessArg::Agy,
+                HarnessArg::Codex,
+                HarnessArg::Opencode,
+            ]
+        );
 
         let enabled_cli =
             Cli::try_parse_from(["agentelegraph-live-test", "--test-continue"]).unwrap();
         assert!(enabled_cli.test_continue);
 
+        let grok_cli =
+            Cli::try_parse_from(["agentelegraph-live-test", "--agents", "claude,grok"]).unwrap();
+        assert_eq!(grok_cli.agents, vec![HarnessArg::Claude, HarnessArg::Grok]);
+        assert_eq!(Harness::from(HarnessArg::Grok), Harness::Grok);
+
         assert!(continue_resume_support(Harness::Antigravity).is_ok());
         assert!(continue_resume_support(Harness::ClaudeCode).is_ok());
+        assert!(continue_resume_support(Harness::Grok).is_ok());
         assert!(continue_resume_support(Harness::OpenCode).is_ok());
         let codex_reason = continue_resume_support(Harness::Codex).unwrap_err();
         assert!(codex_reason.contains("codex"));

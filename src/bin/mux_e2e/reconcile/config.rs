@@ -145,13 +145,14 @@ pub(crate) fn op_ensure_config_peer(
             }
             let content = match staged.kind {
                 MuxE2eStagedAssetKind::Verbatim(asset) => read_asset(asset),
-                MuxE2eStagedAssetKind::RenderedMcp(asset) => {
+                MuxE2eStagedAssetKind::RenderedMcp { asset, schema } => {
                     let raw = read_asset(asset);
                     agentelegraph::setup::render_mcp_config(
                         &raw,
                         broker_bin,
                         &mcp_url,
                         setup_transport,
+                        schema,
                     )
                 }
                 MuxE2eStagedAssetKind::RewrittenHooks(asset) => {

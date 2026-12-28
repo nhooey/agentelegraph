@@ -10,8 +10,9 @@ use crate::core::model::RegisterMode;
 
 use super::{
     EmbeddedAsset, Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets,
-    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, MuxE2eLaunchFragment,
-    MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile, PreToolUseHookSchema,
+    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, McpConfigSchema,
+    MuxE2eLaunchFragment, MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile,
+    PreToolUseHookSchema,
 };
 
 const ANTIGRAVITY_PLUGIN_JSON: EmbeddedAsset = EmbeddedAsset {
@@ -97,6 +98,7 @@ impl HarnessAdapter for AntigravityAdapter {
             root_rel: &[".gemini", "config", "plugins", "agentelegraph"],
             manifest_rel: &["plugin.json"],
             mcp_rel: &["mcp_config.json"],
+            mcp_schema: McpConfigSchema::Antigravity,
             hooks_rel: Some(&["hooks.json"]),
             sidecar_rel: Some(&["sidecars", "agentelegraph-push", "sidecar.json"]),
         }
@@ -207,7 +209,10 @@ impl HarnessAdapter for AntigravityAdapter {
             },
             MuxE2eStagedFile {
                 destination: pdir.join("mcp_config.json"),
-                kind: MuxE2eStagedAssetKind::RenderedMcp(ANTIGRAVITY_MCP_JSON),
+                kind: MuxE2eStagedAssetKind::RenderedMcp {
+                    asset: ANTIGRAVITY_MCP_JSON,
+                    schema: McpConfigSchema::Antigravity,
+                },
             },
             MuxE2eStagedFile {
                 destination: pdir.join("hooks.json"),
