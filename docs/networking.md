@@ -85,3 +85,103 @@ agentelegraph status --host 100.64.0.10 --port 7337
 ```
 
 Validate any configuration file before restarting the broker or clients with `agentelegraph config check`.
+
+## Multi-machine store-and-forward federation
+
+Run an independent `agentelegraph` daemon on each host so local sessions never stall during laptop sleep or WAN partitions while `session@node` sends forward durably through each host's SQLite `federation_outbox`.
+When `node.id` is unset and `federation.mode` is `disabled` (the defaults), `agentelegraph` stays strictly single-broker with zero federation routes mounted.
+
+### Federation topologies
+
+| Topology | `agentelegraph` wiring | Offline behavior |
+| --- | --- | --- |
+| Direct peer-to-peer (`federation.mode: peer`) | Assign each machine a DNS-label `node.id`, configure `federation.peers.<peer>` with the peer's private Tailscale or WireGuard base URL and `secret_env` or `secret_file`, and address remote sessions as `session@node`. | Messages commit to local SQLite (`queued_for_peer`) and forward automatically with bounded backoff once both peers are reachable at the same time. |
+| Relay-assisted (`federation.mode: relay`) | Run an always-on daemon with `federation.mode: relay`, mark that relay `trusted_relay: true` with explicit `relay_for_nodes` on each peer, and set `federation.default_relay` or per-peer `via`. | Direct delivery runs first and falls back immediately to the relay (`202 Accepted`), bridging strictly disjoint laptop sleep windows via startup and periodic `POST /federation/pull` drains. |
+
+Example peer configuration (`laptop1`) combining direct Tailscale delivery with an always-on relay fallback:
+
+```yaml
+server:
+  host: "100.64.0.11"
+  port: 7337
+  allowed_hosts: ["laptop1.tailnet.ts.net"]
+  allowed_origins: []
+
+node:
+  id: "laptop1"
+
+federation:
+  mode: "peer"
+  default_relay: "relay"
+  peers:
+    relay:
+      url: "http://relay.tailnet.ts.net:7337"
+      secret_file: "/run/agentelegraph-secrets/relay.secret"
+      trusted_relay: true
+      relay_for_nodes: ["laptop2"]
+    laptop2:
+      url: "http://laptop2.tailnet.ts.net:7337"
+      secret_file: "/run/agentelegraph-secrets/laptop2.secret"
+      via: "relay"
+```
+
+Example always-on relay configuration (`relay`) buffering envelopes without writing to local `messages`:
+
+```yaml
+server:
+  host: "100.64.0.10"
+  port: 7337
+  allowed_hosts: ["relay.tailnet.ts.net"]
+  allowed_origins: []
+
+node:
+  id: "relay"
+
+federation:
+  mode: "relay"
+  peers:
+    laptop1:
+      url: "http://laptop1.tailnet.ts.net:7337"
+      secret_file: "/run/agentelegraph-secrets/laptop1.secret"
+    laptop2:
+      url: "http://laptop2.tailnet.ts.net:7337"
+      secret_file: "/run/agentelegraph-secrets/laptop2.secret"
+```
+
+### Federation security perimeter
+
+> [!IMPORTANT]
+> Tailscale Grants or WireGuard `AllowedIPs` cryptokey routing remain the encrypted host-to-host transport perimeter for federation traffic.
+> Never expose `POST /federation/ingest`, `POST /federation/pull`, or `POST /federation/pull/ack` on `0.0.0.0` or an untrusted public network.
+
+- **Per-peer env or file secrets:** Configure every peer secret strictly via `secret_env` or `secret_file` (never inline YAML or `/nix/store` paths); inbound `/federation/*` requests authenticate `X-Agentelegraph-Node-Id` plus `Authorization: Bearer <secret>` in constant time and reject invalid peers with `401 Unauthorized`.
+- **Origin anti-spoofing:** Destination and relay daemons reject forged `origin_node` values (outside an explicitly configured `trusted_relay: true` peer's `relay_for_nodes`), forged `_broker` senders, nested `@` sender IDs, and reserved `agentelegraph.*` metadata with `403 Forbidden`.
+- **Authoritative destination `policy.grants`:** Each receiving host evaluates its own `policy.grants` against canonical `from_session@from_node` → `to_session` before touching storage or seeding dormant `wake_command` identities, returning non-disclosing `403 Forbidden` rejections that the sender's forwarder dead-letters immediately without retry loops.
+- **Idempotent deduplication:** Every federated envelope carries an origin-scoped UUIDv7 `envelope_id` (`UNIQUE(origin_node, envelope_id)`), so retries across network drops or relay replays commit at most once and never trigger duplicate wakeups.
+
+### Partition semantics
+
+- **Local outbox commit (`queued_for_peer`):** `POST /messages/send` targeting `session@node` commits atomically into local SQLite (`delivery_state: "queued_for_peer"` plus a `federation_outbox` row) and wakes the supervised per-peer forwarder asynchronously without blocking on WAN round-trips.
+- **Honest awareness and alerts:** `query`, `caller_awareness`, and unread alerts report `queued_for_peer` until the destination node confirms ingest (`pending`) and the recipient drains (`delivered`).
+- **Local versus remote `revoke`:** Revoking a pre-handoff `queued_for_peer` message cancels atomically on the origin (`remote_revoke_queued: false`), while revoking after relay or destination handoff enqueues a durable best-effort `revoke` tombstone (`remote_revoke_queued: true`) that reconciles honestly to `delivered` if the recipient drained first.
+- **Reverse `delivery_receipt` and `ack` sync:** Recipient drains and `ack` transitions (`accepted`, `started`, `finished`, `failed`) sync back to the origin node via reverse outbox envelopes, and `ack_deadline_at_ms` leases start only after confirmed remote delivery so sleeping peers do not trigger false ack expirations.
+
+### Multi-node container chaos verification
+
+An opt-in pure sandboxed NixOS `systemd-nspawn` test suite (`dev/tests/federation-nspawn.nix` + `tests/nspawn/federation_chaos.py`) boots three isolated containers (`relay`, `laptop1`, `laptop2`) inside a private Nix sandbox network namespace with zero `sudo` or host bridge mutation.
+It is exposed under `legacyPackages.<linux-system>.tests.federation-nspawn` rather than default `checks.<linux-system>` so stock Linux hosts without `uid-range` and `devnet` Nix daemon features still pass `nix flake check` cleanly.
+
+Run the full six-scenario chaos suite natively on Linux (or from macOS via a Linux Nix remote builder advertising `nixos-test`, `uid-range`, and `devnet` system features):
+
+```bash
+nix build .#legacyPackages.aarch64-linux.tests.federation-nspawn --no-link --print-build-logs
+```
+
+On `x86_64-linux` hosts or builders, substitute `x86_64-linux` for `aarch64-linux`.
+
+- **Direct send, reply, wake, and reverse `ack`:** Verifies offline `wake_command` execution, live parked waiter wakeup, cross-node replies, and `accepted` → `started` → `finished` reverse `ack` sync.
+- **Hard partition (`ip link down`) and guaranteed local `revoke`:** Drops container `veth` links, verifies `queued_for_peer` and `caller_awareness`, cancels one message locally before handoff, restores connectivity, and confirms only the non-revoked message arrives.
+- **Disjoint laptop sleep windows via `relay`:** Alternates `laptop1-eth1` and `laptop2-eth1` links with zero simultaneous uptime to verify relay custody, pull drain, and buffered reverse `delivery_receipt` and `ack` convergence.
+- **Asymmetric `nft bridge` drop and `tc netem` loss/delay:** Injects `tc netem delay 100ms loss 20%` and dual-stack `nft bridge` (`ether type { ip, ip6 }`) response drops after destination commit to verify exact once-only deduplication under retries.
+- **`SIGKILL` crash idempotency:** Kills all three `agentelegraph.service` daemons mid-transfer, restarts them, and verifies WAL SQLite outbox recovery with zero message loss or duplicates.
+- **Rogue-node spoofing and destination policy denial:** Submits forged `origin_node`, `_broker`, reserved `agentelegraph.*` metadata, invalid tokens, and unauthorized senders directly to `laptop2`, asserting `401`/`403` rejections, zero rows written, and single-attempt dead-lettering without retry loops.
