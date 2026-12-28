@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::core::filter::glob_match;
-use crate::core::model::{DomainError, SessionId};
+use crate::core::model::{DomainError, NodeId, PeerAddress, SessionId};
 
 /// Prefix distinguishing role selectors (`role:<name>`) from literal session IDs or globs.
 pub const ROLE_SELECTOR_PREFIX: &str = "role:";
@@ -103,10 +103,10 @@ pub fn validate_policy_selector(selector: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn selector_matches(selector: &str, session_id: &SessionId, roles: &RoleBindings) -> bool {
+fn selector_matches(selector: &str, session_id: &SessionId, roles: Option<&RoleBindings>) -> bool {
     if let Some(role_name) = selector.strip_prefix(ROLE_SELECTOR_PREFIX) {
         roles
-            .get(session_id)
+            .and_then(|bindings| bindings.get(session_id))
             .is_some_and(|assigned| assigned.contains(role_name))
     } else {
         glob_match(selector, session_id.as_str())
@@ -116,7 +116,7 @@ fn selector_matches(selector: &str, session_id: &SessionId, roles: &RoleBindings
 fn any_selector_matches(
     selectors: &[String],
     session_id: &SessionId,
-    roles: &RoleBindings,
+    roles: Option<&RoleBindings>,
 ) -> bool {
     selectors
         .iter()
@@ -127,9 +127,36 @@ fn grant_matches_pair(
     grant: &PolicyGrant,
     from: &SessionId,
     to: &SessionId,
-    roles: &RoleBindings,
+    from_roles: Option<&RoleBindings>,
+    to_roles: Option<&RoleBindings>,
 ) -> bool {
-    any_selector_matches(&grant.from, from, roles) && any_selector_matches(&grant.to, to, roles)
+    any_selector_matches(&grant.from, from, from_roles)
+        && any_selector_matches(&grant.to, to, to_roles)
+}
+
+fn evaluate_direct_send_with_roles(
+    policy: &PolicyConfig,
+    from_roles: Option<&RoleBindings>,
+    to_roles: Option<&RoleBindings>,
+    from: &SessionId,
+    to: &SessionId,
+) -> Result<(), DomainError> {
+    if !policy.is_enforced() {
+        return Ok(());
+    }
+
+    if policy
+        .grants
+        .iter()
+        .any(|grant| grant_matches_pair(grant, from, to, from_roles, to_roles))
+    {
+        return Ok(());
+    }
+
+    Err(DomainError::PolicyDenied {
+        from_session: from.clone(),
+        reason: "direct send denied by messaging policy (no matching grant)".to_owned(),
+    })
 }
 
 /// Evaluates whether `from` is allowed to send a direct message to `to`.
@@ -145,22 +172,55 @@ pub fn evaluate_direct_send(
     from: &SessionId,
     to: &SessionId,
 ) -> Result<(), DomainError> {
-    if !policy.is_enforced() {
-        return Ok(());
-    }
+    evaluate_direct_send_with_roles(policy, Some(roles), Some(roles), from, to)
+}
 
-    if policy
-        .grants
-        .iter()
-        .any(|grant| grant_matches_pair(grant, from, to, roles))
-    {
-        return Ok(());
-    }
+/// Evaluates authoritative destination-side messaging policy for an inbound federated direct
+/// message from remote `from_session@from_node` to `to_local_session`.
+///
+/// Forms the canonical qualified sender identity `"<from_session>@<from_node>"`, guarantees that
+/// remote senders never inherit or match local `role:<name>` bindings (even if a local static
+/// identity shares the same bare or qualified name), and evaluates `to_local_session` against
+/// local `role:<name>`, exact IDs, and glob selectors with strict default-deny, order-independent,
+/// non-disclosing semantics.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidSessionId`] when `from_session` already contains `'@'` or the
+/// qualified `"<from_session>@<from_node>"` exceeds [`SessionId::MAX_LEN`], or
+/// [`DomainError::PolicyDenied`] when policy is enforced and no grant matches.
+pub fn evaluate_federated_direct_send(
+    policy: &PolicyConfig,
+    roles: &RoleBindings,
+    from_session: &SessionId,
+    from_node: &NodeId,
+    to_local_session: &SessionId,
+) -> Result<(), DomainError> {
+    let canonical_from = PeerAddress::qualified_session_id(from_session, from_node)?;
+    evaluate_direct_send_with_roles(policy, None, Some(roles), &canonical_from, to_local_session)
+}
 
-    Err(DomainError::PolicyDenied {
-        from_session: from.clone(),
-        reason: "direct send denied by messaging policy (no matching grant)".to_owned(),
-    })
+/// Evaluates sender-side messaging policy on the origin node for an outbound federated direct
+/// message from `from_local_session` to remote `to_remote_session@to_node`.
+///
+/// Evaluates `from_local_session` against local `role:<name>`, exact IDs, and globs while
+/// ensuring the remote target `"<to_remote_session>@<to_node>"` only matches explicit IDs/globs
+/// (never local `role:<name>` bindings).
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidSessionId`] when `to_remote_session` already contains `'@'` or
+/// the qualified `"<to_remote_session>@<to_node>"` exceeds [`SessionId::MAX_LEN`], or
+/// [`DomainError::PolicyDenied`] when policy is enforced and no grant matches.
+pub fn evaluate_outbound_federated_send(
+    policy: &PolicyConfig,
+    roles: &RoleBindings,
+    from_local_session: &SessionId,
+    to_remote_session: &SessionId,
+    to_node: &NodeId,
+) -> Result<(), DomainError> {
+    let canonical_to = PeerAddress::qualified_session_id(to_remote_session, to_node)?;
+    evaluate_direct_send_with_roles(policy, Some(roles), None, from_local_session, &canonical_to)
 }
 
 /// Evaluates whether `from` is allowed to broadcast (`to_filter`, including `dry_run: true`)
@@ -188,7 +248,7 @@ pub fn evaluate_broadcast_send(
     let sender_has_broadcast_grant = policy
         .grants
         .iter()
-        .any(|grant| grant.broadcast && any_selector_matches(&grant.from, from, roles));
+        .any(|grant| grant.broadcast && any_selector_matches(&grant.from, from, Some(roles)));
     if !sender_has_broadcast_grant {
         return Err(DomainError::PolicyDenied {
             from_session: from.clone(),
@@ -199,10 +259,9 @@ pub fn evaluate_broadcast_send(
     }
 
     let all_recipients_granted = recipients.iter().all(|recipient| {
-        policy
-            .grants
-            .iter()
-            .any(|grant| grant.broadcast && grant_matches_pair(grant, from, recipient, roles))
+        policy.grants.iter().any(|grant| {
+            grant.broadcast && grant_matches_pair(grant, from, recipient, Some(roles), Some(roles))
+        })
     });
     if !all_recipients_granted {
         return Err(DomainError::PolicyDenied {
@@ -490,7 +549,16 @@ mod tests {
             );
         }
 
-        for valid_selector in ["*", "hank", "worker-*", "bot-?", "role:coordinator"] {
+        for valid_selector in [
+            "*",
+            "hank",
+            "worker-*",
+            "bot-?",
+            "role:coordinator",
+            "hank@laptop-1",
+            "*@laptop-1",
+            "worker-*@laptop-?",
+        ] {
             assert!(
                 validate_policy_selector(valid_selector).is_ok(),
                 "expected valid selector: {valid_selector:?}"
@@ -513,5 +581,159 @@ mod tests {
                 "expected invalid selector: {invalid_selector:?}"
             );
         }
+    }
+
+    #[test]
+    fn federated_destination_policy_matches_qualified_and_node_glob_senders_without_role_inheritance()
+     {
+        let laptop1 = NodeId::parse("laptop-1").unwrap();
+        let laptop2 = NodeId::parse("laptop-2").unwrap();
+        let rogue = NodeId::parse("rogue-9").unwrap();
+
+        // Even if local bindings assign `role:coordinator` to bare `hank` AND hypothetically
+        // to a literal `hank@laptop-1` key, remote senders must NEVER match `role:<name>`.
+        let roles = role_bindings(&[
+            ("hank", &["coordinator"]),
+            ("hank@laptop-1", &["coordinator"]),
+            ("agnes", &["worker", "reviewer"]),
+            ("codex-1", &["worker"]),
+            ("vault-admin-99", &["secrets"]),
+        ]);
+
+        let policy = PolicyConfig {
+            enforce: false,
+            grants: vec![
+                // Local role-only grant must NEVER authorize a remote sender.
+                grant(&["role:coordinator"], &["role:secrets"], false),
+                // Bare local session name must NOT authorize same-named remote sender.
+                grant(&["hank"], &["role:secrets"], false),
+                // Exact remote sender -> local role.
+                grant(&["hank@laptop-1"], &["role:worker"], false),
+                // Node glob -> specific local glob.
+                grant(&["*@laptop-2"], &["codex-*"], false),
+            ],
+        };
+
+        let hank = sid("hank");
+        let bob = sid("bob");
+        let agnes = sid("agnes");
+        let codex_1 = sid("codex-1");
+        let vault = sid("vault-admin-99");
+
+        // Exact remote sender `hank@laptop-1` -> local `role:worker` (`agnes`, `codex-1`).
+        assert!(evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &agnes).is_ok());
+        assert!(evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &codex_1).is_ok());
+
+        // Node glob `*@laptop-2` -> local `codex-*` succeeds, but non-matching `agnes` fails.
+        assert!(evaluate_federated_direct_send(&policy, &roles, &bob, &laptop2, &codex_1).is_ok());
+        assert!(evaluate_federated_direct_send(&policy, &roles, &bob, &laptop2, &agnes).is_err());
+
+        // Remote sender NEVER inherits local `role:coordinator` or bare `hank` grants.
+        let err =
+            evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &vault).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::PolicyDenied { ref from_session, .. }
+                if from_session.as_str() == "hank@laptop-1"
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("hank@laptop-1"));
+        assert!(!msg.contains("vault-admin-99"));
+
+        // Unknown/ungranted node is denied by default without disclosing local target.
+        let rogue_err =
+            evaluate_federated_direct_send(&policy, &roles, &hank, &rogue, &agnes).unwrap_err();
+        assert!(rogue_err.to_string().contains("hank@rogue-9"));
+        assert!(!rogue_err.to_string().contains("agnes"));
+
+        // Order-independence holds across reversed grant lists.
+        let mut reversed_grants = policy.grants.clone();
+        reversed_grants.reverse();
+        let reversed = PolicyConfig {
+            enforce: policy.enforce,
+            grants: reversed_grants,
+        };
+        for from in [&hank, &bob] {
+            for node in [&laptop1, &laptop2, &rogue] {
+                for to in [&agnes, &codex_1, &vault] {
+                    assert_eq!(
+                        evaluate_federated_direct_send(&policy, &roles, from, node, to).is_ok(),
+                        evaluate_federated_direct_send(&reversed, &roles, from, node, to).is_ok(),
+                        "federated direct send policy must be order-independent for {from}@{node} -> {to}"
+                    );
+                }
+            }
+        }
+
+        // Zero-config open mode allows federated direct sends; enforce=true with empty grants denies.
+        assert!(
+            evaluate_federated_direct_send(&PolicyConfig::default(), &roles, &hank, &rogue, &vault)
+                .is_ok()
+        );
+        let lockdown = PolicyConfig {
+            enforce: true,
+            grants: Vec::new(),
+        };
+        assert!(matches!(
+            evaluate_federated_direct_send(&lockdown, &roles, &hank, &laptop1, &agnes),
+            Err(DomainError::PolicyDenied { .. })
+        ));
+
+        // Bare sender containing '@' or oversized qualified ID fails with InvalidSessionId.
+        let prequalified = sid("hank@laptop-1");
+        assert!(matches!(
+            evaluate_federated_direct_send(
+                &PolicyConfig::default(),
+                &roles,
+                &prequalified,
+                &laptop1,
+                &agnes
+            ),
+            Err(DomainError::InvalidSessionId { .. })
+        ));
+        let long_session = sid(&"a".repeat(SessionId::MAX_LEN));
+        assert!(matches!(
+            evaluate_federated_direct_send(
+                &PolicyConfig::default(),
+                &roles,
+                &long_session,
+                &laptop1,
+                &agnes
+            ),
+            Err(DomainError::InvalidSessionId { .. })
+        ));
+    }
+
+    #[test]
+    fn outbound_federated_policy_matches_local_sender_roles_and_blocks_remote_target_role_match() {
+        let laptop2 = NodeId::parse("laptop-2").unwrap();
+        let roles = role_bindings(&[
+            ("hank", &["coordinator"]),
+            ("agnes", &["worker"]),
+            ("agnes@laptop-2", &["worker"]),
+        ]);
+        let policy = PolicyConfig {
+            enforce: false,
+            grants: vec![
+                // Local role target must NOT match remote `agnes@laptop-2`.
+                grant(&["role:coordinator"], &["role:worker"], false),
+                // Explicit remote node glob DOES authorize local `role:coordinator` -> `*@laptop-2`.
+                grant(&["role:coordinator"], &["ops-*@laptop-2"], false),
+            ],
+        };
+
+        let hank = sid("hank");
+        let agnes = sid("agnes");
+        let ops_1 = sid("ops-1");
+
+        assert!(evaluate_outbound_federated_send(&policy, &roles, &hank, &ops_1, &laptop2).is_ok());
+        let err =
+            evaluate_outbound_federated_send(&policy, &roles, &hank, &agnes, &laptop2).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::PolicyDenied { ref from_session, .. } if from_session == &hank
+        ));
+        assert!(!err.to_string().contains("agnes"));
+        assert!(!err.to_string().contains("laptop-2"));
     }
 }

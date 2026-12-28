@@ -43,7 +43,7 @@ pub use display::{
 pub use env::SCRUBBED_ROLE_ENV_VARS;
 pub use filter::{
     SendTarget, SessionFilter, check_recipient_count_guard, glob_match, resolve_send_target,
-    validate_idempotency_key, validate_wait_reply_seconds,
+    resolve_send_target_for_node, validate_idempotency_key, validate_wait_reply_seconds,
 };
 pub use harness::{
     AGENT_CONTEXT_ENV_VARS, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, EmbeddedAsset,
@@ -81,13 +81,14 @@ pub use model::{
     normalize_safe_metadata_value, resolve_ack_lease, resolve_registration,
     resolve_session_attributes, resolve_unread_alert_deadline, validate_ack_note,
     validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
-    validate_conversation_id, validate_delivery_ack_invariants, validate_message_metadata,
-    validate_outbox_payload_json, validate_send_ack_lease, validate_session_metadata,
-    validate_user_message_metadata,
+    validate_conversation_id, validate_delivery_ack_invariants, validate_local_session_id,
+    validate_message_metadata, validate_outbox_payload_json, validate_send_ack_lease,
+    validate_session_metadata, validate_user_message_metadata,
 };
 pub use policy::{
     PolicyConfig, PolicyGrant, ROLE_SELECTOR_PREFIX, RoleBindings, evaluate_broadcast_send,
-    evaluate_direct_send, validate_policy_selector, validate_role_name,
+    evaluate_direct_send, evaluate_federated_direct_send, evaluate_outbound_federated_send,
+    validate_policy_selector, validate_role_name,
 };
 pub use query::{
     CallerAwareness, CallerAwarenessOrder, CallerAwarenessRequest, CommandEnvelope,

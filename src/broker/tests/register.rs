@@ -716,3 +716,152 @@ async fn register_threads_conversation_id_and_metadata_across_refresh_and_reclai
     assert_eq!(reclaimed.session.conversation_id, None);
     assert!(reclaimed.session.metadata.is_empty());
 }
+
+#[tokio::test]
+async fn register_bans_at_in_session_id_under_federation_and_preserves_single_host_compat() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::broker::{BrokerOptions, ResolvedFederationConfig, ResolvedStaticIdentity};
+    use crate::config::{FederationMode, SessionsConfig};
+    use crate::core::NodeId;
+
+    // 1. Single-host mode (`federation: None`) keeps 100% backward compatibility with `@` in SessionId.
+    let single_host = test_broker();
+    let legacy = single_host
+        .register(
+            RegisterParams {
+                session_id: Some("legacy@host".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(legacy.created);
+    assert_eq!(legacy.session.session_id.as_str(), "legacy@host");
+
+    // 2. Federated broker (`self.federation.is_some()`) rejects `@` early on register,
+    //    even if a static identity key contains `@`, and also via `wait_for_message` auto-register.
+    let federation = ResolvedFederationConfig {
+        local_node: NodeId::parse("laptop-1").unwrap(),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::new(),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 30,
+    };
+    let static_identities = BTreeMap::from([(
+        SessionId::parse("bot@laptop-1").unwrap(),
+        ResolvedStaticIdentity {
+            secret: SessionSecret::parse("bot-secret").unwrap(),
+            secret_env: None,
+            allow_takeover: true,
+            description: None,
+            roles: BTreeSet::new(),
+            wake: None,
+        },
+    )]);
+    let federated = BrokerService::with_options(
+        Box::new(InMemoryStore::new()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 3_600,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_timing_dir(None)
+        .with_static_identities(static_identities)
+        .with_federation(federation),
+    );
+
+    for bad_id in ["hank@laptop-1", "  hank@laptop-1  ", "bot@laptop-1", "a@b"] {
+        let err = federated
+            .register(
+                RegisterParams {
+                    session_id: Some(bad_id.to_owned()),
+                    vendor: "codex".to_owned(),
+                    workspace: "/repo".to_owned(),
+                    session_secret: Some("bot-secret".to_owned()),
+                    ..RegisterParams::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BrokerError::Domain(DomainError::InvalidSessionId { ref reason })
+                    if reason.contains("'@'")
+            ),
+            "expected InvalidSessionId banning '@' for {bad_id:?}, got {err:?}"
+        );
+    }
+
+    // Auto-registration through `wait_for_message` also enforces the `@`-ban under federation.
+    let wait_auto_err = federated
+        .wait_for_message(
+            WaitForMessageParams {
+                session_id: Some("hank@laptop-1".to_owned()),
+                vendor: Some("codex".to_owned()),
+                workspace: Some("/repo".to_owned()),
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wait_auto_err,
+        BrokerError::Domain(DomainError::InvalidSessionId { ref reason })
+            if reason.contains("'@'")
+    ));
+
+    // Bare local names and auto-generated IDs register cleanly under federation.
+    let bare = federated
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(bare.created);
+    assert_eq!(bare.session.session_id.as_str(), "hank");
+
+    let generated = federated
+        .register(
+            RegisterParams {
+                session_id: None,
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(generated.created);
+    assert!(!generated.session.session_id.as_str().contains('@'));
+}

@@ -2,7 +2,7 @@
 
 use wildmatch::WildMatch;
 
-use crate::core::model::{DomainError, IdempotencyKey, SessionId};
+use crate::core::model::{DomainError, IdempotencyKey, NodeId, PeerAddress, SessionId};
 pub use crate::core::query::SessionSelector;
 
 /// Backwards-compatible alias for [`SessionSelector`] used by existing callers.
@@ -17,11 +17,16 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     WildMatch::new(pattern).matches(text)
 }
 
-/// Validated recipient target for `send_message`, making mutually exclusive 1:1 vs filtered
-/// sends and required count guards unrepresentable when invalid.
+/// Validated recipient target for `send_message`, making mutually exclusive 1:1 local,
+/// host-qualified remote, and local-only filtered sends plus required count guards
+/// unrepresentable when invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendTarget {
     Single(SessionId),
+    Remote {
+        session: SessionId,
+        node: NodeId,
+    },
     Filtered {
         filter: Box<SessionSelector>,
         min_recipients: usize,
@@ -30,7 +35,8 @@ pub enum SendTarget {
     },
 }
 
-/// Validates the mutually exclusive `to_session` / `to_filter` inputs and count guard bounds.
+/// Validates the mutually exclusive `to_session` / `to_filter` inputs and count guard bounds
+/// in single-host mode (`local_node: None`).
 pub fn resolve_send_target(
     to_session: Option<&str>,
     to_filter: Option<SessionSelector>,
@@ -38,11 +44,56 @@ pub fn resolve_send_target(
     max_recipients: Option<usize>,
     dry_run: bool,
 ) -> Result<SendTarget, DomainError> {
+    resolve_send_target_for_node(
+        to_session,
+        to_filter,
+        min_recipients,
+        max_recipients,
+        dry_run,
+        None,
+    )
+}
+
+/// Validates the mutually exclusive `to_session` / `to_filter` inputs, host-scoped peer
+/// addressing when `local_node` is configured, local-only `to_filter` constraints, and count
+/// guard bounds.
+///
+/// - When `local_node` is `Some(local)`: parses `to_session` via [`PeerAddress::parse`] and
+///   normalizes `session@<local>` to [`SendTarget::Single`], routing other `session@<remote>`
+///   targets to [`SendTarget::Remote`].
+/// - When `local_node` is `None` (single-host mode): keeps flat [`SessionId::parse`] parsing
+///   so legacy single-host sessions remain backward-compatible.
+/// - Rejects `'@'` node qualifiers in `to_filter.session_id` with
+///   [`DomainError::CrossNodeFilterUnsupported`] because `to_filter` is strictly local-only in
+///   MVP.
+pub fn resolve_send_target_for_node(
+    to_session: Option<&str>,
+    to_filter: Option<SessionSelector>,
+    min_recipients: Option<usize>,
+    max_recipients: Option<usize>,
+    dry_run: bool,
+    local_node: Option<&NodeId>,
+) -> Result<SendTarget, DomainError> {
     match (to_session, to_filter) {
         (Some(_), Some(_)) => Err(DomainError::AmbiguousRecipientTarget),
         (None, None) => Err(DomainError::MissingRecipientTarget),
-        (Some(raw), None) => Ok(SendTarget::Single(SessionId::parse(raw)?)),
+        (Some(raw), None) => match local_node {
+            Some(local) => match PeerAddress::parse(raw)?.normalize_for_local_node(Some(local)) {
+                PeerAddress::Local(session) => Ok(SendTarget::Single(session)),
+                PeerAddress::Remote { session, node } => Ok(SendTarget::Remote { session, node }),
+            },
+            None => Ok(SendTarget::Single(SessionId::parse(raw)?)),
+        },
         (None, Some(filter)) => {
+            if let Some(pattern) = filter
+                .session_id
+                .as_deref()
+                .filter(|pattern| pattern.contains('@'))
+            {
+                return Err(DomainError::CrossNodeFilterUnsupported {
+                    pattern: pattern.to_owned(),
+                });
+            }
             let max = max_recipients.ok_or(DomainError::MissingMaxRecipients)?;
             let min = min_recipients.unwrap_or(1);
             if min > max {
@@ -427,5 +478,113 @@ mod tests {
             validate_idempotency_key(Some("   "), &single),
             Err(DomainError::InvalidIdempotencyKey { .. })
         ));
+
+        let remote = SendTarget::Remote {
+            session: SessionId::parse("agnes").unwrap(),
+            node: NodeId::parse("laptop-2").unwrap(),
+        };
+        assert_eq!(
+            validate_idempotency_key(Some("  rem-key-1  "), &remote)
+                .unwrap()
+                .map(|k| k.as_str().to_owned()),
+            Some("rem-key-1".to_owned())
+        );
+        assert_eq!(
+            validate_wait_reply_seconds(Some(30), &remote, false),
+            Ok(Some(30))
+        );
+        assert!(matches!(
+            validate_wait_reply_seconds(Some(30), &remote, true),
+            Err(DomainError::WaitReplyUnsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_send_target_for_node_routes_local_self_node_remote_and_rejects_cross_node_filter() {
+        let local_node = NodeId::parse("laptop-1").unwrap();
+        let remote_node = NodeId::parse("laptop-2").unwrap();
+
+        // Bare local session routes locally.
+        assert_eq!(
+            resolve_send_target_for_node(Some("agnes"), None, None, None, false, Some(&local_node),),
+            Ok(SendTarget::Single(SessionId::parse("agnes").unwrap()))
+        );
+
+        // Self-node qualified session normalizes to local Single.
+        assert_eq!(
+            resolve_send_target_for_node(
+                Some("  agnes@laptop-1  "),
+                None,
+                None,
+                None,
+                false,
+                Some(&local_node),
+            ),
+            Ok(SendTarget::Single(SessionId::parse("agnes").unwrap()))
+        );
+
+        // Remote peer address resolves to SendTarget::Remote.
+        assert_eq!(
+            resolve_send_target_for_node(
+                Some("agnes@laptop-2"),
+                None,
+                None,
+                None,
+                false,
+                Some(&local_node),
+            ),
+            Ok(SendTarget::Remote {
+                session: SessionId::parse("agnes").unwrap(),
+                node: remote_node,
+            })
+        );
+
+        // Malformed peer addresses and invalid node IDs fail cleanly under federation.
+        assert!(matches!(
+            resolve_send_target_for_node(Some("a@b@c"), None, None, None, false, Some(&local_node),),
+            Err(DomainError::InvalidPeerAddress { .. })
+        ));
+        assert!(matches!(
+            resolve_send_target_for_node(
+                Some("agnes@UPPER"),
+                None,
+                None,
+                None,
+                false,
+                Some(&local_node),
+            ),
+            Err(DomainError::InvalidNodeId { .. })
+        ));
+
+        // Single-host mode (`local_node: None`) keeps flat SessionId parsing for backward compat.
+        assert_eq!(
+            resolve_send_target_for_node(Some("legacy@host"), None, None, None, false, None),
+            Ok(SendTarget::Single(SessionId::parse("legacy@host").unwrap()))
+        );
+
+        // `to_filter.session_id` rejects `@` node qualifiers with clear guidance in both modes.
+        for node in [Some(&local_node), None] {
+            let err = resolve_send_target_for_node(
+                None,
+                Some(SessionSelector {
+                    session_id: Some("*@laptop-2".to_owned()),
+                    ..SessionSelector::default()
+                }),
+                None,
+                Some(5),
+                false,
+                node,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                DomainError::CrossNodeFilterUnsupported {
+                    pattern: "*@laptop-2".to_owned(),
+                }
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("local-only"));
+            assert!(msg.contains("session@node"));
+        }
     }
 }

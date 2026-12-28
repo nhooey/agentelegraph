@@ -6,20 +6,23 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::sync::futures::OwnedNotified;
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::PushOutcome;
 use crate::core::{
-    ClientVendor, CommandEnvelope, DeliveryStatus, DomainError, IdempotencyKey, MAX_HISTORY_LIMIT,
-    MAX_QUERY_LIMIT, MessageBody, MessageHistoryQuery, MessageId, MessageRecord,
-    MultiRecipientItem, Query, QueryResponse, QueryView, RecipientStatus, RegisterInput,
-    RegisterMode, RenderTarget, SendMessageInput, SendTarget, SessionFilter, SessionId,
-    TimestampMs, check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
-    format_inbound_message_with_style, format_multi_message_with_style,
-    format_outbound_confirmation_with_style, format_recipient_warning, format_revoke_with_style,
-    normalize_optional_text, resolve_ack_lease, resolve_send_target, resolve_unread_alert_deadline,
-    validate_idempotency_key, validate_user_message_metadata, validate_wait_reply_seconds,
+    ClientVendor, CommandEnvelope, DeliveryStatus, DomainError, EnqueueFederatedSendInput,
+    EnvelopeId, IdempotencyKey, MAX_HISTORY_LIMIT, MAX_QUERY_LIMIT, MessageBody,
+    MessageHistoryQuery, MessageId, MessageRecord, MultiRecipientItem, NodeId, PeerAddress, Query,
+    QueryResponse, QueryView, RecipientStatus, RegisterInput, RegisterMode, RenderTarget,
+    SendMessageInput, SendTarget, SessionFilter, SessionId, TimestampMs,
+    check_recipient_count_guard, evaluate_broadcast_send, evaluate_direct_send,
+    evaluate_outbound_federated_send, format_inbound_message_with_style,
+    format_multi_message_with_style, format_outbound_confirmation_with_style,
+    format_recipient_warning, format_revoke_with_style, normalize_optional_text, resolve_ack_lease,
+    resolve_send_target_for_node, resolve_unread_alert_deadline, validate_idempotency_key,
+    validate_local_session_id, validate_user_message_metadata, validate_wait_reply_seconds,
 };
 use crate::protocol::mcp::{
     RecipientDelivery, RevokeMessageParams, RevokeMessageResponse, SendMessageParams,
@@ -27,7 +30,8 @@ use crate::protocol::mcp::{
 };
 use crate::storage::{StorageError, StorageQueryContext};
 
-use super::hub::DeliveryGuard;
+use super::federation_config::ResolvedFederationConfig;
+use super::hub::{DeliveryGuard, ReplyWaiterGuard};
 use super::service::{BrokerError, BrokerService};
 use super::wait::wait_heartbeat_interval;
 use super::wake::WakeDispatchStatus;
@@ -132,7 +136,56 @@ struct SendSingleRequest {
     now: TimestampMs,
 }
 
-/// Mutually exclusive outcome of the optional synchronous reply wait on `send_single_message`.
+/// Typed parameters for sending a single 1:1 federated message to a remote node.
+#[derive(Debug, Clone)]
+struct SendRemoteRequest {
+    from_session: SessionId,
+    remote_session: SessionId,
+    target_node: NodeId,
+    thread_id: Option<String>,
+    idempotency_key: Option<IdempotencyKey>,
+    body: String,
+    metadata: BTreeMap<String, String>,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+    unread_alert_at: Option<TimestampMs>,
+    wait_reply_duration: Option<Duration>,
+    now: TimestampMs,
+}
+
+/// Canonical JSON payload serialized into `federation_outbox.payload_json` for
+/// [`crate::core::FederationEnvelopeKind::Message`] envelopes.
+#[derive(Debug, Serialize)]
+struct OutboundFederationMessagePayload<'a> {
+    from_session: &'a str,
+    to_session: &'a str,
+    thread_id: Option<&'a str>,
+    body: &'a str,
+    metadata: &'a BTreeMap<String, String>,
+    require_ack: bool,
+    ack_timeout_seconds: Option<u64>,
+}
+
+/// Resolves the initial `next_hop_node` for an outbound federated send to `target_node`:
+/// direct peer when configured in `federation.peers`, otherwise its fallback relay
+/// (`via`/`default_relay`), or [`DomainError::UnknownRemoteNode`] when no route exists.
+fn resolve_remote_next_hop(
+    federation: &ResolvedFederationConfig,
+    target_node: &NodeId,
+) -> Result<NodeId, DomainError> {
+    if federation.peer(target_node).is_some() {
+        Ok(target_node.clone())
+    } else if let Some(relay) = federation.fallback_relay_for(target_node) {
+        Ok(relay.clone())
+    } else {
+        Err(DomainError::UnknownRemoteNode {
+            node: target_node.clone(),
+        })
+    }
+}
+
+/// Mutually exclusive outcome of the optional synchronous reply wait on `send_single_message`
+/// and `send_remote_message`.
 enum ReplyWaitOutcome {
     NotRequested,
     Received(Box<MessageRecord>),
@@ -227,12 +280,13 @@ impl BrokerService {
                 params.session_secret.as_deref(),
             )
             .await?;
-        let target = resolve_send_target(
+        let target = resolve_send_target_for_node(
             params.to_session.as_deref(),
             params.to_filter,
             params.min_recipients,
             params.max_recipients,
             params.dry_run,
+            self.local_node(),
         )?;
         let idempotency_key = validate_idempotency_key(params.idempotency_key.as_deref(), &target)?;
         let wait_reply_seconds =
@@ -260,6 +314,34 @@ impl BrokerService {
                     SendSingleRequest {
                         from_session,
                         to_session,
+                        thread_id: params.thread_id,
+                        idempotency_key,
+                        body: params.body,
+                        metadata: params.metadata,
+                        require_ack,
+                        ack_timeout_seconds,
+                        unread_alert_at,
+                        wait_reply_duration,
+                        now,
+                    },
+                    cancel,
+                    mcp_session_id,
+                    preserve_reply_body,
+                )
+                .await
+            }
+            SendTarget::Remote {
+                session: remote_session,
+                node: target_node,
+            } => {
+                let wait_reply_duration = wait_reply_seconds.map(|secs| {
+                    resolve_reply_wait_duration(secs, self.sessions_config.max_wait_seconds)
+                });
+                self.send_remote_message(
+                    SendRemoteRequest {
+                        from_session,
+                        remote_session,
+                        target_node,
                         thread_id: params.thread_id,
                         idempotency_key,
                         body: params.body,
@@ -516,6 +598,14 @@ impl BrokerService {
             }) {
                 Ok(stored) => stored,
                 Err(StorageError::Domain(DomainError::UnknownTargetSession { target })) => {
+                    if self.federation.is_none()
+                        && let Ok(PeerAddress::Remote { node, .. }) =
+                            PeerAddress::parse(target.as_str())
+                    {
+                        return Err(BrokerError::Domain(DomainError::FederationDisabled {
+                            node,
+                        }));
+                    }
                     let active_sessions = store
                         .list_sessions(now, self.sessions_config.ttl_seconds)
                         .map(|peers| {
@@ -636,153 +726,21 @@ impl BrokerService {
             }
         });
 
-        let reply_outcome = match (wait_reply_duration, reply_waiter) {
-            (Some(wait_dur), Some(reply_waiter)) => {
-                let deadline = tokio::time::Instant::now() + wait_dur;
-                let notifier = reply_waiter.notifier();
-                let waiter_cancel = reply_waiter.token();
-                let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
-
-                let outcome = loop {
-                    if self.shutdown_token.is_cancelled()
-                        || cancel.is_cancelled()
-                        || waiter_cancel.is_cancelled()
-                    {
-                        break ReplyWaitOutcome::Cancelled;
-                    }
-
-                    let notified = notifier.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-
-                    let drain_now = self.clock.now_ms()?;
-                    let claimed = {
-                        let mut store = self.store.lock().await;
-                        if self.shutdown_token.is_cancelled()
-                            || cancel.is_cancelled()
-                            || waiter_cancel.is_cancelled()
-                        {
-                            break ReplyWaitOutcome::Cancelled;
-                        }
-                        store.drain_matching_reply(
-                            &message.from_session,
-                            &message.to_session,
-                            message.thread_id.as_deref(),
-                            message.created_at,
-                            drain_now,
-                            self.redelivery_policy(),
-                        )?
-                    };
-
-                    if let Some(reply_record) = claimed {
-                        self.hub.notify_delivery(&reply_record.to_session);
-                        break ReplyWaitOutcome::Received(Box::new(reply_record));
-                    }
-
-                    tokio::select! {
-                        biased;
-                        () = self.shutdown_token.cancelled() => {
-                            break ReplyWaitOutcome::Cancelled;
-                        }
-                        () = cancel.cancelled() => {
-                            break ReplyWaitOutcome::Cancelled;
-                        }
-                        () = waiter_cancel.cancelled() => {
-                            break ReplyWaitOutcome::Cancelled;
-                        }
-                        () = tokio::time::sleep_until(deadline) => {
-                            break ReplyWaitOutcome::TimedOut;
-                        }
-                        () = &mut notified => {}
-                        () = tokio::time::sleep(heartbeat_interval) => {}
-                    }
-                };
-
-                drop(reply_waiter);
-                if !matches!(outcome, ReplyWaitOutcome::Received(_)) {
-                    // Poke any parked general listener in case a reply arrived right at the
-                    // timeout/cancellation boundary and skipped waking the general waiter.
-                    let another_reply_waiter = self.hub.notify_reply_waiters(
-                        &message.from_session,
-                        &message.to_session,
-                        message.thread_id.as_deref(),
-                    );
-                    if !another_reply_waiter {
-                        self.hub.notify(&message.from_session);
-                        if self.channels.has_subscriber(&message.from_session) {
-                            let expected_thread =
-                                normalize_optional_text(message.thread_id.as_deref());
-                            let mut unclaimed_replies: Vec<MessageRecord> = {
-                                let store = self.store.lock().await;
-                                store
-                                    .list_messages(&MessageHistoryQuery {
-                                        caller_session: message.from_session.clone(),
-                                        peer: Some(message.to_session.clone()),
-                                        thread_id: expected_thread.clone(),
-                                        since_id: None,
-                                        limit: MAX_HISTORY_LIMIT,
-                                    })?
-                                    .into_iter()
-                                    .filter(|candidate| {
-                                        candidate.to_session == message.from_session
-                                            && candidate.from_session == message.to_session
-                                            && matches!(candidate.status, DeliveryStatus::Pending)
-                                            && candidate.created_at >= message.created_at
-                                            && expected_thread.as_deref().is_none_or(|t| {
-                                                normalize_optional_text(
-                                                    candidate.thread_id.as_deref(),
-                                                )
-                                                .as_deref()
-                                                    == Some(t)
-                                            })
-                                    })
-                                    .collect()
-                            };
-                            unclaimed_replies.sort_by_key(|reply| reply.id);
-                            for reply in &unclaimed_replies {
-                                let _ = self.channels.push_message(reply).await;
-                            }
-                        }
-                    }
-                }
-                outcome
-            }
-            _ => ReplyWaitOutcome::NotRequested,
-        };
+        let reply_outcome = self
+            .await_scoped_reply(&message, wait_reply_duration, reply_waiter, &cancel)
+            .await?;
 
         let cancelled = matches!(reply_outcome, ReplyWaitOutcome::Cancelled)
             || cancel.is_cancelled()
             || self.shutdown_token.is_cancelled();
-        let (reply, reply_timed_out, rendered) = match reply_outcome {
-            ReplyWaitOutcome::NotRequested => (None, false, outbound_rendered),
-            ReplyWaitOutcome::TimedOut => (None, true, outbound_rendered),
-            ReplyWaitOutcome::Cancelled => (None, false, outbound_rendered),
-            ReplyWaitOutcome::Received(reply_record) => {
-                let reply_record = *reply_record;
-                if echo_rendered {
-                    let reply_now = self.clock.now_ms()?;
-                    let reply_card = format_inbound_message_with_style(
-                        &reply_record,
-                        reply_now,
-                        &self.display,
-                        RenderTarget::Markdown,
-                        None,
-                    );
-                    let combined = match outbound_rendered {
-                        Some(out) => format!("{out}\n\n{reply_card}"),
-                        None => reply_card,
-                    };
-                    let item = if preserve_reply_body {
-                        WaitMessageItem::with_body(reply_record)
-                    } else {
-                        WaitMessageItem::metadata_only(reply_record)
-                    };
-                    (Some(item), false, Some(combined))
-                } else {
-                    (Some(WaitMessageItem::with_body(reply_record)), false, None)
-                }
-            }
-        };
+        let (reply, reply_timed_out, rendered) = self
+            .format_reply_outcome(
+                reply_outcome,
+                echo_rendered,
+                outbound_rendered,
+                preserve_reply_body,
+            )
+            .await?;
 
         let awareness_now = self.clock.now_ms()?;
         let (message, awareness) = if cancelled {
@@ -825,6 +783,326 @@ impl BrokerService {
             },
             awareness,
         ))
+    }
+
+    async fn send_remote_message(
+        &self,
+        request: SendRemoteRequest,
+        cancel: CancellationToken,
+        mcp_session_id: Option<&str>,
+        preserve_reply_body: bool,
+    ) -> Result<CommandEnvelope<SendMessageResponse>, BrokerError> {
+        let SendRemoteRequest {
+            from_session,
+            remote_session,
+            target_node,
+            thread_id,
+            idempotency_key,
+            body,
+            metadata,
+            require_ack,
+            ack_timeout_seconds,
+            unread_alert_at,
+            wait_reply_duration,
+            now,
+        } = request;
+
+        let Some(federation) = self.federation.as_deref() else {
+            return Err(BrokerError::Domain(DomainError::FederationDisabled {
+                node: target_node,
+            }));
+        };
+
+        validate_local_session_id(&from_session, true)?;
+        let qualified_to_session =
+            PeerAddress::qualified_session_id(&remote_session, &target_node)?;
+
+        // Enforce sender-side messaging policy BEFORE route resolution or storage writes so
+        // unauthorized senders cannot probe configured peers or enqueue outbox rows.
+        evaluate_outbound_federated_send(
+            &self.policy,
+            &self.identity_roles,
+            &from_session,
+            &remote_session,
+            &target_node,
+        )?;
+        let next_hop_node = resolve_remote_next_hop(federation, &target_node)?;
+        let validated_body = MessageBody::parse(&body)?;
+        let normalized_thread_id = normalize_optional_text(thread_id.as_deref());
+        let payload_json = serde_json::to_string(&OutboundFederationMessagePayload {
+            from_session: from_session.as_str(),
+            to_session: remote_session.as_str(),
+            thread_id: normalized_thread_id.as_deref(),
+            body: validated_body.as_str(),
+            metadata: &metadata,
+            require_ack,
+            ack_timeout_seconds,
+        })
+        .map_err(StorageError::Serialization)?;
+        let envelope_id = EnvelopeId::generate_at(now)?;
+
+        let stored = {
+            let mut store = self.store.lock().await;
+            store.enqueue_federated_send(EnqueueFederatedSendInput {
+                from_session: from_session.clone(),
+                to_session: qualified_to_session,
+                thread_id: normalized_thread_id,
+                idempotency_key,
+                body: validated_body.into_inner(),
+                metadata,
+                require_ack,
+                ack_timeout_seconds,
+                unread_alert_at,
+                origin_node: federation.local_node.clone(),
+                target_node,
+                next_hop_node,
+                envelope_id,
+                payload_json,
+                now,
+            })?
+        };
+        let message = stored.message;
+        let deduplicated = stored.deduplicated;
+
+        // Register our scoped reply waiter against canonical `"<remote_session>@<target_node>"`
+        // so an inbound federated reply routes directly to this synchronous wait call.
+        let reply_waiter = wait_reply_duration.map(|_| {
+            self.hub.register_reply_waiter_with_owner(
+                &message.from_session,
+                &message.to_session,
+                message.thread_id.as_deref(),
+                mcp_session_id.map(str::to_owned),
+            )
+        });
+
+        let echo_rendered = self.echo_rendered_for(&message.from_session).await?;
+        let outbound_rendered = echo_rendered.then(|| {
+            format_outbound_confirmation_with_style(
+                &self.display.outbound_prefix,
+                message.to_session.as_str(),
+                message.thread_id.as_deref(),
+                message.id.as_i64(),
+                &self.display,
+                RenderTarget::Markdown,
+            )
+        });
+
+        let reply_outcome = self
+            .await_scoped_reply(&message, wait_reply_duration, reply_waiter, &cancel)
+            .await?;
+
+        let cancelled = matches!(reply_outcome, ReplyWaitOutcome::Cancelled)
+            || cancel.is_cancelled()
+            || self.shutdown_token.is_cancelled();
+        let (reply, reply_timed_out, rendered) = self
+            .format_reply_outcome(
+                reply_outcome,
+                echo_rendered,
+                outbound_rendered,
+                preserve_reply_body,
+            )
+            .await?;
+
+        let awareness_now = self.clock.now_ms()?;
+        let (message, awareness) = if cancelled {
+            (message, None)
+        } else {
+            let active_listeners = self.active_listeners();
+            let mut store = self.store.lock().await;
+            let refreshed = if !deduplicated
+                && (message.status.is_queued_for_peer() || message.status.is_pending())
+            {
+                store.get_message(&message.from_session, message.id)?
+            } else {
+                message
+            };
+            let awareness = self.take_caller_awareness_locked(
+                &mut **store,
+                &refreshed.from_session,
+                awareness_now,
+                &active_listeners,
+                true,
+            )?;
+            (refreshed, awareness)
+        };
+        let rendered = self.attach_awareness_footer(rendered, awareness.as_ref());
+
+        Ok(CommandEnvelope::with_awareness(
+            SendMessageResponse {
+                message: Some(SentMessageSummary::from(message)),
+                pushed_via_claude_channel: None,
+                recipient_status: None,
+                recipient_last_seen_at: None,
+                recipient_warning: None,
+                deliveries: None,
+                matched_sessions: None,
+                recipients_count: None,
+                dry_run: false,
+                deduplicated,
+                reply,
+                reply_timed_out,
+                echo_rendered,
+                rendered,
+            },
+            awareness,
+        ))
+    }
+
+    async fn await_scoped_reply(
+        &self,
+        message: &MessageRecord,
+        wait_reply_duration: Option<Duration>,
+        reply_waiter: Option<ReplyWaiterGuard>,
+        cancel: &CancellationToken,
+    ) -> Result<ReplyWaitOutcome, BrokerError> {
+        let (Some(wait_dur), Some(reply_waiter)) = (wait_reply_duration, reply_waiter) else {
+            return Ok(ReplyWaitOutcome::NotRequested);
+        };
+
+        let deadline = tokio::time::Instant::now() + wait_dur;
+        let notifier = reply_waiter.notifier();
+        let waiter_cancel = reply_waiter.token();
+        let heartbeat_interval = wait_heartbeat_interval(self.sessions_config.ttl_seconds);
+
+        let outcome = loop {
+            if self.shutdown_token.is_cancelled()
+                || cancel.is_cancelled()
+                || waiter_cancel.is_cancelled()
+            {
+                break ReplyWaitOutcome::Cancelled;
+            }
+
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let drain_now = self.clock.now_ms()?;
+            let claimed = {
+                let mut store = self.store.lock().await;
+                if self.shutdown_token.is_cancelled()
+                    || cancel.is_cancelled()
+                    || waiter_cancel.is_cancelled()
+                {
+                    break ReplyWaitOutcome::Cancelled;
+                }
+                store.drain_matching_reply(
+                    &message.from_session,
+                    &message.to_session,
+                    message.thread_id.as_deref(),
+                    message.created_at,
+                    drain_now,
+                    self.redelivery_policy(),
+                )?
+            };
+
+            if let Some(reply_record) = claimed {
+                self.hub.notify_delivery(&reply_record.to_session);
+                break ReplyWaitOutcome::Received(Box::new(reply_record));
+            }
+
+            tokio::select! {
+                biased;
+                () = self.shutdown_token.cancelled() => {
+                    break ReplyWaitOutcome::Cancelled;
+                }
+                () = cancel.cancelled() => {
+                    break ReplyWaitOutcome::Cancelled;
+                }
+                () = waiter_cancel.cancelled() => {
+                    break ReplyWaitOutcome::Cancelled;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    break ReplyWaitOutcome::TimedOut;
+                }
+                () = &mut notified => {}
+                () = tokio::time::sleep(heartbeat_interval) => {}
+            }
+        };
+
+        drop(reply_waiter);
+        if !matches!(outcome, ReplyWaitOutcome::Received(_)) {
+            // Poke any parked general listener in case a reply arrived right at the
+            // timeout/cancellation boundary and skipped waking the general waiter.
+            let another_reply_waiter = self.hub.notify_reply_waiters(
+                &message.from_session,
+                &message.to_session,
+                message.thread_id.as_deref(),
+            );
+            if !another_reply_waiter {
+                self.hub.notify(&message.from_session);
+                if self.channels.has_subscriber(&message.from_session) {
+                    let expected_thread = normalize_optional_text(message.thread_id.as_deref());
+                    let mut unclaimed_replies: Vec<MessageRecord> = {
+                        let store = self.store.lock().await;
+                        store
+                            .list_messages(&MessageHistoryQuery {
+                                caller_session: message.from_session.clone(),
+                                peer: Some(message.to_session.clone()),
+                                thread_id: expected_thread.clone(),
+                                since_id: None,
+                                limit: MAX_HISTORY_LIMIT,
+                            })?
+                            .into_iter()
+                            .filter(|candidate| {
+                                candidate.to_session == message.from_session
+                                    && candidate.from_session == message.to_session
+                                    && matches!(candidate.status, DeliveryStatus::Pending)
+                                    && candidate.created_at >= message.created_at
+                                    && expected_thread.as_deref().is_none_or(|t| {
+                                        normalize_optional_text(candidate.thread_id.as_deref())
+                                            .as_deref()
+                                            == Some(t)
+                                    })
+                            })
+                            .collect()
+                    };
+                    unclaimed_replies.sort_by_key(|reply| reply.id);
+                    for reply in &unclaimed_replies {
+                        let _ = self.channels.push_message(reply).await;
+                    }
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn format_reply_outcome(
+        &self,
+        reply_outcome: ReplyWaitOutcome,
+        echo_rendered: bool,
+        outbound_rendered: Option<String>,
+        preserve_reply_body: bool,
+    ) -> Result<(Option<WaitMessageItem>, bool, Option<String>), BrokerError> {
+        match reply_outcome {
+            ReplyWaitOutcome::NotRequested => Ok((None, false, outbound_rendered)),
+            ReplyWaitOutcome::TimedOut => Ok((None, true, outbound_rendered)),
+            ReplyWaitOutcome::Cancelled => Ok((None, false, outbound_rendered)),
+            ReplyWaitOutcome::Received(reply_record) => {
+                let reply_record = *reply_record;
+                if echo_rendered {
+                    let reply_now = self.clock.now_ms()?;
+                    let reply_card = format_inbound_message_with_style(
+                        &reply_record,
+                        reply_now,
+                        &self.display,
+                        RenderTarget::Markdown,
+                        None,
+                    );
+                    let combined = match outbound_rendered {
+                        Some(out) => format!("{out}\n\n{reply_card}"),
+                        None => reply_card,
+                    };
+                    let item = if preserve_reply_body {
+                        WaitMessageItem::with_body(reply_record)
+                    } else {
+                        WaitMessageItem::metadata_only(reply_record)
+                    };
+                    Ok((Some(item), false, Some(combined)))
+                } else {
+                    Ok((Some(WaitMessageItem::with_body(reply_record)), false, None))
+                }
+            }
+        }
     }
 
     async fn send_filtered_message(

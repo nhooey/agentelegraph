@@ -5,10 +5,10 @@ use uuid::Uuid;
 
 use crate::channels::{PushDriver, PushDriverKind};
 use crate::core::{
-    BROKER_SYSTEM_SESSION_ID, ClientVendor, CommandEnvelope, DomainError,
-    MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery, RegisterInput, RenderTarget, SessionId,
-    SessionSecret, Workspace, format_registration_with_style, normalize_optional_text,
-    validate_conversation_id, validate_session_metadata,
+    ClientVendor, CommandEnvelope, DomainError, MAX_REGISTER_RECENT_MESSAGES, MessageHistoryQuery,
+    RegisterInput, RenderTarget, SessionId, SessionSecret, Workspace,
+    format_registration_with_style, normalize_optional_text, validate_conversation_id,
+    validate_local_session_id, validate_session_metadata,
 };
 use crate::hooks::timing::consume_register_timing;
 use crate::protocol::mcp::{RegisterParams, RegisterResponse};
@@ -57,13 +57,7 @@ impl BrokerService {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("session-{}", Uuid::new_v4()));
         let session_id = SessionId::parse(&raw_id)?;
-        if session_id.as_str() == BROKER_SYSTEM_SESSION_ID {
-            return Err(BrokerError::Domain(DomainError::InvalidSessionId {
-                reason: format!(
-                    "session ID \"{BROKER_SYSTEM_SESSION_ID}\" is reserved for broker system notifications"
-                ),
-            }));
-        }
+        validate_local_session_id(&session_id, self.federation.is_some())?;
         let vendor = ClientVendor::parse(&params.vendor)?;
         let workspace = Workspace::parse(&params.workspace)?;
         let supports_claude_channel = params

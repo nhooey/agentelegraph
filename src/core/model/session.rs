@@ -8,7 +8,38 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::core::harness::Harness;
 
 use super::DomainError;
+use super::delivery::BROKER_SYSTEM_SESSION_ID;
 use super::ids::{SessionId, SessionSecret, TimestampMs};
+
+/// Validates a local session identifier against broker-reserved names and, when federation is
+/// enabled, the `@`-free local namespace invariant.
+///
+/// In single-host mode (`federation_enabled == false`), legacy `@` characters remain allowed for
+/// backward compatibility. When federation is enabled, bare names stay unambiguously local while
+/// `session@node` denotes a remote peer address.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidSessionId`] when `session_id` equals `_broker` or contains `'@'`
+/// while federation is enabled.
+pub fn validate_local_session_id(
+    session_id: &SessionId,
+    federation_enabled: bool,
+) -> Result<(), DomainError> {
+    if session_id.as_str() == BROKER_SYSTEM_SESSION_ID {
+        return Err(DomainError::InvalidSessionId {
+            reason: format!(
+                "session ID \"{BROKER_SYSTEM_SESSION_ID}\" is reserved for broker system notifications"
+            ),
+        });
+    }
+    if federation_enabled && session_id.as_str().contains('@') {
+        return Err(DomainError::InvalidSessionId {
+            reason: "local session ID must not contain '@' when federation is enabled (use bare names locally; 'session@node' addresses remote peers)".to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// Maximum allowed UTF-8 byte length for a normalized `conversation_id`.
 pub const MAX_CONVERSATION_ID_BYTES: usize = 256;
