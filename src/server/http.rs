@@ -1143,6 +1143,9 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::IdempotencyConflict { .. }
         | DomainError::InvalidAckTransition { .. } => StatusCode::CONFLICT,
         DomainError::InvalidSessionId { .. }
+        | DomainError::InvalidNodeId { .. }
+        | DomainError::InvalidPeerAddress { .. }
+        | DomainError::InvalidEnvelopeId { .. }
         | DomainError::InvalidSessionSecret { .. }
         | DomainError::InvalidIdempotencyKey { .. }
         | DomainError::IdempotencyKeyUnsupported { .. }

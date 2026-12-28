@@ -33,10 +33,11 @@ pub use delivery::{
     validate_ack_timeout_seconds, validate_ack_transition, validate_send_ack_lease,
 };
 pub use ids::{
-    IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
+    EnvelopeId, IdempotencyKey, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
     MAX_MESSAGE_METADATA_TOTAL_BYTES, MAX_MESSAGE_METADATA_VALUE_BYTES, MessageBody, MessageId,
-    RESERVED_MESSAGE_METADATA_KEYS, RESERVED_MESSAGE_METADATA_PREFIX, SessionId, SessionSecret,
-    TimestampMs, Workspace, validate_message_metadata, validate_user_message_metadata,
+    NodeId, PeerAddress, RESERVED_MESSAGE_METADATA_KEYS, RESERVED_MESSAGE_METADATA_PREFIX,
+    SessionId, SessionSecret, TimestampMs, Workspace, validate_message_metadata,
+    validate_user_message_metadata,
 };
 pub use message::{
     AckMessageInput, DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_REGISTER_RECENT_MESSAGES,
@@ -63,6 +64,15 @@ pub fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
     InvalidSessionId {
+        reason: String,
+    },
+    InvalidNodeId {
+        reason: String,
+    },
+    InvalidPeerAddress {
+        reason: String,
+    },
+    InvalidEnvelopeId {
         reason: String,
     },
     InvalidSessionSecret {
@@ -203,6 +213,9 @@ impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSessionId { reason } => write!(f, "invalid session_id: {reason}"),
+            Self::InvalidNodeId { reason } => write!(f, "invalid node_id: {reason}"),
+            Self::InvalidPeerAddress { reason } => write!(f, "invalid peer address: {reason}"),
+            Self::InvalidEnvelopeId { reason } => write!(f, "invalid envelope_id: {reason}"),
             Self::InvalidSessionSecret { reason } => write!(f, "invalid session_secret: {reason}"),
             Self::InvalidIdempotencyKey { reason } => {
                 write!(f, "invalid idempotency_key: {reason}")

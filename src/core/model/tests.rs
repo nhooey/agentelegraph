@@ -502,6 +502,354 @@ fn validate_ack_note_trims_and_enforces_500_utf8_byte_limit() {
     ));
 }
 
+#[test]
+fn node_id_parse_enforces_dns_label_and_reserved_invariants() {
+    let exact_63 = "a".repeat(NodeId::MAX_LEN);
+    let exact_63_with_hyphens = format!("a{}z", "-".repeat(NodeId::MAX_LEN - 2));
+    for valid in [
+        "a",
+        "z",
+        "0",
+        "9",
+        "a0",
+        "laptop-1",
+        "relay-us-east-01",
+        "a--b",
+        exact_63.as_str(),
+        exact_63_with_hyphens.as_str(),
+    ] {
+        let parsed = NodeId::parse(valid).unwrap();
+        assert_eq!(parsed.as_str(), valid);
+        assert_eq!(parsed.as_ref(), valid);
+        assert_eq!(parsed.to_string(), valid);
+        assert_eq!(valid.parse::<NodeId>().unwrap(), parsed);
+        assert_eq!(NodeId::try_from(valid.to_owned()).unwrap(), parsed);
+        assert_eq!(parsed.clone().into_inner(), valid);
+        assert_eq!(String::from(parsed.clone()), valid);
+
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(encoded, format!("\"{valid}\""));
+        let decoded: NodeId = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, parsed);
+    }
+
+    let broker_err = NodeId::parse("_broker").unwrap_err();
+    assert!(matches!(broker_err, DomainError::InvalidNodeId { .. }));
+    assert!(broker_err.to_string().contains("_broker"));
+    assert!(broker_err.to_string().contains("reserved"));
+
+    let too_long = "a".repeat(NodeId::MAX_LEN + 1);
+    for invalid in [
+        "",
+        " ",
+        " laptop-1",
+        "laptop-1 ",
+        "laptop 1",
+        "laptop\t1",
+        "laptop\n1",
+        "laptop\r1",
+        "laptop\x001",
+        "\x1flaptop",
+        "laptop\x7f",
+        "-",
+        "-lead",
+        "trail-",
+        "-both-",
+        "UPPER",
+        "Laptop-1",
+        "aB",
+        "_broker",
+        "a_b",
+        "a@b",
+        "a*b",
+        "a?b",
+        "a.b",
+        "a/b",
+        "a:b",
+        "café",
+        too_long.as_str(),
+    ] {
+        let err = NodeId::parse(invalid).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidNodeId { .. }),
+            "expected InvalidNodeId for {invalid:?}, got {err:?}"
+        );
+        assert!(err.to_string().starts_with("invalid node_id: "));
+        assert!(invalid.parse::<NodeId>().is_err());
+        let encoded = serde_json::to_string(invalid).unwrap();
+        assert!(
+            serde_json::from_str::<NodeId>(&encoded).is_err(),
+            "expected serde rejection for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn peer_address_parse_display_normalization_and_serde_roundtrip() {
+    // Bare local addresses.
+    let local = PeerAddress::parse("hank").unwrap();
+    assert_eq!(local, PeerAddress::Local(SessionId::parse("hank").unwrap()));
+    assert_eq!(local.session().as_str(), "hank");
+    assert_eq!(local.node(), None);
+    assert!(local.is_local());
+    assert!(!local.is_remote());
+    assert_eq!(local.to_string(), "hank");
+    assert_eq!("hank".parse::<PeerAddress>().unwrap(), local);
+    assert_eq!(PeerAddress::try_from("  hank  ".to_owned()).unwrap(), local);
+    let local_json = serde_json::to_string(&local).unwrap();
+    assert_eq!(local_json, "\"hank\"");
+    assert_eq!(
+        serde_json::from_str::<PeerAddress>(&local_json).unwrap(),
+        local
+    );
+
+    // Host-qualified remote addresses.
+    let remote = PeerAddress::parse("hank@laptop-1").unwrap();
+    assert_eq!(
+        remote,
+        PeerAddress::Remote {
+            session: SessionId::parse("hank").unwrap(),
+            node: NodeId::parse("laptop-1").unwrap(),
+        }
+    );
+    assert_eq!(remote.session().as_str(), "hank");
+    assert_eq!(remote.node().map(NodeId::as_str), Some("laptop-1"));
+    assert!(!remote.is_local());
+    assert!(remote.is_remote());
+    assert_eq!(remote.to_string(), "hank@laptop-1");
+    assert_eq!("  hank@laptop-1  ".parse::<PeerAddress>().unwrap(), remote);
+    let remote_json = serde_json::to_string(&remote).unwrap();
+    assert_eq!(remote_json, "\"hank@laptop-1\"");
+    assert_eq!(
+        serde_json::from_str::<PeerAddress>(&remote_json).unwrap(),
+        remote
+    );
+
+    // Internal spaces inside a session ID remain valid before '@'.
+    let spaced_session = PeerAddress::parse("team member@relay-01").unwrap();
+    assert_eq!(spaced_session.session().as_str(), "team member");
+    assert_eq!(spaced_session.node().map(NodeId::as_str), Some("relay-01"));
+    assert_eq!(spaced_session.to_string(), "team member@relay-01");
+
+    // Local-node normalization collapses session@<local_node> to Local(session) only.
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    assert_eq!(
+        remote.clone().normalize_for_local_node(Some(&laptop1)),
+        local
+    );
+    assert_eq!(
+        remote.clone().normalize_for_local_node(Some(&laptop2)),
+        remote
+    );
+    assert_eq!(remote.clone().normalize_for_local_node(None), remote);
+    assert_eq!(
+        local.clone().normalize_for_local_node(Some(&laptop1)),
+        local
+    );
+
+    // Single-host SessionId behavior remains unchanged (legacy '@' still allowed in SessionId).
+    assert_eq!(
+        SessionId::parse("legacy@host").unwrap().as_str(),
+        "legacy@host"
+    );
+
+    // Malformed peer-address syntax errors return InvalidPeerAddress.
+    for bad_syntax in [
+        "",
+        "   ",
+        " \t\n ",
+        "@",
+        "@@",
+        "@node",
+        "  @node",
+        "session@",
+        "session@  ",
+        "a@b@c",
+        "a@@b",
+        "@b@",
+        "session @node",
+        "hank\n",
+        "\nhank",
+        "hank@laptop-1\n",
+        "hank\x00@laptop-1",
+        "hank@laptop-1\x00",
+        "hank\t@laptop-1",
+    ] {
+        let err = PeerAddress::parse(bad_syntax).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidPeerAddress { .. }),
+            "expected InvalidPeerAddress for {bad_syntax:?}, got {err:?}"
+        );
+        assert!(err.to_string().starts_with("invalid peer address: "));
+        let encoded = serde_json::to_string(bad_syntax).unwrap();
+        assert!(serde_json::from_str::<PeerAddress>(&encoded).is_err());
+    }
+
+    // Invalid node parts after '@' return InvalidNodeId.
+    let over_node = format!("session@{}", "a".repeat(NodeId::MAX_LEN + 1));
+    for bad_node in [
+        "session@UPPER",
+        "session@_broker",
+        "session@-lead",
+        "session@trail-",
+        "session@ node",
+        "session@bad node",
+        "session@a*b",
+        "session@a?b",
+        "session@a.b",
+        over_node.as_str(),
+    ] {
+        let err = PeerAddress::parse(bad_node).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidNodeId { .. }),
+            "expected InvalidNodeId for {bad_node:?}, got {err:?}"
+        );
+        let encoded = serde_json::to_string(bad_node).unwrap();
+        assert!(serde_json::from_str::<PeerAddress>(&encoded).is_err());
+    }
+
+    // Oversized session parts return InvalidSessionId.
+    let over_local = "s".repeat(SessionId::MAX_LEN + 1);
+    let over_remote = format!("{}@laptop-1", "s".repeat(SessionId::MAX_LEN + 1));
+    for bad_session in [over_local.as_str(), over_remote.as_str()] {
+        let err = PeerAddress::parse(bad_session).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidSessionId { .. }),
+            "expected InvalidSessionId for {bad_session:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn envelope_id_parse_deterministic_v7_ordering_and_serde_roundtrip() {
+    let t0 = TimestampMs::new(0).unwrap();
+    let t1 = TimestampMs::new(1_700_000_000_000).unwrap();
+    let t2 = TimestampMs::new(1_700_000_000_001).unwrap();
+    let t_max = TimestampMs::new(EnvelopeId::MAX_TIMESTAMP_MS).unwrap();
+    let t_over = TimestampMs::new(EnvelopeId::MAX_TIMESTAMP_MS + 1).unwrap();
+
+    // Deterministic construction from (TimestampMs, random_bytes).
+    let rand_bytes = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22];
+    let det_a = EnvelopeId::from_timestamp_and_random(t1, rand_bytes).unwrap();
+    let det_b = EnvelopeId::from_timestamp_and_random(t1, rand_bytes).unwrap();
+    assert_eq!(det_a, det_b);
+    assert_eq!(det_a.as_str(), det_b.as_str());
+    assert!(det_a.is_v7());
+    assert_eq!(det_a.timestamp_ms(), Some(t1));
+    assert_eq!(det_a.as_str().len(), 36);
+    assert_eq!(&det_a.as_str()[14..15], "7");
+    assert!(matches!(&det_a.as_str()[19..20], "8" | "9" | "a" | "b"));
+    assert_eq!(format!("{det_a:?}"), format!("EnvelopeId(\"{det_a}\")"));
+
+    // Exact 48-bit timestamp boundaries succeed and preserve embedded millisecond timestamp.
+    for boundary in [t0, t1, t_max] {
+        let id = EnvelopeId::from_timestamp_and_counter(boundary, 0).unwrap();
+        assert!(id.is_v7());
+        assert_eq!(id.timestamp_ms(), Some(boundary));
+        assert_eq!(EnvelopeId::parse(id.as_str()).unwrap(), id);
+        let encoded = serde_json::to_string(&id).unwrap();
+        assert_eq!(encoded, format!("\"{}\"", id.as_str()));
+        assert_eq!(serde_json::from_str::<EnvelopeId>(&encoded).unwrap(), id);
+    }
+
+    // Deterministic counter ordering at identical timestamp, including 62-bit carry boundary.
+    let counters = [0_u64, 1, (1_u64 << 62) - 1, 1_u64 << 62, u64::MAX];
+    let ordered: Vec<EnvelopeId> = counters
+        .iter()
+        .map(|&c| EnvelopeId::from_timestamp_and_counter(t1, c).unwrap())
+        .collect();
+    for pair in ordered.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "{} should sort before {}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            pair[0].as_str() < pair[1].as_str(),
+            "{} string should sort before {}",
+            pair[0].as_str(),
+            pair[1].as_str()
+        );
+    }
+    let next_ms_zero = EnvelopeId::from_timestamp_and_counter(t2, 0).unwrap();
+    assert!(ordered.last().unwrap() < &next_ms_zero);
+    assert!(ordered.last().unwrap().as_str() < next_ms_zero.as_str());
+
+    // Live generation from explicit TimestampMs (no wall clock read).
+    let gen_early = EnvelopeId::generate_at(t1).unwrap();
+    let gen_late = EnvelopeId::generate_at(t2).unwrap();
+    assert!(gen_early.is_v7());
+    assert!(gen_late.is_v7());
+    assert_eq!(gen_early.timestamp_ms(), Some(t1));
+    assert_eq!(gen_late.timestamp_ms(), Some(t2));
+    assert!(gen_early < gen_late);
+    assert!(gen_early.as_str() < gen_late.as_str());
+
+    // Timestamps beyond 48-bit UUIDv7 range fail with InvalidEnvelopeId.
+    for over in [t_over, TimestampMs::new(i64::MAX).unwrap()] {
+        assert!(matches!(
+            EnvelopeId::generate_at(over),
+            Err(DomainError::InvalidEnvelopeId { .. })
+        ));
+        assert!(matches!(
+            EnvelopeId::from_timestamp_and_random(over, rand_bytes),
+            Err(DomainError::InvalidEnvelopeId { .. })
+        ));
+        assert!(matches!(
+            EnvelopeId::from_timestamp_and_counter(over, 0),
+            Err(DomainError::InvalidEnvelopeId { .. })
+        ));
+    }
+
+    // Uppercase canonical UUID parses and normalizes to lowercase.
+    let upper = det_a.as_str().to_ascii_uppercase();
+    let parsed_upper = EnvelopeId::parse(&upper).unwrap();
+    assert_eq!(parsed_upper, det_a);
+    assert_eq!(parsed_upper.as_str(), det_a.as_str());
+    assert_eq!(upper.parse::<EnvelopeId>().unwrap(), det_a);
+    assert_eq!(EnvelopeId::try_from(upper).unwrap(), det_a);
+    assert_eq!(String::from(det_a.clone()), det_a.as_str());
+    assert_eq!(det_a.clone().into_inner(), det_a.as_str());
+    assert_eq!(det_a.as_ref(), det_a.as_str());
+    assert_eq!(det_a.as_bytes().len(), 16);
+
+    // Non-v7 valid RFC 9562 UUID (e.g. v4) parses cleanly and reports non-v7.
+    let v4_raw = "550e8400-e29b-41d4-a716-446655440000";
+    let v4 = EnvelopeId::parse(v4_raw).unwrap();
+    assert_eq!(v4.as_str(), v4_raw);
+    assert!(!v4.is_v7());
+    assert_eq!(v4.timestamp_ms(), None);
+
+    // Nil UUID and malformed strings fail with InvalidEnvelopeId.
+    for invalid in [
+        "",
+        "   ",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "018f22e279b070008000000000000001",
+        "{018f22e2-79b0-7000-8000-000000000001}",
+        "urn:uuid:018f22e2-79b0-7000-8000-000000000001",
+        " 018f22e2-79b0-7000-8000-000000000001 ",
+        "018f22e2-79b0-7000-8000-00000000000g",
+        "018f22e2-79b0-7000-8000-000000000001\n",
+        "018f22e2-79b0-7000-8000-00000000000",
+    ] {
+        let err = EnvelopeId::parse(invalid).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidEnvelopeId { .. }),
+            "expected InvalidEnvelopeId for {invalid:?}, got {err:?}"
+        );
+        assert!(err.to_string().starts_with("invalid envelope_id: "));
+        let encoded = serde_json::to_string(invalid).unwrap();
+        assert!(
+            serde_json::from_str::<EnvelopeId>(&encoded).is_err(),
+            "expected serde rejection for {invalid:?}"
+        );
+    }
+}
+
 mod prop_tests {
     use proptest::prelude::*;
 
@@ -782,6 +1130,228 @@ mod prop_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn valid_node_id_string_strategy() -> impl Strategy<Value = String> {
+        let alnum = prop::sample::select(
+            "abcdefghijklmnopqrstuvwxyz0123456789"
+                .chars()
+                .collect::<Vec<_>>(),
+        );
+        let body = prop::sample::select(
+            "abcdefghijklmnopqrstuvwxyz0123456789-"
+                .chars()
+                .collect::<Vec<_>>(),
+        );
+        prop_oneof![
+            alnum.clone().prop_map(|c| c.to_string()),
+            (
+                alnum.clone(),
+                prop::collection::vec(body, 0..=(NodeId::MAX_LEN - 2)),
+                alnum,
+            )
+                .prop_map(|(first, mid, last)| {
+                    let mut out = String::with_capacity(mid.len() + 2);
+                    out.push(first);
+                    out.extend(mid);
+                    out.push(last);
+                    out
+                }),
+        ]
+    }
+
+    fn is_valid_node_id_oracle(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        (1..=NodeId::MAX_LEN).contains(&bytes.len())
+            && raw != BROKER_SYSTEM_SESSION_ID
+            && bytes.first().copied().is_some_and(is_alnum)
+            && bytes.last().copied().is_some_and(is_alnum)
+            && bytes.iter().copied().all(|b| is_alnum(b) || b == b'-')
+    }
+
+    fn valid_at_free_session_string_strategy() -> impl Strategy<Value = String> {
+        let edge_char = prop::sample::select(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:/"
+                .chars()
+                .collect::<Vec<_>>(),
+        );
+        let mid_char = prop::sample::select(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:/ "
+                .chars()
+                .collect::<Vec<_>>(),
+        );
+        prop_oneof![
+            edge_char.clone().prop_map(|c| c.to_string()),
+            (
+                edge_char.clone(),
+                prop::collection::vec(mid_char, 0..=(SessionId::MAX_LEN - 2)),
+                edge_char,
+            )
+                .prop_map(|(first, mid, last)| {
+                    let mut out = String::with_capacity(mid.len() + 2);
+                    out.push(first);
+                    out.extend(mid);
+                    out.push(last);
+                    out
+                }),
+        ]
+    }
+
+    fn valid_peer_address_strategy() -> impl Strategy<Value = PeerAddress> {
+        prop_oneof![
+            valid_at_free_session_string_strategy()
+                .prop_map(|s| PeerAddress::Local(SessionId::parse(&s).unwrap())),
+            (
+                valid_at_free_session_string_strategy(),
+                valid_node_id_string_strategy(),
+            )
+                .prop_map(|(s, n)| PeerAddress::Remote {
+                    session: SessionId::parse(&s).unwrap(),
+                    node: NodeId::parse(&n).unwrap(),
+                }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn node_id_valid_inputs_roundtrip_parse_display_and_serde(
+            raw in valid_node_id_string_strategy()
+        ) {
+            let parsed = NodeId::parse(&raw).unwrap();
+            prop_assert_eq!(parsed.as_str(), raw.as_str());
+            prop_assert_eq!(parsed.to_string(), raw);
+            prop_assert_eq!(parsed.as_str().parse::<NodeId>().unwrap(), parsed.clone());
+            let encoded = serde_json::to_string(&parsed).unwrap();
+            let decoded: NodeId = serde_json::from_str(&encoded).unwrap();
+            prop_assert_eq!(decoded, parsed);
+        }
+
+        #[test]
+        fn node_id_parse_matches_dns_label_oracle_on_arbitrary_inputs(
+            raw in prop_oneof![
+                valid_node_id_string_strategy(),
+                Just(String::new()),
+                Just("_broker".to_owned()),
+                "[A-Za-z0-9@*?_.\\- \t\n]{0,70}",
+                any::<String>(),
+            ]
+        ) {
+            let expected_ok = is_valid_node_id_oracle(&raw);
+            let result = NodeId::parse(&raw);
+            prop_assert_eq!(result.is_ok(), expected_ok);
+            if let Ok(id) = result {
+                prop_assert_eq!(id.as_str(), raw.as_str());
+            }
+        }
+
+        #[test]
+        fn peer_address_roundtrips_display_parse_serde_and_local_node_normalization(
+            addr in valid_peer_address_strategy(),
+            local_node_raw in valid_node_id_string_strategy(),
+        ) {
+            let formatted = addr.to_string();
+            let reparsed = PeerAddress::parse(&formatted).unwrap();
+            prop_assert_eq!(reparsed.clone(), addr.clone());
+            prop_assert_eq!(formatted.parse::<PeerAddress>().unwrap(), addr.clone());
+
+            let encoded = serde_json::to_string(&addr).unwrap();
+            let decoded: PeerAddress = serde_json::from_str(&encoded).unwrap();
+            prop_assert_eq!(decoded, addr.clone());
+
+            let local_node = NodeId::parse(&local_node_raw).unwrap();
+            let normalized = addr.clone().normalize_for_local_node(Some(&local_node));
+            // Normalization is idempotent and collapses only matching local_node remotes.
+            prop_assert_eq!(
+                normalized.clone().normalize_for_local_node(Some(&local_node)),
+                normalized.clone()
+            );
+            match &addr {
+                PeerAddress::Local(session) => {
+                    prop_assert_eq!(&normalized, &PeerAddress::Local(session.clone()));
+                }
+                PeerAddress::Remote { session, node } if node == &local_node => {
+                    prop_assert_eq!(&normalized, &PeerAddress::Local(session.clone()));
+                }
+                PeerAddress::Remote { .. } => {
+                    prop_assert_eq!(&normalized, &addr);
+                }
+            }
+        }
+
+        #[test]
+        fn peer_address_rejects_multi_at_and_empty_component_inputs(
+            session in valid_at_free_session_string_strategy(),
+            node in valid_node_id_string_strategy(),
+            extra in valid_node_id_string_strategy(),
+        ) {
+            let multi_at = format!("{session}@{node}@{extra}");
+            let empty_session = format!("@{node}");
+            let empty_node = format!("{session}@");
+            let space_before_at = format!("{session} @{node}");
+
+            for malformed in [multi_at, empty_session, empty_node, space_before_at] {
+                prop_assert!(
+                    matches!(
+                        PeerAddress::parse(&malformed),
+                        Err(DomainError::InvalidPeerAddress { .. })
+                    ),
+                    "expected InvalidPeerAddress for {malformed:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn envelope_id_v7_preserves_timestamp_monotonic_order_and_roundtrips(
+            t1_raw in 0_i64..=EnvelopeId::MAX_TIMESTAMP_MS,
+            t2_raw in 0_i64..=EnvelopeId::MAX_TIMESTAMP_MS,
+            c1 in any::<u64>(),
+            c2 in any::<u64>(),
+            rand1 in any::<[u8; 10]>(),
+            rand2 in any::<[u8; 10]>(),
+        ) {
+            let t1 = TimestampMs::new(t1_raw).unwrap();
+            let t2 = TimestampMs::new(t2_raw).unwrap();
+
+            let id1 = EnvelopeId::from_timestamp_and_counter(t1, c1).unwrap();
+            let id2 = EnvelopeId::from_timestamp_and_counter(t2, c2).unwrap();
+
+            prop_assert!(id1.is_v7());
+            prop_assert_eq!(id1.timestamp_ms(), Some(t1));
+            prop_assert_eq!(EnvelopeId::from_timestamp_and_counter(t1, c1).unwrap(), id1.clone());
+
+            // Strict lexicographical ordering matches (timestamp, counter) tuple order.
+            let expected_ord = (t1_raw, c1).cmp(&(t2_raw, c2));
+            prop_assert_eq!(id1.cmp(&id2), expected_ord);
+            prop_assert_eq!(id1.as_str().cmp(id2.as_str()), expected_ord);
+
+            // Parse, uppercase canonicalization, Display, FromStr, and serde round-trips.
+            let canonical = id1.to_string();
+            prop_assert_eq!(EnvelopeId::parse(&canonical).unwrap(), id1.clone());
+            prop_assert_eq!(
+                EnvelopeId::parse(&canonical.to_ascii_uppercase()).unwrap(),
+                id1.clone()
+            );
+            prop_assert_eq!(canonical.parse::<EnvelopeId>().unwrap(), id1.clone());
+            let encoded = serde_json::to_string(&id1).unwrap();
+            let decoded: EnvelopeId = serde_json::from_str(&encoded).unwrap();
+            prop_assert_eq!(decoded, id1);
+
+            // Deterministic random-bytes constructor preserves timestamp and cross-ms ordering.
+            let r1 = EnvelopeId::from_timestamp_and_random(t1, rand1).unwrap();
+            let r2 = EnvelopeId::from_timestamp_and_random(t2, rand2).unwrap();
+            prop_assert!(r1.is_v7());
+            prop_assert_eq!(r1.timestamp_ms(), Some(t1));
+            prop_assert_eq!(EnvelopeId::from_timestamp_and_random(t1, rand1).unwrap(), r1.clone());
+            prop_assert_eq!(EnvelopeId::parse(r1.as_str()).unwrap(), r1.clone());
+            if t1_raw < t2_raw {
+                prop_assert!(r1 < r2);
+                prop_assert!(r1.as_str() < r2.as_str());
+            } else if t1_raw > t2_raw {
+                prop_assert!(r1 > r2);
+                prop_assert!(r1.as_str() > r2.as_str());
             }
         }
     }
