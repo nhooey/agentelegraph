@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - pure-go-sqlite-store-and-0001-0017-migration-parity
   - rapid-property-based-differential-test-suite

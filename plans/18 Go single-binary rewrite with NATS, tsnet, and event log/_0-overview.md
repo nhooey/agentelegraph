@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - go-workspace-and-pure-core-goal
   - sqlite-storage-and-differential-verification-goal
@@ -23,16 +23,6 @@ Emit every authoritative broker state transition to a completely downstream-agno
 | Rust `rmcp` and `rusqlite` own MCP transport, CLI, hooks, `mcp-proxy`, and PTY `launch` | Official `modelcontextprotocol/go-sdk` (`v1.9.1`), pure-Go `modernc.org/sqlite` (`v1.64.0`), `spf13/cobra`, and `creack/pty` deliver full wire, catalog (`<= 4,900 B`), `< 10 ms` hook, migration (`0001`–`0017`), and 6-scenario `systemd-nspawn` chaos parity verified side by side against the Rust oracle |
 
 **Scope:** Full-stack language migration, embedded transport consolidation, and standardized event log · Targets `nhooey/agentelegraph` (`cmd/`, `internal/`, `schemas/events/v1/`, `config/`, `nix/`, `dev/`, `tests/conformance/`, and `tests/nspawn/`) · Hard constraints: single zero-extra-daemon `CGO_ENABLED=0` binary, `< 10 ms` p95 cold-start latency for harness hooks, zero external consumer coupling, zero secrets in logs or `/nix/store`, and explicit human gate before retiring Rust.
-
-## Decisions needed
-
-| Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
-| --- | --- | --- | --- |
-| Coexistence layout during parity buildout | Root `go.mod` + `cmd/` + `internal/` alongside Rust (`packages.<system>.agentelegraph-go`) until `go-cutover-and-rust-retirement-gate` | `go-workspace-and-pure-core-goal` | [Coexistence layout and cutover strategy](_1-decisions.md#coexistence-layout-and-cutover-strategy) |
-| Embedded `tsnet` build-tag and binary-size strategy | Compile `tsnet` into the default binary with `ts_omit_*` pruning and `tailscale.enabled: false` runtime opt-in, plus a `-tags notsnet` `agentelegraph-slim` package | `opt-in-embedded-tsnet-transport-and-tailscale-grants` | [Embedded tsnet build tags and binary size](_1-decisions.md#embedded-tsnet-build-tags-and-binary-size) |
-| Local inbox and relational query persistence | Retain pure-Go SQLite (`modernc.org/sqlite`) for local relational queries and `0001`–`0017` `broker.sqlite3` compatibility while NATS JetStream handles federation and event streaming | `sqlite-storage-and-differential-verification-goal` | [Local SQLite query store versus JetStream KV](_1-decisions.md#local-sqlite-query-store-versus-jetstream-kv) |
-| Federation cutover versus HTTP `/federation/ingest` shim | Cut federation over cleanly to embedded NATS JetStream Leaf Nodes with read-only `GET /federation/status` telemetry and transport-parameterized `tests/nspawn/federation_chaos.py` | `embedded-nats-jetstream-leaf-node-federation-engine` | [Federation wire cutover versus mixed HTTP bridge](_1-decisions.md#federation-wire-cutover-versus-mixed-http-bridge) |
-| Default `event_log.include_body` redaction setting | Default `event_log.include_body: false` (emitting `body_bytes` and `body_sha256` metadata) with explicit opt-in `true` for raw bodies | `cloudevents-schema-catalog-and-redaction-invariants` | [Event log default body redaction](_1-decisions.md#event-log-default-body-redaction) |
 
 ## Desired state
 
@@ -99,4 +89,4 @@ flowchart LR
 | 06 CLI hooks proxy and PTY launch | `spf13/cobra` subcommands, `< 10 ms` lazy Claude/Antigravity/Codex hooks, `mcp-proxy` reconnect proxy, `creack/pty` `launch`, `setup`, and `push-bridge` | [06 CLI hooks proxy and PTY launch](06%20CLI%20hooks%20proxy%20and%20PTY%20launch/_0-overview.md) |
 | 07 Conformance chaos testing and cutover | Dual-binary Rust-vs-Go wire conformance oracle, Nix module extensions, 6-scenario OrbStack `systemd-nspawn` chaos run, live mux/agent harnesses, human cutover gate, and Rust retirement | [07 Conformance chaos testing and cutover](07%20Conformance%20chaos%20testing%20and%20cutover/_0-overview.md) |
 
-- **Settled ADRs, open decision trade-offs, and reuse-ladder verification:** [`_1-decisions.md`](_1-decisions.md)
+- **Settled ADRs, alternatives considered, and reuse-ladder verification:** [`_1-decisions.md`](_1-decisions.md)

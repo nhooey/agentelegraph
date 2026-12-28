@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - pure-query-engine-awareness-alerts-and-display-ir
 touches:

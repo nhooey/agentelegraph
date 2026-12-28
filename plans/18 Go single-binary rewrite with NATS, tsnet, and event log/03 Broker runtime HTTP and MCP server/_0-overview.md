@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - broker-service-wakeups-push-channels-and-alert-sweeper
   - streamable-http-mcp-catalog-and-rest-endpoints

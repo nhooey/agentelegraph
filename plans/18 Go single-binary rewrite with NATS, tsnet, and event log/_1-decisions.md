@@ -40,8 +40,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Coexistence layout and cutover strategy
 
-- **Status:** Open (blocks `go-workspace-and-pure-core-goal`).
-- **Recommended default:** Place `go.mod`, `cmd/agentelegraph/`, and `internal/` at the repository root alongside existing `Cargo.toml` and `src/`, expose `packages.<system>.agentelegraph-go` and `legacyPackages.<linux-system>.tests.federation-nspawn-go` alongside the Rust outputs, embed tracked `config/`, `migrations/`, and `skills/` directly via Go `//go:embed`, isolate Go-only config extensions (`event_log`, `federation.nats`, `federation.peers.<node>.leaf_url`, `tailscale`) in a tracked coexistence overlay (`config/go-extensions.yaml` + `config/go-extensions.schema.yaml`) merged by `internal/config/`, run black-box dual-binary conformance against both binaries, and fold the overlay into `config/{defaults,schema}.yaml` when retiring Rust after `go-cutover-and-rust-retirement-gate` is approved.
+- **Decision:** Place `go.mod`, `cmd/agentelegraph/`, and `internal/` at the repository root alongside existing `Cargo.toml` and `src/`, expose `packages.<system>.agentelegraph-go` and `legacyPackages.<linux-system>.tests.federation-nspawn-go` alongside the Rust outputs, embed tracked `config/`, `migrations/`, and `skills/` directly via Go `//go:embed`, isolate Go-only config extensions (`event_log`, `federation.nats`, `federation.peers.<node>.leaf_url`, `tailscale`) in a tracked coexistence overlay (`config/go-extensions.yaml` + `config/go-extensions.schema.yaml`) merged by `internal/config/`, run black-box dual-binary conformance against both binaries, and fold the overlay into `config/{defaults,schema}.yaml` when retiring Rust after `go-cutover-and-rust-retirement-gate` is approved.
 - **Drivers:** Go `//go:embed` prohibits `..` parent paths, so a root `go.mod` embeds `config/defaults.yaml`, `config/schema.yaml`, `migrations/*.sql`, and `skills/agentelegraph/SKILL.md` verbatim with zero copy scripts; meanwhile, Rust's `AppConfig` enforces `#[serde(deny_unknown_fields)]` and `shipped_schema_yaml_matches_generated_schema`, so isolating Go-only config keys in `config/go-extensions.{yaml,schema.yaml}` keeps Rust `cargo test`, `packages.<system>.agentelegraph`, and `nix flake check` green throughout coexistence.
 
 ### Alternatives Considered
@@ -52,8 +51,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Embedded tsnet build tags and binary size
 
-- **Status:** Open (blocks `opt-in-embedded-tsnet-transport-and-tailscale-grants`).
-- **Recommended default:** Compile `tailscale.com/tsnet` (`v1.106.7`) into the default `agentelegraph` binary pruned with Tailscale's upstream `ts_omit_*` feature tags (`ts_omit_ssh,ts_omit_taildrop,ts_omit_webclient,ts_omit_aws,ts_omit_kube,ts_omit_bird,ts_omit_capture,ts_omit_drive,ts_omit_tap,ts_omit_portmapper,ts_omit_wakeonlan,ts_omit_syspolicy,ts_omit_desktop_sessions`) and `-trimpath -ldflags="-s -w"`, keep `tailscale.enabled: false` by default at runtime (zero init cost for CLI/hooks or offline daemons), and also expose an optional `-tags notsnet` Nix package (`packages.<system>.agentelegraph-slim`) behind the `TailnetProvider` seam for minimal-footprint containers.
+- **Decision:** Compile `tailscale.com/tsnet` (`v1.106.7`) into the default `agentelegraph` binary pruned with Tailscale's upstream `ts_omit_*` feature tags (`ts_omit_ssh,ts_omit_taildrop,ts_omit_webclient,ts_omit_aws,ts_omit_kube,ts_omit_bird,ts_omit_capture,ts_omit_drive,ts_omit_tap,ts_omit_portmapper,ts_omit_wakeonlan,ts_omit_syspolicy,ts_omit_desktop_sessions`) and `-trimpath -ldflags="-s -w"`, keep `tailscale.enabled: false` by default at runtime (zero init cost for CLI/hooks or offline daemons), and also expose an optional `-tags notsnet` Nix package (`packages.<system>.agentelegraph-slim`) behind the `TailnetProvider` seam for minimal-footprint containers.
 - **Drivers:** Preserves the zero-surprise single-binary promise (enabling `tailscale.enabled: true` in YAML works without swapping binaries), trims ~15–25% of `tsnet`'s ~23–37 MB uncompressed footprint via official `ts_omit_*` tags, adds zero startup latency to `< 10 ms` hooks (which never instantiate `tsnet.Server`), and still gives size-constrained Linux containers a `-tags notsnet` escape hatch.
 
 ### Alternatives Considered
@@ -63,8 +61,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Local SQLite query store versus JetStream KV
 
-- **Status:** Open (blocks `sqlite-storage-and-differential-verification-goal`).
-- **Recommended default:** Keep pure-Go SQLite (`modernc.org/sqlite` `v1.64.0`) as the authoritative local inbox and query store (preserving migrations `0001`–`0017` verbatim so existing Rust `broker.sqlite3` files upgrade in place) while embedded NATS JetStream exclusively owns durable cross-node store-and-forward federation queues, relay custody, and optional event streaming.
+- **Decision:** Keep pure-Go SQLite (`modernc.org/sqlite` `v1.64.0`) as the authoritative local inbox and query store (preserving migrations `0001`–`0017` verbatim so existing Rust `broker.sqlite3` files upgrade in place) while embedded NATS JetStream exclusively owns durable cross-node store-and-forward federation queues, relay custody, and optional event streaming.
 - **Drivers:** `agentelegraph` relies on indexed multi-facet `POST /query` projections (`sessions`, `messages`, `threads`, `summary`), atomic `drain_unread` + `ack` lease transitions, and zero-downtime reading of existing `broker.sqlite3` databases; JetStream KV is a flat key/value bucket that cannot answer multi-column filtered SQL queries or read existing SQLite files.
 
 ### Alternatives Considered
@@ -74,8 +71,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Federation wire cutover versus mixed HTTP bridge
 
-- **Status:** Open (blocks `embedded-nats-jetstream-leaf-node-federation-engine`).
-- **Recommended default:** Cut cross-node federation over cleanly to embedded NATS JetStream Leaf Nodes (default port `7422`, configurable via `federation.nats.leaf_port`, with optional explicit `federation.peers.<node>.leaf_url` or deterministic host derivation from `url` + `leaf_port`, replacing custom SQLite `federation_outbox` polling workers and HTTP `/federation/{ingest,pull,pull/ack}`), keep Plan 17 HTTP-outbox tuning keys inert during coexistence (removing them in `07/04`), expose a read-only local `GET /federation/status` telemetry endpoint, and parameterize `tests/nspawn/federation_chaos.py` by transport (`http` for Rust `federation-nspawn`, `nats` for Go `federation-nspawn-go`) across all six fault-injection scenarios.
+- **Decision:** Cut cross-node federation over cleanly to embedded NATS JetStream Leaf Nodes (default port `7422`, configurable via `federation.nats.leaf_port`, with optional explicit `federation.peers.<node>.leaf_url` or deterministic host derivation from `url` + `leaf_port`, replacing custom SQLite `federation_outbox` polling workers and HTTP `/federation/{ingest,pull,pull/ack}`), keep Plan 17 HTTP-outbox tuning keys inert during coexistence (removing them in `07/04`), expose a read-only local `GET /federation/status` telemetry endpoint, and parameterize `tests/nspawn/federation_chaos.py` by transport (`http` for Rust `federation-nspawn`, `nats` for Go `federation-nspawn-go`) across all six fault-injection scenarios.
 - **Drivers:** Keeping custom HTTP federation workers alongside embedded NATS would duplicate the exact ~1,500 lines of retry/backoff/relay-pull/outbox plumbing Plan 18 exists to eliminate; upgrading a personal or small-team fleet of 2–5 machines together at cutover is straightforward.
 
 ### Alternatives Considered
@@ -84,8 +80,7 @@ Every non-trivial Go sub-capability was live-verified against official package r
 
 ## Event log default body redaction
 
-- **Status:** Open (blocks `cloudevents-schema-catalog-and-redaction-invariants`).
-- **Recommended default:** Ship `event_log.include_body: false` by default, emitting `body_bytes` and `body_sha256` metadata on `message.*` and `federation.*` events while allowing operators to opt into `event_log.include_body: true` when full transcript archival is desired, and structurally prohibiting secrets (`session_secret`, `admin_token`, peer tokens, NATS creds, Tailscale auth keys) regardless of setting.
+- **Decision:** Ship `event_log.include_body: false` by default, emitting `body_bytes` and `body_sha256` metadata on `message.*` and `federation.*` events while allowing operators to opt into `event_log.include_body: true` when full transcript archival is desired, and structurally prohibiting secrets (`session_secret`, `admin_token`, peer tokens, NATS creds, Tailscale auth keys) regardless of setting.
 - **Drivers:** Agent messages frequently carry proprietary source code, tokens pasted into prompts, or private discussion; defaulting to metadata-only makes the append-only event log safe to enable globally for operational timelines, delivery-latency analytics, and policy auditing while still letting opt-in users record full bodies.
 
 ### Alternatives Considered
