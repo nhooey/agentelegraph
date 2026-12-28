@@ -107,6 +107,36 @@ fn rewrite_hooks_str_quotes_broker_bin_via_format_shell_command() {
 }
 
 #[test]
+fn rewrite_hooks_str_preserves_antigravity_top_level_group_and_rewrites_all_events() {
+    let raw = Harness::Antigravity
+        .adapter()
+        .plugin_assets()
+        .hooks_config
+        .expect("antigravity hooks.json embedded")
+        .contents;
+    let rewritten: Value =
+        serde_json::from_str(&rewrite_hooks_str(raw, "/opt/bin/agentelegraph").unwrap()).unwrap();
+    assert!(rewritten.get("hooks").is_none());
+    let group = &rewritten["agentelegraph"];
+    for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        assert!(
+            group[event][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("/opt/bin/agentelegraph hook ")
+        );
+    }
+    for event in ["PreToolUse", "PostToolUse"] {
+        assert!(
+            group[event][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("/opt/bin/agentelegraph hook ")
+        );
+    }
+}
+
+#[test]
 fn codex_mcp_config_override_supports_stdio_proxy_and_direct_http() {
     let stdio = codex_mcp_config_override(
         TransportArg::StdioProxy,

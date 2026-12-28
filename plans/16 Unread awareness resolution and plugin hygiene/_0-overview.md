@@ -22,7 +22,6 @@ Eliminate false `0s ago` unread-outbound footers on `send` while keeping the age
 | Decision | Recommended default | Blocks | Details in `_1-decisions.md` |
 | --- | --- | --- | --- |
 | Active read-receipt notification when a full `⏳ ❯` unread-timeout alert is later read | Piggybacked one-time resolution in `caller_awareness` by default (zero extra LLM turns), with no active idle-wakeup push unless opted in later | `closed-loop-unread-resolution-tracking` | [Piggybacked versus active unread resolution delivery](_1-decisions.md#piggybacked-versus-active-unread-resolution-delivery) |
-| Bundling a plugin icon in `plugins/antigravity/plugin.json` | Fix `hooks.json` top-level naming first; add `"logo": "assets/logo.svg"` only if desired in the same leaf | `antigravity-hooks-top-level-naming` | [Antigravity plugin strict validation and logo](_1-decisions.md#antigravity-plugin-strict-validation-and-logo) |
 
 ## Desired state
 
