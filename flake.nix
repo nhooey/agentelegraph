@@ -199,7 +199,7 @@
               enable = true;
               src = ./plugins/opencode/agentelegraph.ts;
               name = "agentelegraph";
-              version = "0.2.2";
+              version = "0.2.3";
               postPatch = ''
                 install -D --mode=u=rw,go=r ${./skills/agentelegraph/SKILL.md} skills/agentelegraph/SKILL.md
               '';
