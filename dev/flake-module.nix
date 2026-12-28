@@ -23,6 +23,9 @@
         inherit pkgs lib craneLib;
         inherit (inputs) cli-plugins;
       };
+      goBuild = import ../nix/go.nix {
+        inherit pkgs lib;
+      };
       agentelegraph = self.packages.${system}.agentelegraph;
       muxE2eApp = self.packages.${system}.agentelegraph-mux-e2e;
       checkAgyWorkaroundsApp = pkgs.writeShellApplication {
@@ -62,6 +65,7 @@
           pkgs
           craneLib
           craneBuild
+          goBuild
           agentelegraph
           muxE2eApp
           checkAgyWorkaroundsApp
@@ -106,6 +110,10 @@
           pkgs.coreutils
           pkgs.curl
           pkgs.git
+          pkgs.go
+          pkgs.golangci-lint
+          pkgs.gopls
+          pkgs.govulncheck
           pkgs.jq
           pkgs.rust-analyzer
           pkgs.rustc

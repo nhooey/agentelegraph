@@ -1,0 +1,4 @@
+# Coexistence overlay for Go-only configuration defaults.
+# Keys introduced by later Go rewrite domains live here while Rust remains active
+# so shared config/defaults.yaml stays valid under Rust's deny_unknown_fields.
+{}
