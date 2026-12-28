@@ -76,6 +76,31 @@ pub fn is_within_seconds(timestamp: TimestampMs, now: TimestampMs, window_second
     elapsed_ms_since(now, timestamp) <= window_seconds.saturating_mul(1_000)
 }
 
+/// Returns `true` when `to_session` on a message row denotes a remote `session@node` target
+/// with no local `sessions` record, meaning local liveness (`Listening`/`Idle`/`Stale`) does
+/// not apply and `recipient_status` must be omitted (`None`).
+#[must_use]
+pub fn is_remote_recipient_session(
+    to_session: &SessionId,
+    delivery_state: DeliveryState,
+    has_local_session: bool,
+) -> bool {
+    !has_local_session
+        && (delivery_state == DeliveryState::QueuedForPeer || to_session.as_str().contains('@'))
+}
+
+/// Returns `true` when `from_session` on a federated message row denotes a remote
+/// `session@node` sender with no local `sessions` record, meaning local liveness does not
+/// apply and `sender_status` must be omitted (`None`).
+#[must_use]
+pub fn is_remote_sender_session(
+    from_session: &SessionId,
+    has_origin_node: bool,
+    has_local_session: bool,
+) -> bool {
+    !has_local_session && has_origin_node && from_session.as_str().contains('@')
+}
+
 /// Target projection view for a uniform [`Query`].
 #[derive(
     Debug,
@@ -861,6 +886,8 @@ pub struct ThreadSummaryRow {
     pub thread_id: Option<String>,
     pub participants: Vec<SessionId>,
     pub message_count: usize,
+    #[serde(default)]
+    pub queued_for_peer_count: usize,
     pub pending_count: usize,
     pub delivered_count: usize,
     pub revoked_count: usize,

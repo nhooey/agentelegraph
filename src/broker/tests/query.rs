@@ -917,16 +917,18 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 message_id: m1,
                 to_session: listen_id.clone(),
                 thread_id: Some("alpha".to_owned()),
+                delivery_state: DeliveryState::Pending,
                 age_seconds: 40,
-                recipient_status: RecipientStatus::Listening,
+                recipient_status: Some(RecipientStatus::Listening),
                 unread_alert_in_seconds: Some(260),
             },
             PendingOutboundSummary {
                 message_id: m2,
                 to_session: idle_id.clone(),
                 thread_id: Some("beta".to_owned()),
+                delivery_state: DeliveryState::Pending,
                 age_seconds: 30,
-                recipient_status: RecipientStatus::Idle,
+                recipient_status: Some(RecipientStatus::Idle),
                 unread_alert_in_seconds: Some(270),
             },
         ],
@@ -994,7 +996,10 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
             .iter()
             .map(|item| (item.message_id, item.recipient_status))
             .collect::<Vec<_>>(),
-        vec![(m2, RecipientStatus::Idle), (m3, RecipientStatus::Stale)]
+        vec![
+            (m2, Some(RecipientStatus::Idle)),
+            (m3, Some(RecipientStatus::Stale)),
+        ]
     );
     let revoke_footer = format_caller_awareness_footer(revoke_awareness, &display).unwrap();
     assert!(
@@ -1041,7 +1046,8 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 message_id: m2,
                 to_session: idle_id.clone(),
                 thread_id: Some("beta".to_owned()),
-                recipient_status: RecipientStatus::Idle,
+                delivery_state: DeliveryState::Pending,
+                recipient_status: Some(RecipientStatus::Idle),
                 age_seconds: 30,
                 unread_alert_in_seconds: Some(270),
             },
@@ -1049,7 +1055,8 @@ async fn piggybacked_caller_awareness_across_all_commands_respects_config_live_l
                 message_id: m3,
                 to_session: SessionId::parse("peer-stale").unwrap(),
                 thread_id: None,
-                recipient_status: RecipientStatus::Stale,
+                delivery_state: DeliveryState::Pending,
+                recipient_status: Some(RecipientStatus::Stale),
                 age_seconds: 15,
                 unread_alert_in_seconds: Some(285),
             },
@@ -2597,5 +2604,203 @@ async fn unrendered_wait_timeout_recovery_and_cancelled_send_preserve_resolved_o
                 "✅ Read: #{} → bob: timeout-check (after 40s)",
                 m1
             ))
+    );
+}
+
+#[tokio::test]
+async fn broker_query_and_caller_awareness_surface_queued_for_peer_without_false_stale() {
+    use crate::broker::{ResolvedFederationConfig, ResolvedFederationPeer};
+    use crate::config::FederationMode;
+    use crate::core::{
+        DeliveryStatus, NodeId, ResolvedOutboundState, ResolvedOutboundSummary, TimestampMs,
+    };
+    use url::Url;
+
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    let mut peers = BTreeMap::new();
+    peers.insert(
+        laptop2.clone(),
+        ResolvedFederationPeer {
+            node_id: laptop2.clone(),
+            url: Url::parse("http://10.99.0.2:7337").unwrap(),
+            secret: SessionSecret::parse("peer-secret").unwrap(),
+            secret_env: None,
+            via: None,
+            trusted_relay: false,
+            relay_for_nodes: BTreeSet::new(),
+        },
+    );
+    let federation = ResolvedFederationConfig {
+        local_node: laptop1,
+        mode: FederationMode::Peer,
+        peers,
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 30,
+    };
+
+    let clock = ManualClock::new(TimestampMs::new(1_700_000_000_000).unwrap());
+    let display = DisplayFormat {
+        outbound_unread_footer: true,
+        outbound_unread_min_age_seconds: 0,
+        outbound_unread_max_items: 5,
+        inbound_unread_footer: true,
+        ..shipped_display_format()
+    };
+    let broker = BrokerService::with_options(
+        Box::new(SqliteStore::open_in_memory().unwrap()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 300,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            display.clone(),
+        )
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None)
+        .with_federation(federation),
+    );
+
+    let (hank_id, _) = register_peer(
+        &broker,
+        "hank",
+        "codex",
+        "/repos/app",
+        RegisterMode::Listen,
+        None,
+    )
+    .await;
+    let (_bob_id, _) = register_peer(
+        &broker,
+        "bob",
+        "codex",
+        "/repos/app",
+        RegisterMode::OnDemand,
+        None,
+    )
+    .await;
+
+    let remote_env = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("partition-sync".to_owned()),
+                body: "queued while laptop-2 sleeps".to_owned(),
+                notify_if_unread_after_seconds: Some(300),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&hank_id)),
+        )
+        .await
+        .unwrap();
+    let remote_msg = remote_env.data.message.as_ref().unwrap();
+    assert_eq!(remote_msg.status, DeliveryStatus::QueuedForPeer);
+    assert_eq!(remote_env.data.recipient_status, None);
+    assert_eq!(remote_env.data.recipient_warning, None);
+
+    // Advance 2 minutes so the awareness footer prints `2m ago`.
+    clock.advance_secs(120);
+
+    // Query Messages, Threads, and Summary all reflect `queued_for_peer` honestly.
+    let msgs_env = broker
+        .query(
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    state: vec![DeliveryState::QueuedForPeer],
+                    ..MessageFilter::default()
+                }),
+                include_body: false,
+                ..Query::default()
+            },
+            Some(&hank_id),
+        )
+        .await
+        .unwrap();
+    let QueryResponse::Messages(rows) = msgs_env.data else {
+        panic!("expected Messages");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, remote_msg.id);
+    assert_eq!(rows[0].state, DeliveryState::QueuedForPeer);
+    assert_eq!(rows[0].recipient_status, None);
+    assert_eq!(rows[0].sender_status, Some(RecipientStatus::Idle));
+
+    let awareness = msgs_env
+        .caller_awareness
+        .as_ref()
+        .expect("queued_for_peer outbound message must surface in caller_awareness");
+    assert_eq!(awareness.pending_outbound_total, 1);
+    assert_eq!(
+        awareness.pending_outbound[0].delivery_state,
+        DeliveryState::QueuedForPeer
+    );
+    assert_eq!(awareness.pending_outbound[0].recipient_status, None);
+    let rendered_footer = format_caller_awareness_footer(awareness, &display).unwrap();
+    assert!(
+        !rendered_footer.contains("stale"),
+        "remote queued_for_peer footer must never say stale: {rendered_footer}"
+    );
+    assert_eq!(
+        rendered_footer,
+        format!(
+            "⏳ Unread outbound (1): #{} → agnes@laptop-2: partition-sync (queued_for_peer, 2m ago, alert in 3m)",
+            remote_msg.id
+        )
+    );
+
+    let threads_env = broker
+        .query(Query::threads(MessageFilter::default()), None)
+        .await
+        .unwrap();
+    let QueryResponse::Threads(threads) = threads_env.data else {
+        panic!("expected Threads");
+    };
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].queued_for_peer_count, 1);
+    assert_eq!(threads[0].pending_count, 0);
+    assert_eq!(threads[0].latest_state, DeliveryState::QueuedForPeer);
+
+    let summary_env = broker
+        .query(Query::summary(SummaryGroupBy::CountsByState), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary_env.data,
+        QueryResponse::Summary(vec![SummaryBucket {
+            key: "queued_for_peer".to_owned(),
+            count: 1,
+        }])
+    );
+
+    // Revoking the surfaced `queued_for_peer` message removes it from pending_outbound and
+    // closes the loop with a one-time `↩️ Revoked` resolution.
+    let revoked_env = broker
+        .revoke_message(
+            RevokeMessageParams {
+                message_id: remote_msg.id.as_i64(),
+                from_session: None,
+                session_secret: None,
+            },
+            Some(&super::bound(&hank_id)),
+        )
+        .await
+        .unwrap();
+    let revoke_awareness = revoked_env.caller_awareness.as_ref().unwrap();
+    assert_eq!(revoke_awareness.pending_outbound_total, 0);
+    assert_eq!(
+        revoke_awareness.resolved_outbound,
+        vec![ResolvedOutboundSummary {
+            message_id: remote_msg.id,
+            to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+            thread_id: Some("partition-sync".to_owned()),
+            state: ResolvedOutboundState::Revoked,
+            waited_seconds: None,
+        }]
     );
 }

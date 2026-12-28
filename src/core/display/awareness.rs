@@ -1,7 +1,7 @@
 //! Pure intermediate representation (IR) and compact single-line renderer for
 //! piggybacked [`CallerAwareness`] footers.
 
-use crate::core::model::{MessageId, RecipientStatus, SessionId};
+use crate::core::model::{DeliveryState, MessageId, RecipientStatus, SessionId};
 use crate::core::query::{
     CallerAwareness, PendingOutboundSummary, ResolvedOutboundState, ResolvedOutboundSummary,
 };
@@ -14,13 +14,14 @@ use super::wrap::truncate_display_width;
 /// single-line caller awareness footer before truncating with `…`.
 pub const MAX_AWARENESS_THREAD_WIDTH: usize = 48;
 
-/// One pending outbound message projected for the caller awareness footer.
+/// One pending or `queued_for_peer` outbound message projected for the caller awareness footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundAwarenessItem {
     pub message_id: MessageId,
     pub to_session: SessionId,
     pub thread_id: Option<String>,
-    pub recipient_status: RecipientStatus,
+    pub delivery_state: DeliveryState,
+    pub recipient_status: Option<RecipientStatus>,
     pub age_seconds: u64,
     pub unread_alert_in_seconds: Option<u64>,
 }
@@ -79,6 +80,7 @@ fn project_outbound_item(item: &PendingOutboundSummary) -> OutboundAwarenessItem
         message_id: item.message_id,
         to_session: item.to_session.clone(),
         thread_id: normalize_awareness_thread_id(item.thread_id.as_deref()),
+        delivery_state: item.delivery_state,
         recipient_status: item.recipient_status,
         age_seconds: item.age_seconds,
         unread_alert_in_seconds: item.unread_alert_in_seconds,
@@ -211,10 +213,24 @@ fn render_resolved_revoked_item(item: &ResolvedOutboundAwarenessItem) -> String 
     format_awareness_target(item.message_id, &item.to_session, item.thread_id.as_deref())
 }
 
+fn outbound_status_label(
+    delivery_state: DeliveryState,
+    recipient_status: Option<RecipientStatus>,
+) -> &'static str {
+    match delivery_state {
+        DeliveryState::QueuedForPeer => DeliveryState::QueuedForPeer.as_str(),
+        DeliveryState::Pending => {
+            recipient_status.map_or(DeliveryState::Pending.as_str(), RecipientStatus::as_str)
+        }
+        DeliveryState::Delivered => DeliveryState::Delivered.as_str(),
+        DeliveryState::Revoked => DeliveryState::Revoked.as_str(),
+    }
+}
+
 fn render_outbound_item(item: &OutboundAwarenessItem) -> String {
     let target =
         format_awareness_target(item.message_id, &item.to_session, item.thread_id.as_deref());
-    let status = item.recipient_status.as_str();
+    let status = outbound_status_label(item.delivery_state, item.recipient_status);
     let age = format_duration_seconds(item.age_seconds);
     match item.unread_alert_in_seconds {
         Some(0) => format!("{target} ({status}, {age} ago, alert due)"),
@@ -335,8 +351,9 @@ mod tests {
             message_id: mid(id),
             to_session: sid(to),
             thread_id: thread_id.map(ToOwned::to_owned),
+            delivery_state: DeliveryState::Pending,
             age_seconds,
-            recipient_status: status,
+            recipient_status: Some(status),
             unread_alert_in_seconds,
         }
     }
@@ -387,7 +404,8 @@ mod tests {
                         message_id: mid(10),
                         to_session: sid("peer-a"),
                         thread_id: None,
-                        recipient_status: RecipientStatus::Idle,
+                        delivery_state: DeliveryState::Pending,
+                        recipient_status: Some(RecipientStatus::Idle),
                         age_seconds: 30,
                         unread_alert_in_seconds: None,
                     }],
@@ -848,5 +866,70 @@ mod tests {
             Some("ok done")
         );
         assert_eq!(sanitized_footer.resolved[1].thread_id, None);
+    }
+
+    #[test]
+    fn queued_for_peer_and_remote_pending_outbound_render_honest_labels_without_stale() {
+        let fmt = DisplayFormat {
+            outbound_unread_min_age_seconds: 0,
+            outbound_unread_max_items: 3,
+            ..shipped_display_format()
+        };
+        let awareness = CallerAwareness {
+            pending_outbound: vec![
+                PendingOutboundSummary {
+                    message_id: mid(42),
+                    to_session: sid("agnes@laptop-2"),
+                    thread_id: None,
+                    delivery_state: DeliveryState::QueuedForPeer,
+                    age_seconds: 120,
+                    recipient_status: None,
+                    unread_alert_in_seconds: None,
+                },
+                PendingOutboundSummary {
+                    message_id: mid(43),
+                    to_session: sid("ops@laptop-3"),
+                    thread_id: Some("sync".to_owned()),
+                    delivery_state: DeliveryState::QueuedForPeer,
+                    age_seconds: 90,
+                    recipient_status: None,
+                    unread_alert_in_seconds: Some(30),
+                },
+                PendingOutboundSummary {
+                    message_id: mid(44),
+                    to_session: sid("agnes@laptop-2"),
+                    thread_id: None,
+                    delivery_state: DeliveryState::Pending,
+                    age_seconds: 45,
+                    recipient_status: None,
+                    unread_alert_in_seconds: Some(0),
+                },
+                pending(45, "local-bob", None, RecipientStatus::Idle, 20, None),
+            ],
+            pending_outbound_total: 4,
+            pending_outbound_aged_total: None,
+            pending_inbound_count: 0,
+            resolved_outbound: Vec::new(),
+        };
+
+        let footer = build_caller_awareness_footer(&awareness, &fmt).unwrap();
+        let outbound = footer.outbound.as_ref().unwrap();
+        assert_eq!(outbound.total_count, 4);
+        assert_eq!(outbound.items.len(), 3);
+        assert_eq!(outbound.overflow_count, 1);
+        assert_eq!(
+            outbound.items[0].delivery_state,
+            DeliveryState::QueuedForPeer
+        );
+        assert_eq!(outbound.items[0].recipient_status, None);
+        assert_eq!(outbound.items[2].delivery_state, DeliveryState::Pending);
+        assert_eq!(outbound.items[2].recipient_status, None);
+
+        let rendered = render_caller_awareness_footer(&footer);
+        assert!(!rendered.contains("stale"));
+        assert_eq!(
+            rendered,
+            "⏳ Unread outbound (4): #42 → agnes@laptop-2 (queued_for_peer, 2m ago) · #43 → ops@laptop-3: sync (queued_for_peer, 1m 30s ago, alert in 30s) · #44 → agnes@laptop-2 (pending, 45s ago, alert due) · +1 more"
+        );
     }
 }

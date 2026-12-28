@@ -47,10 +47,12 @@ pub use self::awareness::{
 };
 pub use self::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
-    build_multi_message_card, build_outbound_confirmation_card, build_registration_card,
-    build_revoke_card, format_message_card, format_message_with_style, format_multi_message_card,
-    format_multi_message_with_style, format_outbound_confirmation_with_style, render_card,
-    render_markdown, render_plain, render_terminal,
+    build_multi_message_card, build_outbound_confirmation_card,
+    build_outbound_confirmation_card_with_state, build_registration_card, build_revoke_card,
+    format_message_card, format_message_with_style, format_multi_message_card,
+    format_multi_message_with_style, format_outbound_confirmation_with_state,
+    format_outbound_confirmation_with_style, render_card, render_markdown, render_plain,
+    render_terminal,
 };
 pub use self::format::{
     DisplayFormat, PreviewMode, ProgrammaticRenderPolicy, RenderTarget, detect_render_target,

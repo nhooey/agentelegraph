@@ -1157,13 +1157,13 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
     assert_eq!(oldest.pending_outbound[0].age_seconds, 40);
     assert_eq!(
         oldest.pending_outbound[0].recipient_status,
-        RecipientStatus::Idle
+        Some(RecipientStatus::Idle)
     );
     assert_eq!(oldest.pending_outbound[1].message_id, o2);
     assert_eq!(oldest.pending_outbound[1].age_seconds, 30);
     assert_eq!(
         oldest.pending_outbound[1].recipient_status,
-        RecipientStatus::Stale
+        Some(RecipientStatus::Stale)
     );
 
     // 2. Newest-first with min_age_seconds = 0 -> matches all 4, returns [o4, o3].
@@ -1304,7 +1304,7 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
     assert_eq!(min_age_check.pending_outbound[0].message_id, age_exact);
     assert_eq!(
         min_age_check.pending_outbound[0].recipient_status,
-        RecipientStatus::Idle
+        Some(RecipientStatus::Idle)
     );
 
     // Include both boundary messages (min_age = 0) to verify exact 1ms TTL transition on recipient_status.
@@ -1321,11 +1321,11 @@ fn caller_awareness_supports_ordering_min_age_truncation_inbound_count_and_non_d
     assert_eq!(ttl_check.pending_outbound_total, 2);
     assert_eq!(
         ttl_check.pending_outbound[0].recipient_status,
-        RecipientStatus::Idle
+        Some(RecipientStatus::Idle)
     );
     assert_eq!(
         ttl_check.pending_outbound[1].recipient_status,
-        RecipientStatus::Stale
+        Some(RecipientStatus::Stale)
     );
 
     // Same exact 1ms TTL boundary on QueryView::Sessions.
@@ -2512,4 +2512,358 @@ fn explain_query_plan_proves_migration_0016_partial_index_used_for_unread_resolu
         "expected idx_messages_pending_unread_resolutions in select_pending, got: {:?}",
         plans.select_pending
     );
+}
+
+#[test]
+fn partition_aware_query_awareness_and_unread_alerts_match_between_sqlite_and_in_memory() {
+    use crate::core::{
+        EnqueueFederatedSendInput, EnvelopeId, IngestFederatedMessageInput,
+        MarkOutboxDeliveredInput, NodeId, ResolvedOutboundState,
+    };
+
+    fn seed_store<S: BrokerStore>(store: &mut S) -> (MessageId, MessageId, MessageId, MessageId) {
+        for (name, last_seen) in [
+            ("hank", 990_000_i64),
+            ("bob", 990_000_i64),
+            ("legacy@host", 990_000_i64),
+        ] {
+            store
+                .register(RegisterInput {
+                    session_id: sid(name),
+                    vendor: ClientVendor::Known(Harness::Codex),
+                    workspace: "/repos/agentelegraph".to_owned(),
+                    description: None,
+                    conversation_id: None,
+                    metadata: BTreeMap::new(),
+                    supports_claude_channel: false,
+                    mode: RegisterMode::Listen,
+                    caller_already_bound: true,
+                    provided_secret: None,
+                    generated_secret: secret(&format!("sec-{name}")),
+                    has_active_listener: false,
+                    session_ttl_seconds: 300,
+                    static_identity: None,
+                    now: ts(last_seen),
+                })
+                .unwrap();
+        }
+
+        // 1. Local pending message to `bob` (t=950_000, alert due at 980_000).
+        let local_pending = store
+            .send_message(SendMessageInput {
+                from_session: sid("hank"),
+                to_session: sid("bob"),
+                thread_id: Some("mixed".to_owned()),
+                idempotency_key: None,
+                body: "local pending".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: Some(ts(980_000)),
+                now: ts(950_000),
+            })
+            .unwrap()
+            .message
+            .id;
+
+        // 2. Local pending message to legacy local session literally named `legacy@host`.
+        let legacy_local = store
+            .send_message(SendMessageInput {
+                from_session: sid("hank"),
+                to_session: sid("legacy@host"),
+                thread_id: Some("legacy".to_owned()),
+                idempotency_key: None,
+                body: "legacy local".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(955_000),
+            })
+            .unwrap()
+            .message
+            .id;
+
+        // 3. Outbound federated `queued_for_peer` message to `agnes@laptop-2` (t=960_000,
+        //    require_ack=true, ack_timeout=5s, unread_alert due at 975_000).
+        let queued_remote = store
+            .enqueue_federated_send(EnqueueFederatedSendInput {
+                from_session: sid("hank"),
+                to_session: sid("agnes@laptop-2"),
+                thread_id: Some("mixed".to_owned()),
+                idempotency_key: None,
+                body: "partitioned outbound".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(5),
+                unread_alert_at: Some(ts(975_000)),
+                origin_node: NodeId::parse("laptop-1").unwrap(),
+                target_node: NodeId::parse("laptop-2").unwrap(),
+                next_hop_node: NodeId::parse("laptop-2").unwrap(),
+                envelope_id: EnvelopeId::from_timestamp_and_counter(ts(960_000), 1).unwrap(),
+                payload_json: r#"{"kind":"message"}"#.to_owned(),
+                now: ts(960_000),
+            })
+            .unwrap()
+            .message
+            .id;
+
+        // 4. Outbound federated message promoted to `pending` after destination ingest (t=965_000).
+        let promoted_send = store
+            .enqueue_federated_send(EnqueueFederatedSendInput {
+                from_session: sid("hank"),
+                to_session: sid("ops@laptop-2"),
+                thread_id: Some("promoted".to_owned()),
+                idempotency_key: None,
+                body: "ingested at laptop-2".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: true,
+                ack_timeout_seconds: Some(5),
+                unread_alert_at: None,
+                origin_node: NodeId::parse("laptop-1").unwrap(),
+                target_node: NodeId::parse("laptop-2").unwrap(),
+                next_hop_node: NodeId::parse("laptop-2").unwrap(),
+                envelope_id: EnvelopeId::from_timestamp_and_counter(ts(965_000), 2).unwrap(),
+                payload_json: r#"{"kind":"message"}"#.to_owned(),
+                now: ts(965_000),
+            })
+            .unwrap();
+        store
+            .mark_outbox_delivered(MarkOutboxDeliveredInput {
+                outbox_id: promoted_send.outbox.id,
+                destination_confirmed: true,
+                now: ts(966_000),
+            })
+            .unwrap();
+
+        // 5. Inbound federated message ingested from remote `agnes@laptop-2` to local `hank`.
+        let _inbound_remote = store
+            .ingest_federated_message(IngestFederatedMessageInput {
+                origin_node: NodeId::parse("laptop-2").unwrap(),
+                origin_message_id: Some(MessageId::new(11).unwrap()),
+                envelope_id: EnvelopeId::from_timestamp_and_counter(ts(970_000), 3).unwrap(),
+                from_session: sid("agnes@laptop-2"),
+                to_session: sid("hank"),
+                thread_id: Some("mixed".to_owned()),
+                body: "hello back from laptop-2".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                now: ts(970_000),
+            })
+            .unwrap();
+
+        (
+            local_pending,
+            legacy_local,
+            queued_remote,
+            promoted_send.message.id,
+        )
+    }
+
+    let mut sqlite = open_in_memory_store();
+    let mut mem = InMemoryStore::new();
+    let (local_pending, legacy_local, queued_remote, promoted_remote) = seed_store(&mut sqlite);
+    assert_eq!(
+        seed_store(&mut mem),
+        (local_pending, legacy_local, queued_remote, promoted_remote)
+    );
+
+    let now = ts(1_000_000);
+    let hank = sid("hank");
+    let ctx = StorageQueryContext::new(now, 300).with_caller(Some(&hank));
+
+    // 1. QueryView::Messages parity: queued_for_peer filter, remote recipient/sender status = None,
+    //    legacy local `@` session keeps local status, and `recipient_status: [Stale]` excludes remote rows.
+    let all_msgs_q = Query {
+        view: QueryView::Messages,
+        sort: Some(QuerySort::IdAsc),
+        include_body: false,
+        ..Query::default()
+    };
+    let sqlite_msgs = sqlite.query(&all_msgs_q, &ctx).unwrap();
+    let mem_msgs = mem.query(&all_msgs_q, &ctx).unwrap();
+    assert_eq!(sqlite_msgs, mem_msgs);
+    let QueryResponse::Messages(rows) = sqlite_msgs else {
+        panic!("expected Messages");
+    };
+    let by_id = |id: MessageId| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(
+        by_id(local_pending).recipient_status,
+        Some(RecipientStatus::Idle)
+    );
+    assert_eq!(
+        by_id(legacy_local).recipient_status,
+        Some(RecipientStatus::Idle)
+    );
+    assert_eq!(by_id(queued_remote).state, DeliveryState::QueuedForPeer);
+    assert_eq!(by_id(queued_remote).recipient_status, None);
+    assert_eq!(by_id(queued_remote).ack_deadline_at_ms, None);
+    assert!(!by_id(queued_remote).ack_expired);
+    assert_eq!(by_id(promoted_remote).state, DeliveryState::Pending);
+    assert_eq!(by_id(promoted_remote).recipient_status, None);
+    assert_eq!(by_id(promoted_remote).ack_deadline_at_ms, None);
+    assert!(!by_id(promoted_remote).ack_expired);
+    let inbound_row = rows
+        .iter()
+        .find(|r| r.from_session == sid("agnes@laptop-2"))
+        .unwrap();
+    assert_eq!(inbound_row.sender_status, None);
+    assert_eq!(inbound_row.recipient_status, Some(RecipientStatus::Idle));
+
+    let queued_only_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            state: vec![DeliveryState::QueuedForPeer],
+            ..MessageFilter::default()
+        })
+    };
+    let sqlite_queued = sqlite.query(&queued_only_q, &ctx).unwrap();
+    assert_eq!(sqlite_queued, mem.query(&queued_only_q, &ctx).unwrap());
+    let QueryResponse::Messages(queued_rows) = sqlite_queued else {
+        panic!("expected Messages");
+    };
+    assert_eq!(queued_rows.len(), 1);
+    assert_eq!(queued_rows[0].id, queued_remote);
+
+    let stale_recipient_q = Query {
+        include_body: false,
+        ..Query::messages(MessageFilter {
+            recipient_status: vec![RecipientStatus::Stale],
+            ..MessageFilter::default()
+        })
+    };
+    let sqlite_stale = sqlite.query(&stale_recipient_q, &ctx).unwrap();
+    assert_eq!(sqlite_stale, mem.query(&stale_recipient_q, &ctx).unwrap());
+    assert!(
+        sqlite_stale.is_empty(),
+        "remote session@node rows must never match local recipient_status: [Stale]"
+    );
+
+    // 2. QueryView::Threads parity: `mixed` thread reports `queued_for_peer_count = 1`, `pending_count = 2`.
+    let threads_q = Query::threads(MessageFilter::default());
+    let sqlite_threads = sqlite.query(&threads_q, &ctx).unwrap();
+    assert_eq!(sqlite_threads, mem.query(&threads_q, &ctx).unwrap());
+    let QueryResponse::Threads(threads) = sqlite_threads else {
+        panic!("expected Threads");
+    };
+    let mixed = threads
+        .iter()
+        .find(|t| t.thread_id.as_deref() == Some("mixed"))
+        .unwrap();
+    assert_eq!(mixed.message_count, 3);
+    assert_eq!(mixed.queued_for_peer_count, 1);
+    assert_eq!(mixed.pending_count, 2);
+    assert_eq!(mixed.delivered_count, 0);
+    assert_eq!(mixed.revoked_count, 0);
+
+    // 3. QueryView::Summary parity across CountsByState, UnreadBySender, and UnreadByRecipient.
+    for group_by in [
+        SummaryGroupBy::CountsByState,
+        SummaryGroupBy::UnreadBySender,
+        SummaryGroupBy::UnreadByRecipient,
+    ] {
+        let q = Query::summary(group_by);
+        let sq = sqlite.query(&q, &ctx).unwrap();
+        assert_eq!(
+            sq,
+            mem.query(&q, &ctx).unwrap(),
+            "summary mismatch for {group_by:?}"
+        );
+        if group_by == SummaryGroupBy::CountsByState {
+            assert_eq!(
+                sq,
+                QueryResponse::Summary(vec![
+                    SummaryBucket {
+                        key: "pending".to_owned(),
+                        count: 4,
+                    },
+                    SummaryBucket {
+                        key: "queued_for_peer".to_owned(),
+                        count: 1,
+                    },
+                ])
+            );
+        }
+    }
+
+    // 4. caller_awareness parity: includes both queued_for_peer and pending outbound items
+    //    ordered accurately in both OldestFirst and NewestFirst with `recipient_status: None` on remote rows.
+    for order in [
+        CallerAwarenessOrder::OldestFirst,
+        CallerAwarenessOrder::NewestFirst,
+    ] {
+        let req = CallerAwarenessRequest {
+            session_id: &hank,
+            now,
+            session_ttl_seconds: 300,
+            min_age_seconds: 0,
+            max_items: 10,
+            order,
+        };
+        let sq = sqlite.caller_awareness(&req).unwrap();
+        let mm = mem.caller_awareness(&req).unwrap();
+        assert_eq!(sq, mm, "caller_awareness mismatch for {order:?}");
+        assert_eq!(sq.pending_outbound_total, 4);
+        assert_eq!(sq.pending_inbound_count, 1);
+        let q_item = sq
+            .pending_outbound
+            .iter()
+            .find(|i| i.message_id == queued_remote)
+            .unwrap();
+        assert_eq!(q_item.delivery_state, DeliveryState::QueuedForPeer);
+        assert_eq!(q_item.recipient_status, None);
+        let p_item = sq
+            .pending_outbound
+            .iter()
+            .find(|i| i.message_id == promoted_remote)
+            .unwrap();
+        assert_eq!(p_item.delivery_state, DeliveryState::Pending);
+        assert_eq!(p_item.recipient_status, None);
+        let l_item = sq
+            .pending_outbound
+            .iter()
+            .find(|i| i.message_id == legacy_local)
+            .unwrap();
+        assert_eq!(l_item.delivery_state, DeliveryState::Pending);
+        assert_eq!(l_item.recipient_status, Some(RecipientStatus::Idle));
+    }
+
+    // 5. claim_due_unread_alerts claims queued_for_peer (due 975_000) before local pending (due 980_000)
+    //    and claim_due_ack_expiry_alerts NEVER expires queued_for_peer or pending rows.
+    let sq_alerts = sqlite.claim_due_unread_alerts(now, 10).unwrap();
+    let mm_alerts = mem.claim_due_unread_alerts(now, 10).unwrap();
+    assert_eq!(sq_alerts, mm_alerts);
+    let claimed_ids: Vec<MessageId> = sq_alerts.iter().map(|m| m.id).collect();
+    assert_eq!(claimed_ids, vec![queued_remote, local_pending]);
+    assert!(sqlite.claim_due_unread_alerts(now, 10).unwrap().is_empty());
+    assert!(mem.claim_due_unread_alerts(now, 10).unwrap().is_empty());
+    assert!(
+        sqlite
+            .claim_due_ack_expiry_alerts(now, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(mem.claim_due_ack_expiry_alerts(now, 10).unwrap().is_empty());
+
+    // 6. Surfacing and revoking a `queued_for_peer` message yields closed-loop Revoked resolution in both stores.
+    assert_eq!(
+        sqlite
+            .mark_outbound_unread_surfaced(&hank, &[queued_remote], now)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        mem.mark_outbound_unread_surfaced(&hank, &[queued_remote], now)
+            .unwrap(),
+        1
+    );
+    sqlite.revoke_message(&hank, queued_remote, now).unwrap();
+    mem.revoke_message(&hank, queued_remote, now).unwrap();
+    let sq_res = sqlite.claim_resolved_outbound_unreads(&hank, now).unwrap();
+    let mm_res = mem.claim_resolved_outbound_unreads(&hank, now).unwrap();
+    assert_eq!(sq_res, mm_res);
+    assert_eq!(sq_res.len(), 1);
+    assert_eq!(sq_res[0].message_id, queued_remote);
+    assert_eq!(sq_res[0].state, ResolvedOutboundState::Revoked);
 }

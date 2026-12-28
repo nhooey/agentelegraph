@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::core::model::{RegisterMode, TimestampMs, is_broker_alert_metadata};
+use crate::core::model::{DeliveryState, RegisterMode, TimestampMs, is_broker_alert_metadata};
 use crate::core::query::CallerAwareness;
 
 use super::InboundMessageSummary;
@@ -17,7 +17,7 @@ use super::alert::build_broker_alert_card_parts;
 use super::awareness::append_awareness_footer;
 use super::card::{
     CardRenderContext, MessageCard, MultiMessageCard, MultiRecipientItem, build_message_card,
-    build_multi_message_card, build_outbound_confirmation_card, build_registration_card,
+    build_multi_message_card, build_outbound_confirmation_card_with_state, build_registration_card,
     build_revoke_card, render_card,
 };
 use super::format::{DisplayFormat, RenderTarget, format_relative_age};
@@ -205,9 +205,20 @@ fn build_send_view(
         let to_session = non_empty_str(msg.get("to_session"))?;
         let id = msg.get("id").and_then(Value::as_i64)?;
         let thread_id = non_empty_str(msg.get("thread_id"));
-        let mut card =
-            build_outbound_confirmation_card(&fmt.outbound_prefix, to_session, thread_id, id, fmt);
-        if let Some(warning) = non_empty_str(envelope.get("recipient_warning")) {
+        let state = non_empty_str(msg.get("state"))
+            .and_then(|raw| DeliveryState::parse(raw).ok())
+            .unwrap_or(DeliveryState::Pending);
+        let mut card = build_outbound_confirmation_card_with_state(
+            &fmt.outbound_prefix,
+            to_session,
+            thread_id,
+            id,
+            state,
+            fmt,
+        );
+        if state != DeliveryState::QueuedForPeer
+            && let Some(warning) = non_empty_str(envelope.get("recipient_warning"))
+        {
             card.warnings.push(warning.to_owned());
         }
         card
@@ -273,7 +284,13 @@ fn build_send_view(
     };
 
     if envelope.get("deduplicated").and_then(Value::as_bool) == Some(true) {
-        outbound.suffix = Some("(deduplicated)".to_owned());
+        outbound.suffix = match outbound.suffix {
+            Some(existing) if existing == "(queued_for_peer)" => {
+                Some("(queued_for_peer, deduplicated)".to_owned())
+            }
+            Some(existing) => Some(format!("{existing} (deduplicated)")),
+            None => Some("(deduplicated)".to_owned()),
+        };
     }
 
     if let Some(reply_val) = envelope.get("reply")

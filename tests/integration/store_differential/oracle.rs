@@ -1620,9 +1620,9 @@ fn assert_claimed_alerts_invariants(
         }
     }
     for msg in claimed {
-        if !msg.status.is_pending() {
+        if !msg.status.is_pending() && !msg.status.is_queued_for_peer() {
             return Err(TestCaseError::fail(format!(
-                "step {step} (claim_due_unread_alerts): claimed non-pending message {} ({:?})",
+                "step {step} (claim_due_unread_alerts): claimed non-pending/non-queued message {} ({:?})",
                 msg.id, msg.status
             )));
         }
@@ -1923,12 +1923,44 @@ fn assert_observable_state_parity<R: RestartableStore, C: RestartableStore>(
             },
         ),
         (
+            "state.query.messages_queued_for_peer",
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    state: vec![agentelegraph::core::DeliveryState::QueuedForPeer],
+                    ..MessageFilter::default()
+                }),
+                include_body: false,
+                ..Query::default()
+            },
+        ),
+        (
+            "state.query.messages_stale_recipient",
+            Query {
+                view: QueryView::Messages,
+                messages: Some(MessageFilter {
+                    recipient_status: vec![agentelegraph::core::RecipientStatus::Stale],
+                    ..MessageFilter::default()
+                }),
+                include_body: false,
+                ..Query::default()
+            },
+        ),
+        (
             "state.query.threads",
             Query::threads(MessageFilter::default()),
         ),
         (
             "state.query.summary_state",
             Query::summary(SummaryGroupBy::CountsByState),
+        ),
+        (
+            "state.query.summary_unread_sender",
+            Query::summary(SummaryGroupBy::UnreadBySender),
+        ),
+        (
+            "state.query.summary_unread_recipient",
+            Query::summary(SummaryGroupBy::UnreadByRecipient),
         ),
         (
             "state.query.summary_vendor",

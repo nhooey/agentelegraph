@@ -1114,6 +1114,9 @@ fn arb_session_pattern() -> impl Strategy<Value = Option<String>> {
         2 => Just(Some("alpha".to_owned())),
         2 => Just(Some("beta".to_owned())),
         2 => Just(Some("static-*".to_owned())),
+        2 => Just(Some("rem-*".to_owned())),
+        1 => Just(Some("*@node-b".to_owned())),
+        1 => Just(Some("rem-1@node-b".to_owned())),
         1 => Just(Some("?????".to_owned())),
         1 => Just(Some("*a*".to_owned())),
     ]

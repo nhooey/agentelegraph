@@ -10,9 +10,9 @@ use crate::core::{
     MessageId, MessageQueryRow, MessageRecord, NodeId, RecipientStatus, RedeliveryPolicy,
     ResolvedOutboundState, ResolvedOutboundSummary, SendMessageInput, SessionId, SuppressedAlert,
     TimestampMs, classify_live_session_status, decide_unread_alert, elapsed_ms_since,
-    is_ack_lease_expired, next_ack_deadline_on_ack, normalize_optional_text, validate_ack_note,
-    validate_ack_parts, validate_ack_timeout_seconds, validate_ack_transition,
-    validate_delivery_ack_invariants, validate_send_ack_lease,
+    is_ack_lease_expired, is_remote_recipient_session, next_ack_deadline_on_ack,
+    normalize_optional_text, validate_ack_note, validate_ack_parts, validate_ack_timeout_seconds,
+    validate_ack_transition, validate_delivery_ack_invariants, validate_send_ack_lease,
 };
 use crate::storage::{AlertSweepContext, StorageError, StoredMessage};
 
@@ -256,15 +256,21 @@ impl RawMessageRow {
     pub(super) fn into_query_row(
         self,
         now: TimestampMs,
-        sender_status: String,
-        recipient_status: String,
+        sender_status: Option<String>,
+        recipient_status: Option<String>,
     ) -> Result<MessageQueryRow, StorageError> {
         let from_session = SessionId::parse(&self.from_session)?;
         let status = self.decode_status()?;
         let (state, delivered_at, revoked_at) = status.to_parts();
         let fields = self.decode_fields(from_session)?;
-        let sender_status = Some(RecipientStatus::parse(&sender_status)?);
-        let recipient_status = Some(RecipientStatus::parse(&recipient_status)?);
+        let sender_status = sender_status
+            .as_deref()
+            .map(RecipientStatus::parse)
+            .transpose()?;
+        let recipient_status = recipient_status
+            .as_deref()
+            .map(RecipientStatus::parse)
+            .transpose()?;
         Ok(MessageQueryRow {
             id: fields.id,
             from_session: fields.from_session,
@@ -325,6 +331,18 @@ pub(super) const SQL_SELECT_DUE_UNREAD_ALERTS: &str = concat!(
     msg_cols!(),
     " FROM messages
 WHERE delivery_state = 'pending'
+  AND unread_alert_at_ms IS NOT NULL
+  AND unread_alert_at_ms <= ?1
+  AND unread_alert_sent_at_ms IS NULL
+ORDER BY unread_alert_at_ms ASC, id ASC
+LIMIT ?2"
+);
+
+pub(super) const SQL_SELECT_DUE_QUEUED_UNREAD_ALERTS: &str = concat!(
+    "SELECT ",
+    msg_cols!(),
+    " FROM messages
+WHERE delivery_state = 'queued_for_peer'
   AND unread_alert_at_ms IS NOT NULL
   AND unread_alert_at_ms <= ?1
   AND unread_alert_sent_at_ms IS NULL
@@ -1116,12 +1134,20 @@ impl SqliteStore {
             }
 
             let recipient = get_session_in_conn(&tx, &original.to_session)?;
-            let recipient_status = classify_live_session_status(
-                recipient.as_ref(),
-                ctx.active_listeners.contains(&original.to_session),
-                ctx.now,
-                ctx.session_ttl_seconds,
-            );
+            let recipient_status = if is_remote_recipient_session(
+                &original.to_session,
+                original.status.state(),
+                recipient.is_some(),
+            ) {
+                None
+            } else {
+                Some(classify_live_session_status(
+                    recipient.as_ref(),
+                    ctx.active_listeners.contains(&original.to_session),
+                    ctx.now,
+                    ctx.session_ttl_seconds,
+                ))
+            };
             let alert_input = kind.build_input(&original, recipient_status, ctx.now)?;
             let stored = insert_message_in_tx(&tx, alert_input)?;
             kind.assert_stored(&stored.message);
@@ -1135,7 +1161,7 @@ impl SqliteStore {
                      SET unread_surfaced_at_ms = ?1
                      WHERE id = ?2
                        AND from_session = ?3
-                       AND delivery_state = 'pending'
+                       AND delivery_state IN ('queued_for_peer', 'pending')
                        AND unread_surfaced_at_ms IS NULL",
                     params![
                         ctx.now.as_i64(),
@@ -1175,7 +1201,7 @@ impl SqliteStore {
                  SET unread_surfaced_at_ms = ?1
                  WHERE id = ?2
                    AND from_session = ?3
-                   AND delivery_state = 'pending'
+                   AND delivery_state IN ('queued_for_peer', 'pending')
                    AND unread_surfaced_at_ms IS NULL",
             )?;
             for id in targets {
@@ -1302,18 +1328,33 @@ fn claim_due_alerts_in_tx(
     limit: usize,
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let select_sql = match kind {
-        AlertSweepKind::UnreadTimeout => SQL_SELECT_DUE_UNREAD_ALERTS,
-        AlertSweepKind::AckExpiry => SQL_SELECT_DUE_ACK_EXPIRY_ALERTS,
+
+    let due_rows: Vec<RawMessageRow> = match kind {
+        AlertSweepKind::UnreadTimeout => {
+            let mut rows = {
+                let mut stmt = tx.prepare(SQL_SELECT_DUE_UNREAD_ALERTS)?;
+                let mapped =
+                    stmt.query_map(params![now.as_i64(), limit_i64], RawMessageRow::from_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
+            let queued_rows = {
+                let mut stmt = tx.prepare(SQL_SELECT_DUE_QUEUED_UNREAD_ALERTS)?;
+                let mapped =
+                    stmt.query_map(params![now.as_i64(), limit_i64], RawMessageRow::from_row)?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
+            rows.extend(queued_rows);
+            rows
+        }
+        AlertSweepKind::AckExpiry => {
+            let mut stmt = tx.prepare(SQL_SELECT_DUE_ACK_EXPIRY_ALERTS)?;
+            let mapped =
+                stmt.query_map(params![now.as_i64(), limit_i64], RawMessageRow::from_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        }
     };
 
-    let due_rows: Vec<RawMessageRow> = {
-        let mut stmt = tx.prepare(select_sql)?;
-        let mapped = stmt.query_map(params![now.as_i64(), limit_i64], RawMessageRow::from_row)?;
-        mapped.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let claimed: Vec<MessageRecord> = due_rows
+    let mut claimed: Vec<MessageRecord> = due_rows
         .into_iter()
         .map(|row| {
             let mut record = row.into_record()?;
@@ -1325,13 +1366,22 @@ fn claim_due_alerts_in_tx(
         })
         .collect::<Result<Vec<_>, StorageError>>()?;
 
+    if matches!(kind, AlertSweepKind::UnreadTimeout) {
+        claimed.sort_by(|a, b| {
+            a.unread_alert_at
+                .cmp(&b.unread_alert_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        claimed.truncate(limit);
+    }
+
     if !claimed.is_empty() {
         let update_sql = match kind {
             AlertSweepKind::UnreadTimeout => {
                 "UPDATE messages
                  SET unread_alert_sent_at_ms = ?1
                  WHERE id = ?2
-                   AND delivery_state = 'pending'
+                   AND delivery_state IN ('queued_for_peer', 'pending')
                    AND unread_alert_sent_at_ms IS NULL"
             }
             AlertSweepKind::AckExpiry => {

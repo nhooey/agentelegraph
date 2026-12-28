@@ -9,8 +9,8 @@ use crate::config::load_shipped_defaults;
 use crate::core::harness::Harness;
 use crate::core::model::{
     ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
-    ALERT_META_ORIGINAL_TO_SESSION_KEY, AckState, BROKER_SYSTEM_SESSION_ID, DeliveryStatus,
-    MessageId, PeerSummary, SessionId, TimestampMs, UnreadTimeoutAlertMeta,
+    ALERT_META_ORIGINAL_TO_SESSION_KEY, AckState, BROKER_SYSTEM_SESSION_ID, DeliveryState,
+    DeliveryStatus, MessageId, PeerSummary, SessionId, TimestampMs, UnreadTimeoutAlertMeta,
 };
 use crate::util::ansi::strip_ansi;
 
@@ -300,7 +300,8 @@ fn build_unread_alert_card_handles_structured_metadata_custom_prefix_and_fallbac
         let meta = UnreadTimeoutAlertMeta {
             original_message_id: MessageId::new(42).unwrap(),
             original_to_session: SessionId::parse("reviewer").unwrap(),
-            recipient_status: status,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(status),
             waited_seconds,
         };
         let msg = make_alert(
@@ -339,7 +340,8 @@ fn build_unread_alert_card_handles_structured_metadata_custom_prefix_and_fallbac
         UnreadTimeoutAlertMeta {
             original_message_id: MessageId::new(15).unwrap(),
             original_to_session: SessionId::parse("ops").unwrap(),
-            recipient_status: RecipientStatus::Idle,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(RecipientStatus::Idle),
             waited_seconds: 300,
         },
         Some("   "),
@@ -361,7 +363,8 @@ fn build_unread_alert_card_handles_structured_metadata_custom_prefix_and_fallbac
         UnreadTimeoutAlertMeta {
             original_message_id: MessageId::new(16).unwrap(),
             original_to_session: SessionId::parse("ops").unwrap(),
-            recipient_status: RecipientStatus::Stale,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(RecipientStatus::Stale),
             waited_seconds: 120,
         },
         None,
@@ -441,7 +444,8 @@ fn format_unread_alert_projects_markdown_plain_terminal_rule_cap_and_inbound_rou
     alert.metadata = UnreadTimeoutAlertMeta {
         original_message_id: MessageId::new(42).unwrap(),
         original_to_session: SessionId::parse("reviewer").unwrap(),
-        recipient_status: RecipientStatus::Idle,
+        delivery_state: DeliveryState::Pending,
+        recipient_status: Some(RecipientStatus::Idle),
         waited_seconds: 300,
     }
     .to_metadata();
@@ -1874,8 +1878,9 @@ fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfa
             message_id: MessageId::new(15).unwrap(),
             to_session: SessionId::parse("peer-a").unwrap(),
             thread_id: Some(long_thread),
+            delivery_state: DeliveryState::Pending,
             age_seconds: 60,
-            recipient_status: RecipientStatus::Idle,
+            recipient_status: Some(RecipientStatus::Idle),
             unread_alert_in_seconds: None,
         }],
         pending_outbound_total: 1,
@@ -2013,5 +2018,176 @@ fn awareness_footer_normalizes_multiline_and_wide_thread_ids_and_tool_card_surfa
             "\n\n✅ Read: #51 → github-config: line1 line2 (after 1m 42s) | ↩️ Revoked: #52 → peer-c"
         ),
         "unexpected rendered card: {card_with_resolved:?}"
+    );
+}
+
+#[test]
+fn partition_aware_send_confirmation_and_unread_alert_cards_omit_false_stale_warnings() {
+    use crate::core::model::ALERT_META_DELIVERY_STATE_KEY;
+
+    let fmt = shipped_display_format();
+    let now_ms = 1_796_574_012_000_i64;
+
+    // 1. Outbound confirmation card with DeliveryState::QueuedForPeer renders `(queued_for_peer)`
+    //    cleanly with zero warnings, while local Pending stays byte-identical.
+    let local_card = build_outbound_confirmation_card_with_state(
+        &fmt.outbound_prefix,
+        "agnes",
+        Some("Deploy"),
+        12,
+        DeliveryState::Pending,
+        &fmt,
+    );
+    assert_eq!(
+        local_card,
+        build_outbound_confirmation_card(&fmt.outbound_prefix, "agnes", Some("Deploy"), 12, &fmt)
+    );
+    assert_eq!(local_card.suffix, None);
+
+    let remote_card = build_outbound_confirmation_card_with_state(
+        &fmt.outbound_prefix,
+        "agnes@laptop-2",
+        Some("Deploy"),
+        42,
+        DeliveryState::QueuedForPeer,
+        &fmt,
+    );
+    assert_eq!(remote_card.suffix.as_deref(), Some("(queued_for_peer)"));
+    assert!(remote_card.warnings.is_empty());
+    assert_eq!(
+        format_outbound_confirmation_with_state(
+            &fmt.outbound_prefix,
+            "agnes@laptop-2",
+            Some("Deploy"),
+            42,
+            DeliveryState::QueuedForPeer,
+            &fmt,
+            RenderTarget::Plain,
+        ),
+        "📤 ❯❯❯ 🤖·agnes@laptop-2  🧵·\"Deploy\"  🔖·42 (queued_for_peer)"
+    );
+    assert_eq!(
+        format_outbound_confirmation_with_state(
+            &fmt.outbound_prefix,
+            "agnes@laptop-2",
+            None,
+            42,
+            DeliveryState::QueuedForPeer,
+            &fmt,
+            RenderTarget::Markdown,
+        ),
+        "📤 ❯❯❯ 🤖·`agnes@laptop-2`  🔖·`42` (queued_for_peer)"
+    );
+
+    // 2. tool_card `send` view surfaces `(queued_for_peer)` and suppresses misleading local warnings.
+    let queued_send_view = build_tool_result_view(
+        "send",
+        &json!({
+            "message": {
+                "id": 42,
+                "to_session": "agnes@laptop-2",
+                "thread_id": "Sync",
+                "state": "queued_for_peer"
+            },
+            "recipient_warning": "⚠️ peer is stale"
+        }),
+        &fmt,
+        Some(now_ms),
+    )
+    .unwrap();
+    match queued_send_view {
+        DisplayView::Card(ref card) => {
+            assert_eq!(card.suffix.as_deref(), Some("(queued_for_peer)"));
+            assert!(
+                card.warnings.is_empty(),
+                "queued_for_peer confirmation card must never print misleading local stale warnings"
+            );
+        }
+        other @ (DisplayView::CardBatch { .. } | DisplayView::Table(_)) => {
+            panic!("expected Card, got {other:?}")
+        }
+    }
+
+    let queued_dedup_view = build_tool_result_view(
+        "send",
+        &json!({
+            "message": {
+                "id": 42,
+                "to_session": "agnes@laptop-2",
+                "state": "queued_for_peer"
+            },
+            "deduplicated": true
+        }),
+        &fmt,
+        Some(now_ms),
+    )
+    .unwrap();
+    assert!(matches!(
+        queued_dedup_view,
+        DisplayView::Card(ref card)
+            if card.suffix.as_deref() == Some("(queued_for_peer, deduplicated)")
+    ));
+
+    // 3. Unread-timeout alert card for `queued_for_peer` renders honest peer-partition wording
+    //    and omits `recipient_status` from structured metadata.
+    let queued_meta = UnreadTimeoutAlertMeta {
+        original_message_id: MessageId::new(42).unwrap(),
+        original_to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+        delivery_state: DeliveryState::QueuedForPeer,
+        recipient_status: None,
+        waited_seconds: 300,
+    };
+    let encoded_meta = queued_meta.to_metadata();
+    assert_eq!(
+        encoded_meta
+            .get(ALERT_META_DELIVERY_STATE_KEY)
+            .map(String::as_str),
+        Some("queued_for_peer")
+    );
+    assert!(
+        !encoded_meta.contains_key("agentelegraph.recipient_status"),
+        "queued_for_peer unread alert metadata must not forge local recipient_status"
+    );
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&encoded_meta),
+        Some(queued_meta)
+    );
+
+    let mut queued_alert = sample_message(
+        99,
+        BROKER_SYSTEM_SESSION_ID,
+        Some("Sync"),
+        "Unread after 5m: message #42 to \"agnes@laptop-2\" is still queued_for_peer; peer laptop-2 unreachable or buffered.",
+    );
+    queued_alert.metadata = encoded_meta;
+    let queued_card = build_unread_alert_card(&queued_alert, &fmt);
+    assert_eq!(
+        queued_card.suffix.as_deref(),
+        Some("(still queued_for_peer; peer laptop-2 unreachable or buffered)")
+    );
+    assert!(queued_card.body_lines.is_empty());
+    assert_eq!(
+        format_unread_alert(&queued_alert, &fmt, RenderTarget::Plain),
+        "⏳ ❯ Unread after 5m: 🤖·agnes@laptop-2  🧵·\"Sync\"  🔖·42 (still queued_for_peer; peer laptop-2 unreachable or buffered)"
+    );
+
+    // 4. Remote post-ingest `pending` alert renders `(still pending on peer <node>)` without `stale`.
+    let remote_pending_meta = UnreadTimeoutAlertMeta {
+        original_message_id: MessageId::new(43).unwrap(),
+        original_to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+        delivery_state: DeliveryState::Pending,
+        recipient_status: None,
+        waited_seconds: 120,
+    };
+    let mut remote_pending_alert = sample_message(
+        100,
+        BROKER_SYSTEM_SESSION_ID,
+        None,
+        "Unread after 2m: message #43 to \"agnes@laptop-2\" is still pending on peer laptop-2.",
+    );
+    remote_pending_alert.metadata = remote_pending_meta.to_metadata();
+    assert_eq!(
+        format_unread_alert(&remote_pending_alert, &fmt, RenderTarget::Plain),
+        "⏳ ❯ Unread after 2m: 🤖·agnes@laptop-2  🔖·43 (still pending on peer laptop-2)"
     );
 }

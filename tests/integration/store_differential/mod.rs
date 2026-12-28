@@ -404,3 +404,167 @@ fn synthetic_fault_injection_detects_divergence_and_shrinks_deterministically() 
         first.len()
     );
 }
+
+#[test]
+fn partition_aware_query_awareness_and_alerts_match_across_local_and_queued_messages_with_restart()
+{
+    use agentelegraph::core::{ClientVendor, DeliveryState, Harness, RegisterMode};
+    use std::collections::BTreeMap;
+
+    use self::ops::{MessageTarget, OutboxTarget, RecipientChoice, SecretChoice, StoreOp};
+
+    let ops = vec![
+        // Register local sessions `alpha` (idx 0) and `beta` (idx 1).
+        StoreOp::Register {
+            session_idx: 0,
+            vendor: ClientVendor::Known(Harness::Codex),
+            workspace: "/repo/a".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::Listen,
+            caller_already_bound: false,
+            secret_choice: SecretChoice::None,
+            has_active_listener: false,
+            ttl_seconds: 60,
+        },
+        StoreOp::Register {
+            session_idx: 1,
+            vendor: ClientVendor::Known(Harness::ClaudeCode),
+            workspace: "/repo/a".to_owned(),
+            description: None,
+            conversation_id: None,
+            metadata: BTreeMap::new(),
+            supports_claude_channel: false,
+            mode: RegisterMode::OnDemand,
+            caller_already_bound: false,
+            secret_choice: SecretChoice::None,
+            has_active_listener: false,
+            ttl_seconds: 60,
+        },
+        // Local pending message with unread alert due in 5s.
+        StoreOp::SendMessage {
+            from_idx: 0,
+            to: RecipientChoice::Pool(1),
+            thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
+            body: "local pending".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_after_seconds: Some(5),
+        },
+        // Outbound federated `queued_for_peer` message with require_ack=true and unread alert due in 5s.
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 0,
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 1,
+            thread_id: Some("t1".to_owned()),
+            idempotency_key: None,
+            body: "queued for remote".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            unread_alert_after_seconds: Some(5),
+            payload_json: r#"{"kind":"message","body":"queued for remote"}"#.to_owned(),
+        },
+        // Second federated send that will be promoted to `pending` after destination ingest.
+        StoreOp::EnqueueFederatedSend {
+            from_idx: 0,
+            remote_to_idx: 1,
+            origin_node_idx: 0,
+            target_node_idx: 1,
+            next_hop_node_idx: 1,
+            envelope_counter: 2,
+            thread_id: Some("t2".to_owned()),
+            idempotency_key: None,
+            body: "promoted after ingest".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: true,
+            ack_timeout_seconds: Some(5),
+            unread_alert_after_seconds: Some(10),
+            payload_json: r#"{"kind":"message","body":"promoted after ingest"}"#.to_owned(),
+        },
+        // Inbound federated message ingested from remote `rem-1@node-b` to local `alpha`.
+        StoreOp::IngestFederatedMessage {
+            origin_node_idx: 1,
+            origin_message_id: Some(7),
+            envelope_counter: 3,
+            remote_from_idx: 0,
+            to: RecipientChoice::Pool(0),
+            thread_id: Some("t1".to_owned()),
+            body: "inbound from remote".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+        },
+        StoreOp::MarkOutboxDelivered {
+            target: OutboxTarget::Latest,
+            destination_confirmed: true,
+        },
+        // Advance past unread_alert_after_seconds (5s) and ack_timeout_seconds (5s).
+        StoreOp::AdvanceClock { delta_ms: 6_000 },
+        StoreOp::Restart,
+        // Check caller_awareness, queries, and alert sweeps in lockstep.
+        StoreOp::CallerAwareness {
+            session_idx: 0,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: agentelegraph::storage::CallerAwarenessOrder::OldestFirst,
+        },
+        StoreOp::CallerAwareness {
+            session_idx: 0,
+            session_ttl_seconds: 60,
+            min_age_seconds: 0,
+            max_items: 5,
+            order: agentelegraph::storage::CallerAwarenessOrder::NewestFirst,
+        },
+        StoreOp::ClaimDueAckExpiryAlerts { limit: 10 },
+        StoreOp::ClaimAndEnqueueDueAlerts {
+            kind: AlertSweepKind::UnreadTimeout,
+            limit: 10,
+            session_ttl_seconds: 60,
+            active_listener_mask: 0,
+        },
+        // Second sweep must be empty (at-most-once across restart).
+        StoreOp::Restart,
+        StoreOp::ClaimDueUnreadAlerts { limit: 10 },
+        // Revoke the `queued_for_peer` message and claim one-time resolved outbound summary.
+        StoreOp::RevokeMessage {
+            caller_idx: 0,
+            target: MessageTarget::ByIndex(1),
+        },
+        StoreOp::ClaimResolvedOutboundUnreads { from_idx: 0 },
+        // Query messages explicitly for queued_for_peer vs revoked.
+        StoreOp::Query {
+            view: agentelegraph::core::QueryView::Messages,
+            sessions: None,
+            messages: Some(Box::new(agentelegraph::core::MessageFilter {
+                state: vec![DeliveryState::QueuedForPeer, DeliveryState::Revoked],
+                ..agentelegraph::core::MessageFilter::default()
+            })),
+            since_target: None,
+            created_after_back_ms: None,
+            created_before_back_ms: None,
+            delivered_after_back_ms: None,
+            delivered_before_back_ms: None,
+            group_by: None,
+            sort: None,
+            limit: Some(50),
+            include_body: false,
+            caller_idx: Some(0),
+            default_ttl_seconds: 60,
+            default_exclude_self: false,
+            active_listener_mask: 0,
+        },
+    ];
+
+    let mut reference = InMemoryStore::new();
+    let mut candidate = TempSqliteStore::new(SqliteSynchronous::Normal);
+    run_differential_sequence(&mut reference, &mut candidate, &ops).unwrap();
+}

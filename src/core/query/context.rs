@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::core::model::{MessageId, RecipientStatus, SessionId, TimestampMs};
+use crate::core::model::{DeliveryState, MessageId, RecipientStatus, SessionId, TimestampMs};
 
 static EMPTY_ACTIVE_LISTENERS: BTreeSet<SessionId> = BTreeSet::new();
 
@@ -84,17 +84,19 @@ pub struct CallerAwarenessRequest<'a> {
     pub order: CallerAwarenessOrder,
 }
 
-/// One bounded pending outbound message row returned by `caller_awareness`.
+/// One bounded pending or `queued_for_peer` outbound message row returned by `caller_awareness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPendingOutbound {
     pub message_id: MessageId,
     pub to_session: SessionId,
     pub thread_id: Option<String>,
+    pub delivery_state: DeliveryState,
     pub created_at: TimestampMs,
     pub age_seconds: u64,
-    /// Storage-level recipient liveness (`Idle` or `Stale`); callers with live in-process
-    /// listener state upgrade this to [`RecipientStatus::Listening`] when active.
-    pub recipient_status: RecipientStatus,
+    /// Storage-level recipient liveness (`Idle` or `Stale`) for local targets, or `None` for
+    /// remote `session@node` targets; callers with live in-process listener state upgrade
+    /// local targets to [`RecipientStatus::Listening`] when active.
+    pub recipient_status: Option<RecipientStatus>,
     pub unread_alert_at: Option<TimestampMs>,
     pub unread_alert_sent_at: Option<TimestampMs>,
     pub unread_surfaced_at: Option<TimestampMs>,

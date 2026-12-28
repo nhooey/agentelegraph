@@ -854,3 +854,29 @@ fn setup_clients_parses_agents_window_and_grok_desktop_alias() {
         vec![SetupClient::AgentsWindow, SetupClient::ClaudeDesktop]
     );
 }
+
+#[test]
+fn query_and_messages_state_flag_accepts_queued_for_peer_kebab_and_snake_case() {
+    use super::args::DeliveryStateArg;
+    use agentelegraph::core::DeliveryState;
+
+    for raw in ["queued-for-peer", "queued_for_peer"] {
+        let parsed =
+            Cli::try_parse_from(["agentelegraph", "query", "messages", "--state", raw]).unwrap();
+        let Some(Command::Query(args)) = parsed.command else {
+            panic!("expected Command::Query for --state {raw}");
+        };
+        assert_eq!(args.state, vec![DeliveryStateArg::QueuedForPeer]);
+        assert_eq!(
+            DeliveryState::from(args.state[0]),
+            DeliveryState::QueuedForPeer
+        );
+
+        let parsed_msgs =
+            Cli::try_parse_from(["agentelegraph", "messages", "--state", raw]).unwrap();
+        let Some(Command::Messages(msg_args)) = parsed_msgs.command else {
+            panic!("expected Command::Messages for --state {raw}");
+        };
+        assert_eq!(msg_args.state, vec![DeliveryStateArg::QueuedForPeer]);
+    }
+}

@@ -2,10 +2,10 @@
 
 use crate::core::display::format_humantime_ms;
 use crate::core::model::{
-    AckTimeoutAlertMeta, BROKER_SYSTEM_SESSION_ID, DomainError, MessageId, MessageRecord,
-    RecipientStatus, RegisterMode, SendMessageInput, SessionId, SessionRecord, TimestampMs,
-    UnreadTimeoutAlertMeta, elapsed_ms_since, is_ack_timeout_alert, is_broker_alert,
-    is_unread_timeout_alert,
+    AckTimeoutAlertMeta, BROKER_SYSTEM_SESSION_ID, DeliveryState, DomainError, MessageId,
+    MessageRecord, PeerAddress, RecipientStatus, RegisterMode, SendMessageInput, SessionId,
+    SessionRecord, TimestampMs, UnreadTimeoutAlertMeta, elapsed_ms_since, is_ack_timeout_alert,
+    is_broker_alert, is_unread_timeout_alert,
 };
 
 /// Kind of broker-generated timeout alert sweep.
@@ -31,14 +31,18 @@ impl AlertSweepKind {
     pub fn build_input(
         self,
         original: &MessageRecord,
-        recipient_status: RecipientStatus,
+        recipient_status: Option<RecipientStatus>,
         now: TimestampMs,
     ) -> Result<SendMessageInput, DomainError> {
         match self {
             Self::UnreadTimeout => {
                 build_unread_timeout_alert_input(original, recipient_status, now)
             }
-            Self::AckExpiry => build_ack_timeout_alert_input(original, recipient_status, now),
+            Self::AckExpiry => build_ack_timeout_alert_input(
+                original,
+                recipient_status.unwrap_or(RecipientStatus::Stale),
+                now,
+            ),
         }
     }
 
@@ -172,24 +176,63 @@ pub fn decide_unread_alert(
 /// follow-up alerts or collide with peer messages.
 pub fn build_unread_timeout_alert_input(
     original: &MessageRecord,
-    recipient_status: RecipientStatus,
+    recipient_status: Option<RecipientStatus>,
     now: TimestampMs,
 ) -> Result<SendMessageInput, DomainError> {
     let waited_ms = elapsed_ms_since(now, original.created_at);
     let waited_seconds = waited_ms / 1_000;
+    let delivery_state = original.status.state();
+    let effective_recipient_status = match delivery_state {
+        DeliveryState::QueuedForPeer => None,
+        DeliveryState::Pending | DeliveryState::Delivered | DeliveryState::Revoked => {
+            recipient_status
+        }
+    };
     let meta = UnreadTimeoutAlertMeta {
         original_message_id: original.id,
         original_to_session: original.to_session.clone(),
-        recipient_status,
+        delivery_state,
+        recipient_status: effective_recipient_status,
         waited_seconds,
     };
     let waited_label = format_humantime_ms(waited_ms);
-    let body = format!(
-        "Unread after {waited_label}: message #{} to \"{}\" is still pending (recipient status: {}).",
-        original.id,
-        original.to_session,
-        recipient_status.as_str(),
-    );
+    let remote_node = PeerAddress::parse(original.to_session.as_str())
+        .ok()
+        .and_then(|addr| addr.node().cloned());
+    let body = match (delivery_state, effective_recipient_status) {
+        (DeliveryState::QueuedForPeer, _) => match remote_node {
+            Some(node) => format!(
+                "Unread after {waited_label}: message #{} to \"{}\" is still queued_for_peer; peer {node} unreachable or buffered.",
+                original.id, original.to_session,
+            ),
+            None => format!(
+                "Unread after {waited_label}: message #{} to \"{}\" is still queued_for_peer; remote peer unreachable or buffered.",
+                original.id, original.to_session,
+            ),
+        },
+        (DeliveryState::Pending, Some(status)) => format!(
+            "Unread after {waited_label}: message #{} to \"{}\" is still pending (recipient status: {}).",
+            original.id,
+            original.to_session,
+            status.as_str(),
+        ),
+        (DeliveryState::Pending, None) => match remote_node {
+            Some(node) => format!(
+                "Unread after {waited_label}: message #{} to \"{}\" is still pending on peer {node}.",
+                original.id, original.to_session,
+            ),
+            None => format!(
+                "Unread after {waited_label}: message #{} to \"{}\" is still pending.",
+                original.id, original.to_session,
+            ),
+        },
+        (state @ (DeliveryState::Delivered | DeliveryState::Revoked), _) => format!(
+            "Unread after {waited_label}: message #{} to \"{}\" is still {}.",
+            original.id,
+            original.to_session,
+            state.as_str(),
+        ),
+    };
 
     Ok(SendMessageInput {
         from_session: SessionId::parse(BROKER_SYSTEM_SESSION_ID)?,

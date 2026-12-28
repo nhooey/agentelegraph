@@ -343,16 +343,18 @@ fn command_envelope_omits_empty_awareness_and_round_trips_populated_awareness() 
                 message_id: MessageId::new(225).unwrap(),
                 to_session: sid("peer-a"),
                 thread_id: Some("research".to_owned()),
+                delivery_state: DeliveryState::Pending,
                 age_seconds: 42,
-                recipient_status: RecipientStatus::Idle,
+                recipient_status: Some(RecipientStatus::Idle),
                 unread_alert_in_seconds: Some(138),
             },
             PendingOutboundSummary {
                 message_id: MessageId::new(228).unwrap(),
                 to_session: sid("peer-b"),
                 thread_id: None,
+                delivery_state: DeliveryState::Pending,
                 age_seconds: 5,
-                recipient_status: RecipientStatus::Listening,
+                recipient_status: Some(RecipientStatus::Listening),
                 unread_alert_in_seconds: None,
             },
         ],
@@ -785,4 +787,98 @@ fn query_validate_rejects_nul_bytes_oversized_patterns_and_oversized_facet_array
             ..
         })
     ));
+}
+
+#[test]
+fn partition_aware_query_dtos_and_remote_party_classifiers_preserve_backward_compat() {
+    // 1. Remote `queued_for_peer` PendingOutboundSummary omits `recipient_status` and serializes `delivery_state`.
+    let queued = PendingOutboundSummary {
+        message_id: MessageId::new(42).unwrap(),
+        to_session: sid("agnes@laptop-2"),
+        thread_id: Some("sync".to_owned()),
+        delivery_state: DeliveryState::QueuedForPeer,
+        age_seconds: 120,
+        recipient_status: None,
+        unread_alert_in_seconds: Some(180),
+    };
+    let queued_json = serde_json::to_value(&queued).unwrap();
+    assert_eq!(queued_json["delivery_state"], "queued_for_peer");
+    assert!(queued_json.get("recipient_status").is_none());
+    assert_eq!(
+        serde_json::from_value::<PendingOutboundSummary>(queued_json).unwrap(),
+        queued
+    );
+
+    // 2. Local `pending` PendingOutboundSummary omits `delivery_state` on the wire to preserve
+    //    O(metadata) single-host wire compatibility, and legacy JSON defaults cleanly to `pending`.
+    let local_pending = PendingOutboundSummary {
+        message_id: MessageId::new(7).unwrap(),
+        to_session: sid("peer-a"),
+        thread_id: None,
+        delivery_state: DeliveryState::Pending,
+        age_seconds: 15,
+        recipient_status: Some(RecipientStatus::Idle),
+        unread_alert_in_seconds: None,
+    };
+    let local_pending_json = serde_json::to_value(&local_pending).unwrap();
+    assert!(local_pending_json.get("delivery_state").is_none());
+    let legacy_pending: PendingOutboundSummary = serde_json::from_value(serde_json::json!({
+        "message_id": 7,
+        "to_session": "peer-a",
+        "age_seconds": 15,
+        "recipient_status": "idle"
+    }))
+    .unwrap();
+    assert_eq!(legacy_pending, local_pending);
+    assert_eq!(legacy_pending.delivery_state, DeliveryState::Pending);
+    assert_eq!(legacy_pending.recipient_status, Some(RecipientStatus::Idle));
+
+    // 3. ThreadSummaryRow round-trips `queued_for_peer_count` and defaults missing field to 0.
+    let legacy_thread: ThreadSummaryRow = serde_json::from_value(serde_json::json!({
+        "thread_id": "deploy",
+        "participants": ["hank", "agnes@laptop-2"],
+        "message_count": 2,
+        "pending_count": 1,
+        "delivered_count": 1,
+        "revoked_count": 0,
+        "ack_expired_count": 0,
+        "latest_message_id": 10,
+        "latest_from_session": "hank",
+        "latest_to_session": "agnes@laptop-2",
+        "latest_state": "pending",
+        "latest_ack_state": "unacked",
+        "first_activity_at": 1000,
+        "last_activity_at": 2000,
+        "idle_seconds": 5
+    }))
+    .unwrap();
+    assert_eq!(legacy_thread.queued_for_peer_count, 0);
+
+    // 4. Remote recipient/sender classifiers omit local status for remote targets without
+    //    misclassifying registered legacy `@` sessions or unregistered bare local senders.
+    assert!(is_remote_recipient_session(
+        &sid("agnes@laptop-2"),
+        DeliveryState::QueuedForPeer,
+        false,
+    ));
+    assert!(is_remote_recipient_session(
+        &sid("agnes@laptop-2"),
+        DeliveryState::Pending,
+        false,
+    ));
+    assert!(!is_remote_recipient_session(
+        &sid("legacy@host"),
+        DeliveryState::Pending,
+        true,
+    ));
+    assert!(!is_remote_recipient_session(
+        &sid("bob"),
+        DeliveryState::Pending,
+        false,
+    ));
+
+    assert!(is_remote_sender_session(&sid("hank@laptop-1"), true, false));
+    assert!(!is_remote_sender_session(&sid("legacy@host"), false, false));
+    assert!(!is_remote_sender_session(&sid("hank"), true, false));
+    assert!(!is_remote_sender_session(&sid("legacy@host"), true, true));
 }

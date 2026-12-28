@@ -32,6 +32,7 @@ enum ThreadCol {
     FromSessions,
     ToSessions,
     MessageCount,
+    QueuedForPeerCount,
     PendingCount,
     DeliveredCount,
     RevokedCount,
@@ -50,6 +51,7 @@ impl ThreadCol {
             Self::FromSessions => "from_sessions",
             Self::ToSessions => "to_sessions",
             Self::MessageCount => "message_count",
+            Self::QueuedForPeerCount => "queued_for_peer_count",
             Self::PendingCount => "pending_count",
             Self::DeliveredCount => "delivered_count",
             Self::RevokedCount => "revoked_count",
@@ -182,6 +184,10 @@ pub(super) fn build_threads_query(query: &Query, ctx: &StorageQueryContext<'_>) 
         )
         .expr_as(Func::count(Expr::col(Asterisk)), ThreadCol::MessageCount)
         .expr_as(
+            state_count_sum(DeliveryState::QueuedForPeer),
+            ThreadCol::QueuedForPeerCount,
+        )
+        .expr_as(
             state_count_sum(DeliveryState::Pending),
             ThreadCol::PendingCount,
         )
@@ -260,6 +266,7 @@ struct RawThreadSummaryRow {
     from_sessions_json: String,
     to_sessions_json: String,
     message_count: i64,
+    queued_for_peer_count: i64,
     pending_count: i64,
     delivered_count: i64,
     revoked_count: i64,
@@ -277,14 +284,15 @@ impl RawThreadSummaryRow {
             from_sessions_json: row.get(3)?,
             to_sessions_json: row.get(4)?,
             message_count: row.get(5)?,
-            pending_count: row.get(6)?,
-            delivered_count: row.get(7)?,
-            revoked_count: row.get(8)?,
-            ack_expired_count: row.get(9)?,
-            latest_json: row.get(10)?,
-            // Column 11 is `latest_message_id` (used for ORDER BY).
-            first_activity_at: row.get(12)?,
-            last_activity_at: row.get(13)?,
+            queued_for_peer_count: row.get(6)?,
+            pending_count: row.get(7)?,
+            delivered_count: row.get(8)?,
+            revoked_count: row.get(9)?,
+            ack_expired_count: row.get(10)?,
+            latest_json: row.get(11)?,
+            // Column 12 is `latest_message_id` (used for ORDER BY).
+            first_activity_at: row.get(13)?,
+            last_activity_at: row.get(14)?,
         })
     }
 
@@ -319,6 +327,7 @@ impl RawThreadSummaryRow {
             thread_id: self.thread_id,
             participants,
             message_count: decode_count(self.message_count),
+            queued_for_peer_count: decode_count(self.queued_for_peer_count),
             pending_count: decode_count(self.pending_count),
             delivered_count: decode_count(self.delivered_count),
             revoked_count: decode_count(self.revoked_count),

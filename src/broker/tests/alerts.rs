@@ -16,9 +16,10 @@ use crate::core::{
     ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_KIND_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
     ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
     ALERT_META_WAITED_SECONDS_KEY, AckMessageInput, AlertSweepKind, AlertSweepOutcome,
-    BROKER_SYSTEM_SESSION_ID, MessageHistoryQuery, MessageId, MessageRecord, PeerSummary,
-    RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput, SessionId,
-    SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta, is_unread_timeout_alert,
+    BROKER_SYSTEM_SESSION_ID, DeliveryState, MessageHistoryQuery, MessageId, MessageRecord,
+    PeerSummary, RecipientStatus, RedeliveryPolicy, RegisterInput, RegisterMode, SendMessageInput,
+    SessionId, SessionRecord, SessionSecret, TimestampMs, UnreadTimeoutAlertMeta,
+    is_unread_timeout_alert,
 };
 use crate::protocol::mcp::{
     RegisterParams, RevokeMessageParams, SendMessageParams, WaitForMessageParams,
@@ -167,7 +168,8 @@ fn unread_timeout_alert_meta_round_trips_and_rejects_malformed_entries() {
         let meta = UnreadTimeoutAlertMeta {
             original_message_id: MessageId::new(42).unwrap(),
             original_to_session: sid("claude-1"),
-            recipient_status: status,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(status),
             waited_seconds: 300,
         };
         let encoded = meta.to_metadata();
@@ -209,7 +211,8 @@ fn unread_timeout_alert_meta_round_trips_and_rejects_malformed_entries() {
     let mut bad_status = UnreadTimeoutAlertMeta {
         original_message_id: MessageId::new(1).unwrap(),
         original_to_session: sid("bob"),
-        recipient_status: RecipientStatus::Idle,
+        delivery_state: DeliveryState::Pending,
+        recipient_status: Some(RecipientStatus::Idle),
         waited_seconds: 10,
     }
     .to_metadata();
@@ -315,7 +318,8 @@ async fn run_at_most_once_and_anti_loop_suite(store_factory: impl Fn() -> Box<dy
         Some(UnreadTimeoutAlertMeta {
             original_message_id: original_id,
             original_to_session: sid("bob"),
-            recipient_status: RecipientStatus::Idle,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(RecipientStatus::Idle),
             waited_seconds: 30,
         })
     );
@@ -864,7 +868,8 @@ async fn active_wakeup_waiter_keeps_sender_eligible_past_ttl_and_receives_wakeup
         Some(UnreadTimeoutAlertMeta {
             original_message_id: msg_id,
             original_to_session: sid("bob"),
-            recipient_status: RecipientStatus::Stale,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(RecipientStatus::Stale),
             waited_seconds: 120,
         })
     );
@@ -927,7 +932,8 @@ async fn active_push_channel_subscriber_keeps_sender_eligible_past_ttl_and_recei
         Some(UnreadTimeoutAlertMeta {
             original_message_id: msg_id,
             original_to_session: sid("bob"),
-            recipient_status: RecipientStatus::Listening,
+            delivery_state: DeliveryState::Pending,
+            recipient_status: Some(RecipientStatus::Listening),
             waited_seconds: 120,
         })
     );
@@ -2243,4 +2249,248 @@ async fn alert_sweep_rolls_back_atomically_and_skips_wakeups_on_mid_batch_storag
         pushed += 1;
     }
     assert_eq!(pushed, 4);
+}
+
+async fn run_queued_for_peer_unread_alert_and_deferred_ack_deadline_suite(
+    store_factory: impl Fn() -> Box<dyn BrokerStore>,
+) {
+    use crate::broker::{ResolvedFederationConfig, ResolvedFederationPeer};
+    use crate::config::FederationMode;
+    use crate::core::{
+        ALERT_META_DELIVERY_STATE_KEY, DeliveryStatus, MarkOutboxDeliveredInput, NodeId,
+        RenderTarget, format_unread_alert,
+    };
+    use std::collections::BTreeSet;
+    use url::Url;
+
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    let mut peers = BTreeMap::new();
+    peers.insert(
+        laptop2.clone(),
+        ResolvedFederationPeer {
+            node_id: laptop2.clone(),
+            url: Url::parse("http://10.99.0.2:7337").unwrap(),
+            secret: SessionSecret::parse("peer-secret").unwrap(),
+            secret_env: None,
+            via: None,
+            trusted_relay: false,
+            relay_for_nodes: BTreeSet::new(),
+        },
+    );
+    let federation = ResolvedFederationConfig {
+        local_node: laptop1,
+        mode: FederationMode::Peer,
+        peers,
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 30,
+    };
+
+    let clock = ManualClock::from_millis(100_000).unwrap();
+    let broker = BrokerService::with_options(
+        store_factory(),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 3600,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_messages_config(MessagesConfig {
+            default_unread_alert_after_seconds: 60,
+            unread_alert_poll_interval_ms: 100,
+            ..MessagesConfig::default()
+        })
+        .with_clock(Arc::new(clock.clone()))
+        .with_timing_dir(None)
+        .with_federation(federation),
+    );
+
+    let hank_secret = register_session(&broker, "hank", Some(RegisterMode::Listen)).await;
+
+    // 1. Outbound `queued_for_peer` message with BOTH `require_ack` (10s timeout) and unread alert (30s).
+    let queued_resp = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank_secret.clone()),
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("offline-handoff".to_owned()),
+                body: "sync when laptop-2 wakes".to_owned(),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(10),
+                notify_if_unread_after_seconds: Some(30),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let queued_id = queued_resp.message.as_ref().unwrap().id;
+    assert_eq!(
+        queued_resp.message.as_ref().unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+
+    // 2. Second `queued_for_peer` message that gets revoked before deadline (must never fire alert).
+    let revoked_id = broker
+        .send_message(
+            SendMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank_secret.clone()),
+                to_session: Some("agnes@laptop-2".to_owned()),
+                body: "cancelled before reconnect".to_owned(),
+                notify_if_unread_after_seconds: Some(30),
+                ..SendMessageParams::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .data
+        .message
+        .unwrap()
+        .id;
+    broker
+        .revoke_message(
+            RevokeMessageParams {
+                from_session: Some("hank".to_owned()),
+                session_secret: Some(hank_secret.clone()),
+                message_id: revoked_id.as_i64(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. `ack_deadline_at_ms` stays `None` while `queued_for_peer` and ack-expiry sweeper never
+    //    claims or expires it even far past `created_at + ack_timeout_seconds` (110_000).
+    let before_record = broker
+        .get_message(Some("hank"), Some(&hank_secret), queued_id.as_i64(), None)
+        .await
+        .unwrap()
+        .message;
+    assert_eq!(before_record.ack_deadline_at_ms, None);
+    assert!(!before_record.is_ack_expired(ts(500_000)));
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(500_000))
+            .await
+            .unwrap(),
+        0
+    );
+
+    // 4. Before unread-alert deadline (129_999): zero alerts fire.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(129_999)).await.unwrap(),
+        0
+    );
+
+    // 5. At deadline (130_000): fires ONCE with honest partition-aware body, metadata, and card.
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(130_000)).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        broker.process_due_unread_alerts(ts(180_000)).await.unwrap(),
+        0
+    );
+
+    let alerts = drain_inbox(&broker, "hank", &hank_secret).await;
+    assert_eq!(alerts.len(), 1);
+    let alert = &alerts[0];
+    assert_eq!(alert.from_session, sid(BROKER_SYSTEM_SESSION_ID));
+    assert_eq!(alert.to_session, sid("hank"));
+    assert_eq!(alert.thread_id.as_deref(), Some("offline-handoff"));
+    assert!(
+        alert
+            .body
+            .contains("still queued_for_peer; peer laptop-2 unreachable or buffered"),
+        "unexpected partition alert body: {}",
+        alert.body
+    );
+    assert!(
+        !alert.body.contains("stale"),
+        "partition alert body must never claim remote peer is locally stale: {}",
+        alert.body
+    );
+    assert_eq!(
+        alert
+            .metadata
+            .get(ALERT_META_DELIVERY_STATE_KEY)
+            .map(String::as_str),
+        Some("queued_for_peer")
+    );
+    assert!(
+        !alert.metadata.contains_key(ALERT_META_RECIPIENT_STATUS_KEY),
+        "partition alert metadata must omit local recipient_status"
+    );
+    assert_eq!(
+        UnreadTimeoutAlertMeta::from_metadata(&alert.metadata),
+        Some(UnreadTimeoutAlertMeta {
+            original_message_id: queued_id,
+            original_to_session: sid("agnes@laptop-2"),
+            delivery_state: DeliveryState::QueuedForPeer,
+            recipient_status: None,
+            waited_seconds: 30,
+        })
+    );
+    let rendered = format_unread_alert(alert, &shipped_display_format(), RenderTarget::Plain);
+    assert_eq!(
+        rendered,
+        format!(
+            "⏳ ❯ Unread after 30s: 🤖·agnes@laptop-2  🧵·\"offline-handoff\"  🔖·{queued_id} (still queued_for_peer; peer laptop-2 unreachable or buffered)"
+        )
+    );
+
+    // 6. After destination confirms ingest (`queued_for_peer` -> `pending`), `ack_deadline_at_ms`
+    //    STILL stays `None` until remote recipient actually receives/drains the message.
+    {
+        let mut store = broker.store.lock().await;
+        let outbox = store.list_outbox_entries(None, 10).unwrap();
+        let entry = outbox
+            .iter()
+            .find(|e| e.local_message_id == Some(queued_id))
+            .unwrap();
+        let outcome = store
+            .mark_outbox_delivered(MarkOutboxDeliveredInput {
+                outbox_id: entry.id,
+                destination_confirmed: true,
+                now: ts(200_000),
+            })
+            .unwrap();
+        let promoted = outcome.local_message.unwrap();
+        assert_eq!(promoted.status, DeliveryStatus::Pending);
+        assert_eq!(promoted.ack_deadline_at_ms, None);
+        assert!(!promoted.is_ack_expired(ts(500_000)));
+    }
+    assert_eq!(
+        broker
+            .process_due_ack_expiry_alerts(ts(500_000))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn queued_for_peer_unread_alerts_and_deferred_ack_deadlines_work_in_memory() {
+    run_queued_for_peer_unread_alert_and_deferred_ack_deadline_suite(|| {
+        Box::new(InMemoryStore::new())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn queued_for_peer_unread_alerts_and_deferred_ack_deadlines_work_in_sqlite() {
+    run_queued_for_peer_unread_alert_and_deferred_ack_deadline_suite(|| {
+        Box::new(SqliteStore::open_in_memory().unwrap())
+    })
+    .await;
 }

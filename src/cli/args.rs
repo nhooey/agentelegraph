@@ -326,7 +326,7 @@ pub struct QueryCommandArgs {
     /// Filter sessions by registration mode (`listen`, `on-demand`, `send-only`).
     #[arg(long, value_enum, value_delimiter = ',', value_name = "MODE")]
     pub(super) mode: Vec<RegisterModeArg>,
-    /// Filter messages/threads by delivery state (`pending`, `delivered`, `revoked`).
+    /// Filter messages/threads by delivery state (`queued-for-peer`, `pending`, `delivered`, `revoked`).
     #[arg(long, value_enum, value_delimiter = ',', value_name = "STATE")]
     pub(super) state: Vec<DeliveryStateArg>,
     /// Filter sessions seen within the last duration (seconds or human duration, e.g. `60s`, `5m`).
@@ -417,7 +417,7 @@ pub struct MessagesCommandArgs {
     /// Sender filter glob in query mode, or caller session ID in legacy history mode.
     #[arg(long, value_name = "SESSION_ID")]
     pub(super) from: Option<String>,
-    /// Filter messages by delivery state (`pending`, `delivered`, `revoked`; routes via `POST /query`).
+    /// Filter messages by delivery state (`queued-for-peer`, `pending`, `delivered`, `revoked`; routes via `POST /query`).
     #[arg(long, value_enum, value_delimiter = ',', value_name = "STATE")]
     pub(super) state: Vec<DeliveryStateArg>,
     #[command(flatten)]
@@ -897,6 +897,8 @@ impl From<QueryViewArg> for QueryView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DeliveryStateArg {
+    #[value(name = "queued-for-peer", alias = "queued_for_peer")]
+    QueuedForPeer,
     Pending,
     Delivered,
     Revoked,
@@ -905,6 +907,7 @@ pub enum DeliveryStateArg {
 impl From<DeliveryStateArg> for DeliveryState {
     fn from(value: DeliveryStateArg) -> Self {
         match value {
+            DeliveryStateArg::QueuedForPeer => Self::QueuedForPeer,
             DeliveryStateArg::Pending => Self::Pending,
             DeliveryStateArg::Delivered => Self::Delivered,
             DeliveryStateArg::Revoked => Self::Revoked,

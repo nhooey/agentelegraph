@@ -1,7 +1,7 @@
 //! `QueryView::Summary` SQL builder (`sea-query`) across all four [`SummaryGroupBy`] dimensions.
 
 use sea_query::{
-    Asterisk, Expr, ExprTrait, Func, Order, Query as SeaQuery, SelectStatement, SqliteQueryBuilder,
+    Asterisk, Expr, Func, Order, Query as SeaQuery, SelectStatement, SqliteQueryBuilder,
 };
 use sea_query_rusqlite::RusqliteBinder;
 
@@ -14,7 +14,9 @@ use super::super::SqliteStore;
 use super::messages::{
     apply_message_filter, apply_message_session_joins, effective_message_ttl_seconds,
 };
-use super::schema::{Messages, QueryAlias, Sessions, TableAlias, decode_count, limit_to_u64};
+use super::schema::{
+    Messages, QueryAlias, Sessions, TableAlias, decode_count, eq_or_in_strs, limit_to_u64,
+};
 use super::sessions::apply_session_selector;
 
 /// Builds the parameterized grouped `SELECT` statement for [`crate::core::QueryView::Summary`].
@@ -72,7 +74,7 @@ fn build_message_summary(
     query: &Query,
     ctx: &StorageQueryContext<'_>,
     group_col: Messages,
-    pending_only: bool,
+    unread_only: bool,
 ) {
     let default_filter = MessageFilter::default();
     let filter = query.messages.as_ref().unwrap_or(&default_filter);
@@ -92,11 +94,14 @@ fn build_message_summary(
         !filter.recipient_status.is_empty(),
     );
 
-    if pending_only {
-        stmt.and_where(
-            Expr::col((TableAlias::Messages, Messages::DeliveryState))
-                .eq(DeliveryState::Pending.as_str()),
-        );
+    if unread_only {
+        stmt.and_where(eq_or_in_strs(
+            Expr::col((TableAlias::Messages, Messages::DeliveryState)),
+            &[
+                DeliveryState::QueuedForPeer.as_str(),
+                DeliveryState::Pending.as_str(),
+            ],
+        ));
     }
 
     apply_message_filter(stmt, filter, ctx, ttl_seconds);
