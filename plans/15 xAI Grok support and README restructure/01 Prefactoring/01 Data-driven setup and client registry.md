@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: implemented
 touches:
   - src/setup/mod.rs
   - src/cli/config/setup.rs
