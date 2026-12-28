@@ -24,7 +24,7 @@ Make network partitions, relay buffering, revocations, and cross-node acknowledg
 ### Non-Goals
 
 - Cross-node `to_filter` presence gossip or remote session liveness probing (Phase 2 Non-Goal).
-- Single-broker Plan 16 closed-loop `✅ Read` resolution migration `0016` (owned by [16 Unread awareness resolution and plugin hygiene](../../16%20Unread%20awareness%20resolution%20and%20plugin%20hygiene/_0-overview.md)).
+- Single-broker closed-loop `✅ Read` resolution (landed in migration `0016` on `master`, `migrations/0016_unread_surfaced_tracking.sql`).
 
 ## Leaf split
 
