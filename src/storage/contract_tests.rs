@@ -82,6 +82,7 @@ pub(crate) fn run_broker_store_contract<S: BrokerStore>(make_store: fn() -> S) {
     contract_claim_and_enqueue_due_alerts_parity(make_store);
     contract_closed_loop_unread_resolution_parity(make_store);
     contract_prune_expired(make_store);
+    contract_prune_expired_preserves_protected_static_and_non_pruned_targets(make_store);
     contract_mcp_sessions_round_trip(make_store);
     contract_session_epoch_and_activity_refresh(make_store);
 }
@@ -1378,6 +1379,200 @@ fn contract_prune_expired<S: BrokerStore>(make_store: fn() -> S) {
         .drain_unread(&sid("stale"), ts(60_200), RedeliveryPolicy::DISABLED)
         .unwrap();
     assert!(stale_msgs.is_empty());
+}
+
+fn contract_prune_expired_preserves_protected_static_and_non_pruned_targets<S: BrokerStore>(
+    make_store: fn() -> S,
+) {
+    let mut store = make_store();
+    let static_secret = sec("sec-static-bot");
+
+    store
+        .register(register_input(
+            "stale",
+            Harness::Codex,
+            "sec-stale",
+            1_000,
+            30,
+        ))
+        .unwrap();
+    store
+        .register(RegisterInput {
+            provided_secret: Some(static_secret.clone()),
+            generated_secret: static_secret.clone(),
+            static_identity: Some(StaticIdentityPolicy {
+                secret: static_secret,
+                allow_takeover: true,
+                dormant_seed: false,
+            }),
+            ..register_input("static-bot", Harness::ClaudeCode, "ignored", 1_000, 30)
+        })
+        .unwrap();
+    store
+        .register(RegisterInput {
+            vendor: ClientVendor::parse("static").unwrap(),
+            workspace: "/".to_owned(),
+            ..register_input("dormant-bot", Harness::Codex, "sec-dormant", 1_000, 30)
+        })
+        .unwrap();
+    store
+        .register(register_input(
+            "active",
+            Harness::OpenCode,
+            "sec-active",
+            50_000,
+            30,
+        ))
+        .unwrap();
+
+    // Enqueue pending, delivered, and revoked messages addressed to `stale`.
+    let to_stale_delivered = store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("stale"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "delivered to stale".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(1_100),
+        })
+        .unwrap()
+        .message;
+    store
+        .drain_unread(&sid("stale"), ts(1_200), RedeliveryPolicy::DISABLED)
+        .unwrap();
+    let to_stale_pending = store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("stale"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "pending to stale".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(50_100),
+        })
+        .unwrap()
+        .message;
+    let to_stale_revoked = store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("stale"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "revoked to stale".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(50_200),
+        })
+        .unwrap()
+        .message;
+    store
+        .revoke_message(&sid("active"), to_stale_revoked.id, ts(50_250))
+        .unwrap();
+
+    // Messages addressed to protected static, dormant static, and active targets must survive.
+    let from_stale_to_active = store
+        .send_message(SendMessageInput {
+            from_session: sid("stale"),
+            to_session: sid("active"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "from stale to active".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(1_500),
+        })
+        .unwrap()
+        .message;
+    let to_static = store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("static-bot"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "keep for static-bot".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(50_300),
+        })
+        .unwrap()
+        .message;
+    let to_dormant = store
+        .send_message(SendMessageInput {
+            from_session: sid("active"),
+            to_session: sid("dormant-bot"),
+            thread_id: None,
+            idempotency_key: None,
+            body: "keep for dormant-bot".to_owned(),
+            metadata: BTreeMap::new(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+            now: ts(50_400),
+        })
+        .unwrap()
+        .message;
+
+    // First prune removes only `stale` and all messages addressed to `stale`.
+    assert_eq!(store.prune_expired(ts(60_000), 30).unwrap(), 1);
+    assert!(store.get_session(&sid("stale")).unwrap().is_none());
+    assert!(store.get_session(&sid("static-bot")).unwrap().is_some());
+    assert!(store.get_session(&sid("dormant-bot")).unwrap().is_some());
+    assert!(store.get_session(&sid("active")).unwrap().is_some());
+
+    for pruned_id in [
+        to_stale_delivered.id,
+        to_stale_pending.id,
+        to_stale_revoked.id,
+    ] {
+        assert!(matches!(
+            store.get_message(&sid("active"), pruned_id),
+            Err(StorageError::Domain(DomainError::UnknownMessage { .. }))
+        ));
+    }
+
+    let active_history_ids: Vec<MessageId> = store
+        .list_messages(&MessageHistoryQuery::new(sid("active")))
+        .unwrap()
+        .into_iter()
+        .map(|msg| msg.id)
+        .collect();
+    assert_eq!(
+        active_history_ids,
+        vec![from_stale_to_active.id, to_static.id, to_dormant.id]
+    );
+
+    // Second prune expires `active` too, while both static identities and their messages survive.
+    assert_eq!(store.prune_expired(ts(120_000), 30).unwrap(), 1);
+    assert!(store.get_session(&sid("active")).unwrap().is_none());
+    assert!(store.get_session(&sid("static-bot")).unwrap().is_some());
+    assert!(store.get_session(&sid("dormant-bot")).unwrap().is_some());
+    assert_eq!(
+        store
+            .get_message(&sid("static-bot"), to_static.id)
+            .unwrap()
+            .body,
+        "keep for static-bot"
+    );
+    assert_eq!(
+        store
+            .get_message(&sid("dormant-bot"), to_dormant.id)
+            .unwrap()
+            .body,
+        "keep for dormant-bot"
+    );
 }
 
 fn contract_mcp_sessions_round_trip<S: BrokerStore>(make_store: fn() -> S) {

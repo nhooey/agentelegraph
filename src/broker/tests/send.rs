@@ -2540,3 +2540,395 @@ async fn send_handoff_handles_spurious_notifications_and_shared_timeout_fallback
     drop(wedged_guard_3);
     drop(wedged_guard_4);
 }
+
+#[derive(Debug)]
+struct RecordingWakeExecutor {
+    calls: std::sync::Arc<tokio::sync::Mutex<Vec<crate::broker::WakeRequest>>>,
+}
+
+impl RecordingWakeExecutor {
+    fn new() -> (
+        Self,
+        std::sync::Arc<tokio::sync::Mutex<Vec<crate::broker::WakeRequest>>>,
+    ) {
+        let calls = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                calls: std::sync::Arc::clone(&calls),
+            },
+            calls,
+        )
+    }
+}
+
+impl crate::broker::WakeExecutor for RecordingWakeExecutor {
+    fn execute(
+        &self,
+        request: crate::broker::WakeRequest,
+        _cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::broker::WakeExecutionOutcome> + Send>,
+    > {
+        let calls = std::sync::Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.lock().await.push(request);
+            crate::broker::WakeExecutionOutcome::Exited { code: Some(0) }
+        })
+    }
+}
+
+fn sample_local_arrival_message(
+    id: i64,
+    from: &str,
+    to: &str,
+    thread_id: Option<&str>,
+    now_ms: i64,
+) -> crate::core::MessageRecord {
+    crate::core::MessageRecord {
+        id: crate::core::MessageId::new(id).unwrap(),
+        from_session: SessionId::parse(from).unwrap(),
+        to_session: SessionId::parse(to).unwrap(),
+        thread_id: thread_id.map(str::to_owned),
+        idempotency_key: None,
+        body: "arrival payload".to_owned(),
+        metadata: std::collections::BTreeMap::new(),
+        status: crate::core::DeliveryStatus::Pending,
+        created_at: crate::core::TimestampMs::new(now_ms).unwrap(),
+        ack_state: crate::core::AckState::Unacked,
+        ack_updated_at_ms: None,
+        ack_note: None,
+        require_ack: false,
+        ack_timeout_seconds: None,
+        ack_deadline_at_ms: None,
+        delivery_attempts: 0,
+        ack_expired: false,
+        unread_alert_at: None,
+        unread_alert_sent_at: None,
+        ack_expiry_alert_sent_at: None,
+        unread_surfaced_at: None,
+        unread_resolved_notified_at: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_local_arrival_prefers_scoped_reply_waiter_over_general_waiter_and_push_channel() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use tokio::sync::mpsc;
+
+    use crate::broker::send::LocalArrivalContext;
+    use crate::broker::{
+        BrokerOptions, ManualClock, ResolvedStaticIdentity, ResolvedWakeConfig, WakeDispatchStatus,
+        WakeSkipReason,
+    };
+    use crate::channels::{PushDriver, PushDriverKind, PushOutcome};
+    use crate::core::{SessionSecret, TimestampMs};
+
+    let now = TimestampMs::new(10_000).unwrap();
+    let target = SessionId::parse("target").unwrap();
+    let sender = SessionId::parse("sender").unwrap();
+    let (executor, wake_calls) = RecordingWakeExecutor::new();
+    let static_identities = BTreeMap::from([(
+        target.clone(),
+        ResolvedStaticIdentity {
+            secret: SessionSecret::parse("target-static-secret").unwrap(),
+            secret_env: None,
+            allow_takeover: true,
+            description: None,
+            roles: BTreeSet::new(),
+            wake: Some(ResolvedWakeConfig {
+                command: vec!["/usr/bin/env".to_owned(), "target-bot".to_owned()],
+                cooldown_seconds: 30,
+                timeout_seconds: 60,
+                working_dir: None,
+            }),
+        },
+    )]);
+    let broker = BrokerService::with_options(
+        Box::new(InMemoryStore::new()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_clock(Arc::new(ManualClock::new(now)))
+        .with_static_identities(static_identities)
+        .with_wake_executor(Arc::new(executor)),
+    );
+
+    let general_guard = broker.hub.register_waiter(&target);
+    let reply_guard = broker
+        .hub
+        .register_reply_waiter(&target, &sender, Some("rpc-1"));
+    let (push_tx, mut push_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(target.clone(), PushDriver::LocalEventBridge(push_tx));
+
+    // 1. Matching reply wakes ONLY the scoped reply waiter, skipping general waiter, push channel, and wake.
+    let general_notified = general_guard.notifier().notified();
+    tokio::pin!(general_notified);
+    general_notified.as_mut().enable();
+
+    let reply_notified = reply_guard.notifier().notified();
+    tokio::pin!(reply_notified);
+    reply_notified.as_mut().enable();
+
+    let matching_msg = sample_local_arrival_message(1, "sender", "target", Some("rpc-1"), 10_000);
+    let outcome = broker
+        .notify_local_arrival(
+            &matching_msg,
+            LocalArrivalContext {
+                deduplicated: false,
+                had_matching_waiter: false,
+                recipient_last_seen_at: now,
+                recipient_exited_or_stale: false,
+                effective_ttl_seconds: 60,
+                now,
+            },
+        )
+        .await;
+
+    assert!(outcome.woke_reply_waiter);
+    assert!(!outcome.woke_general_waiter);
+    assert!(outcome.woke_waiter());
+    assert_eq!(outcome.push_outcome, PushOutcome::NoSubscriber);
+    assert!(!outcome.pushed_via_claude_channel());
+    assert!(outcome.has_listener);
+    assert_eq!(
+        outcome.wake_status,
+        Some(WakeDispatchStatus::Skipped(WakeSkipReason::ActiveListener))
+    );
+    assert_eq!(outcome.recipient_status, RecipientStatus::Listening);
+
+    tokio::time::timeout(Duration::from_millis(50), reply_notified)
+        .await
+        .expect("matching scoped reply waiter must wake");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut general_notified)
+            .await
+            .is_err(),
+        "general waiter must NOT wake when a scoped reply waiter claims the arrival"
+    );
+    assert!(
+        push_rx.try_recv().is_err(),
+        "push channel must NOT receive a push when a scoped reply waiter claims the arrival"
+    );
+
+    // 2. Non-matching thread falls back to waking the general waiter AND pushing to the push channel.
+    let reply_notified_2 = reply_guard.notifier().notified();
+    tokio::pin!(reply_notified_2);
+    reply_notified_2.as_mut().enable();
+
+    let other_msg =
+        sample_local_arrival_message(2, "sender", "target", Some("other-thread"), 10_100);
+    let fallback_outcome = broker
+        .notify_local_arrival(
+            &other_msg,
+            LocalArrivalContext {
+                deduplicated: false,
+                had_matching_waiter: false,
+                recipient_last_seen_at: now,
+                recipient_exited_or_stale: false,
+                effective_ttl_seconds: 60,
+                now,
+            },
+        )
+        .await;
+
+    assert!(!fallback_outcome.woke_reply_waiter);
+    assert!(fallback_outcome.woke_general_waiter);
+    assert!(fallback_outcome.woke_waiter());
+    assert_eq!(
+        fallback_outcome.push_outcome,
+        PushOutcome::Pushed(PushDriverKind::LocalEventBridge)
+    );
+    assert!(!fallback_outcome.pushed_via_claude_channel());
+    assert!(fallback_outcome.has_listener);
+    assert_eq!(
+        fallback_outcome.wake_status,
+        Some(WakeDispatchStatus::Skipped(WakeSkipReason::ActiveListener))
+    );
+    assert_eq!(
+        fallback_outcome.recipient_status,
+        RecipientStatus::Listening
+    );
+
+    tokio::time::timeout(Duration::from_millis(50), general_notified)
+        .await
+        .expect("general waiter must wake when scoped reply waiter does not match");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), reply_notified_2)
+            .await
+            .is_err(),
+        "non-matching scoped reply waiter must NOT wake"
+    );
+    let pushed = push_rx
+        .try_recv()
+        .expect("push channel must receive non-matching message");
+    assert_eq!(pushed.message.id, other_msg.id);
+
+    broker.drain_wake_tasks().await;
+    assert!(wake_calls.lock().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_local_arrival_deduplicated_suppresses_side_effects_and_triggers_wake_when_idle() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use tokio::sync::mpsc;
+
+    use crate::broker::send::LocalArrivalContext;
+    use crate::broker::{
+        BrokerOptions, ManualClock, ResolvedStaticIdentity, ResolvedWakeConfig, WakeDispatchStatus,
+    };
+    use crate::channels::{PushDriver, PushOutcome};
+    use crate::core::{SessionSecret, TimestampMs};
+
+    let now = TimestampMs::new(20_000).unwrap();
+    let target = SessionId::parse("worker").unwrap();
+    let sender = SessionId::parse("coord").unwrap();
+    let (executor, wake_calls) = RecordingWakeExecutor::new();
+    let static_identities = BTreeMap::from([(
+        target.clone(),
+        ResolvedStaticIdentity {
+            secret: SessionSecret::parse("worker-static-secret").unwrap(),
+            secret_env: None,
+            allow_takeover: true,
+            description: None,
+            roles: BTreeSet::new(),
+            wake: Some(ResolvedWakeConfig {
+                command: vec!["/usr/bin/env".to_owned(), "worker-bot".to_owned()],
+                cooldown_seconds: 30,
+                timeout_seconds: 60,
+                working_dir: None,
+            }),
+        },
+    )]);
+    let broker = BrokerService::with_options(
+        Box::new(InMemoryStore::new()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 60,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_clock(Arc::new(ManualClock::new(now)))
+        .with_static_identities(static_identities)
+        .with_wake_executor(Arc::new(executor)),
+    );
+
+    let msg = sample_local_arrival_message(10, "coord", "worker", Some("T1"), 20_000);
+
+    // 1. Deduplicated arrival with active waiter + push channel fires zero wakeups/pushes/wakes
+    //    while still reporting live Listening status.
+    let reply_guard = broker
+        .hub
+        .register_reply_waiter(&target, &sender, Some("T1"));
+    let (push_tx, mut push_rx) = mpsc::channel(4);
+    broker
+        .push_channels()
+        .register(target.clone(), PushDriver::LocalEventBridge(push_tx));
+
+    {
+        let reply_notified = reply_guard.notifier().notified();
+        tokio::pin!(reply_notified);
+        reply_notified.as_mut().enable();
+
+        let dedup_listening = broker
+            .notify_local_arrival(
+                &msg,
+                LocalArrivalContext {
+                    deduplicated: true,
+                    had_matching_waiter: false,
+                    recipient_last_seen_at: now,
+                    recipient_exited_or_stale: false,
+                    effective_ttl_seconds: 60,
+                    now,
+                },
+            )
+            .await;
+        assert!(!dedup_listening.woke_waiter());
+        assert_eq!(dedup_listening.push_outcome, PushOutcome::NoSubscriber);
+        assert!(dedup_listening.has_listener);
+        assert_eq!(dedup_listening.wake_status, None);
+        assert_eq!(dedup_listening.recipient_status, RecipientStatus::Listening);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), reply_notified)
+                .await
+                .is_err()
+        );
+        assert!(push_rx.try_recv().is_err());
+    }
+
+    // 2. Without listeners, deduplicated arrival classifies Idle vs Stale (exited) without waking.
+    drop(reply_guard);
+    broker.push_channels().unregister(&target);
+
+    let dedup_idle = broker
+        .notify_local_arrival(
+            &msg,
+            LocalArrivalContext {
+                deduplicated: true,
+                had_matching_waiter: false,
+                recipient_last_seen_at: now,
+                recipient_exited_or_stale: false,
+                effective_ttl_seconds: 60,
+                now,
+            },
+        )
+        .await;
+    assert!(!dedup_idle.has_listener);
+    assert_eq!(dedup_idle.wake_status, None);
+    assert_eq!(dedup_idle.recipient_status, RecipientStatus::Idle);
+
+    let dedup_stale = broker
+        .notify_local_arrival(
+            &msg,
+            LocalArrivalContext {
+                deduplicated: true,
+                had_matching_waiter: false,
+                recipient_last_seen_at: now,
+                recipient_exited_or_stale: true,
+                effective_ttl_seconds: 60,
+                now,
+            },
+        )
+        .await;
+    assert!(!dedup_stale.has_listener);
+    assert_eq!(dedup_stale.wake_status, None);
+    assert_eq!(dedup_stale.recipient_status, RecipientStatus::Stale);
+    broker.drain_wake_tasks().await;
+    assert!(wake_calls.lock().await.is_empty());
+
+    // 3. Fresh arrival to idle exited static identity triggers wake_command and reports Stale.
+    let fresh_stale = broker
+        .notify_local_arrival(
+            &msg,
+            LocalArrivalContext {
+                deduplicated: false,
+                had_matching_waiter: false,
+                recipient_last_seen_at: now,
+                recipient_exited_or_stale: true,
+                effective_ttl_seconds: 60,
+                now,
+            },
+        )
+        .await;
+    assert!(!fresh_stale.woke_waiter());
+    assert!(!fresh_stale.has_listener);
+    assert_eq!(fresh_stale.wake_status, Some(WakeDispatchStatus::Triggered));
+    assert_eq!(fresh_stale.recipient_status, RecipientStatus::Stale);
+    broker.drain_wake_tasks().await;
+    let recorded = wake_calls.lock().await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].session_id, target);
+    assert_eq!(recorded[0].message_id, msg.id);
+}

@@ -1,9 +1,10 @@
 //! Session registration, lookup, secret verification, listing, and expiry pruning SQL.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use sea_query::{Expr, ExprTrait, Query as SeaQuery, SqliteQueryBuilder};
+use sea_query::{Expr, ExprTrait, Iden, Query as SeaQuery, SqliteQueryBuilder};
 use sea_query_rusqlite::RusqliteBinder;
 
 use crate::core::{
@@ -16,6 +17,36 @@ use crate::storage::{StorageError, StoredRegistration};
 
 use super::SqliteStore;
 use super::query::schema::Sessions;
+
+/// Maximum number of session IDs bound per `IN (...)` delete statement during `prune_expired`,
+/// staying safely below SQLite's bind-parameter limit on every SQLite build.
+const PRUNE_IN_CHUNK_SIZE: usize = 500;
+
+/// Minimal `sea-query` table/column identifier for explicit `messages` cleanup in `prune_expired`.
+#[derive(Debug, Clone, Copy)]
+enum MessagesTarget {
+    Table,
+    ToSession,
+}
+
+impl MessagesTarget {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "messages",
+            Self::ToSession => "to_session",
+        }
+    }
+}
+
+impl Iden for MessagesTarget {
+    fn quoted(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.as_str())
+    }
+
+    fn unquoted(&self) -> &str {
+        self.as_str()
+    }
+}
 
 struct RawSessionRow {
     session_id: String,
@@ -403,25 +434,397 @@ impl SqliteStore {
         ttl_seconds: u64,
     ) -> Result<usize, StorageError> {
         let cutoff = now.saturating_sub_secs(ttl_seconds).as_i64();
-        let mut stmt = SeaQuery::delete();
-        stmt.from_table(Sessions::Table)
+        let protected: BTreeSet<&str> = self
+            .protected_sessions
+            .iter()
+            .map(SessionId::as_str)
+            .collect();
+        let (select_sql, select_values) = SeaQuery::select()
+            .column(Sessions::SessionId)
+            .from(Sessions::Table)
             .and_where(Expr::col(Sessions::LastSeenAtMs).lt(cutoff))
-            .and_where(Expr::col(Sessions::Vendor).ne("static"));
-        if !self.protected_sessions.is_empty() {
-            let protected: Vec<&str> = self
-                .protected_sessions
-                .iter()
-                .map(SessionId::as_str)
-                .collect();
-            stmt.and_where(Expr::col(Sessions::SessionId).is_not_in(protected));
-        }
-        let (sql, values) = stmt.build_rusqlite(SqliteQueryBuilder);
+            .and_where(Expr::col(Sessions::Vendor).ne("static"))
+            .build_rusqlite(SqliteQueryBuilder);
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx.execute(&sql, &*values.as_params())?;
+
+        let expired_ids: Vec<String> = {
+            let mut stmt = tx.prepare(&select_sql)?;
+            let rows =
+                stmt.query_map(&*select_values.as_params(), |row| row.get::<_, String>(0))?;
+            rows.filter_map(|row| match row {
+                Ok(id) if !protected.contains(id.as_str()) => Some(Ok(id)),
+                Ok(_) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        if expired_ids.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut removed = 0usize;
+        for chunk in expired_ids.chunks(PRUNE_IN_CHUNK_SIZE) {
+            let chunk_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+
+            let (delete_messages_sql, delete_messages_values) = SeaQuery::delete()
+                .from_table(MessagesTarget::Table)
+                .and_where(Expr::col(MessagesTarget::ToSession).is_in(chunk_refs.iter().copied()))
+                .build_rusqlite(SqliteQueryBuilder);
+            tx.execute(&delete_messages_sql, &*delete_messages_values.as_params())?;
+
+            let (delete_sessions_sql, delete_sessions_values) = SeaQuery::delete()
+                .from_table(Sessions::Table)
+                .and_where(Expr::col(Sessions::SessionId).is_in(chunk_refs))
+                .build_rusqlite(SqliteQueryBuilder);
+            removed = removed.saturating_add(
+                tx.execute(&delete_sessions_sql, &*delete_sessions_values.as_params())?,
+            );
+        }
+
         tx.commit()?;
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::core::{Harness, RedeliveryPolicy, SendMessageInput, StaticIdentityPolicy};
+    use crate::storage::BrokerStore;
+
+    fn sid(raw: &str) -> SessionId {
+        SessionId::parse(raw).unwrap()
+    }
+
+    fn ts(ms: i64) -> TimestampMs {
+        TimestampMs::new(ms).unwrap()
+    }
+
+    fn sec(raw: &str) -> SessionSecret {
+        SessionSecret::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn prune_expired_sql_deletes_without_fk_cascade_and_keeps_unregistered_targets() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let static_secret = sec("sec-static");
+
+        store
+            .register(RegisterInput {
+                session_id: sid("stale"),
+                vendor: ClientVendor::Known(Harness::Codex),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-stale"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("static-protected"),
+                vendor: ClientVendor::Known(Harness::ClaudeCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: Some(static_secret.clone()),
+                generated_secret: static_secret.clone(),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: Some(StaticIdentityPolicy {
+                    secret: static_secret,
+                    allow_takeover: true,
+                    dormant_seed: false,
+                }),
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("dormant-static"),
+                vendor: ClientVendor::parse("static").unwrap(),
+                workspace: "/".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::OnDemand,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-dormant"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(1_000),
+            })
+            .unwrap();
+        store
+            .register(RegisterInput {
+                session_id: sid("active"),
+                vendor: ClientVendor::Known(Harness::OpenCode),
+                workspace: "/repo".to_owned(),
+                description: None,
+                conversation_id: None,
+                metadata: BTreeMap::new(),
+                supports_claude_channel: false,
+                mode: RegisterMode::Listen,
+                caller_already_bound: false,
+                provided_secret: None,
+                generated_secret: sec("sec-active"),
+                has_active_listener: false,
+                session_ttl_seconds: 30,
+                static_identity: None,
+                now: ts(50_000),
+            })
+            .unwrap();
+
+        let to_stale_pending = store
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("stale"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "pending to stale".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_100),
+            })
+            .unwrap()
+            .message;
+        let to_stale_revoked = store
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("stale"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "revoked to stale".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_200),
+            })
+            .unwrap()
+            .message;
+        store
+            .revoke_message(&sid("active"), to_stale_revoked.id, ts(50_250))
+            .unwrap();
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("stale"),
+                to_session: sid("active"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "from stale to active".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(1_500),
+            })
+            .unwrap();
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("static-protected"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "keep for static".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_300),
+            })
+            .unwrap();
+        store
+            .send_message(SendMessageInput {
+                from_session: sid("active"),
+                to_session: sid("dormant-static"),
+                thread_id: None,
+                idempotency_key: None,
+                body: "keep for dormant".to_owned(),
+                metadata: BTreeMap::new(),
+                require_ack: false,
+                ack_timeout_seconds: None,
+                unread_alert_at: None,
+                now: ts(50_400),
+            })
+            .unwrap();
+
+        // Disable SQLite foreign keys to prove `prune_expired_sql` deletes expired local session
+        // messages explicitly rather than relying on `ON DELETE CASCADE`, and to insert a row
+        // whose `to_session` is absent from `sessions` (simulating post-0017 remote outbound rows).
+        store
+            .conn
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (
+                    from_session, to_session, thread_id, body, metadata_json,
+                    delivery_state, created_at_ms
+                 ) VALUES ('active', 'remote-peer@node-2', NULL, 'remote outbound', '{}', 'pending', 50500)",
+                [],
+            )
+            .unwrap();
+
+        let removed = store.prune_expired(ts(60_000), 30).unwrap();
+        assert_eq!(removed, 1);
+
+        assert!(store.get_session(&sid("stale")).unwrap().is_none());
+        assert!(
+            store
+                .get_session(&sid("static-protected"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.get_session(&sid("dormant-static")).unwrap().is_some());
+        assert!(store.get_session(&sid("active")).unwrap().is_some());
+
+        // Messages to expired local session `stale` were explicitly deleted without FK cascade.
+        let stale_msg_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_session = 'stale'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stale_msg_count, 0,
+            "prune_expired_sql must explicitly delete messages for expired local sessions even with foreign_keys=OFF"
+        );
+        assert!(
+            store
+                .get_message(&sid("active"), to_stale_pending.id)
+                .is_err()
+        );
+        assert!(
+            store
+                .get_message(&sid("active"), to_stale_revoked.id)
+                .is_err()
+        );
+
+        // Messages to active, static, dormant-static, and non-session remote targets survive intact.
+        let remote_msg_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_session = 'remote-peer@node-2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remote_msg_count, 1,
+            "messages whose to_session is absent from local sessions must survive prune_expired"
+        );
+        assert_eq!(
+            store
+                .drain_unread(&sid("active"), ts(60_100), RedeliveryPolicy::DISABLED)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .drain_unread(
+                    &sid("static-protected"),
+                    ts(60_100),
+                    RedeliveryPolicy::DISABLED
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .drain_unread(
+                    &sid("dormant-static"),
+                    ts(60_100),
+                    RedeliveryPolicy::DISABLED
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn prune_expired_sql_chunks_large_expired_session_batches() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let total_expired = PRUNE_IN_CHUNK_SIZE + 17;
+
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "INSERT INTO sessions (
+                    session_id, vendor, workspace, description, conversation_id, metadata_json,
+                    supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, exited_at_ms,
+                    session_secret, session_epoch
+                 ) VALUES ('active', 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', 50000, 50000, NULL, 'sec-active', 1)",
+                [],
+            )
+            .unwrap();
+            for idx in 0..total_expired {
+                let id = format!("ephem-{idx:04}");
+                tx.execute(
+                    "INSERT INTO sessions (
+                        session_id, vendor, workspace, description, conversation_id, metadata_json,
+                        supports_claude_channel, mode, registered_at_ms, last_seen_at_ms, exited_at_ms,
+                        session_secret, session_epoch
+                     ) VALUES (?1, 'codex', '/repo', NULL, NULL, '{}', 0, 'listen', 1000, 1000, NULL, 'sec', 1)",
+                    params![id],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO messages (
+                        from_session, to_session, thread_id, body, metadata_json,
+                        delivery_state, created_at_ms
+                     ) VALUES ('active', ?1, NULL, 'chunked cleanup', '{}', 'pending', 1100)",
+                    params![id],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        store
+            .conn
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        let removed = store.prune_expired(ts(60_000), 30).unwrap();
+        assert_eq!(removed, total_expired);
+
+        let remaining_messages: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_messages, 0);
+        assert!(store.get_session(&sid("active")).unwrap().is_some());
     }
 }
