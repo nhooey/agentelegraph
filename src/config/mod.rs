@@ -28,15 +28,21 @@ use std::path::{Path, PathBuf};
 use cli_plugin_config::{EnvKeyCase, LoadSpec, NamedYaml};
 
 pub use model::{
-    AppConfig, ConfigError, ConfigParseError, ConfigWarning, DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS,
-    DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS, DEFAULT_WAKE_COOLDOWN_SECONDS, DEFAULT_WAKE_TIMEOUT_SECONDS,
-    DisplayConfig, EffectiveConfig, ExternalPluginConfig, FlagOverrides, HooksConfig, LaunchConfig,
-    LogLevel, LoggingConfig, MAX_WAKE_COOLDOWN_SECONDS, MAX_WAKE_TIMEOUT_SECONDS,
+    AppConfig, ConfigError, ConfigParseError, ConfigWarning, DEFAULT_FEDERATION_INITIAL_BACKOFF_MS,
+    DEFAULT_FEDERATION_MAX_BACKOFF_MS, DEFAULT_FEDERATION_MAX_CONCURRENT_PEERS,
+    DEFAULT_FEDERATION_RELAY_PULL_INTERVAL_SECONDS, DEFAULT_FEDERATION_REQUEST_TIMEOUT_MS,
+    DEFAULT_MULTIPLEXER_PLUGIN_TIMEOUT_MS, DEFAULT_STORAGE_PLUGIN_TIMEOUT_MS,
+    DEFAULT_WAKE_COOLDOWN_SECONDS, DEFAULT_WAKE_TIMEOUT_SECONDS, DisplayConfig, EffectiveConfig,
+    ExternalPluginConfig, FederationConfig, FederationMode, FederationPeerConfig, FlagOverrides,
+    HooksConfig, LaunchConfig, LogLevel, LoggingConfig, MAX_FEDERATION_BACKOFF_MS,
+    MAX_FEDERATION_CONCURRENT_PEERS, MAX_FEDERATION_RELAY_PULL_INTERVAL_SECONDS,
+    MAX_FEDERATION_REQUEST_TIMEOUT_MS, MAX_WAKE_COOLDOWN_SECONDS, MAX_WAKE_TIMEOUT_SECONDS,
     MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MessagesConfig, MultiplexerFallback,
-    MultiplexerPluginConfig, MultiplexerPluginDomainConfig, PluginsConfig, PolicyConfig,
-    PolicyGrant, ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig, RestartPolicy,
-    ServerConfig, SessionsConfig, SqliteBackendOptions, SqliteSynchronous, StartupMode,
-    StaticIdentityConfig, StorageBackendConfig, StorageConfig, StoragePluginDomainConfig,
+    MultiplexerPluginConfig, MultiplexerPluginDomainConfig, NodeConfig, PluginsConfig,
+    PolicyConfig, PolicyGrant, ProgrammaticRenderPolicy, PromptNamePolicy, ProxyConfig,
+    RestartPolicy, ServerConfig, SessionsConfig, SqliteBackendOptions, SqliteSynchronous,
+    StartupMode, StaticIdentityConfig, StorageBackendConfig, StorageConfig,
+    StoragePluginDomainConfig,
 };
 pub use schema::{SHIPPED_SCHEMA, render_schema_yaml};
 pub use secret_source::{
@@ -46,7 +52,10 @@ pub use secret_source::{
 
 use legacy::bridge_legacy_keys;
 use validate::validate_config;
-pub(crate) use validate::validate_identity_wake_fields;
+pub(crate) use validate::{
+    parse_peer_url, validate_federation_relay_alias, validate_federation_settings,
+    validate_identity_wake_fields,
+};
 
 /// Application name used for XDG config discovery and `AGENTELEGRAPH__*` env overrides.
 pub const APP_NAME: &str = "agentelegraph";

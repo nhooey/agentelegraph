@@ -6,7 +6,8 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use agentelegraph::broker::{
-    BrokerOptions, BrokerService, WakeEndpoint, resolve_static_identities,
+    BrokerOptions, BrokerService, WakeEndpoint, resolve_federation_config,
+    resolve_static_identities,
 };
 use agentelegraph::config::{
     AppConfig, FlagOverrides, StorageBackendConfig, load_from_environment,
@@ -103,6 +104,11 @@ async fn run_server(
     let static_identities =
         resolve_static_identities(&config.sessions.identities, home.as_deref())?;
     let static_identity_count = static_identities.len();
+    let federation = resolve_federation_config(&config.node, &config.federation, home.as_deref())?;
+    let federation_node = federation
+        .as_ref()
+        .map(|cfg| cfg.local_node.as_str().to_owned());
+    let federation_peers = federation.as_ref().map_or(0, |cfg| cfg.peers.len());
     let opened = open_configured_store(
         &config,
         home.as_deref(),
@@ -133,15 +139,17 @@ async fn run_server(
     })?;
     let local_addr = listener.local_addr()?;
 
-    let broker = BrokerService::with_options(
-        opened.store,
-        BrokerOptions::new(config.sessions.clone(), config.display.clone())
-            .with_messages_config(config.messages.clone())
-            .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
-            .with_static_identities(static_identities)
-            .with_policy(config.policy.clone())
-            .with_wake_endpoint(WakeEndpoint::from_socket_addr(local_addr)),
-    );
+    let broker_options = BrokerOptions::new(config.sessions.clone(), config.display.clone())
+        .with_messages_config(config.messages.clone())
+        .with_antigravity_user_markdown_safe(antigravity_user_markdown_safe)
+        .with_static_identities(static_identities)
+        .with_policy(config.policy.clone())
+        .with_wake_endpoint(WakeEndpoint::from_socket_addr(local_addr));
+    let broker_options = match federation {
+        Some(resolved) => broker_options.with_federation(resolved),
+        None => broker_options,
+    };
+    let broker = BrokerService::with_options(opened.store, broker_options);
     tracing::info!(
         addr = %local_addr,
         mcp_path = %config.server.mcp_path,
@@ -150,6 +158,9 @@ async fn run_server(
         static_identities = static_identity_count,
         policy_enforce = config.policy.enforce,
         policy_grants = config.policy.grants.len(),
+        federation_mode = config.federation.mode.as_str(),
+        federation_node = federation_node.as_deref().unwrap_or("none"),
+        federation_peers,
         default_unread_alert_after_seconds = config.messages.default_unread_alert_after_seconds,
         unread_alert_poll_interval_ms = config.messages.unread_alert_poll_interval_ms,
         agy_version = agy_version.as_deref().unwrap_or("unknown"),

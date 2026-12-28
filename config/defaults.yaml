@@ -171,3 +171,25 @@ policy:
   enforce: false
   # Purely additive messaging grants connecting `from` selectors (`role:<name>` or session globs) to `to` selectors with optional `broadcast: true` capability.
   grants: []
+
+node:
+  # Optional DNS-label-compatible lowercase ASCII identifier for this broker node (`null` keeps single-host mode).
+  id: null
+
+federation:
+  # Store-and-forward federation operating mode (`disabled`, `peer`, or `relay`).
+  mode: disabled
+  # Configured remote peer definitions keyed by remote `node_id` (each with `url`, `secret_env` or `secret_file`, optional `via`, `trusted_relay`, and `relay_for_nodes`).
+  peers: {}
+  # Optional default relay peer alias from `federation.peers` used as fallback when a peer has no explicit `via`.
+  default_relay: null
+  # Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).
+  max_concurrent_peers: 8
+  # Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).
+  request_timeout_ms: 10000
+  # Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).
+  initial_backoff_ms: 500
+  # Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= initial_backoff_ms).
+  max_backoff_ms: 30000
+  # Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).
+  relay_pull_interval_seconds: 30

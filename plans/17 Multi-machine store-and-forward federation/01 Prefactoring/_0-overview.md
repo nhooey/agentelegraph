@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - shared-secret-source-and-http-auth-seams
   - typed-node-and-peer-addressing-seams

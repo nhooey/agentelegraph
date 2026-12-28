@@ -17,11 +17,13 @@ pub const SHIPPED_SCHEMA: &str = include_str!("../../config/schema.yaml");
 /// sparse user or system YAML override file.
 const SPARSE_OBJECT_DEFS: &[&str] = &[
     "DisplayFormat",
+    "FederationConfig",
     "HooksConfig",
     "LaunchConfig",
     "LoggingConfig",
     "MessagesConfig",
     "MultiplexerPluginDomainConfig",
+    "NodeConfig",
     "PluginsConfig",
     "ProxyConfig",
     "ServerConfig",
@@ -30,6 +32,9 @@ const SPARSE_OBJECT_DEFS: &[&str] = &[
     "StorageConfig",
     "StoragePluginDomainConfig",
 ];
+
+/// Object definitions requiring mutually exclusive `secret_env` or `secret_file` secret sources.
+const REQUIRED_SECRET_SOURCE_DEFS: &[&str] = &["FederationPeerConfig", "StaticIdentityConfig"];
 
 /// Tagged plugin union definitions that may be sparsely overridden in user YAML without
 /// repeating the `kind` or `command` discriminator from `defaults.yaml` or `--system-config`.
@@ -71,38 +76,37 @@ fn adapt_schema_for_sparse_user_config(root_obj: &mut serde_json::Map<String, Va
         }
     }
 
-    if let Some(identity_obj) = defs
-        .get_mut("StaticIdentityConfig")
-        .and_then(Value::as_object_mut)
-    {
-        identity_obj.insert(
-            "oneOf".to_owned(),
-            json!([
-                {
-                    "required": ["secret_env"],
-                    "properties": {
-                        "secret_env": {
-                            "type": "string",
-                            "minLength": 1
-                        },
-                        "secret_file": {
-                            "type": "null"
+    for &def_name in REQUIRED_SECRET_SOURCE_DEFS {
+        if let Some(def_obj) = defs.get_mut(def_name).and_then(Value::as_object_mut) {
+            def_obj.insert(
+                "oneOf".to_owned(),
+                json!([
+                    {
+                        "required": ["secret_env"],
+                        "properties": {
+                            "secret_env": {
+                                "type": "string",
+                                "minLength": 1
+                            },
+                            "secret_file": {
+                                "type": "null"
+                            }
+                        }
+                    },
+                    {
+                        "required": ["secret_file"],
+                        "properties": {
+                            "secret_file": {
+                                "type": "string",
+                                "minLength": 1
+                            },
+                            "secret_env": {
+                                "type": "null"
+                            }
                         }
                     }
-                },
-                {
-                    "required": ["secret_file"],
-                    "properties": {
-                        "secret_file": {
-                            "type": "string",
-                            "minLength": 1
-                        },
-                        "secret_env": {
-                            "type": "null"
-                        }
-                    }
-                }
-            ]),
-        );
+                ]),
+            );
+        }
     }
 }

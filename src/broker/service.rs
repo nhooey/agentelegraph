@@ -16,12 +16,13 @@ use crate::channels::{PushChannelRegistry, PushDriver, PushDriverKind};
 use crate::config::{MessagesConfig, PolicyConfig, SessionsConfig};
 use crate::core::{
     BROKER_SYSTEM_SESSION_ID, ClientVendor, DeliveryState, DisplayFormat, DomainError, Harness,
-    MAX_QUERY_LIMIT, MessageFilter, ProgrammaticRenderPolicy, Query, QueryResponse, QueryView,
-    RedeliveryPolicy, RoleBindings, SessionId, SummaryGroupBy,
+    MAX_QUERY_LIMIT, MessageFilter, NodeId, ProgrammaticRenderPolicy, Query, QueryResponse,
+    QueryView, RedeliveryPolicy, RoleBindings, SessionId, SummaryGroupBy,
 };
 use crate::storage::{BrokerStore, StorageError, StorageQueryContext, StoredMcpSession};
 
 use super::clock::Clock;
+use super::federation_config::ResolvedFederationConfig;
 use super::hub::WakeupHub;
 use super::identities::ResolvedStaticIdentity;
 use super::options::BrokerOptions;
@@ -98,6 +99,7 @@ pub struct BrokerService {
     pub(super) static_identities: Arc<BTreeMap<SessionId, ResolvedStaticIdentity>>,
     pub(super) identity_roles: Arc<RoleBindings>,
     pub(super) policy: Arc<PolicyConfig>,
+    pub(super) federation: Option<Arc<ResolvedFederationConfig>>,
     pub(super) display: DisplayFormat,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) antigravity_user_markdown_safe: bool,
@@ -182,6 +184,7 @@ impl BrokerService {
             antigravity_user_markdown_safe,
             static_identities,
             policy,
+            federation,
             wake_executor,
             wake_endpoint,
             shutdown_token,
@@ -194,6 +197,12 @@ impl BrokerService {
         let all_secret_env_vars: BTreeSet<String> = static_identities
             .values()
             .filter_map(|identity| identity.secret_env.clone())
+            .chain(
+                federation
+                    .iter()
+                    .flat_map(|cfg| cfg.peers.values())
+                    .filter_map(|peer| peer.secret_env.clone()),
+            )
             .collect();
         let store = Arc::new(Mutex::new(store));
         let hub = WakeupHub::new();
@@ -222,6 +231,7 @@ impl BrokerService {
             static_identities: Arc::new(static_identities),
             identity_roles: Arc::new(identity_roles),
             policy: Arc::new(policy),
+            federation: federation.map(Arc::new),
             display,
             clock,
             antigravity_user_markdown_safe,
@@ -283,6 +293,20 @@ impl BrokerService {
     /// Returns the effective [`PolicyConfig`] enforced on outbound sends.
     pub fn policy(&self) -> &PolicyConfig {
         &self.policy
+    }
+
+    /// Returns the startup-resolved federation configuration when federation is enabled,
+    /// or `None` in single-host mode (`federation.mode == disabled`).
+    #[must_use]
+    pub fn federation(&self) -> Option<&ResolvedFederationConfig> {
+        self.federation.as_deref()
+    }
+
+    /// Returns this broker's local [`NodeId`] when federation is enabled, or `None` in
+    /// single-host mode.
+    #[must_use]
+    pub fn local_node(&self) -> Option<&NodeId> {
+        self.federation.as_ref().map(|cfg| &cfg.local_node)
     }
 
     /// Returns the effective [`MessagesConfig`] governing acknowledgment leases and redelivery.

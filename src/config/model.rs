@@ -41,6 +41,170 @@ pub struct AppConfig {
     pub plugins: PluginsConfig,
     /// Messaging ACL and `to_filter` broadcast policy settings.
     pub policy: PolicyConfig,
+    /// Local node identity settings.
+    pub node: NodeConfig,
+    /// Multi-machine store-and-forward federation settings.
+    pub federation: FederationConfig,
+}
+
+/// Default maximum number of federation peers forwarded concurrently.
+pub const DEFAULT_FEDERATION_MAX_CONCURRENT_PEERS: usize = 8;
+
+/// Maximum allowed number of federation peers forwarded concurrently.
+pub const MAX_FEDERATION_CONCURRENT_PEERS: usize = 256;
+
+/// Default per-request HTTP timeout in milliseconds for outbound federation requests.
+pub const DEFAULT_FEDERATION_REQUEST_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum allowed per-request HTTP timeout in milliseconds for outbound federation requests (5 minutes).
+pub const MAX_FEDERATION_REQUEST_TIMEOUT_MS: u64 = 300_000;
+
+/// Default initial exponential backoff delay in milliseconds after a retryable peer delivery failure.
+pub const DEFAULT_FEDERATION_INITIAL_BACKOFF_MS: u64 = 500;
+
+/// Default maximum exponential backoff delay in milliseconds between retry attempts.
+pub const DEFAULT_FEDERATION_MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Maximum allowed exponential backoff delay in milliseconds for federation retries (1 hour).
+pub const MAX_FEDERATION_BACKOFF_MS: u64 = 3_600_000;
+
+/// Default periodic interval in seconds between outbound relay pull sweeps.
+pub const DEFAULT_FEDERATION_RELAY_PULL_INTERVAL_SECONDS: u64 = 30;
+
+/// Maximum allowed periodic interval in seconds between outbound relay pull sweeps (24 hours).
+pub const MAX_FEDERATION_RELAY_PULL_INTERVAL_SECONDS: u64 = 86_400;
+
+/// Local node identity configuration under `node`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Optional DNS-label-compatible lowercase ASCII identifier for this broker node (`1..=63` `[a-z0-9-]`, starting and ending with `[a-z0-9]`; `null` keeps single-host mode).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 63))]
+    pub id: Option<String>,
+}
+
+/// Operating mode for store-and-forward peer federation under `federation.mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FederationMode {
+    /// Disable federation completely; keep single-host behavior byte-identical.
+    #[default]
+    Disabled,
+    /// Operate as a federated peer node exchanging envelopes with configured peers and optional relays.
+    Peer,
+    /// Operate as a store-and-forward relay node holding and forwarding envelopes for configured peers.
+    Relay,
+}
+
+impl FederationMode {
+    /// Returns the lowercase configuration string representation of this federation mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Peer => "peer",
+            Self::Relay => "relay",
+        }
+    }
+
+    /// Returns `true` when federation is enabled (`peer` or `relay`).
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Peer | Self::Relay => true,
+        }
+    }
+}
+
+impl fmt::Display for FederationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Remote peer configuration entry under `federation.peers.<node_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FederationPeerConfig {
+    /// Base `http://` or `https://` endpoint URL of the remote peer broker (no embedded credentials, query, or fragment).
+    #[schemars(length(min = 1))]
+    pub url: String,
+    /// Environment variable name holding the per-peer shared bearer secret (mutually exclusive with `secret_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub secret_env: Option<String>,
+    /// Filesystem path to a file containing the per-peer shared bearer secret (mutually exclusive with `secret_env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
+    /// Optional relay peer alias from `federation.peers` used when direct delivery fails or is bypassed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 63))]
+    pub via: Option<String>,
+    /// Trusts this peer to relay envelopes originating from nodes listed in `relay_for_nodes`.
+    #[serde(default)]
+    pub trusted_relay: bool,
+    /// Allow-list of origin `node_id`s this `trusted_relay: true` peer is permitted to forward on behalf of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_for_nodes: Vec<String>,
+}
+
+impl FederationPeerConfig {
+    /// Validates and projects `secret_env` / `secret_file` into a required [`SecretSource`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SecretSourceValidationError`] when neither or both sources are configured or
+    /// when the configured environment variable name or file path is invalid.
+    pub fn secret_source(&self) -> Result<SecretSource, SecretSourceValidationError> {
+        SecretSource::from_required_pair(self.secret_env.as_deref(), self.secret_file.as_deref())
+    }
+}
+
+/// Multi-machine store-and-forward federation configuration under `federation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FederationConfig {
+    /// Store-and-forward federation operating mode (`disabled`, `peer`, or `relay`).
+    pub mode: FederationMode,
+    /// Configured remote peer definitions keyed by remote `node_id`.
+    #[serde(default)]
+    pub peers: BTreeMap<String, FederationPeerConfig>,
+    /// Optional default relay peer alias from `federation.peers` used as fallback when a peer has no explicit `via`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 63))]
+    pub default_relay: Option<String>,
+    /// Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).
+    #[schemars(range(min = 1, max = 256))]
+    pub max_concurrent_peers: usize,
+    /// Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).
+    #[schemars(range(min = 1, max = 300_000))]
+    pub request_timeout_ms: u64,
+    /// Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).
+    #[schemars(range(min = 1, max = 3_600_000))]
+    pub initial_backoff_ms: u64,
+    /// Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= `initial_backoff_ms`).
+    #[schemars(range(min = 1, max = 3_600_000))]
+    pub max_backoff_ms: u64,
+    /// Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).
+    #[schemars(range(min = 1, max = 86_400))]
+    pub relay_pull_interval_seconds: u64,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            mode: FederationMode::Disabled,
+            peers: BTreeMap::new(),
+            default_relay: None,
+            max_concurrent_peers: DEFAULT_FEDERATION_MAX_CONCURRENT_PEERS,
+            request_timeout_ms: DEFAULT_FEDERATION_REQUEST_TIMEOUT_MS,
+            initial_backoff_ms: DEFAULT_FEDERATION_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_FEDERATION_MAX_BACKOFF_MS,
+            relay_pull_interval_seconds: DEFAULT_FEDERATION_RELAY_PULL_INTERVAL_SECONDS,
+        }
+    }
 }
 
 /// Streamable HTTP MCP server listener configuration.
@@ -651,6 +815,8 @@ impl EffectiveConfig {
 pub enum ConfigParseError {
     #[error(transparent)]
     Addr(#[from] std::net::AddrParseError),
+    #[error(transparent)]
+    Url(#[from] url::ParseError),
 }
 
 /// Typed errors returned when loading or validating configuration.

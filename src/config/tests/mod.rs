@@ -39,6 +39,32 @@ fn shipped_defaults_parse_cleanly() {
     );
     assert!(!effective.config.policy.enforce);
     assert!(effective.config.policy.grants.is_empty());
+    assert_eq!(effective.config.node, NodeConfig::default());
+    assert_eq!(effective.config.node.id, None);
+    assert_eq!(effective.config.federation, FederationConfig::default());
+    assert_eq!(effective.config.federation.mode, FederationMode::Disabled);
+    assert!(effective.config.federation.peers.is_empty());
+    assert_eq!(effective.config.federation.default_relay, None);
+    assert_eq!(
+        effective.config.federation.max_concurrent_peers,
+        DEFAULT_FEDERATION_MAX_CONCURRENT_PEERS
+    );
+    assert_eq!(
+        effective.config.federation.request_timeout_ms,
+        DEFAULT_FEDERATION_REQUEST_TIMEOUT_MS
+    );
+    assert_eq!(
+        effective.config.federation.initial_backoff_ms,
+        DEFAULT_FEDERATION_INITIAL_BACKOFF_MS
+    );
+    assert_eq!(
+        effective.config.federation.max_backoff_ms,
+        DEFAULT_FEDERATION_MAX_BACKOFF_MS
+    );
+    assert_eq!(
+        effective.config.federation.relay_pull_interval_seconds,
+        DEFAULT_FEDERATION_RELAY_PULL_INTERVAL_SECONDS
+    );
     assert_eq!(effective.config.messages.default_ack_timeout_seconds, 60);
     assert!(!effective.config.messages.redeliver_on_ack_timeout);
     assert_eq!(effective.config.messages.max_delivery_attempts, 3);

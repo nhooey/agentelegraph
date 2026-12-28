@@ -5,6 +5,7 @@ mod alerts;
 mod auth;
 mod cancel;
 mod clock;
+mod federation_config;
 pub mod hub;
 mod identities;
 mod options;
@@ -21,6 +22,10 @@ mod tests;
 pub use alerts::{AlertSuppressionReason, DEFAULT_UNREAD_ALERT_BATCH_LIMIT};
 pub use auth::WaitAuthPlan;
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use federation_config::{
+    FederationResolutionError, ResolvedFederationConfig, ResolvedFederationPeer,
+    resolve_federation_config, resolve_federation_config_with,
+};
 pub use hub::{DeliveryGuard, WaiterGuard, WakeupHub};
 pub use identities::{
     ResolvedStaticIdentity, StaticIdentityResolutionError, resolve_static_identities,
