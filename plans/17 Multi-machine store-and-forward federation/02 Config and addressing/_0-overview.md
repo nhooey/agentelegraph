@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - node-identity-and-federation-config-schema
   - host-scoped-routing-and-destination-policy

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - migration-0017-outbox-and-envelope-parity
   - host-scoped-routing-and-destination-policy

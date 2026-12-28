@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - node-identity-and-federation-config-schema
   - migration-0017-outbox-and-envelope-parity

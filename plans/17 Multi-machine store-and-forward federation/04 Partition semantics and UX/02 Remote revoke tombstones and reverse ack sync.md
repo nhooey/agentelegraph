@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - supervised-outbox-forwarder-and-relay-mode
   - partition-aware-query-awareness-and-alerts
