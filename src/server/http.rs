@@ -1137,6 +1137,7 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::ForbiddenMessageBodyScope { .. } => StatusCode::FORBIDDEN,
         DomainError::SessionNotBound => StatusCode::UNAUTHORIZED,
         DomainError::UnknownTargetSession { .. }
+        | DomainError::UnknownRemoteNode { .. }
         | DomainError::UnknownMessage { .. }
         | DomainError::UnknownOutboxEntry { .. } => StatusCode::NOT_FOUND,
         DomainError::MessageNotRevocable { .. }
@@ -1177,6 +1178,8 @@ fn message_domain_error_status(err: &DomainError, provided_secret: bool) -> Stat
         | DomainError::MissingMaxRecipients
         | DomainError::InvalidRecipientBounds { .. }
         | DomainError::RecipientCountGuardFailed { .. }
+        | DomainError::FederationDisabled { .. }
+        | DomainError::CrossNodeFilterUnsupported { .. }
         | DomainError::WaitReplyUnsupported { .. }
         | DomainError::InvalidQueryTimeBounds { .. }
         | DomainError::InvalidQueryAgeBounds { .. }

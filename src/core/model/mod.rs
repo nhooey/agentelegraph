@@ -59,7 +59,7 @@ pub use session::{
     RegistrationResolution, SessionRecord, StaticIdentityPolicy, authorize_registration,
     decide_registration, is_session_reclaimable, normalize_safe_metadata_value,
     resolve_registration, resolve_session_attributes, validate_conversation_id,
-    validate_session_metadata,
+    validate_local_session_id, validate_session_metadata,
 };
 
 /// Trims an optional text field, collapsing blank strings to `None`.
@@ -194,6 +194,15 @@ pub enum DomainError {
     },
     UnknownTargetSession {
         target: SessionId,
+    },
+    UnknownRemoteNode {
+        node: NodeId,
+    },
+    FederationDisabled {
+        node: NodeId,
+    },
+    CrossNodeFilterUnsupported {
+        pattern: String,
     },
     UnknownMessage {
         message_id: MessageId,
@@ -410,6 +419,24 @@ impl fmt::Display for DomainError {
                 write!(
                     f,
                     "target session \"{target}\" is not registered; call `list_sessions` to see active peers"
+                )
+            }
+            Self::UnknownRemoteNode { node } => {
+                write!(
+                    f,
+                    "remote node \"{node}\" is not configured in `federation.peers` and no fallback relay route is available"
+                )
+            }
+            Self::FederationDisabled { node } => {
+                write!(
+                    f,
+                    "cannot send to remote node \"{node}\" because federation is disabled; configure `node.id` and `federation.mode` with peer routing to enable cross-node sends"
+                )
+            }
+            Self::CrossNodeFilterUnsupported { pattern } => {
+                write!(
+                    f,
+                    "`to_filter.session_id` ({pattern:?}) cannot include '@' node qualifiers because `to_filter` is local-only in MVP; use explicit `to_session: \"session@node\"` direct sends for remote peers"
                 )
             }
             Self::UnknownMessage { message_id } => {

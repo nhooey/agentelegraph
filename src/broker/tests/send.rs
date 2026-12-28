@@ -2935,3 +2935,707 @@ async fn notify_local_arrival_deduplicated_suppresses_side_effects_and_triggers_
     assert_eq!(recorded[0].session_id, target);
     assert_eq!(recorded[0].message_id, msg.id);
 }
+
+#[tokio::test]
+async fn federated_send_routes_local_self_node_direct_peer_default_relay_and_rejects_unknown_node()
+{
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use url::Url;
+
+    use crate::broker::{
+        BrokerOptions, ManualClock, ResolvedFederationConfig, ResolvedFederationPeer,
+    };
+    use crate::config::FederationMode;
+    use crate::core::{
+        DeliveryStatus, FederationEnvelopeKind, FederationOutboxState, NodeId, SessionSecret,
+        TimestampMs,
+    };
+    use crate::storage::sqlite::SqliteStore;
+
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    let laptop3 = NodeId::parse("laptop-3").unwrap();
+    let relay = NodeId::parse("relay").unwrap();
+
+    let make_broker = |default_relay: Option<NodeId>| {
+        let mut peers = BTreeMap::from([(
+            laptop2.clone(),
+            ResolvedFederationPeer {
+                node_id: laptop2.clone(),
+                url: Url::parse("http://10.99.0.12:7337").unwrap(),
+                secret: SessionSecret::parse("laptop2-secret").unwrap(),
+                secret_env: None,
+                via: default_relay.clone(),
+                trusted_relay: false,
+                relay_for_nodes: BTreeSet::new(),
+            },
+        )]);
+        if let Some(ref relay_id) = default_relay {
+            peers.insert(
+                relay_id.clone(),
+                ResolvedFederationPeer {
+                    node_id: relay_id.clone(),
+                    url: Url::parse("http://10.99.0.10:7337").unwrap(),
+                    secret: SessionSecret::parse("relay-secret").unwrap(),
+                    secret_env: None,
+                    via: None,
+                    trusted_relay: true,
+                    relay_for_nodes: BTreeSet::from([laptop2.clone(), laptop3.clone()]),
+                },
+            );
+        }
+        let federation = ResolvedFederationConfig {
+            local_node: laptop1.clone(),
+            mode: FederationMode::Peer,
+            peers,
+            default_relay,
+            max_concurrent_peers: 4,
+            request_timeout_ms: 5_000,
+            initial_backoff_ms: 500,
+            max_backoff_ms: 30_000,
+            relay_pull_interval_seconds: 30,
+        };
+        let clock = Arc::new(ManualClock::new(
+            TimestampMs::new(1_700_000_000_000).unwrap(),
+        ));
+        BrokerService::with_options(
+            Box::new(SqliteStore::open_in_memory().unwrap()),
+            BrokerOptions::new(
+                SessionsConfig {
+                    ttl_seconds: 3_600,
+                    max_wait_seconds: 0,
+                    identities: BTreeMap::new(),
+                },
+                shipped_display_format(),
+            )
+            .with_clock(clock)
+            .with_timing_dir(None)
+            .with_federation(federation),
+        )
+    };
+
+    let broker = make_broker(Some(relay.clone()));
+    let hank = broker
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let agnes = broker
+        .register(
+            RegisterParams {
+                session_id: Some("agnes".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    // 1. Bare local send routes locally with zero outbox rows.
+    let bare = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes".to_owned()),
+                body: "bare local".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    let bare_msg = bare.message.unwrap();
+    assert_eq!(bare_msg.to_session.as_str(), "agnes");
+    assert_eq!(bare_msg.status, DeliveryStatus::Pending);
+    assert_eq!(bare.recipient_status, Some(RecipientStatus::Idle));
+
+    // 2. Self-node qualified `agnes@laptop-1` normalizes to local `agnes` and delivers locally.
+    let self_node = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("  agnes@laptop-1  ".to_owned()),
+                body: "self-node local".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    let self_msg = self_node.message.unwrap();
+    assert_eq!(self_msg.to_session.as_str(), "agnes");
+    assert_eq!(self_msg.status, DeliveryStatus::Pending);
+    assert_eq!(self_node.recipient_status, Some(RecipientStatus::Idle));
+
+    // Unregistered self-node session returns UnknownTargetSession (not UnknownRemoteNode).
+    let missing_self = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("ghost@laptop-1".to_owned()),
+                body: "missing local".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        missing_self,
+        BrokerError::UnknownTargetSession { ref target, .. } if target.as_str() == "ghost"
+    ));
+
+    // Confirm local inbox received both messages and outbox is still empty.
+    let (_, drained) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&agnes.session.binding()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained.data.messages.len(), 2);
+    {
+        let store = broker.store.lock().await;
+        assert!(store.list_outbox_entries(None, 10).unwrap().is_empty());
+    }
+
+    // 3. Direct peer send (`agnes@laptop-2`) persists QueuedForPeer + outbox with canonical payload_json.
+    let direct_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("  sync-thread  ".to_owned()),
+                body: "hello across machines".to_owned(),
+                metadata: BTreeMap::from([("priority".to_owned(), "high".to_owned())]),
+                require_ack: Some(true),
+                ack_timeout_seconds: Some(45),
+                notify_if_unread_after_seconds: Some(120),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(direct_resp.pushed_via_claude_channel, None);
+    assert_eq!(direct_resp.recipient_status, None);
+    assert_eq!(direct_resp.recipient_last_seen_at, None);
+    assert_eq!(direct_resp.recipient_warning, None);
+    assert!(!direct_resp.deduplicated);
+    let direct_msg = direct_resp.message.unwrap();
+    assert_eq!(direct_msg.from_session.as_str(), "hank");
+    assert_eq!(direct_msg.to_session.as_str(), "agnes@laptop-2");
+    assert_eq!(direct_msg.status, DeliveryStatus::QueuedForPeer);
+    assert!(direct_msg.require_ack);
+    assert_eq!(direct_msg.ack_timeout_seconds, Some(45));
+    assert_eq!(
+        direct_msg.unread_alert_at,
+        Some(TimestampMs::new(1_700_000_120_000).unwrap())
+    );
+    assert!(
+        direct_resp
+            .rendered
+            .as_deref()
+            .unwrap()
+            .contains("agnes@laptop-2")
+    );
+
+    // 4. Minimal direct send verifies null thread_id, empty metadata, and false require_ack in payload_json.
+    let minimal_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("   ".to_owned()),
+                body: "minimal".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(
+        minimal_resp.message.as_ref().unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+
+    // 5. Indirect remote peer (`ops@laptop-3`) routes via `default_relay` (`relay`).
+    let relayed_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("ops@laptop-3".to_owned()),
+                body: "via default relay".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    let relayed_msg = relayed_resp.message.unwrap();
+    assert_eq!(relayed_msg.to_session.as_str(), "ops@laptop-3");
+    assert_eq!(relayed_msg.status, DeliveryStatus::QueuedForPeer);
+
+    let outbox = {
+        let store = broker.store.lock().await;
+        store.list_outbox_entries(None, 10).unwrap()
+    };
+    assert_eq!(outbox.len(), 3);
+
+    // Entry 0: direct peer `laptop-2` with full canonical payload_json.
+    assert_eq!(outbox[0].envelope_kind, FederationEnvelopeKind::Message);
+    assert_eq!(outbox[0].origin_node, laptop1);
+    assert_eq!(outbox[0].target_node, laptop2);
+    assert_eq!(outbox[0].next_hop_node, laptop2);
+    assert_eq!(outbox[0].state, FederationOutboxState::Pending);
+    assert_eq!(outbox[0].local_message_id, Some(direct_msg.id));
+    assert_eq!(outbox[0].origin_message_id, Some(direct_msg.id));
+    let payload_0: serde_json::Value = serde_json::from_str(&outbox[0].payload_json).unwrap();
+    assert_eq!(
+        payload_0,
+        serde_json::json!({
+            "from_session": "hank",
+            "to_session": "agnes",
+            "thread_id": "sync-thread",
+            "body": "hello across machines",
+            "metadata": { "priority": "high" },
+            "require_ack": true,
+            "ack_timeout_seconds": 45
+        })
+    );
+
+    // Entry 1: minimal direct peer payload has explicit nulls and empty metadata object.
+    let payload_1: serde_json::Value = serde_json::from_str(&outbox[1].payload_json).unwrap();
+    assert_eq!(
+        payload_1,
+        serde_json::json!({
+            "from_session": "hank",
+            "to_session": "agnes",
+            "thread_id": null,
+            "body": "minimal",
+            "metadata": {},
+            "require_ack": false,
+            "ack_timeout_seconds": null
+        })
+    );
+
+    // Entry 2: routed via `default_relay` (`next_hop_node == relay`, `target_node == laptop-3`).
+    assert_eq!(outbox[2].target_node, laptop3);
+    assert_eq!(outbox[2].next_hop_node, relay);
+    let payload_2: serde_json::Value = serde_json::from_str(&outbox[2].payload_json).unwrap();
+    assert_eq!(payload_2["to_session"], "ops");
+
+    // 6. `to_filter` remains local-only and rejects `@` node qualifiers.
+    let filter_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("*@laptop-2".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                body: "no cross-node broadcast".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        filter_err,
+        BrokerError::Domain(DomainError::CrossNodeFilterUnsupported { ref pattern })
+            if pattern == "*@laptop-2"
+    ));
+
+    // 7. Broker without `default_relay` rejects unconfigured remote node with UnknownRemoteNode.
+    let no_relay_broker = make_broker(None);
+    let sender = no_relay_broker
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let unknown_err = no_relay_broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("ops@laptop-3".to_owned()),
+                body: "no route".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&sender.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unknown_err,
+        BrokerError::Domain(DomainError::UnknownRemoteNode { ref node }) if node == &laptop3
+    ));
+    let no_relay_outbox = {
+        let store = no_relay_broker.store.lock().await;
+        store.list_outbox_entries(None, 10).unwrap()
+    };
+    assert!(no_relay_outbox.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn federated_send_idempotency_and_cross_node_wait_reply_seconds() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use url::Url;
+
+    use crate::broker::send::LocalArrivalContext;
+    use crate::broker::{BrokerOptions, ResolvedFederationConfig, ResolvedFederationPeer};
+    use crate::config::FederationMode;
+    use crate::core::{
+        DeliveryStatus, EnvelopeId, IngestFederatedMessageInput, NodeId, SessionSecret, TimestampMs,
+    };
+    use crate::storage::StorageError;
+
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    let federation = ResolvedFederationConfig {
+        local_node: laptop1.clone(),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([(
+            laptop2.clone(),
+            ResolvedFederationPeer {
+                node_id: laptop2.clone(),
+                url: Url::parse("http://10.99.0.12:7337").unwrap(),
+                secret: SessionSecret::parse("laptop2-secret").unwrap(),
+                secret_env: None,
+                via: None,
+                trusted_relay: false,
+                relay_for_nodes: BTreeSet::new(),
+            },
+        )]),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 30,
+    };
+    let broker = BrokerService::with_options(
+        Box::new(InMemoryStore::new()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 3_600,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_timing_dir(None)
+        .with_federation(federation),
+    );
+
+    let hank = broker
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    // 1. Idempotent retry returns deduplicated=true with identical message ID and 1 outbox row.
+    let first = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("idem-thread".to_owned()),
+                idempotency_key: Some("fed-req-1".to_owned()),
+                body: "idempotent remote body".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(!first.deduplicated);
+    let first_id = first.message.as_ref().unwrap().id;
+
+    let retry = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("  idem-thread  ".to_owned()),
+                idempotency_key: Some("fed-req-1".to_owned()),
+                body: "idempotent remote body".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(retry.deduplicated);
+    assert_eq!(retry.message.as_ref().unwrap().id, first_id);
+
+    let conflict = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("idem-thread".to_owned()),
+                idempotency_key: Some("fed-req-1".to_owned()),
+                body: "conflicting body".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        BrokerError::Storage(StorageError::Domain(
+            DomainError::IdempotencyConflict { .. }
+        ))
+    ));
+
+    {
+        let store = broker.store.lock().await;
+        assert_eq!(store.list_outbox_entries(None, 10).unwrap().len(), 1);
+    }
+
+    // 2. Cross-node `wait_reply_seconds` registers scoped reply waiter on `agnes@laptop-2` and wakes on ingest.
+    let reply_broker = broker.clone();
+    let reply_laptop2 = laptop2.clone();
+    let ingester = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = reply_broker.clock().now_ms().unwrap();
+        let reply_record = {
+            let mut store = reply_broker.store.lock().await;
+            store
+                .ingest_federated_message(IngestFederatedMessageInput {
+                    origin_node: reply_laptop2,
+                    origin_message_id: None,
+                    envelope_id: EnvelopeId::generate_at(now).unwrap(),
+                    from_session: SessionId::parse("agnes@laptop-2").unwrap(),
+                    to_session: SessionId::parse("hank").unwrap(),
+                    thread_id: Some("rpc-1".to_owned()),
+                    body: "remote reply payload".to_owned(),
+                    metadata: BTreeMap::new(),
+                    require_ack: false,
+                    ack_timeout_seconds: None,
+                    now,
+                })
+                .unwrap()
+                .message
+        };
+        let _ = reply_broker
+            .notify_local_arrival(
+                &reply_record,
+                LocalArrivalContext {
+                    deduplicated: false,
+                    had_matching_waiter: true,
+                    recipient_last_seen_at: now,
+                    recipient_exited_or_stale: false,
+                    effective_ttl_seconds: 3_600,
+                    now,
+                },
+            )
+            .await;
+    });
+
+    let rpc_resp = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("rpc-1".to_owned()),
+                body: "ping remote".to_owned(),
+                wait_reply_seconds: Some(5),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    ingester.await.unwrap();
+    assert!(!rpc_resp.reply_timed_out);
+    assert_eq!(
+        rpc_resp.message.as_ref().unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+    let reply = rpc_resp.reply.expect("expected cross-node reply");
+    assert_eq!(reply.from_session.as_str(), "agnes@laptop-2");
+    assert_eq!(reply.body.as_deref(), Some("remote reply payload"));
+
+    // 3. Cross-node `wait_reply_seconds` timeout returns reply_timed_out=true cleanly.
+    let timed_out = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                thread_id: Some("rpc-timeout".to_owned()),
+                body: "nobody answers".to_owned(),
+                wait_reply_seconds: Some(1),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert!(timed_out.reply_timed_out);
+    assert!(timed_out.reply.is_none());
+    assert_eq!(
+        timed_out.message.as_ref().unwrap().status,
+        DeliveryStatus::QueuedForPeer
+    );
+    assert!(TimestampMs::new(1).is_ok());
+}
+
+#[tokio::test]
+async fn single_host_disabled_federation_rejects_remote_send_and_keeps_legacy_at_sessions() {
+    let broker = test_broker();
+    let hank = broker
+        .register(
+            RegisterParams {
+                session_id: Some("hank".to_owned()),
+                vendor: "codex".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+    let legacy = broker
+        .register(
+            RegisterParams {
+                session_id: Some("legacy@host".to_owned()),
+                vendor: "claude-code".to_owned(),
+                workspace: "/repo".to_owned(),
+                ..RegisterParams::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .data;
+
+    // 1. Registered local session literally named `legacy@host` stays 100% backward compatible.
+    let ok = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("legacy@host".to_owned()),
+                body: "still works in single-host mode".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(
+        ok.message.as_ref().unwrap().to_session.as_str(),
+        "legacy@host"
+    );
+
+    let (_, drained) = broker
+        .wait_for_message(
+            WaitForMessageParams {
+                timeout_seconds: Some(0),
+                ..WaitForMessageParams::default()
+            },
+            Some(&legacy.session.binding()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained.data.messages.len(), 1);
+
+    // 2. Unregistered remote `session@node` send returns FederationDisabled when federation is off.
+    let remote_err = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                body: "cannot send remotely while disabled".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        remote_err,
+        BrokerError::Domain(DomainError::FederationDisabled { ref node })
+            if node.as_str() == "laptop-2"
+    ));
+
+    // 3. Bare unregistered local session still returns UnknownTargetSession.
+    let local_missing = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("missing-local".to_owned()),
+                body: "missing".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        local_missing,
+        BrokerError::UnknownTargetSession { ref target, .. } if target.as_str() == "missing-local"
+    ));
+
+    // 4. `to_filter` with `@` fails cleanly even in single-host mode.
+    let filter_err = broker
+        .send_message(
+            SendMessageParams {
+                to_filter: Some(SessionFilter {
+                    session_id: Some("*@laptop-2".to_owned()),
+                    ..SessionFilter::default()
+                }),
+                max_recipients: Some(5),
+                body: "blocked".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&hank.session.binding()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        filter_err,
+        BrokerError::Domain(DomainError::CrossNodeFilterUnsupported { .. })
+    ));
+}

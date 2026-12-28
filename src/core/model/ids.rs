@@ -323,6 +323,26 @@ impl PeerAddress {
             Self::Remote { session, node } => Self::Remote { session, node },
         }
     }
+
+    /// Formats and validates the canonical host-qualified `"<session>@<node>"` [`SessionId`],
+    /// rejecting bare `session` values that already contain `'@'` or combined IDs exceeding
+    /// [`SessionId::MAX_LEN`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSessionId`] when `session` contains `'@'` or the combined
+    /// `"<session>@<node>"` fails [`SessionId::parse`].
+    pub fn qualified_session_id(
+        session: &SessionId,
+        node: &NodeId,
+    ) -> Result<SessionId, DomainError> {
+        if session.as_str().contains('@') {
+            return Err(DomainError::InvalidSessionId {
+                reason: "bare session ID must not contain '@' before host qualification".to_owned(),
+            });
+        }
+        SessionId::parse(&format!("{session}@{node}"))
+    }
 }
 
 impl fmt::Display for PeerAddress {

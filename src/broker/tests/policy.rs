@@ -470,3 +470,229 @@ async fn additive_role_and_glob_grants_enforce_direct_and_broadcast_atomically()
     assert_eq!(drain_inbox_count(&broker, &codex, &codex_secret).await, 1);
     assert_eq!(drain_inbox_count(&broker, &vault, &vault_secret).await, 0);
 }
+
+#[tokio::test]
+async fn federated_sender_and_destination_policy_enforcement_and_non_disclosure() {
+    use url::Url;
+
+    use crate::broker::{ResolvedFederationConfig, ResolvedFederationPeer};
+    use crate::config::FederationMode;
+    use crate::core::{DeliveryState, NodeId, RoleBindings, evaluate_federated_direct_send};
+
+    let laptop1 = NodeId::parse("laptop-1").unwrap();
+    let laptop2 = NodeId::parse("laptop-2").unwrap();
+    let rogue = NodeId::parse("rogue-9").unwrap();
+
+    let federation = ResolvedFederationConfig {
+        local_node: laptop1.clone(),
+        mode: FederationMode::Peer,
+        peers: BTreeMap::from([(
+            laptop2.clone(),
+            ResolvedFederationPeer {
+                node_id: laptop2.clone(),
+                url: Url::parse("http://10.99.0.12:7337").unwrap(),
+                secret: SessionSecret::parse("peer-secret").unwrap(),
+                secret_env: None,
+                via: None,
+                trusted_relay: false,
+                relay_for_nodes: BTreeSet::new(),
+            },
+        )]),
+        default_relay: None,
+        max_concurrent_peers: 4,
+        request_timeout_ms: 5_000,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 30_000,
+        relay_pull_interval_seconds: 30,
+    };
+
+    let static_identities = BTreeMap::from([
+        (
+            SessionId::parse("hank").unwrap(),
+            static_identity("hank-secret", &["coordinator"]),
+        ),
+        (
+            SessionId::parse("agnes").unwrap(),
+            static_identity("agnes-secret", &["worker"]),
+        ),
+        (
+            SessionId::parse("vault").unwrap(),
+            static_identity("vault-secret", &["secrets"]),
+        ),
+    ]);
+    let policy = PolicyConfig {
+        enforce: false,
+        grants: vec![
+            PolicyGrant {
+                from: vec!["role:coordinator".to_owned()],
+                to: vec!["role:worker".to_owned()],
+                broadcast: false,
+            },
+            PolicyGrant {
+                from: vec!["role:coordinator".to_owned()],
+                to: vec!["agnes@laptop-2".to_owned(), "ops-*@laptop-2".to_owned()],
+                broadcast: false,
+            },
+            PolicyGrant {
+                from: vec!["hank@laptop-1".to_owned()],
+                to: vec!["role:worker".to_owned()],
+                broadcast: false,
+            },
+            PolicyGrant {
+                from: vec!["*@laptop-2".to_owned()],
+                to: vec!["role:worker".to_owned()],
+                broadcast: false,
+            },
+        ],
+    };
+
+    let broker = BrokerService::with_options(
+        Box::new(InMemoryStore::new()),
+        BrokerOptions::new(
+            SessionsConfig {
+                ttl_seconds: 3_600,
+                max_wait_seconds: 0,
+                identities: BTreeMap::new(),
+            },
+            shipped_display_format(),
+        )
+        .with_timing_dir(None)
+        .with_static_identities(static_identities.clone())
+        .with_policy(policy.clone())
+        .with_federation(federation),
+    );
+
+    let (hank, _) = register_peer(&broker, "hank", Some("hank-secret")).await;
+    let (agnes, agnes_secret) = register_peer(&broker, "agnes", Some("agnes-secret")).await;
+    let (_vault, _) = register_peer(&broker, "vault", Some("vault-secret")).await;
+
+    // 1. Self-node `agnes@laptop-1` normalizes locally and matches `role:coordinator -> role:worker`.
+    let self_node = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-1".to_owned()),
+                body: "local self-node".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&hank)),
+        )
+        .await
+        .unwrap()
+        .data;
+    let self_msg = self_node.message.expect("self-node send returns message");
+    assert_eq!(self_msg.to_session.as_str(), "agnes");
+    assert_eq!(self_msg.status.state(), DeliveryState::Pending);
+    assert_eq!(drain_inbox_count(&broker, &agnes, &agnes_secret).await, 1);
+
+    // 2. Granted remote sends (`agnes@laptop-2` and `ops-7@laptop-2`) enqueue into outbox.
+    for remote_target in ["agnes@laptop-2", "ops-7@laptop-2"] {
+        let sent = broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some(remote_target.to_owned()),
+                    body: "hello remote".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&super::bound(&hank)),
+            )
+            .await
+            .unwrap()
+            .data;
+        let msg = sent.message.expect("remote send returns message");
+        assert_eq!(msg.to_session.as_str(), remote_target);
+        assert_eq!(msg.status.state(), DeliveryState::QueuedForPeer);
+    }
+
+    // 3. Denied remote sends (both configured peer target and unconfigured node) fail with
+    //    PolicyDenied BEFORE route lookup without disclosing targets or configured peers.
+    for denied_target in ["secret-bot@laptop-2", "ghost@unknown-node"] {
+        let err = broker
+            .send_message(
+                SendMessageParams {
+                    to_session: Some(denied_target.to_owned()),
+                    body: "forbidden remote".to_owned(),
+                    ..SendMessageParams::default()
+                },
+                Some(&super::bound(&hank)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BrokerError::Domain(DomainError::PolicyDenied { ref from_session, .. })
+                if from_session == &hank
+        ));
+        let msg = err.to_string();
+        assert!(!msg.contains("secret-bot"));
+        assert!(!msg.contains("ghost"));
+        assert!(!msg.contains("unknown-node"));
+        assert!(!msg.contains("laptop-2"));
+    }
+
+    // Worker (`agnes`) has no outbound grant to `laptop-2` and is denied.
+    let worker_err = broker
+        .send_message(
+            SendMessageParams {
+                to_session: Some("agnes@laptop-2".to_owned()),
+                body: "unauthorized worker send".to_owned(),
+                ..SendMessageParams::default()
+            },
+            Some(&super::bound(&agnes)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        worker_err,
+        BrokerError::Domain(DomainError::PolicyDenied { ref from_session, .. })
+            if from_session == &agnes
+    ));
+
+    // Only the 2 granted remote sends created outbox rows.
+    let outbox_rows = {
+        let store = broker.store.lock().await;
+        store.list_outbox_entries(None, 20).unwrap()
+    };
+    assert_eq!(outbox_rows.len(), 2);
+
+    // 4. Authoritative destination-side policy evaluation against the same role bindings.
+    let roles: RoleBindings = static_identities
+        .iter()
+        .map(|(id, identity)| (id.clone(), identity.roles.clone()))
+        .collect();
+    let vault_id = SessionId::parse("vault").unwrap();
+    let worker_remote = SessionId::parse("remote-worker").unwrap();
+
+    // `hank@laptop-1` and `*@laptop-2` -> local `role:worker` (`agnes`) succeed.
+    assert!(evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &agnes).is_ok());
+    assert!(
+        evaluate_federated_direct_send(&policy, &roles, &worker_remote, &laptop2, &agnes).is_ok()
+    );
+
+    // Remote `hank@rogue-9` does NOT inherit local `hank`'s `role:coordinator` binding.
+    let rogue_err =
+        evaluate_federated_direct_send(&policy, &roles, &hank, &rogue, &agnes).unwrap_err();
+    assert!(rogue_err.to_string().contains("hank@rogue-9"));
+    assert!(!rogue_err.to_string().contains("agnes"));
+
+    // Ungranted local target `vault` is denied without disclosing `vault`.
+    let vault_err =
+        evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &vault_id).unwrap_err();
+    assert!(vault_err.to_string().contains("hank@laptop-1"));
+    assert!(!vault_err.to_string().contains("vault"));
+
+    // Order-independence holds across reversed grants.
+    let mut reversed_grants = policy.grants.clone();
+    reversed_grants.reverse();
+    let reversed = PolicyConfig {
+        enforce: policy.enforce,
+        grants: reversed_grants,
+    };
+    assert_eq!(
+        evaluate_federated_direct_send(&policy, &roles, &hank, &laptop1, &agnes).is_ok(),
+        evaluate_federated_direct_send(&reversed, &roles, &hank, &laptop1, &agnes).is_ok()
+    );
+    assert_eq!(
+        evaluate_federated_direct_send(&policy, &roles, &hank, &rogue, &agnes).is_ok(),
+        evaluate_federated_direct_send(&reversed, &roles, &hank, &rogue, &agnes).is_ok()
+    );
+}
