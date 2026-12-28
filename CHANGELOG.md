@@ -3,6 +3,24 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **xAI Grok Build CLI adapter and plugin bundle:** Added Day-1 `grok` CLI support across `HarnessAdapter`, `agentelegraph setup --clients grok`, `agentelegraph launch grok`, ambient credential lookup, `wake_command` isolation, and opt-in live/multiplexer test runners, alongside a portable `agent-plugins.org` v1.1.0 plugin bundle (`plugins/grok/plugin.json` and `plugins/grok/mcp.json`) backed by an explicit `McpConfigSchema` enum (#256).
+- **Agents Window desktop setup target:** Added `agentelegraph setup --clients agents-window` (and alias `--clients grok-desktop`) to non-destructively merge `mcpServers.agentelegraph_broker` into `~/.cursor/mcp.json` in default `agentelegraph mcp-proxy` stdio mode or `--direct-http` Streamable HTTP mode while auto-detecting `~/.cursor/` and refusing `/nix/store` symlinks (#253).
+- **Closed-loop unread resolution tracking:** Added SQLite migration `0016_unread_surfaced_tracking.sql` (`unread_surfaced_at_ms`, `unread_resolved_notified_at_ms`, and partial index `idx_messages_pending_unread_resolutions`) to record pending outbound messages surfaced in `⏳ Unread outbound` footers or fired `⏳ ❯` unread-timeout alerts, atomically claim one-time `caller_awareness.resolved_outbound` closures (`✅ Read` with wait duration or `↩️ Revoked`) on the sender's next rendered broker command (including across broker restarts and in zero-echo `push-bridge` payloads), and keep read-only queries, timed-out waits, cancelled sends, hook registrations, and `mcp-proxy` reconnect rebinding non-consuming (#262).
+
+### Changed
+
+- **Bounded in-broker send handoff and immediate JSON awareness:** Added a `<= 50 ms` `WakeupHub` delivery handoff for single-recipient and `to_filter` sends so immediately drained messages return `state: "delivered"` with zero `pending_outbound`, kept structured `caller_awareness.pending_outbound` JSON immediate regardless of age, and raised the shipped `display.outbound_unread_min_age_seconds` default (`0 → 30`) so human terminal footers suppress `0s ago` noise (#260).
+- **Restructured README and vendor-grouped capabilities matrix:** Reorganized `README.md` and `docs/harnesses.md` around a unified vendor-grouped CLI, Desktop, and Cloud capabilities matrix (covering Antigravity, Claude, Codex, OpenCode, and xAI Grok/Agents Window/Grok Bot) with explicit idle-wakeup, Tailscale, and remote-HTTPS boundary guidance across `docs/networking.md` (#257).
+- **Data-driven setup, harness launch, credential, and lifecycle hook seams:** Refactored `agentelegraph setup` around a declarative desktop JSON client registry and `BTreeMap` config snapshot, generalized launch and credential dispatch onto `HarnessAdapter`, and extracted shared hook runtime, pre-registration, `PreToolUse` patching, and `PostToolUse` credential caching helpers into `src/hooks/lifecycle.rs` (#251, #252, #254).
+
+### Fixed
+
+- **Antigravity `hooks.json` top-level hook group naming:** Renamed the top-level group in `plugins/antigravity/hooks.json` from `"hooks"` to `"agentelegraph"` so `agy plugin validate --strict` passes without warnings while preserving all lifecycle events, matchers, commands, and timeouts (#258).
+
 ## [0.2.3] - 2026-12-28
 
 ### Changed
@@ -112,6 +130,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.3.0]: https://github.com/nhooey/agentelegraph/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/nhooey/agentelegraph/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/nhooey/agentelegraph/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/nhooey/agentelegraph/compare/v0.2.0...v0.2.1
