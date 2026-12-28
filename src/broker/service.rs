@@ -346,7 +346,8 @@ impl BrokerService {
     }
 
     /// Returns the shared [`Notify`] handle signalled whenever a new entry is written to
-    /// `federation_outbox` (such as relay custody ingests) so outbound forwarders wake promptly.
+    /// `federation_outbox` (such as outbound federated sends and relay custody ingests) so
+    /// outbound forwarders wake promptly.
     #[must_use]
     pub fn federation_outbox_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.federation_outbox_notify)

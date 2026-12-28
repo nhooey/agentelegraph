@@ -7,6 +7,7 @@ mod cancel;
 mod clock;
 mod federation;
 mod federation_config;
+mod federation_worker;
 pub mod hub;
 mod identities;
 mod options;
@@ -27,6 +28,10 @@ pub use federation::{FederationIngestError, FederationIngestOutcome};
 pub use federation_config::{
     FederationResolutionError, ResolvedFederationConfig, ResolvedFederationPeer,
     resolve_federation_config, resolve_federation_config_with,
+};
+pub use federation_worker::{
+    DEFAULT_OUTBOX_DISCOVERY_LIMIT, FederationForwarder, MAX_ENTRIES_PER_PEER_SWEEP,
+    MAX_RELAY_PULL_PAGES_PER_SWEEP,
 };
 pub use hub::{DeliveryGuard, WaiterGuard, WakeupHub};
 pub use identities::{

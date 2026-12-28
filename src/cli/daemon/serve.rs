@@ -15,8 +15,8 @@ use agentelegraph::config::{
 use agentelegraph::core::SessionId;
 use agentelegraph::hooks::antigravity::{detect_agy_version, is_user_markdown_safe};
 use agentelegraph::server::{
-    DEFAULT_SSE_KEEP_ALIVE, resolve_admin_token, serve_with_background_tasks,
-    unread_alert_sweeper_task,
+    DEFAULT_SSE_KEEP_ALIVE, federation_forwarder_task, resolve_admin_token,
+    serve_with_background_tasks, unread_alert_sweeper_task,
 };
 use agentelegraph::storage::BrokerStore;
 use agentelegraph::storage::sqlite::SqliteStore;
@@ -168,7 +168,10 @@ async fn run_server(
         "agentelegraph broker listening"
     );
 
-    let background_tasks = vec![unread_alert_sweeper_task(&broker)];
+    let mut background_tasks = vec![unread_alert_sweeper_task(&broker)];
+    if broker.federation().is_some() {
+        background_tasks.push(federation_forwarder_task(&broker));
+    }
     serve_with_background_tasks(
         listener,
         broker,
