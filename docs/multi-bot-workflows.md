@@ -89,7 +89,7 @@ sessions:
 - **Idle-only dispatch and cold starts:** Arrivals are skipped whenever the target identity already has an active parked `wait` listener or an active Claude MCP Channel push subscriber.
   Direct `send` calls to a configured `sessions.identities.<id>` with `wake_command` work even on a cold start before that bot has ever registered (seeding a dormant `stale` row until it registers), while `to_filter` broadcasts match dormant or exited bots only when the filter explicitly includes `status: ["stale"]`.
 - **Single-flight, cooldown, and deferred follow-up:** At most one wake process runs per identity at a time; arrivals during an in-flight wake or within `wake_cooldown_seconds` coalesce into a single deferred follow-up check so unread messages are never stranded, and hung processes (plus their Unix process group) are terminated after `wake_timeout_seconds` or on broker shutdown.
-- **Anti-loop suppression:** Synthetic broker alerts (`from_session: "agentelegraph"` or metadata containing `agentelegraph.kind`) and deduplicated idempotent retries never trigger `wake_command`.
+- **Anti-loop suppression:** Synthetic broker alerts (`from_session: "_broker"` or metadata containing `agentelegraph.kind`) and deduplicated idempotent retries never trigger `wake_command`.
 
 ### Fetching conversation history
 

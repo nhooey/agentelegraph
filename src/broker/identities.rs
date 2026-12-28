@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{StaticIdentityConfig, validate_identity_wake_fields};
 use crate::core::{
-    DomainError, SessionId, SessionSecret, StaticIdentityPolicy, normalize_optional_text,
-    validate_role_name,
+    BROKER_SYSTEM_SESSION_ID, DomainError, SessionId, SessionSecret, StaticIdentityPolicy,
+    normalize_optional_text, validate_role_name,
 };
 
 use super::wake::ResolvedWakeConfig;
@@ -159,6 +159,14 @@ fn parse_identity_key(raw_id: &str) -> Result<SessionId, StaticIdentityResolutio
         return Err(StaticIdentityResolutionError::InvalidSessionId {
             session_id: raw_id.to_owned(),
             reason: "session_id key must not have leading or trailing whitespace".to_owned(),
+        });
+    }
+    if parsed.as_str() == BROKER_SYSTEM_SESSION_ID {
+        return Err(StaticIdentityResolutionError::InvalidSessionId {
+            session_id: raw_id.to_owned(),
+            reason: format!(
+                "session ID \"{BROKER_SYSTEM_SESSION_ID}\" is reserved for broker system notifications"
+            ),
         });
     }
     Ok(parsed)

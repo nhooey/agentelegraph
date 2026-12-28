@@ -2085,7 +2085,7 @@ async fn alert_sweep_rolls_back_atomically_and_skips_wakeups_on_mid_batch_storag
         conn.execute_batch(
             "CREATE TRIGGER fail_second_alert
              BEFORE INSERT ON messages
-             WHEN NEW.from_session = 'agentelegraph' AND NEW.thread_id IN ('u-fail', 'a-fail')
+             WHEN NEW.from_session = '_broker' AND NEW.thread_id IN ('u-fail', 'a-fail')
              BEGIN
                  SELECT RAISE(ABORT, 'injected broker alert failure');
              END;",

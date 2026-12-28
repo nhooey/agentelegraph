@@ -450,6 +450,38 @@ fn rejects_invalid_static_identity_keys_sources_and_inline_secret_fields() {
         ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities. hank "
     ));
 
+    // 2b. Reserved broker system session ID is rejected, while "agentelegraph" is accepted.
+    let reserved_id = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    _broker:\n      secret_env: BROKER_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        reserved_id,
+        ConfigError::InvalidValue { ref key, .. } if key == "sessions.identities._broker"
+    ));
+
+    let repo_named_id = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "sessions:\n  identities:\n    agentelegraph:\n      secret_env: REPO_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert!(
+        repo_named_id
+            .config
+            .sessions
+            .identities
+            .contains_key("agentelegraph")
+    );
+
     // 3. Neither secret_env nor secret_file set.
     let missing_source = load_config(
         Some((

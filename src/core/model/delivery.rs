@@ -562,7 +562,7 @@ pub fn compute_unread_alert_in_seconds(
 }
 
 /// System sender session identifier used on broker-originated synthetic notifications.
-pub const BROKER_SYSTEM_SESSION_ID: &str = "agentelegraph";
+pub const BROKER_SYSTEM_SESSION_ID: &str = "_broker";
 
 /// Metadata key tagging broker-originated synthetic notification records.
 pub const ALERT_META_KIND_KEY: &str = "agentelegraph.kind";

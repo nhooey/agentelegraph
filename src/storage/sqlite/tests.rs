@@ -1595,7 +1595,7 @@ fn sqlite_claim_and_enqueue_due_alerts_rolls_back_atomically_and_commits_in_one_
         .execute_batch(
             "CREATE TEMP TRIGGER fail_second_alert
              BEFORE INSERT ON messages
-             WHEN NEW.from_session = 'agentelegraph' AND NEW.thread_id IN ('u2', 'a2')
+             WHEN NEW.from_session = '_broker' AND NEW.thread_id IN ('u2', 'a2')
              BEGIN
                  SELECT RAISE(ABORT, 'injected alert insert failure');
              END;",
@@ -1663,7 +1663,7 @@ fn sqlite_claim_and_enqueue_due_alerts_rolls_back_atomically_and_commits_in_one_
     let synthetic_count: i64 = store
         .conn
         .query_row(
-            "SELECT COUNT(*) FROM messages WHERE from_session = 'agentelegraph'",
+            "SELECT COUNT(*) FROM messages WHERE from_session = '_broker'",
             [],
             |row| row.get(0),
         )

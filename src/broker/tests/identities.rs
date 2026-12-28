@@ -165,6 +165,63 @@ fn resolves_static_identity_wake_config_with_tilde_expansion_and_rejects_invalid
         StaticIdentityResolutionError::InvalidWakeConfig { ref session_id, .. }
             if session_id == "bad-bot"
     ));
+
+    // Reject reserved broker system session ID while allowing normal "agentelegraph" identity.
+    let reserved_id = BTreeMap::from([(
+        "_broker".to_owned(),
+        StaticIdentityConfig {
+            secret_env: Some("CODEX_SECRET".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+    )]);
+    let reserved_err = resolve_static_identities_with(
+        &reserved_id,
+        None,
+        env_reader(BTreeMap::from([(
+            "CODEX_SECRET".to_owned(),
+            "secret-value".to_owned(),
+        )])),
+        file_reader(BTreeMap::new()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        reserved_err,
+        StaticIdentityResolutionError::InvalidSessionId { ref session_id, .. }
+            if session_id == "_broker"
+    ));
+
+    let repo_id = BTreeMap::from([(
+        "agentelegraph".to_owned(),
+        StaticIdentityConfig {
+            secret_env: Some("CODEX_SECRET".to_owned()),
+            secret_file: None,
+            description: None,
+            allow_takeover: true,
+            roles: Vec::new(),
+            wake_command: Vec::new(),
+            wake_cooldown_seconds: 30,
+            wake_timeout_seconds: 300,
+            wake_working_dir: None,
+        },
+    )]);
+    let resolved_repo = resolve_static_identities_with(
+        &repo_id,
+        None,
+        env_reader(BTreeMap::from([(
+            "CODEX_SECRET".to_owned(),
+            "secret-value".to_owned(),
+        )])),
+        file_reader(BTreeMap::new()),
+    )
+    .unwrap();
+    assert!(resolved_repo.contains_key(&SessionId::parse("agentelegraph").unwrap()));
 }
 
 #[test]

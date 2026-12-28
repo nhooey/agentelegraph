@@ -673,7 +673,7 @@ fn format_bridge_payload_renders_unread_and_ack_timeout_alerts_when_rendered_is_
     let unread_wait = json!({
         "messages": [{
             "id": 91,
-            "from_session": "agentelegraph",
+            "from_session": "_broker",
             "thread_id": "deploy",
             "body": "Please review PR #42",
             "metadata": unread_meta,
@@ -710,7 +710,7 @@ fn format_bridge_payload_renders_unread_and_ack_timeout_alerts_when_rendered_is_
     let ack_wait = json!({
         "messages": [{
             "id": 92,
-            "from_session": "agentelegraph",
+            "from_session": "_broker",
             "thread_id": "release",
             "body": "Confirm rollout",
             "metadata": ack_meta,

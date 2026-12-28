@@ -139,7 +139,7 @@ pub fn extract_session_title_from_extra_args(
 
 /// Derives a fallback session name from the workspace directory basename.
 ///
-/// Avoids colliding with the reserved broker system session ID (`"agentelegraph"`).
+/// Avoids colliding with the reserved broker system session ID (`"_broker"`).
 pub fn default_session_name(workspace: &Path) -> String {
     let base = workspace
         .file_name()
@@ -328,7 +328,11 @@ mod tests {
         );
         assert_eq!(
             default_session_name(Path::new("/repos/agentelegraph")),
-            "agentelegraph-dev"
+            "agentelegraph"
+        );
+        assert_eq!(
+            default_session_name(Path::new("/repos/_broker")),
+            "_broker-dev"
         );
         assert_eq!(default_session_name(Path::new("/")), "session");
     }
