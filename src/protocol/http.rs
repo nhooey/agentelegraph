@@ -1,14 +1,18 @@
 //! Typed HTTP DTOs shared between the broker server and local HTTP clients.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AckStatus, DomainError, MessageRecord, SessionId};
+use crate::core::{
+    AckStatus, DomainError, EnvelopeId, FederationOutboxEntry, MessageId, MessageRecord, NodeId,
+    OutboxId, SessionId,
+};
 pub use crate::core::{
-    CallerAwareness, CommandEnvelope, MAX_MESSAGE_METADATA_ENTRIES, MAX_MESSAGE_METADATA_KEY_BYTES,
-    MAX_MESSAGE_METADATA_TOTAL_BYTES, MAX_MESSAGE_METADATA_VALUE_BYTES, Query, QueryResponse,
-    validate_message_metadata,
+    CallerAwareness, CommandEnvelope, FederationEnvelopeKind, MAX_MESSAGE_METADATA_ENTRIES,
+    MAX_MESSAGE_METADATA_KEY_BYTES, MAX_MESSAGE_METADATA_TOTAL_BYTES,
+    MAX_MESSAGE_METADATA_VALUE_BYTES, Query, QueryResponse, validate_message_metadata,
 };
 pub use crate::protocol::mcp::{
     AckMessageParams, AckMessageResponse, RegisterParams, RegisterResponse, RevokeMessageParams,
@@ -46,6 +50,16 @@ pub const HEADER_ADMIN_TOKEN: &str = "x-agentelegraph-admin-token";
 /// rebinding `query` / `register` JSON-RPC calls so the broker binds the session
 /// without consuming `resolved_outbound` or stamping `unread_surfaced_at`.
 pub const HEADER_INTERNAL_REBIND: &str = "x-agentelegraph-internal-rebind";
+
+/// HTTP header carrying the calling remote peer's [`NodeId`] on authenticated `/federation/*`
+/// requests (`X-Agentelegraph-Node-Id`).
+pub const HEADER_FEDERATION_NODE_ID: &str = "x-agentelegraph-node-id";
+
+/// Default batch size returned by `POST /federation/pull` when `limit` is omitted.
+pub const DEFAULT_FEDERATION_PULL_LIMIT: usize = 64;
+
+/// Maximum batch size returned by `POST /federation/pull`.
+pub const MAX_FEDERATION_PULL_LIMIT: usize = 256;
 
 /// Request payload for `POST /messages/{id}/status`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +285,216 @@ impl ApiErrorResponse {
             error: error.into(),
         }
     }
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Canonical wire and `federation_outbox.payload_json` payload for a federated `message` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationMessagePayload {
+    pub from_session: String,
+    pub to_session: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub require_ack: bool,
+    #[serde(default)]
+    pub ack_timeout_seconds: Option<u64>,
+}
+
+/// Decoded federation envelope payload partitioned by [`FederationEnvelopeKind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FederationEnvelopePayload {
+    Message(FederationMessagePayload),
+    DeliveryReceipt(serde_json::Value),
+    Ack(serde_json::Value),
+    Revoke(serde_json::Value),
+}
+
+/// Version-stable federation envelope exchanged over `POST /federation/ingest`
+/// and `POST /federation/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationEnvelope {
+    pub envelope_id: EnvelopeId,
+    pub origin_node: NodeId,
+    pub target_node: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_message_id: Option<MessageId>,
+    pub kind: FederationEnvelopeKind,
+    pub payload: serde_json::Value,
+}
+
+impl FederationEnvelope {
+    /// Constructs a `message` federation envelope from a typed [`FederationMessagePayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if serializing `payload` fails.
+    pub fn for_message(
+        envelope_id: EnvelopeId,
+        origin_node: NodeId,
+        target_node: NodeId,
+        origin_message_id: Option<MessageId>,
+        payload: &FederationMessagePayload,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            envelope_id,
+            origin_node,
+            target_node,
+            origin_message_id,
+            kind: FederationEnvelopeKind::Message,
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
+    /// Reconstructs a wire [`FederationEnvelope`] from a stored [`FederationOutboxEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if `entry.payload_json` is not valid JSON.
+    pub fn from_outbox_entry(entry: &FederationOutboxEntry) -> Result<Self, serde_json::Error> {
+        let payload: serde_json::Value = serde_json::from_str(&entry.payload_json)?;
+        Ok(Self {
+            envelope_id: entry.envelope_id.clone(),
+            origin_node: entry.origin_node.clone(),
+            target_node: entry.target_node.clone(),
+            origin_message_id: entry.origin_message_id,
+            kind: entry.envelope_kind,
+            payload,
+        })
+    }
+
+    /// Decodes `self.payload` according to `self.kind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` when a `message` payload does not match
+    /// [`FederationMessagePayload`].
+    pub fn decode_payload(&self) -> Result<FederationEnvelopePayload, serde_json::Error> {
+        match self.kind {
+            FederationEnvelopeKind::Message => {
+                serde_json::from_value::<FederationMessagePayload>(self.payload.clone())
+                    .map(FederationEnvelopePayload::Message)
+            }
+            FederationEnvelopeKind::DeliveryReceipt => Ok(
+                FederationEnvelopePayload::DeliveryReceipt(self.payload.clone()),
+            ),
+            FederationEnvelopeKind::Ack => Ok(FederationEnvelopePayload::Ack(self.payload.clone())),
+            FederationEnvelopeKind::Revoke => {
+                Ok(FederationEnvelopePayload::Revoke(self.payload.clone()))
+            }
+        }
+    }
+
+    /// Serializes `self.payload` into canonical compact JSON suitable for
+    /// `federation_outbox.payload_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` if serialization fails.
+    pub fn payload_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.payload)
+    }
+}
+
+/// Request payload for `POST /federation/ingest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestRequest {
+    pub envelope: FederationEnvelope,
+}
+
+impl From<FederationEnvelope> for IngestRequest {
+    fn from(envelope: FederationEnvelope) -> Self {
+        Self { envelope }
+    }
+}
+
+/// Response payload for `POST /federation/ingest` (`200 OK` for local destination ingest,
+/// `202 Accepted` for relay custody).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestResponse {
+    pub accepted: bool,
+    pub relayed: bool,
+    pub deduplicated: bool,
+    #[serde(default)]
+    pub remote_message_id: Option<MessageId>,
+}
+
+impl IngestResponse {
+    /// Builds a `200 OK` local destination ingest response.
+    #[must_use]
+    pub const fn accepted_local(remote_message_id: MessageId, deduplicated: bool) -> Self {
+        Self {
+            accepted: true,
+            relayed: false,
+            deduplicated,
+            remote_message_id: Some(remote_message_id),
+        }
+    }
+
+    /// Builds a `202 Accepted` relay custody response.
+    #[must_use]
+    pub const fn relayed(deduplicated: bool) -> Self {
+        Self {
+            accepted: true,
+            relayed: true,
+            deduplicated,
+            remote_message_id: None,
+        }
+    }
+}
+
+/// Request payload for `POST /federation/pull` on a relay node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<OutboxId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ack_outbox_ids: Vec<OutboxId>,
+}
+
+/// Single queued relay envelope returned by `POST /federation/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PulledEnvelope {
+    pub outbox_id: OutboxId,
+    pub envelope: FederationEnvelope,
+}
+
+/// Response payload for `POST /federation/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullResponse {
+    pub envelopes: Vec<PulledEnvelope>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub acked_count: usize,
+}
+
+/// Request payload for `POST /federation/pull/ack` on a relay node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullAckRequest {
+    pub outbox_ids: Vec<OutboxId>,
+}
+
+/// Response payload for `POST /federation/pull/ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullAckResponse {
+    pub acked_count: usize,
 }
 
 #[cfg(test)]
@@ -633,5 +857,141 @@ mod tests {
                 "missing redaction: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn federation_wire_dtos_round_trip_and_match_canonical_payload_json() {
+        use crate::core::TimestampMs;
+
+        let envelope_id =
+            EnvelopeId::from_timestamp_and_counter(TimestampMs::new(1_700_000_000_000).unwrap(), 1)
+                .unwrap();
+        let payload = FederationMessagePayload {
+            from_session: "hank".to_owned(),
+            to_session: "agnes".to_owned(),
+            thread_id: Some("deploy".to_owned()),
+            body: "Ship it".to_owned(),
+            metadata: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
+            require_ack: true,
+            ack_timeout_seconds: Some(120),
+        };
+        let payload_json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            payload_json,
+            serde_json::json!({
+                "from_session": "hank",
+                "to_session": "agnes",
+                "thread_id": "deploy",
+                "body": "Ship it",
+                "metadata": { "env": "prod" },
+                "require_ack": true,
+                "ack_timeout_seconds": 120
+            })
+        );
+
+        let minimal_payload: FederationMessagePayload = serde_json::from_value(serde_json::json!({
+            "from_session": "hank",
+            "to_session": "agnes",
+            "body": "Hello"
+        }))
+        .unwrap();
+        assert_eq!(minimal_payload.thread_id, None);
+        assert!(minimal_payload.metadata.is_empty());
+        assert!(!minimal_payload.require_ack);
+        assert_eq!(minimal_payload.ack_timeout_seconds, None);
+        assert_eq!(
+            serde_json::to_value(&minimal_payload).unwrap(),
+            serde_json::json!({
+                "from_session": "hank",
+                "to_session": "agnes",
+                "thread_id": null,
+                "body": "Hello",
+                "metadata": {},
+                "require_ack": false,
+                "ack_timeout_seconds": null
+            })
+        );
+
+        let envelope = FederationEnvelope::for_message(
+            envelope_id,
+            NodeId::parse("laptop-1").unwrap(),
+            NodeId::parse("laptop-2").unwrap(),
+            Some(MessageId::new(42).unwrap()),
+            &payload,
+        )
+        .unwrap();
+        let req = IngestRequest::from(envelope.clone());
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<IngestRequest>(req_json).unwrap(),
+            req
+        );
+        assert_eq!(
+            envelope.decode_payload().unwrap(),
+            FederationEnvelopePayload::Message(payload)
+        );
+
+        let local_resp = IngestResponse::accepted_local(MessageId::new(7).unwrap(), false);
+        assert_eq!(
+            serde_json::to_value(&local_resp).unwrap(),
+            serde_json::json!({
+                "accepted": true,
+                "relayed": false,
+                "deduplicated": false,
+                "remote_message_id": 7
+            })
+        );
+        let relay_resp = IngestResponse::relayed(true);
+        assert_eq!(
+            serde_json::to_value(&relay_resp).unwrap(),
+            serde_json::json!({
+                "accepted": true,
+                "relayed": true,
+                "deduplicated": true,
+                "remote_message_id": null
+            })
+        );
+
+        let pull_req: PullRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(pull_req, PullRequest::default());
+        let pull_resp = PullResponse {
+            envelopes: vec![PulledEnvelope {
+                outbox_id: OutboxId::new(3).unwrap(),
+                envelope,
+            }],
+            has_more: true,
+            acked_count: 0,
+        };
+        let pull_resp_json = serde_json::to_value(&pull_resp).unwrap();
+        assert!(pull_resp_json.get("acked_count").is_none());
+        assert_eq!(
+            serde_json::from_value::<PullResponse>(pull_resp_json).unwrap(),
+            pull_resp
+        );
+
+        let ack_req = PullAckRequest {
+            outbox_ids: vec![OutboxId::new(3).unwrap()],
+        };
+        let ack_json = serde_json::to_value(&ack_req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PullAckRequest>(ack_json).unwrap(),
+            ack_req
+        );
+        let ack_resp = PullAckResponse { acked_count: 1 };
+        assert_eq!(
+            serde_json::to_value(&ack_resp).unwrap(),
+            serde_json::json!({ "acked_count": 1 })
+        );
+
+        // Unknown fields on strict wire DTOs must be rejected.
+        assert!(
+            serde_json::from_value::<FederationMessagePayload>(serde_json::json!({
+                "from_session": "hank",
+                "to_session": "agnes",
+                "body": "Hello",
+                "extra": true
+            }))
+            .is_err()
+        );
     }
 }
