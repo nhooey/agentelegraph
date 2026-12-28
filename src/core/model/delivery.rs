@@ -659,6 +659,11 @@ pub const ALERT_META_ORIGINAL_MESSAGE_ID_KEY: &str = "agentelegraph.original_mes
 /// Metadata key recording the original recipient session ID whose message triggered an alert.
 pub const ALERT_META_ORIGINAL_TO_SESSION_KEY: &str = "agentelegraph.original_to_session";
 
+/// Metadata key recording the original message's [`DeliveryState`] when an unread alert fired
+/// (omitted for legacy/local `pending` alerts that carry `recipient_status`, always set for
+/// `queued_for_peer` and remote-target unread alerts).
+pub const ALERT_META_DELIVERY_STATE_KEY: &str = "agentelegraph.delivery_state";
+
 /// Metadata key recording the original recipient's live [`RecipientStatus`] when the alert fired.
 pub const ALERT_META_RECIPIENT_STATUS_KEY: &str = "agentelegraph.recipient_status";
 
@@ -673,7 +678,8 @@ pub const ALERT_META_ACK_STATE_KEY: &str = "agentelegraph.ack_state";
 pub struct UnreadTimeoutAlertMeta {
     pub original_message_id: MessageId,
     pub original_to_session: SessionId,
-    pub recipient_status: RecipientStatus,
+    pub delivery_state: DeliveryState,
+    pub recipient_status: Option<RecipientStatus>,
     pub waited_seconds: u64,
 }
 
@@ -681,7 +687,7 @@ impl UnreadTimeoutAlertMeta {
     /// Serializes this alert payload into canonical `BTreeMap<String, String>` message metadata.
     #[must_use]
     pub fn to_metadata(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+        let mut metadata = BTreeMap::from([
             (
                 ALERT_META_KIND_KEY.to_owned(),
                 ALERT_KIND_UNREAD_TIMEOUT.to_owned(),
@@ -695,14 +701,23 @@ impl UnreadTimeoutAlertMeta {
                 self.original_to_session.as_str().to_owned(),
             ),
             (
-                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
-                self.recipient_status.as_str().to_owned(),
-            ),
-            (
                 ALERT_META_WAITED_SECONDS_KEY.to_owned(),
                 self.waited_seconds.to_string(),
             ),
-        ])
+        ]);
+        if let Some(status) = self.recipient_status {
+            metadata.insert(
+                ALERT_META_RECIPIENT_STATUS_KEY.to_owned(),
+                status.as_str().to_owned(),
+            );
+        }
+        if self.delivery_state != DeliveryState::Pending || self.recipient_status.is_none() {
+            metadata.insert(
+                ALERT_META_DELIVERY_STATE_KEY.to_owned(),
+                self.delivery_state.as_str().to_owned(),
+            );
+        }
+        metadata
     }
 
     /// Parses structured unread-timeout alert metadata from a message's metadata map,
@@ -719,8 +734,18 @@ impl UnreadTimeoutAlertMeta {
             .and_then(|id| MessageId::new(id).ok())?;
         let original_to_session =
             SessionId::parse(metadata.get(ALERT_META_ORIGINAL_TO_SESSION_KEY)?.as_str()).ok()?;
-        let recipient_status =
-            RecipientStatus::parse(metadata.get(ALERT_META_RECIPIENT_STATUS_KEY)?.as_str()).ok()?;
+        let recipient_status = match metadata.get(ALERT_META_RECIPIENT_STATUS_KEY) {
+            Some(raw) => Some(RecipientStatus::parse(raw.as_str()).ok()?),
+            None => None,
+        };
+        let parsed_delivery_state = match metadata.get(ALERT_META_DELIVERY_STATE_KEY) {
+            Some(raw) => Some(DeliveryState::parse(raw.as_str()).ok()?),
+            None => None,
+        };
+        if recipient_status.is_none() && parsed_delivery_state.is_none() {
+            return None;
+        }
+        let delivery_state = parsed_delivery_state.unwrap_or(DeliveryState::Pending);
         let waited_seconds = metadata
             .get(ALERT_META_WAITED_SECONDS_KEY)?
             .parse::<u64>()
@@ -728,6 +753,7 @@ impl UnreadTimeoutAlertMeta {
         Some(Self {
             original_message_id,
             original_to_session,
+            delivery_state,
             recipient_status,
             waited_seconds,
         })

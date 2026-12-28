@@ -741,7 +741,8 @@ fn format_bridge_payload_renders_unread_and_ack_timeout_alerts_when_rendered_is_
     let unread_meta = UnreadTimeoutAlertMeta {
         original_message_id: MessageId::new(17).unwrap(),
         original_to_session: SessionId::parse("agy-desktop").unwrap(),
-        recipient_status: RecipientStatus::Idle,
+        delivery_state: agentelegraph::core::DeliveryState::Pending,
+        recipient_status: Some(RecipientStatus::Idle),
         waited_seconds: 45,
     }
     .to_metadata();

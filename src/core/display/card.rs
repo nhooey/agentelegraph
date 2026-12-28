@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::model::RegisterMode;
+use crate::core::model::{DeliveryState, RegisterMode};
 use crate::util::ansi::strip_ansi;
 
 use super::format::{
@@ -149,10 +149,35 @@ pub fn build_outbound_confirmation_card(
     id: i64,
     fmt: &DisplayFormat,
 ) -> DisplayCard {
+    build_outbound_confirmation_card_with_state(
+        prefix,
+        peer_session,
+        thread_id,
+        id,
+        DeliveryState::Pending,
+        fmt,
+    )
+}
+
+/// Builds a pure [`DisplayCard`] IR for a concise single-recipient outbound confirmation header
+/// carrying an explicit `(queued_for_peer)` suffix for partitioned/federated sends while leaving
+/// local single-host confirmation headers byte-identical.
+pub fn build_outbound_confirmation_card_with_state(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    state: DeliveryState,
+    fmt: &DisplayFormat,
+) -> DisplayCard {
+    let suffix = match state {
+        DeliveryState::QueuedForPeer => Some("(queued_for_peer)".to_owned()),
+        DeliveryState::Pending | DeliveryState::Delivered | DeliveryState::Revoked => None,
+    };
     DisplayCard {
         prefix: prefix.to_owned(),
         badges: message_header_badges(peer_session, thread_id, id, None, fmt),
-        suffix: None,
+        suffix,
         recipients: None,
         body_lines: Vec::new(),
         warnings: Vec::new(),
@@ -659,7 +684,37 @@ pub fn format_outbound_confirmation_with_style(
     fmt: &DisplayFormat,
     target: RenderTarget,
 ) -> String {
-    let card = build_outbound_confirmation_card(prefix, peer_session, thread_id, id, fmt);
+    format_outbound_confirmation_with_state(
+        prefix,
+        peer_session,
+        thread_id,
+        id,
+        DeliveryState::Pending,
+        fmt,
+        target,
+    )
+}
+
+/// Formats a concise single-recipient outbound delivery confirmation header with delivery-state
+/// awareness (rendering `(queued_for_peer)` for remote outbox sends and staying byte-identical for
+/// local sends).
+pub fn format_outbound_confirmation_with_state(
+    prefix: &str,
+    peer_session: &str,
+    thread_id: Option<&str>,
+    id: i64,
+    state: DeliveryState,
+    fmt: &DisplayFormat,
+    target: RenderTarget,
+) -> String {
+    let card = build_outbound_confirmation_card_with_state(
+        prefix,
+        peer_session,
+        thread_id,
+        id,
+        state,
+        fmt,
+    );
     render_card(
         &card,
         &CardRenderContext {

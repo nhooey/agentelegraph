@@ -3,17 +3,31 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::core::model::{MessageId, RecipientStatus, SessionId};
+use crate::core::model::{DeliveryState, MessageId, RecipientStatus, SessionId};
 
-/// Compact summary of one still-pending outbound message sent by the caller.
+const fn default_pending_delivery_state() -> DeliveryState {
+    DeliveryState::Pending
+}
+
+const fn is_pending_delivery_state(state: &DeliveryState) -> bool {
+    matches!(state, DeliveryState::Pending)
+}
+
+/// Compact summary of one still-pending or `queued_for_peer` outbound message sent by the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingOutboundSummary {
     pub message_id: MessageId,
     pub to_session: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(
+        default = "default_pending_delivery_state",
+        skip_serializing_if = "is_pending_delivery_state"
+    )]
+    pub delivery_state: DeliveryState,
     pub age_seconds: u64,
-    pub recipient_status: RecipientStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_status: Option<RecipientStatus>,
     /// Remaining seconds until an unread-timeout alert fires, omitted when no deadline is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_alert_in_seconds: Option<u64>,

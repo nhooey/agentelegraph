@@ -338,10 +338,18 @@ fn build_threads_table_ir(rows: &[ThreadSummaryRow]) -> QueryTableIr {
                 .map(|p| p.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let pending_tone = if row.pending_count > 0 {
-                CellTone::Warn
-            } else {
-                CellTone::Default
+            let (pending_text, pending_tone) = match (row.pending_count, row.queued_for_peer_count)
+            {
+                (pending, 0) => (
+                    pending.to_string(),
+                    if pending > 0 {
+                        CellTone::Warn
+                    } else {
+                        CellTone::Default
+                    },
+                ),
+                (0, queued) => (format!("{queued} queued"), CellTone::Warn),
+                (pending, queued) => (format!("{pending} (+{queued} queued)"), CellTone::Warn),
             };
             let (latest_text, latest_tone) = if row.ack_expired_count > 0 {
                 (
@@ -362,7 +370,7 @@ fn build_threads_table_ir(rows: &[ThreadSummaryRow]) -> QueryTableIr {
                 StyledCell::left(thread, CellTone::Default),
                 StyledCell::left(participants, CellTone::Session),
                 StyledCell::right(row.message_count.to_string(), CellTone::Default),
-                StyledCell::right(row.pending_count.to_string(), pending_tone),
+                StyledCell::right(pending_text, pending_tone),
                 StyledCell::left(latest_text, latest_tone),
                 StyledCell::right(format_duration_seconds(row.idle_seconds), CellTone::Default),
             ]

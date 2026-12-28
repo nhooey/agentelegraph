@@ -6,15 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::core::alerts::classify_live_session_status;
 use crate::core::filter::glob_match;
 use crate::core::model::{
-    AckState, DeliveryState, DomainError, MessageId, MessageRecord, RecipientStatus, SessionId,
-    SessionRecord, TimestampMs, classify_stored_recipient_status, elapsed_ms_since,
-    message_activity_at,
+    AckState, DeliveryState, DeliveryStatus, DomainError, MessageId, MessageRecord,
+    RecipientStatus, SessionId, SessionRecord, TimestampMs, classify_stored_recipient_status,
+    elapsed_ms_since, message_activity_at,
 };
 use crate::core::query::{
     CallerAwarenessOrder, CallerAwarenessRequest, MessageFilter, MessageQueryRow, Query,
     QueryResponse, QuerySort, QueryView, RawCallerAwareness, RawPendingOutbound, SessionQueryRow,
     SessionSelector, StorageQueryContext, SummaryBucket, SummaryGroupBy, ThreadSummaryRow,
-    age_cutoff_ms, max_age_cutoff_ms,
+    age_cutoff_ms, is_remote_recipient_session, is_remote_sender_session, max_age_cutoff_ms,
 };
 
 use super::BrokerState;
@@ -61,8 +61,10 @@ impl BrokerState {
             .messages
             .values()
             .filter(|msg| {
-                msg.status.is_pending()
-                    && msg.from_session == *request.session_id
+                matches!(
+                    msg.status,
+                    DeliveryStatus::QueuedForPeer | DeliveryStatus::Pending
+                ) && msg.from_session == *request.session_id
                     && min_age_cutoff.is_none_or(|cutoff| msg.created_at.as_i64() <= cutoff)
             })
             .collect();
@@ -90,16 +92,26 @@ impl BrokerState {
             .into_iter()
             .map(|msg| {
                 let recipient = self.sessions.get(&msg.to_session);
-                let recipient_status = classify_stored_recipient_status(
-                    recipient.map(|s| s.last_seen_at),
-                    recipient.and_then(|s| s.exited_at),
-                    request.now,
-                    request.session_ttl_seconds,
-                );
+                let delivery_state = msg.status.state();
+                let recipient_status = if is_remote_recipient_session(
+                    &msg.to_session,
+                    delivery_state,
+                    recipient.is_some(),
+                ) {
+                    None
+                } else {
+                    Some(classify_stored_recipient_status(
+                        recipient.map(|s| s.last_seen_at),
+                        recipient.and_then(|s| s.exited_at),
+                        request.now,
+                        request.session_ttl_seconds,
+                    ))
+                };
                 RawPendingOutbound {
                     message_id: msg.id,
                     to_session: msg.to_session.clone(),
                     thread_id: msg.thread_id.clone(),
+                    delivery_state,
                     created_at: msg.created_at,
                     age_seconds: elapsed_ms_since(request.now, msg.created_at) / 1_000,
                     recipient_status,
@@ -205,18 +217,8 @@ impl BrokerState {
             .messages
             .values()
             .filter_map(|msg| {
-                let sender_status = classify_live_session_status(
-                    self.sessions.get(&msg.from_session),
-                    ctx.active_listeners.contains(&msg.from_session),
-                    ctx.now,
-                    ttl_seconds,
-                );
-                let recipient_status = classify_live_session_status(
-                    self.sessions.get(&msg.to_session),
-                    ctx.active_listeners.contains(&msg.to_session),
-                    ctx.now,
-                    ttl_seconds,
-                );
+                let (sender_status, recipient_status) =
+                    self.classify_message_party_statuses(msg, ctx, ttl_seconds);
                 if !matches_message_filter(
                     msg,
                     sender_status,
@@ -232,8 +234,8 @@ impl BrokerState {
                 let row = MessageQueryRow::from_record(
                     msg,
                     ctx.now,
-                    Some(sender_status),
-                    Some(recipient_status),
+                    sender_status,
+                    recipient_status,
                     include_body,
                 );
                 Some((activity_at, row))
@@ -287,6 +289,7 @@ impl BrokerState {
         struct GroupAcc {
             participants: BTreeSet<SessionId>,
             message_count: usize,
+            queued_for_peer_count: usize,
             pending_count: usize,
             delivered_count: usize,
             revoked_count: usize,
@@ -304,18 +307,8 @@ impl BrokerState {
         let mut groups: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
 
         for msg in self.messages.values() {
-            let sender_status = classify_live_session_status(
-                self.sessions.get(&msg.from_session),
-                ctx.active_listeners.contains(&msg.from_session),
-                ctx.now,
-                ttl_seconds,
-            );
-            let recipient_status = classify_live_session_status(
-                self.sessions.get(&msg.to_session),
-                ctx.active_listeners.contains(&msg.to_session),
-                ctx.now,
-                ttl_seconds,
-            );
+            let (sender_status, recipient_status) =
+                self.classify_message_party_statuses(msg, ctx, ttl_seconds);
             if !matches_message_filter(msg, sender_status, recipient_status, filter, ctx, false) {
                 continue;
             }
@@ -342,6 +335,7 @@ impl BrokerState {
                 message_activity_at(msg.created_at, msg.status, msg.ack_updated_at_ms);
             let state = msg.status.state();
             let ack_expired = usize::from(msg.is_ack_expired(ctx.now));
+            let queued_for_peer = usize::from(state == DeliveryState::QueuedForPeer);
             let pending = usize::from(state == DeliveryState::Pending);
             let delivered = usize::from(state == DeliveryState::Delivered);
             let revoked = usize::from(state == DeliveryState::Revoked);
@@ -352,6 +346,8 @@ impl BrokerState {
                     acc.participants.insert(msg.from_session.clone());
                     acc.participants.insert(msg.to_session.clone());
                     acc.message_count = acc.message_count.saturating_add(1);
+                    acc.queued_for_peer_count =
+                        acc.queued_for_peer_count.saturating_add(queued_for_peer);
                     acc.pending_count = acc.pending_count.saturating_add(pending);
                     acc.delivered_count = acc.delivered_count.saturating_add(delivered);
                     acc.revoked_count = acc.revoked_count.saturating_add(revoked);
@@ -374,6 +370,7 @@ impl BrokerState {
                     GroupAcc {
                         participants,
                         message_count: 1,
+                        queued_for_peer_count: queued_for_peer,
                         pending_count: pending,
                         delivered_count: delivered,
                         revoked_count: revoked,
@@ -405,6 +402,7 @@ impl BrokerState {
                     thread_id,
                     participants: acc.participants.into_iter().collect(),
                     message_count: acc.message_count,
+                    queued_for_peer_count: acc.queued_for_peer_count,
                     pending_count: acc.pending_count,
                     delivered_count: acc.delivered_count,
                     revoked_count: acc.revoked_count,
@@ -505,26 +503,21 @@ impl BrokerState {
                 let default_filter = MessageFilter::default();
                 let filter = query.messages.as_ref().unwrap_or(&default_filter);
                 let ttl_seconds = effective_message_ttl_seconds(query, ctx);
-                let pending_only = matches!(
+                let unread_only = matches!(
                     group_by,
                     SummaryGroupBy::UnreadBySender | SummaryGroupBy::UnreadByRecipient
                 );
                 for msg in self.messages.values() {
-                    if pending_only && !msg.status.is_pending() {
+                    if unread_only
+                        && !matches!(
+                            msg.status,
+                            DeliveryStatus::QueuedForPeer | DeliveryStatus::Pending
+                        )
+                    {
                         continue;
                     }
-                    let sender_status = classify_live_session_status(
-                        self.sessions.get(&msg.from_session),
-                        ctx.active_listeners.contains(&msg.from_session),
-                        ctx.now,
-                        ttl_seconds,
-                    );
-                    let recipient_status = classify_live_session_status(
-                        self.sessions.get(&msg.to_session),
-                        ctx.active_listeners.contains(&msg.to_session),
-                        ctx.now,
-                        ttl_seconds,
-                    );
+                    let (sender_status, recipient_status) =
+                        self.classify_message_party_statuses(msg, ctx, ttl_seconds);
                     if !matches_message_filter(
                         msg,
                         sender_status,
@@ -565,6 +558,47 @@ impl BrokerState {
 
         buckets.truncate(query.effective_limit());
         buckets
+    }
+
+    fn classify_message_party_statuses(
+        &self,
+        msg: &MessageRecord,
+        ctx: &StorageQueryContext<'_>,
+        ttl_seconds: u64,
+    ) -> (Option<RecipientStatus>, Option<RecipientStatus>) {
+        let sender_session = self.sessions.get(&msg.from_session);
+        let sender_status = if is_remote_sender_session(
+            &msg.from_session,
+            msg.origin_node.is_some(),
+            sender_session.is_some(),
+        ) {
+            None
+        } else {
+            Some(classify_live_session_status(
+                sender_session,
+                ctx.active_listeners.contains(&msg.from_session),
+                ctx.now,
+                ttl_seconds,
+            ))
+        };
+
+        let recipient_session = self.sessions.get(&msg.to_session);
+        let recipient_status = if is_remote_recipient_session(
+            &msg.to_session,
+            msg.status.state(),
+            recipient_session.is_some(),
+        ) {
+            None
+        } else {
+            Some(classify_live_session_status(
+                recipient_session,
+                ctx.active_listeners.contains(&msg.to_session),
+                ctx.now,
+                ttl_seconds,
+            ))
+        };
+
+        (sender_status, recipient_status)
     }
 }
 
@@ -652,8 +686,8 @@ fn matches_session_selector(
 
 fn matches_message_filter(
     msg: &MessageRecord,
-    sender_status: RecipientStatus,
-    recipient_status: RecipientStatus,
+    sender_status: Option<RecipientStatus>,
+    recipient_status: Option<RecipientStatus>,
     filter: &MessageFilter,
     ctx: &StorageQueryContext<'_>,
     caller_scoped_body: bool,
@@ -751,11 +785,15 @@ fn matches_message_filter(
         return false;
     }
 
-    if !filter.sender_status.is_empty() && !filter.sender_status.contains(&sender_status) {
+    if !filter.sender_status.is_empty()
+        && !sender_status.is_some_and(|status| filter.sender_status.contains(&status))
+    {
         return false;
     }
 
-    if !filter.recipient_status.is_empty() && !filter.recipient_status.contains(&recipient_status) {
+    if !filter.recipient_status.is_empty()
+        && !recipient_status.is_some_and(|status| filter.recipient_status.contains(&status))
+    {
         return false;
     }
 

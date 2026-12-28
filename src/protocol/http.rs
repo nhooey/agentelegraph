@@ -772,8 +772,8 @@ mod tests {
     #[test]
     fn query_and_command_envelope_dtos_round_trip_json() {
         use crate::core::{
-            MessageFilter, MessageId, PendingOutboundSummary, QueryView, RecipientStatus,
-            SummaryBucket, SummaryGroupBy,
+            DeliveryState, MessageFilter, MessageId, PendingOutboundSummary, QueryView,
+            RecipientStatus, SummaryBucket, SummaryGroupBy,
         };
 
         let request = Query {
@@ -810,8 +810,9 @@ mod tests {
                 message_id: MessageId::new(9).unwrap(),
                 to_session: SessionId::parse("agnes").unwrap(),
                 thread_id: Some("Deploy".to_owned()),
+                delivery_state: DeliveryState::Pending,
                 age_seconds: 12,
-                recipient_status: RecipientStatus::Idle,
+                recipient_status: Some(RecipientStatus::Idle),
                 unread_alert_in_seconds: None,
             }],
             pending_outbound_total: 1,

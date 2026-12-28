@@ -4,15 +4,47 @@
 use std::collections::BTreeMap;
 
 use crate::core::model::{
-    ALERT_META_ACK_STATE_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
+    ALERT_META_ACK_STATE_KEY, ALERT_META_DELIVERY_STATE_KEY, ALERT_META_ORIGINAL_MESSAGE_ID_KEY,
     ALERT_META_ORIGINAL_TO_SESSION_KEY, ALERT_META_RECIPIENT_STATUS_KEY,
-    ALERT_META_WAITED_SECONDS_KEY, AckState, AckTimeoutAlertMeta, MessageId, MessageRecord,
-    RecipientStatus, SessionId, UnreadTimeoutAlertMeta, is_ack_timeout_alert_metadata,
+    ALERT_META_WAITED_SECONDS_KEY, AckState, AckTimeoutAlertMeta, DeliveryState, MessageId,
+    MessageRecord, PeerAddress, RecipientStatus, SessionId, UnreadTimeoutAlertMeta,
+    is_ack_timeout_alert_metadata,
 };
 
 use super::card::{CardRenderContext, render_card, thread_badge};
 use super::format::{DisplayFormat, RenderTarget, format_duration_seconds, normalized_body_lines};
 use super::ir::{BadgeStyle, DisplayBadge, DisplayCard};
+
+fn format_unread_alert_suffix(
+    delivery_state: DeliveryState,
+    recipient_status: Option<RecipientStatus>,
+    to_session: Option<&SessionId>,
+) -> String {
+    let remote_node = to_session
+        .and_then(|session| PeerAddress::parse(session.as_str()).ok())
+        .and_then(|addr| addr.node().cloned());
+    match (delivery_state, recipient_status) {
+        (DeliveryState::QueuedForPeer, _) => match remote_node {
+            Some(node) => {
+                format!("(still queued_for_peer; peer {node} unreachable or buffered)")
+            }
+            None => "(still queued_for_peer)".to_owned(),
+        },
+        (DeliveryState::Pending, Some(status)) => {
+            format!("(still pending, {})", status.as_str())
+        }
+        (DeliveryState::Pending, None) => match remote_node {
+            Some(node) => format!("(still pending on peer {node})"),
+            None => "(still pending)".to_owned(),
+        },
+        (state @ (DeliveryState::Delivered | DeliveryState::Revoked), Some(status)) => {
+            format!("(still {}, {})", state.as_str(), status.as_str())
+        }
+        (state @ (DeliveryState::Delivered | DeliveryState::Revoked), None) => {
+            format!("(still {})", state.as_str())
+        }
+    }
+}
 
 fn build_structured_unread_alert_card(
     meta: &UnreadTimeoutAlertMeta,
@@ -52,9 +84,10 @@ fn build_structured_unread_alert_card(
     DisplayCard {
         prefix,
         badges,
-        suffix: Some(format!(
-            "(still pending, {})",
-            meta.recipient_status.as_str()
+        suffix: Some(format_unread_alert_suffix(
+            meta.delivery_state,
+            meta.recipient_status,
+            Some(&meta.original_to_session),
         )),
         recipients: None,
         body_lines,
@@ -84,14 +117,14 @@ fn build_fallback_unread_alert_card(
             },
         );
 
-    let session_badge = metadata
+    let original_to_session = metadata
         .get(ALERT_META_ORIGINAL_TO_SESSION_KEY)
-        .and_then(|raw| SessionId::parse(raw).ok())
-        .map(|session| DisplayBadge {
-            emoji: fmt.session_emoji.clone(),
-            value: session.as_str().to_owned(),
-            style: BadgeStyle::Code,
-        });
+        .and_then(|raw| SessionId::parse(raw).ok());
+    let session_badge = original_to_session.as_ref().map(|session| DisplayBadge {
+        emoji: fmt.session_emoji.clone(),
+        value: session.as_str().to_owned(),
+        style: BadgeStyle::Code,
+    });
 
     let seq_id = metadata
         .get(ALERT_META_ORIGINAL_MESSAGE_ID_KEY)
@@ -109,10 +142,25 @@ fn build_fallback_unread_alert_card(
         .flatten()
         .collect();
 
-    let suffix = metadata
+    let parsed_delivery_state = metadata
+        .get(ALERT_META_DELIVERY_STATE_KEY)
+        .and_then(|raw| DeliveryState::parse(raw).ok());
+    let parsed_recipient_status = metadata
         .get(ALERT_META_RECIPIENT_STATUS_KEY)
-        .and_then(|raw| RecipientStatus::parse(raw).ok())
-        .map(|status| format!("(still pending, {})", status.as_str()));
+        .and_then(|raw| RecipientStatus::parse(raw).ok());
+    let suffix = match (parsed_delivery_state, parsed_recipient_status) {
+        (Some(state), status) => Some(format_unread_alert_suffix(
+            state,
+            status,
+            original_to_session.as_ref(),
+        )),
+        (None, Some(status)) => Some(format_unread_alert_suffix(
+            DeliveryState::Pending,
+            Some(status),
+            original_to_session.as_ref(),
+        )),
+        (None, None) => None,
+    };
 
     DisplayCard {
         prefix,

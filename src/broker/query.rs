@@ -33,15 +33,17 @@ fn project_caller_awareness(
                 .pending_outbound
                 .into_iter()
                 .map(|item| {
-                    let recipient_status = if active_listeners.contains(&item.to_session) {
-                        RecipientStatus::Listening
-                    } else {
-                        item.recipient_status
+                    let recipient_status = match item.recipient_status {
+                        Some(_) if active_listeners.contains(&item.to_session) => {
+                            Some(RecipientStatus::Listening)
+                        }
+                        other => other,
                     };
                     PendingOutboundSummary {
                         message_id: item.message_id,
                         to_session: item.to_session,
                         thread_id: item.thread_id,
+                        delivery_state: item.delivery_state,
                         age_seconds: item.age_seconds,
                         recipient_status,
                         unread_alert_in_seconds: compute_unread_alert_in_seconds(

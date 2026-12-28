@@ -14,7 +14,8 @@ use super::super::messages::{MESSAGE_COLUMN_COUNT, RawMessageRow};
 use super::schema::{
     Messages, QueryAlias, Sessions, TableAlias, ack_expired_condition, ack_not_expired_condition,
     age_cutoff_ms, eq_or_in_strs, limit_to_u64, listener_ids, max_age_cutoff_ms,
-    message_activity_at_expr, project_message_columns, session_status_expr, text_match_expr,
+    message_activity_at_expr, message_recipient_status_expr, message_sender_status_expr,
+    project_message_columns, text_match_expr,
 };
 
 /// Resolves the effective session liveness TTL for message status classification.
@@ -162,25 +163,13 @@ fn apply_message_filter_with_peer(
 
     if !filter.sender_status.is_empty() {
         let statuses: Vec<&str> = filter.sender_status.iter().map(|s| s.as_str()).collect();
-        let sender_expr = session_status_expr(
-            Expr::col((TableAlias::Messages, Messages::FromSession)),
-            TableAlias::SenderSessions,
-            stale_cutoff_ms,
-            &active,
-            true,
-        );
+        let sender_expr = message_sender_status_expr(stale_cutoff_ms, &active);
         stmt.and_where(eq_or_in_strs(sender_expr, &statuses));
     }
 
     if !filter.recipient_status.is_empty() {
         let statuses: Vec<&str> = filter.recipient_status.iter().map(|s| s.as_str()).collect();
-        let recipient_expr = session_status_expr(
-            Expr::col((TableAlias::Messages, Messages::ToSession)),
-            TableAlias::RecipientSessions,
-            stale_cutoff_ms,
-            &active,
-            true,
-        );
+        let recipient_expr = message_recipient_status_expr(stale_cutoff_ms, &active);
         stmt.and_where(eq_or_in_strs(recipient_expr, &statuses));
     }
 
@@ -221,20 +210,8 @@ pub(super) fn build_messages_select(
         return Err(StorageError::Domain(DomainError::SessionNotBound));
     }
 
-    let sender_status_expr = session_status_expr(
-        Expr::col((TableAlias::Messages, Messages::FromSession)),
-        TableAlias::SenderSessions,
-        stale_cutoff_ms,
-        &active,
-        true,
-    );
-    let recipient_status_expr = session_status_expr(
-        Expr::col((TableAlias::Messages, Messages::ToSession)),
-        TableAlias::RecipientSessions,
-        stale_cutoff_ms,
-        &active,
-        true,
-    );
+    let sender_status_expr = message_sender_status_expr(stale_cutoff_ms, &active);
+    let recipient_status_expr = message_recipient_status_expr(stale_cutoff_ms, &active);
 
     let mut stmt = SeaQuery::select();
     project_message_columns(&mut stmt, TableAlias::Messages, include_body);
@@ -329,8 +306,8 @@ impl SqliteStore {
         let mut prepared = self.conn.prepare(&sql)?;
         let mapped = prepared.query_map(&*values.as_params(), |row| {
             let base = RawMessageRow::from_row(row)?;
-            let sender_status: String = row.get(MESSAGE_COLUMN_COUNT)?;
-            let recipient_status: String = row.get(MESSAGE_COLUMN_COUNT + 1)?;
+            let sender_status: Option<String> = row.get(MESSAGE_COLUMN_COUNT)?;
+            let recipient_status: Option<String> = row.get(MESSAGE_COLUMN_COUNT + 1)?;
             Ok((base, sender_status, recipient_status))
         })?;
         let raw_rows = mapped.collect::<Result<Vec<_>, _>>()?;

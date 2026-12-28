@@ -444,7 +444,8 @@ mod tests {
             metadata: UnreadTimeoutAlertMeta {
                 original_message_id: MessageId::new(42).unwrap(),
                 original_to_session: SessionId::parse("reviewer").unwrap(),
-                recipient_status: RecipientStatus::Idle,
+                delivery_state: DeliveryState::Pending,
+                recipient_status: Some(RecipientStatus::Idle),
                 waited_seconds: 300,
             }
             .to_metadata(),

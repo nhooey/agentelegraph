@@ -303,6 +303,24 @@ pub(super) fn session_status_expr(
     active_listeners: &[&str],
     nullable_join: bool,
 ) -> Expr {
+    session_status_expr_with_remote(
+        session_id_expr,
+        session_alias,
+        stale_cutoff_ms,
+        active_listeners,
+        nullable_join,
+        None,
+    )
+}
+
+fn session_status_expr_with_remote(
+    session_id_expr: Expr,
+    session_alias: TableAlias,
+    stale_cutoff_ms: i64,
+    active_listeners: &[&str],
+    nullable_join: bool,
+    remote_condition: Option<Condition>,
+) -> Expr {
     let mut stale_cond = Condition::any()
         .add(Expr::col((session_alias, Sessions::ExitedAtMs)).is_not_null())
         .add(Expr::col((session_alias, Sessions::LastSeenAtMs)).lt(stale_cutoff_ms));
@@ -311,6 +329,9 @@ pub(super) fn session_status_expr(
     }
 
     let mut case_stmt = CaseStatement::new();
+    if let Some(remote_cond) = remote_condition {
+        case_stmt = case_stmt.case(remote_cond, Expr::val(Option::<String>::None));
+    }
     if !active_listeners.is_empty() {
         case_stmt = case_stmt.case(
             session_id_expr.is_in(active_listeners.iter().copied()),
@@ -321,6 +342,65 @@ pub(super) fn session_status_expr(
         .case(stale_cond, RecipientStatus::Stale.as_str())
         .finally(RecipientStatus::Idle.as_str())
         .into()
+}
+
+/// Builds a SQLite `CASE` expression for a message's `sender_status`, returning SQL `NULL`
+/// (`None`) for remote `session@node` senders on federated messages (matching
+/// [`crate::core::is_remote_sender_session`]) and live local liveness otherwise.
+#[must_use]
+pub(super) fn message_sender_status_expr(stale_cutoff_ms: i64, active_listeners: &[&str]) -> Expr {
+    let remote_cond = Condition::all()
+        .add(Expr::col((TableAlias::SenderSessions, Sessions::SessionId)).is_null())
+        .add(Expr::col((TableAlias::Messages, Messages::OriginNode)).is_not_null())
+        .add(
+            Expr::from(Func::cust("instr").args([
+                Expr::col((TableAlias::Messages, Messages::FromSession)),
+                Expr::val("@"),
+            ]))
+            .gt(0i64),
+        );
+    session_status_expr_with_remote(
+        Expr::col((TableAlias::Messages, Messages::FromSession)),
+        TableAlias::SenderSessions,
+        stale_cutoff_ms,
+        active_listeners,
+        true,
+        Some(remote_cond),
+    )
+}
+
+/// Builds a SQLite `CASE` expression for a message's `recipient_status`, returning SQL `NULL`
+/// (`None`) for remote `session@node` / `queued_for_peer` targets absent from local `sessions`
+/// (matching [`crate::core::is_remote_recipient_session`]) and live local liveness otherwise.
+#[must_use]
+pub(super) fn message_recipient_status_expr(
+    stale_cutoff_ms: i64,
+    active_listeners: &[&str],
+) -> Expr {
+    let remote_cond = Condition::all()
+        .add(Expr::col((TableAlias::RecipientSessions, Sessions::SessionId)).is_null())
+        .add(
+            Condition::any()
+                .add(
+                    Expr::col((TableAlias::Messages, Messages::DeliveryState))
+                        .eq(DeliveryState::QueuedForPeer.as_str()),
+                )
+                .add(
+                    Expr::from(Func::cust("instr").args([
+                        Expr::col((TableAlias::Messages, Messages::ToSession)),
+                        Expr::val("@"),
+                    ]))
+                    .gt(0i64),
+                ),
+        );
+    session_status_expr_with_remote(
+        Expr::col((TableAlias::Messages, Messages::ToSession)),
+        TableAlias::RecipientSessions,
+        stale_cutoff_ms,
+        active_listeners,
+        true,
+        Some(remote_cond),
+    )
 }
 
 /// Builds a SQLite `=` (single value) or `IN (...)` (multiple values) predicate for a column or expression.

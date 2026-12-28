@@ -8,7 +8,7 @@ use agentelegraph::config::FlagOverrides;
 use agentelegraph::core::{
     CardRenderContext, ClientVendor, DisplayFormat, MessageCard, MultiMessageCard,
     MultiRecipientItem, RecipientStatus, RegisterMode, RenderTarget, SessionFilter, TimestampMs,
-    format_message_card, format_multi_message_card, format_outbound_confirmation_with_style,
+    format_message_card, format_multi_message_card, format_outbound_confirmation_with_state,
     format_relative_age,
 };
 use agentelegraph::protocol::http::{SendMessageParams, SendMessageResponse};
@@ -172,19 +172,27 @@ pub fn format_send_response(
         {
             return rendered.to_owned();
         }
-        let mut confirmation = format_outbound_confirmation_with_style(
+        let mut confirmation = format_outbound_confirmation_with_state(
             &display.outbound_prefix,
             msg.to_session.as_str(),
             msg.thread_id.as_deref(),
             msg.id.as_i64(),
+            msg.status.state(),
             display,
             target,
         );
         if resp.deduplicated {
-            confirmation.push_str(" (deduplicated)");
+            if msg.status.is_queued_for_peer() && confirmation.ends_with(" (queued_for_peer)") {
+                confirmation.truncate(confirmation.len() - " (queued_for_peer)".len());
+                confirmation.push_str(" (queued_for_peer, deduplicated)");
+            } else {
+                confirmation.push_str(" (deduplicated)");
+            }
         }
         sections.push(confirmation);
-        if let Some(ref warning) = resp.recipient_warning {
+        if !msg.status.is_queued_for_peer()
+            && let Some(ref warning) = resp.recipient_warning
+        {
             sections.push(warning.clone());
         }
         if let Some(ref reply) = resp.reply {
@@ -626,5 +634,67 @@ mod tests {
             Some(now),
         );
         assert_eq!(rendered, expected_rendered);
+    }
+
+    #[test]
+    fn format_send_response_renders_queued_for_peer_without_stale_warnings() {
+        let display = agentelegraph::config::load_shipped_defaults()
+            .unwrap()
+            .config
+            .display;
+        let now = TimestampMs::new(1_700_000_005_000).unwrap();
+        let sent = SentMessageSummary {
+            id: MessageId::new(42).unwrap(),
+            from_session: SessionId::parse("hank").unwrap(),
+            to_session: SessionId::parse("agnes@laptop-2").unwrap(),
+            thread_id: Some("Sync".to_owned()),
+            idempotency_key: None,
+            metadata: BTreeMap::new(),
+            status: DeliveryStatus::QueuedForPeer,
+            created_at: TimestampMs::new(1_700_000_000_000).unwrap(),
+            require_ack: false,
+            ack_timeout_seconds: None,
+            unread_alert_at: None,
+        };
+        let resp = SendMessageResponse {
+            message: Some(sent),
+            pushed_via_claude_channel: None,
+            recipient_status: None,
+            recipient_last_seen_at: None,
+            recipient_warning: Some("⚠️ peer is stale".to_owned()),
+            deliveries: None,
+            matched_sessions: None,
+            recipients_count: None,
+            dry_run: false,
+            deduplicated: false,
+            reply: None,
+            reply_timed_out: false,
+            echo_rendered: false,
+            rendered: None,
+        };
+        let rendered = format_send_response(
+            &resp,
+            "hello",
+            Some("Sync"),
+            &display,
+            RenderTarget::Plain,
+            Some(now),
+        );
+        assert!(rendered.contains("(queued_for_peer)"));
+        assert!(!rendered.contains("stale"));
+
+        let dedup_resp = SendMessageResponse {
+            deduplicated: true,
+            ..resp
+        };
+        let dedup_rendered = format_send_response(
+            &dedup_resp,
+            "hello",
+            Some("Sync"),
+            &display,
+            RenderTarget::Plain,
+            Some(now),
+        );
+        assert!(dedup_rendered.contains("(queued_for_peer, deduplicated)"));
     }
 }

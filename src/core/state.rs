@@ -14,7 +14,9 @@ use crate::core::model::{
     resolve_session_attributes, validate_ack_note, validate_ack_transition,
     validate_conversation_id, validate_send_ack_lease, validate_session_metadata,
 };
-use crate::core::query::{ResolvedOutboundState, ResolvedOutboundSummary};
+use crate::core::query::{
+    ResolvedOutboundState, ResolvedOutboundSummary, is_remote_recipient_session,
+};
 
 mod federation;
 mod query;
@@ -718,10 +720,10 @@ impl BrokerState {
         })
     }
 
-    /// Atomically claims up to `limit` pending messages whose `unread_alert_at <= now` and
-    /// `unread_alert_sent_at` is `None`, ordered deterministically by `(unread_alert_at ASC, id ASC)`,
-    /// marking each claimed message with `unread_alert_sent_at = Some(now)` without changing its
-    /// delivery state.
+    /// Atomically claims up to `limit` pending or `queued_for_peer` messages whose
+    /// `unread_alert_at <= now` and `unread_alert_sent_at` is `None`, ordered deterministically
+    /// by `(unread_alert_at ASC, id ASC)`, marking each claimed message with
+    /// `unread_alert_sent_at = Some(now)` without changing its delivery state.
     #[must_use]
     pub fn claim_due_unread_alerts(&self, now: TimestampMs, limit: usize) -> ClaimDueAlertsOutcome {
         if limit == 0 {
@@ -736,8 +738,12 @@ impl BrokerState {
             .values()
             .filter_map(|msg| {
                 let alert_at = msg.unread_alert_at?;
-                (msg.status.is_pending() && alert_at <= now && msg.unread_alert_sent_at.is_none())
-                    .then_some((alert_at, msg.id))
+                (matches!(
+                    msg.status,
+                    DeliveryStatus::QueuedForPeer | DeliveryStatus::Pending
+                ) && alert_at <= now
+                    && msg.unread_alert_sent_at.is_none())
+                .then_some((alert_at, msg.id))
             })
             .collect();
         eligible.sort_unstable();
@@ -920,12 +926,20 @@ impl BrokerState {
             }
 
             let recipient = next_state.sessions.get(&original.to_session);
-            let recipient_status = classify_live_session_status(
-                recipient,
-                active_listeners.contains(&original.to_session),
-                now,
-                session_ttl_seconds,
-            );
+            let recipient_status = if is_remote_recipient_session(
+                &original.to_session,
+                original.status.state(),
+                recipient.is_some(),
+            ) {
+                None
+            } else {
+                Some(classify_live_session_status(
+                    recipient,
+                    active_listeners.contains(&original.to_session),
+                    now,
+                    session_ttl_seconds,
+                ))
+            };
             let alert_input = kind.build_input(&original, recipient_status, now)?;
             let stored = next_state.send_message(alert_input)?;
             kind.assert_stored(&stored.message);
@@ -952,9 +966,9 @@ impl BrokerState {
         })
     }
 
-    /// Idempotently stamps `unread_surfaced_at = Some(now)` on still-`pending` outbound
-    /// messages owned by `from_session` whose `id` is in `message_ids` and whose
-    /// `unread_surfaced_at` is currently `None`.
+    /// Idempotently stamps `unread_surfaced_at = Some(now)` on still-`pending` or
+    /// `queued_for_peer` outbound messages owned by `from_session` whose `id` is in
+    /// `message_ids` and whose `unread_surfaced_at` is currently `None`.
     #[must_use]
     pub fn mark_outbound_unread_surfaced(
         &self,
@@ -977,7 +991,10 @@ impl BrokerState {
             .map(|(id, msg)| {
                 let updated = if targets.contains(id)
                     && msg.from_session == *from_session
-                    && msg.status.is_pending()
+                    && matches!(
+                        msg.status,
+                        DeliveryStatus::QueuedForPeer | DeliveryStatus::Pending
+                    )
                     && msg.unread_surfaced_at.is_none()
                 {
                     marked_count = marked_count.saturating_add(1);
