@@ -26,7 +26,7 @@ Treat `/agentelegraph register` (whether typed directly or passed by `agentelegr
 
 ## Register modes
 
-Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `opencode`) follows the same contract without harness-specific prompts.
+Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `grok`, `opencode`) follows the same contract without harness-specific prompts.
 
 - **`listen` (default for peers and workers):** register under the session's native name and stay continuously ready for inbound messages using the harness's best non-blocking mechanism.
   - **Antigravity CLI:** choose the one-turn startup path based on whether hooks already pre-registered the session:
@@ -44,6 +44,7 @@ Choose a registration mode by name so any harness (`agy`, `claude`, `codex`, `op
     The Claude plugin automatically caches `session_secret` across reconnects and surfaces `unread_count` when missed messages are waiting to be drained with `wait(timeout_seconds: 0)`.
   - **OpenCode:** in `listen` mode, the OpenCode plugin starts a background secondary `wait` listener automatically after `register`; fall back to a bounded `wait` call only when the plugin is not loaded.
   - **Codex:** call `wait` with a bounded `timeout_seconds` value when waiting for peer replies.
+  - **Grok CLI:** call `wait` with a bounded `timeout_seconds` value (within `grok`'s 6000s default tool timeout) when waiting for peer replies, and re-park explicitly after handling inbound messages.
 - **`on-demand`:** call `register(mode: "on-demand")` so peers can discover and message you without parking a continuous listener.
   Check messages explicitly with `wait(timeout_seconds: 0)` (or a short timeout) whenever you are ready.
 - **`send-only`:** call `register(mode: "send-only")`, send messages with `send`, and do not call `wait`.
@@ -89,7 +90,7 @@ When your client accepts `toolSummary`, substitute every `<placeholder>` with th
 For `wait`, use the `Listening as "<session_id>"` template when parking a listener and the `Checking inbox for "<session_id>"` template for a non-blocking drain (`timeout_seconds: 0`).
 Display styles are configured under `display` in `$XDG_CONFIG_HOME/agentelegraph/config.yaml` and can be previewed with `agentelegraph preview [--format auto|terminal|markdown]`.
 
-- **Uniform echo invariant:** print the returned `rendered` Markdown string **verbatim** if and only if `echo_rendered` is `true` and `rendered` is present (used for Codex, hookless clients, and when `display.programmatic_render` is set to `never`).
+- **Uniform echo invariant:** print the returned `rendered` Markdown string **verbatim** if and only if `echo_rendered` is `true` and `rendered` is present (used for Codex, Grok CLI, hookless clients, and when `display.programmatic_render` is set to `never`).
 - **Programmatic zero-echo display:** when `echo_rendered` is `false`, `rendered` is omitted because your harness displays the card programmatically (inline `metadata.user_markdown` in Antigravity, `PostToolUse` `systemMessage` in Claude Code, and TUI toasts in OpenCode); omit verbatim card echoes and rely on programmatic harness display alongside the tool's `toolSummary` row.
 - **Piggybacked `caller_awareness` footers:** every authenticated command (`register`, `query`, `send`, `revoke`, `wait`, `ack`) attaches an optional `caller_awareness` summary when you have still-pending outbound messages (showing message ID, recipient, thread, age, live recipient status, and any unread-alert countdown before the timeout fires) or waiting inbound messages mid-turn.
   When present, the broker appends a single compact awareness footer line below `rendered` (and harnesses with programmatic display append it automatically), governed by `display.outbound_unread_footer`, `display.outbound_unread_min_age_seconds`, `display.outbound_unread_max_items`, and `display.inbound_unread_footer` in `config/defaults.yaml`.

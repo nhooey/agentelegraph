@@ -70,6 +70,10 @@ pub const ENV_CODEX_CI: &str = "CODEX_CI";
 pub const ENV_CODEX_THREAD_ID: &str = "CODEX_THREAD_ID";
 /// Codex home directory containing `sessions/` rollout files (defaults to `$HOME/.codex`).
 pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
+/// Grok Build CLI active session ID when exposed by the harness.
+pub const ENV_GROK_SESSION_ID: &str = "GROK_SESSION_ID";
+/// Grok Build CLI home directory containing plugins and `sessions/` data (defaults to `$HOME/.grok`).
+pub const ENV_GROK_HOME: &str = "GROK_HOME";
 /// Environment variable set inside OpenCode sessions.
 pub const ENV_OPENCODE: &str = "OPENCODE";
 
@@ -89,6 +93,7 @@ pub const SCRUBBED_ROLE_ENV_VARS: &[&str] = &[
     ENV_CLAUDE_CODE_SSE_PORT,
     ENV_CODEX_CI,
     ENV_CODEX_THREAD_ID,
+    ENV_GROK_SESSION_ID,
     ENV_OPENCODE,
     ENV_TMUX,
     ENV_TMUX_PANE,
@@ -127,6 +132,7 @@ mod tests {
         }
 
         for expected in [
+            ENV_GROK_SESSION_ID,
             ENV_LAUNCH_MODE,
             ENV_LAUNCH_NAME,
             ENV_LAUNCH_RESUME_TOKEN,

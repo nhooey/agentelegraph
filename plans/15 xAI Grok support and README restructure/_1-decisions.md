@@ -15,12 +15,23 @@
 
 ### Explicit compromise disclosures
 
-- **Conditional `toml_edit 0.25.21+spec-1.1.0` dependency:** `Cargo.lock` already pins `toml_edit`, and Phase 1 avoids adding it to `Cargo.toml` by shipping a declarative JSON plugin bundle (`plugins/grok/.mcp.json` + `.grok-plugin/plugin.json`).
+- **Conditional `toml_edit 0.25.21+spec-1.1.0` dependency:** `Cargo.lock` already pins `toml_edit`, and Phase 1 avoids adding it to `Cargo.toml` by shipping a declarative JSON plugin bundle (`plugins/grok/plugin.json` + `plugins/grok/mcp.json` using the `agent-plugins.org` v1.1.0 root layout).
   Only if `live-grok-binary-smoke-gate` proves `grok` ignores `~/.grok/plugins/agentelegraph/` without a `~/.grok/config.toml` entry will Phase 2 add `toml_edit` directly to `Cargo.toml` (never hand-editing TOML with regex or string splicing).
 - **Direct `percent-encoding 2.3.2` plus directory fallback scan:** `grok-build` falls back to a short hashed slug plus `.cwd` marker when the percent-encoded `<cwd>` exceeds 255 bytes.
   Using already-pinned `percent-encoding` for O(1) direct lookup with a bounded fallback scan across `$GROK_HOME/sessions/*/<session-id>/summary.json` handles long paths and encoding edge cases cleanly without duplicating `grok-build`'s hash function.
 - **No autonomous idle `listen` wakeup for xAI clients yet:** live research confirms neither `grok` CLI nor Agents Window exposes MCP Channels, background-always MCP calls, an in-process `promptAsync` API, or a standalone TUI/desktop IPC push API.
   Accepting bounded `wait` (6000s default in `grok`), `on-demand`, `send-only`, and headless `wake_command` keeps `agentelegraph` free of brittle UI automation or terminal keystroke injection.
+
+## `agent-plugins.org` v1.1.0 layout for `plugins/grok/` and `McpConfigSchema` dialect
+
+- **Decision:** Ship `plugins/grok/` in the portable `agent-plugins.org` v1.1.0 root layout (`plugins/grok/plugin.json` and `plugins/grok/mcp.json`, installed under `~/.grok/plugins/agentelegraph/` alongside `skills/agentelegraph/SKILL.md`), and parameterize `HarnessSetupKind::PluginBundle` and `render_mcp_config()` with an explicit `McpConfigSchema` enum (`LegacyClaude`, `Antigravity`, `AgentPluginsV1`).
+- **Drivers:** Using the explicit `McpConfigSchema` dialect preserves byte-identical rendering for existing Claude, Codex (`LegacyClaude`), and Antigravity (`Antigravity`) configs while ensuring `AgentPluginsV1` keeps `"$schema"` and writes `"type": "stdio"` on `StdioProxy` and `"type": "streamable-http"` on `DirectHttp` without stale keys.
+  Keeping root `plugin.json` and `mcp.json` aligns new harness plugins with the portable `agent-plugins.org` v1.1.0 schema and avoids inventing another dot-prefixed vendor manifest directory before live binary verification.
+
+### Alternatives Considered
+
+- **Ship `.grok-plugin/plugin.json` and `.mcp.json` mirroring Claude Code:** Rejected because `agent-plugins.org` v1.1.0 standardizes root `plugin.json` and `mcp.json` with explicit `"$schema"` and transport `"type"` fields; `live-grok-binary-smoke-gate` will still confirm whether `grok` requires any manifest path or `hooks.json` vs. `hooks/hooks.json` adjustment.
+- **Infer MCP JSON dialect implicitly from server key names inside `render_mcp_config()`:** Rejected because Claude, Codex, and Grok all use the `"agentelegraph"` server key while expecting different `"type"` and `"$schema"` contracts.
 
 ## Prefactoring before adding a fifth harness
 

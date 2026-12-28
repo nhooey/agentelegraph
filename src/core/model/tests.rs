@@ -12,6 +12,7 @@ fn client_vendor_serializes_canonical_string_labels_and_parses_aliases() {
         (ClientVendor::Known(Harness::Antigravity), "\"antigravity\""),
         (ClientVendor::Known(Harness::ClaudeCode), "\"claude-code\""),
         (ClientVendor::Known(Harness::Codex), "\"codex\""),
+        (ClientVendor::Known(Harness::Grok), "\"grok\""),
         (ClientVendor::Known(Harness::OpenCode), "\"opencode\""),
         (ClientVendor::Other("custom".to_owned()), "\"custom\""),
     ];
@@ -27,6 +28,12 @@ fn client_vendor_serializes_canonical_string_labels_and_parses_aliases() {
     assert_eq!(alias, ClientVendor::Known(Harness::OpenCode));
     let agy_alias: ClientVendor = serde_json::from_str("\"agy\"").unwrap();
     assert_eq!(agy_alias, ClientVendor::Known(Harness::Antigravity));
+    for grok_alias in ["grok", "grok-cli", "grok-build", "xai", "XAI"] {
+        assert_eq!(
+            ClientVendor::parse(grok_alias).unwrap(),
+            ClientVendor::Known(Harness::Grok)
+        );
+    }
     assert!(serde_json::from_str::<ClientVendor>("\"   \"").is_err());
 }
 

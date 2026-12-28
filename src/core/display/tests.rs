@@ -1089,6 +1089,7 @@ fn capability_maps_known_and_unknown_vendors() {
         ),
         (Harness::OpenCode, DisplayCapability::ProgrammaticTuiToast),
         (Harness::Codex, DisplayCapability::SkillEcho),
+        (Harness::Grok, DisplayCapability::SkillEcho),
     ];
     for (harness, expected) in typed_cases {
         assert_eq!(ClientVendor::Known(harness).display_capability(), expected);

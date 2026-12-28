@@ -816,6 +816,7 @@ pub enum HarnessArg {
     Agy,
     Claude,
     Codex,
+    Grok,
     Opencode,
 }
 
@@ -825,6 +826,7 @@ impl From<HarnessArg> for Harness {
             HarnessArg::Agy => Self::Antigravity,
             HarnessArg::Claude => Self::ClaudeCode,
             HarnessArg::Codex => Self::Codex,
+            HarnessArg::Grok => Self::Grok,
             HarnessArg::Opencode => Self::OpenCode,
         }
     }
@@ -839,6 +841,7 @@ pub enum SetupClientArg {
     #[value(name = "claude-desktop")]
     ClaudeDesktop,
     Codex,
+    Grok,
     Opencode,
 }
 
@@ -850,6 +853,7 @@ impl From<SetupClientArg> for SetupClient {
             SetupClientArg::Claude => Self::Harness(Harness::ClaudeCode),
             SetupClientArg::ClaudeDesktop => Self::ClaudeDesktop,
             SetupClientArg::Codex => Self::Harness(Harness::Codex),
+            SetupClientArg::Grok => Self::Harness(Harness::Grok),
             SetupClientArg::Opencode => Self::Harness(Harness::OpenCode),
         }
     }

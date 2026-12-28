@@ -46,10 +46,10 @@ pub use filter::{
 };
 pub use harness::{
     AGENT_CONTEXT_ENV_VARS, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, EmbeddedAsset,
-    Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets, HarnessSetupKind,
-    LiveHeadlessInput, LiveHeadlessInvocation, MuxE2eLaunchFragment, MuxE2eLaunchInput,
-    MuxE2eStagedAssetKind, MuxE2eStagedFile, OpenCodeAdapter, PreToolUseHookSchema,
-    SHARED_SKILL_MD, build_headless_agy_mcp_config,
+    GrokAdapter, Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets,
+    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, McpConfigSchema,
+    MuxE2eLaunchFragment, MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile,
+    OpenCodeAdapter, PreToolUseHookSchema, SHARED_SKILL_MD, build_headless_agy_mcp_config,
 };
 pub use model::{
     ALERT_KIND_ACK_TIMEOUT, ALERT_KIND_UNREAD_TIMEOUT, ALERT_META_ACK_STATE_KEY,

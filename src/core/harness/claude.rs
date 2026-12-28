@@ -10,8 +10,9 @@ use crate::core::model::RegisterMode;
 
 use super::{
     EmbeddedAsset, Harness, HarnessAdapter, HarnessLaunchArgInput, HarnessPluginAssets,
-    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, MuxE2eLaunchFragment,
-    MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile, PreToolUseHookSchema,
+    HarnessSetupKind, LiveHeadlessInput, LiveHeadlessInvocation, McpConfigSchema,
+    MuxE2eLaunchFragment, MuxE2eLaunchInput, MuxE2eStagedAssetKind, MuxE2eStagedFile,
+    PreToolUseHookSchema,
 };
 
 const CLAUDE_PLUGIN_JSON: EmbeddedAsset = EmbeddedAsset {
@@ -79,6 +80,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             root_rel: &[".claude", "plugins", "agentelegraph"],
             manifest_rel: &[".claude-plugin", "plugin.json"],
             mcp_rel: &[".mcp.json"],
+            mcp_schema: McpConfigSchema::LegacyClaude,
             hooks_rel: Some(&["hooks", "hooks.json"]),
             sidecar_rel: None,
         }
@@ -175,7 +177,10 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         vec![
             MuxE2eStagedFile {
                 destination: run_dir.join(format!("config/claude-mcp-{role}.json")),
-                kind: MuxE2eStagedAssetKind::RenderedMcp(CLAUDE_MCP_JSON),
+                kind: MuxE2eStagedAssetKind::RenderedMcp {
+                    asset: CLAUDE_MCP_JSON,
+                    schema: McpConfigSchema::LegacyClaude,
+                },
             },
             MuxE2eStagedFile {
                 destination: cdir.join(".claude-plugin/plugin.json"),

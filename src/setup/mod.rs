@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::core::{Harness, HarnessAdapter, HarnessSetupKind, SHARED_SKILL_MD};
+use crate::core::{Harness, HarnessAdapter, HarnessSetupKind, McpConfigSchema, SHARED_SKILL_MD};
 
 const LAUNCHD_PLIST_IN: &str = include_str!("../../nix/modules/launchd-agent.plist.in");
 
@@ -16,7 +16,7 @@ const DEFAULT_BROKER_MCP_PATH: &str = "/mcp";
 /// Client targets supported by `agentelegraph setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SetupClient {
-    /// Interactive CLI coding harness (`agy`, `claude`, `codex`, `opencode`).
+    /// Interactive CLI coding harness (`agy`, `claude`, `codex`, `grok`, `opencode`).
     Harness(Harness),
     /// xAI Agents Window desktop app (`~/.cursor/mcp.json`, shared with Cursor).
     AgentsWindow,
@@ -340,6 +340,7 @@ fn plan_harness_setup(
             root_rel,
             manifest_rel,
             mcp_rel,
+            mcp_schema,
             hooks_rel,
             sidecar_rel,
         } => {
@@ -358,6 +359,7 @@ fn plan_harness_setup(
                         bin_str,
                         input.broker_url,
                         input.transport,
+                        mcp_schema,
                     ),
                 });
             }
@@ -721,12 +723,14 @@ fn parse_broker_url(broker_url: &str) -> Option<(String, u16, String)> {
 }
 
 /// Renders a harness MCP config JSON template for either the default stdio
-/// `agentelegraph mcp-proxy` transport or the `--direct-http` escape hatch.
+/// `agentelegraph mcp-proxy` transport or the `--direct-http` escape hatch,
+/// following the harness's [`McpConfigSchema`] dialect.
 pub fn render_mcp_config(
     template: &str,
     bin_path: &str,
     broker_url: &str,
     transport: McpTransportMode,
+    schema: McpConfigSchema,
 ) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(template) else {
         return template.to_owned();
@@ -734,8 +738,11 @@ pub fn render_mcp_config(
     if let Some(servers) = value.get_mut("mcpServers").and_then(Value::as_object_mut) {
         for key in ["broker", "agentelegraph"] {
             if let Some(entry) = servers.get_mut(key).and_then(Value::as_object_mut) {
-                match transport {
-                    McpTransportMode::StdioProxy => {
+                match (schema, transport) {
+                    (
+                        McpConfigSchema::LegacyClaude | McpConfigSchema::Antigravity,
+                        McpTransportMode::StdioProxy,
+                    ) => {
                         entry.remove("url");
                         entry.remove("type");
                         entry.insert("command".to_owned(), Value::String(bin_path.to_owned()));
@@ -749,12 +756,39 @@ pub fn render_mcp_config(
                             ),
                         );
                     }
-                    McpTransportMode::DirectHttp => {
+                    (McpConfigSchema::LegacyClaude, McpTransportMode::DirectHttp) => {
                         entry.remove("command");
                         entry.remove("args");
-                        if key == "agentelegraph" {
-                            entry.insert("type".to_owned(), Value::String("http".to_owned()));
-                        }
+                        entry.insert("type".to_owned(), Value::String("http".to_owned()));
+                        entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+                    }
+                    (McpConfigSchema::Antigravity, McpTransportMode::DirectHttp) => {
+                        entry.remove("command");
+                        entry.remove("args");
+                        entry.remove("type");
+                        entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
+                    }
+                    (McpConfigSchema::AgentPluginsV1, McpTransportMode::StdioProxy) => {
+                        entry.remove("url");
+                        entry.insert("type".to_owned(), Value::String("stdio".to_owned()));
+                        entry.insert("command".to_owned(), Value::String(bin_path.to_owned()));
+                        entry.insert(
+                            "args".to_owned(),
+                            Value::Array(
+                                proxy_args_for_broker_url(broker_url)
+                                    .into_iter()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    (McpConfigSchema::AgentPluginsV1, McpTransportMode::DirectHttp) => {
+                        entry.remove("command");
+                        entry.remove("args");
+                        entry.insert(
+                            "type".to_owned(),
+                            Value::String("streamable-http".to_owned()),
+                        );
                         entry.insert("url".to_owned(), Value::String(broker_url.to_owned()));
                     }
                 }
@@ -1766,6 +1800,7 @@ mod tests {
                 "claude",
                 "claude-desktop",
                 "codex",
+                "grok",
                 "opencode"
             ]
         );
@@ -2060,5 +2095,182 @@ mod tests {
             detect_installed_clients(None, home.path(), None),
             vec![SetupClient::AgentsWindow, SetupClient::ClaudeDesktop]
         );
+    }
+
+    #[test]
+    fn render_mcp_config_agent_plugins_v1_dialect_handles_stdio_and_direct_http_without_stale_keys()
+    {
+        let template = Harness::Grok
+            .adapter()
+            .plugin_assets()
+            .mcp_config
+            .expect("grok mcp.json asset")
+            .contents;
+
+        // StdioProxy preserves $schema, writes type: "stdio", command, and args, with no url.
+        let rendered_stdio = render_mcp_config(
+            template,
+            "/opt/local/bin/agentelegraph",
+            "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::StdioProxy,
+            McpConfigSchema::AgentPluginsV1,
+        );
+        let parsed_stdio: Value = serde_json::from_str(&rendered_stdio).unwrap();
+        assert_eq!(
+            parsed_stdio["$schema"],
+            "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+        );
+        let stdio_entry = &parsed_stdio["mcpServers"]["agentelegraph"];
+        assert_eq!(stdio_entry["type"], "stdio");
+        assert_eq!(stdio_entry["command"], "/opt/local/bin/agentelegraph");
+        assert_eq!(
+            stdio_entry["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(stdio_entry.get("url").is_none());
+
+        // DirectHttp preserves $schema, writes type: "streamable-http" and url, and strips command/args.
+        let rendered_http = render_mcp_config(
+            &rendered_stdio,
+            "/opt/local/bin/agentelegraph",
+            "http://127.0.0.1:8444/custom-mcp",
+            McpTransportMode::DirectHttp,
+            McpConfigSchema::AgentPluginsV1,
+        );
+        let parsed_http: Value = serde_json::from_str(&rendered_http).unwrap();
+        assert_eq!(
+            parsed_http["$schema"],
+            "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+        );
+        let http_entry = &parsed_http["mcpServers"]["agentelegraph"];
+        assert_eq!(http_entry["type"], "streamable-http");
+        assert_eq!(http_entry["url"], "http://127.0.0.1:8444/custom-mcp");
+        assert!(http_entry.get("command").is_none());
+        assert!(http_entry.get("args").is_none());
+
+        // Round-tripping back to StdioProxy removes url cleanly and restores type: "stdio".
+        let roundtrip_stdio = render_mcp_config(
+            &rendered_http,
+            "/opt/local/bin/agentelegraph",
+            "http://127.0.0.1:7337/mcp",
+            McpTransportMode::StdioProxy,
+            McpConfigSchema::AgentPluginsV1,
+        );
+        let parsed_roundtrip: Value = serde_json::from_str(&roundtrip_stdio).unwrap();
+        let rt_entry = &parsed_roundtrip["mcpServers"]["agentelegraph"];
+        assert_eq!(rt_entry["type"], "stdio");
+        assert_eq!(rt_entry["command"], "/opt/local/bin/agentelegraph");
+        assert_eq!(rt_entry["args"], serde_json::json!(["mcp-proxy"]));
+        assert!(rt_entry.get("url").is_none());
+    }
+
+    #[test]
+    fn grok_setup_installs_agent_plugins_v1_bundle_in_stdio_and_direct_http_modes() {
+        let home = tempdir().unwrap();
+        let bin = Path::new("/opt/local/bin/agentelegraph");
+        let empty = BTreeMap::new();
+        let plugin_root = home
+            .path()
+            .join(".grok")
+            .join("plugins")
+            .join("agentelegraph");
+
+        // Default StdioProxy mode writes root plugin.json, root mcp.json, and skills/agentelegraph/SKILL.md.
+        let stdio_files = plan_setup(
+            &SetupPlanInput {
+                broker_url: "http://127.0.0.1:8444/custom-mcp",
+                ..test_plan_input(&[SetupClient::Harness(Harness::Grok)], home.path(), bin)
+            },
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(stdio_files.len(), 3);
+        let manifest = stdio_files
+            .iter()
+            .find(|f| f.path == plugin_root.join("plugin.json"))
+            .expect("grok setup must write ~/.grok/plugins/agentelegraph/plugin.json");
+        let parsed_manifest: Value = serde_json::from_str(&manifest.contents).unwrap();
+        assert_eq!(
+            parsed_manifest["$schema"],
+            "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+        );
+        assert_eq!(parsed_manifest["name"], "agentelegraph");
+        assert_eq!(parsed_manifest["license"], "MIT");
+
+        let mcp = stdio_files
+            .iter()
+            .find(|f| f.path == plugin_root.join("mcp.json"))
+            .expect("grok setup must write ~/.grok/plugins/agentelegraph/mcp.json");
+        let parsed_mcp: Value = serde_json::from_str(&mcp.contents).unwrap();
+        assert_eq!(
+            parsed_mcp["$schema"],
+            "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+        );
+        assert_eq!(parsed_mcp["mcpServers"]["agentelegraph"]["type"], "stdio");
+        assert_eq!(
+            parsed_mcp["mcpServers"]["agentelegraph"]["command"],
+            "/opt/local/bin/agentelegraph"
+        );
+        assert_eq!(
+            parsed_mcp["mcpServers"]["agentelegraph"]["args"],
+            serde_json::json!(["mcp-proxy", "--port", "8444", "--mcp-path", "/custom-mcp"])
+        );
+        assert!(
+            parsed_mcp["mcpServers"]["agentelegraph"]
+                .get("url")
+                .is_none()
+        );
+
+        assert!(
+            stdio_files
+                .iter()
+                .any(|f| f.path == plugin_root.join("skills/agentelegraph/SKILL.md"))
+        );
+
+        // DirectHttp mode renders type: "streamable-http" + url and omits command/args.
+        let http_files = plan_setup(
+            &SetupPlanInput {
+                broker_url: "http://127.0.0.1:8444/custom-mcp",
+                transport: McpTransportMode::DirectHttp,
+                ..test_plan_input(&[SetupClient::Harness(Harness::Grok)], home.path(), bin)
+            },
+            &empty,
+        )
+        .unwrap();
+        let http_mcp = http_files
+            .iter()
+            .find(|f| f.path == plugin_root.join("mcp.json"))
+            .unwrap();
+        let parsed_http: Value = serde_json::from_str(&http_mcp.contents).unwrap();
+        assert_eq!(
+            parsed_http["$schema"],
+            "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+        );
+        assert_eq!(
+            parsed_http["mcpServers"]["agentelegraph"]["type"],
+            "streamable-http"
+        );
+        assert_eq!(
+            parsed_http["mcpServers"]["agentelegraph"]["url"],
+            "http://127.0.0.1:8444/custom-mcp"
+        );
+        assert!(
+            parsed_http["mcpServers"]["agentelegraph"]
+                .get("command")
+                .is_none()
+        );
+        assert!(
+            parsed_http["mcpServers"]["agentelegraph"]
+                .get("args")
+                .is_none()
+        );
+
+        // Applying writes all three files cleanly; dry-run does not.
+        apply_plan(&stdio_files, true).unwrap();
+        assert!(!plugin_root.join("mcp.json").exists());
+        apply_plan(&stdio_files, false).unwrap();
+        assert!(plugin_root.join("plugin.json").exists());
+        assert!(plugin_root.join("mcp.json").exists());
+        assert!(plugin_root.join("skills/agentelegraph/SKILL.md").exists());
     }
 }

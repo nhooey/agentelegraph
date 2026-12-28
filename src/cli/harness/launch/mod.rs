@@ -291,7 +291,7 @@ pub async fn run(req: LaunchRequest<'_>) -> ExitCode {
                 inputs.is_resuming,
                 resolve_codex_identity_from_env,
             ),
-            Harness::Antigravity | Harness::ClaudeCode | Harness::OpenCode => None,
+            Harness::Antigravity | Harness::ClaudeCode | Harness::Grok | Harness::OpenCode => None,
         };
         let mut launch_metadata = collect_mux_pane_metadata_from_env();
         if let Some(identity) = codex_identity.as_ref() {
@@ -1052,13 +1052,190 @@ mod tests {
         );
 
         // 3. Non-Codex harnesses never scrub CODEX_THREAD_ID.
-        for harness in [Harness::Antigravity, Harness::ClaudeCode, Harness::OpenCode] {
+        for harness in [
+            Harness::Antigravity,
+            Harness::ClaudeCode,
+            Harness::Grok,
+            Harness::OpenCode,
+        ] {
             let spec =
                 build_launch_spec(harness, Some("peer"), ws, RegisterMode::Listen, &[], None);
             assert!(
-                spec.env_remove.is_empty(),
+                !spec.env_remove.iter().any(|k| k == ENV_CODEX_THREAD_ID),
                 "{harness:?} should not scrub CODEX_THREAD_ID"
             );
         }
+    }
+
+    #[test]
+    fn launch_grok_scrubs_grok_session_id_on_fresh_preserves_resumed_title_and_handles_pre_register()
+     {
+        use std::ffi::OsStr;
+
+        use agentelegraph::core::env::ENV_GROK_SESSION_ID;
+        use agentelegraph::launch::{build_launch_command, build_launch_spec};
+
+        let ws = Path::new("/tmp/grok-repo");
+
+        // 1. Fresh launch dry-run appends register prompt positionally and scrubs GROK_SESSION_ID.
+        let fresh_dry_run = render_launch_dry_run_from_cli(
+            &["launch", "--dry-run", "grok", "--name", "grok-alpha"],
+            ws,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            fresh_dry_run,
+            "AGENTELEGRAPH_LAUNCH_MODE=listen AGENTELEGRAPH_LAUNCH_NAME=grok-alpha grok '/agentelegraph register as \"grok-alpha\"\n> (from --session-title; to change later, /rename and re-run /agentelegraph register)'"
+        );
+
+        let fresh_spec = build_launch_spec(
+            Harness::Grok,
+            Some("grok-alpha"),
+            ws,
+            RegisterMode::Listen,
+            &[],
+            None,
+        );
+        assert_eq!(fresh_spec.env_remove, vec![ENV_GROK_SESSION_ID.to_owned()]);
+        let fresh_cmd = build_launch_command(&fresh_spec, false);
+        assert!(
+            fresh_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new(ENV_GROK_SESSION_ID) && v.is_none()),
+            "fresh Grok launch must scrub inherited GROK_SESSION_ID"
+        );
+
+        let direct_fresh = build_direct_launch_spec(Harness::Grok, &[], None);
+        assert_eq!(
+            direct_fresh.env_remove,
+            vec![ENV_GROK_SESSION_ID.to_owned()]
+        );
+
+        // 2. Resumed launch (-c, --continue, -r, --resume) preserves resumed title and GROK_SESSION_ID.
+        for flag in ["-c", "--continue", "-r", "--resume"] {
+            let resumed_dry_run = render_launch_dry_run_from_cli(
+                &["launch", "--dry-run", "grok", "--", flag],
+                ws,
+                None,
+                None,
+                true,
+            );
+            assert!(
+                resumed_dry_run.contains(&format!(" {flag} ")),
+                "expected grok dry-run to forward {flag}, got: {resumed_dry_run:?}"
+            );
+            assert!(!resumed_dry_run.contains("AGENTELEGRAPH_LAUNCH_NAME="));
+            assert!(resumed_dry_run.contains("preserving resumed session title"));
+
+            let resumed_spec = build_launch_spec(
+                Harness::Grok,
+                None,
+                ws,
+                RegisterMode::Listen,
+                &[flag.to_owned()],
+                None,
+            );
+            assert!(
+                resumed_spec.env_remove.is_empty(),
+                "resumed Grok launch ({flag}) must preserve GROK_SESSION_ID"
+            );
+        }
+
+        // 3. Pre-registered Grok launch emits minimal listen hint and omits prompt for on-demand/send-only.
+        let inputs = resolve_launch_inputs(Harness::Grok, Some("grok-pre"), None, ws, &[]);
+        let final_name = inputs.initial_name.clone();
+        let listen_pre = build_launch_spec_from_inputs_with_options(
+            inputs.clone(),
+            final_name.clone(),
+            RegisterMode::Listen,
+            None,
+            LaunchPromptOptions {
+                pre_registration_enabled: true,
+                pre_registered_before_exec: true,
+            },
+        );
+        assert_eq!(listen_pre.args.len(), 1);
+        assert!(listen_pre.args[0].contains("grok-pre"));
+        assert!(listen_pre.args[0].contains("call `wait`"));
+        assert!(!listen_pre.args[0].contains("/agentelegraph register"));
+
+        for mode in [RegisterMode::OnDemand, RegisterMode::SendOnly] {
+            let quiet_pre = build_launch_spec_from_inputs_with_options(
+                inputs.clone(),
+                final_name.clone(),
+                mode,
+                None,
+                LaunchPromptOptions {
+                    pre_registration_enabled: true,
+                    pre_registered_before_exec: true,
+                },
+            );
+            assert!(
+                quiet_pre.args.is_empty(),
+                "pre-registered Grok in {mode:?} should omit startup prompt, got: {:?}",
+                quiet_pre.args
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_pre_register_caches_credentials_under_grok_state_dir() {
+        use agentelegraph::broker::BrokerService;
+        use agentelegraph::config::load_config;
+        use agentelegraph::server::build_router;
+        use agentelegraph::storage::InMemoryStore;
+
+        let config = load_config(None, &BTreeMap::new(), &FlagOverrides::default())
+            .unwrap()
+            .config;
+        let broker = BrokerService::new(
+            Box::new(InMemoryStore::new()),
+            config.sessions.clone(),
+            config.display.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(broker, &config);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_root = tempfile::tempdir().unwrap();
+        let grok_state_dir =
+            agentelegraph::hooks::state_store::harness_state_dir(state_root.path(), Harness::Grok);
+        assert!(grok_state_dir.ends_with("grok"));
+        let ws = Path::new("/tmp/grok-repo");
+        let meta = BTreeMap::from([("tmux_pane".to_owned(), "%7".to_owned())]);
+
+        assert!(
+            pre_register_harness_session(
+                Harness::Grok,
+                addr,
+                ws,
+                "grok-alpha",
+                RegisterMode::Listen,
+                LaunchPreRegisterContext {
+                    state_dir: Some(&grok_state_dir),
+                    conversation_id: None,
+                    metadata: &meta,
+                },
+            )
+            .await
+        );
+
+        let cached = load_credential_in_dir(&grok_state_dir, "grok-alpha").unwrap();
+        assert_eq!(cached.session_id.as_deref(), Some("grok-alpha"));
+        assert_eq!(cached.vendor.as_deref(), Some("grok"));
+        assert_eq!(cached.mode.as_deref(), Some("listen"));
+        assert!(
+            cached
+                .session_secret
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        server.abort();
     }
 }

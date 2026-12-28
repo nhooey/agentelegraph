@@ -232,4 +232,57 @@ fn build_peer_command_isolates_xdg_sets_agy_wrapped_and_supports_continue_resume
         )
         .is_err()
     );
+
+    // grok fresh and --continue resume isolate GROK_HOME and pass --yolo / --continue.
+    let mut grok_cfg = sample_live_cfg(&run_dir, TransportArg::StdioProxy);
+    grok_cfg.peers = vec![
+        PeerInput {
+            role: "peer-alpha".to_owned(),
+            harness: PeerHarness::Live(Harness::Grok),
+            vendor: "grok".to_owned(),
+        },
+        PeerInput {
+            role: "peer-beta".to_owned(),
+            harness: PeerHarness::Live(Harness::ClaudeCode),
+            vendor: "claude-code".to_owned(),
+        },
+    ];
+    let grok_desired = compute_desired_spec(&grok_cfg, Path::new("/opt/bin/agentelegraph"));
+    let grok_init = build_peer_command_with_paths(
+        &grok_cfg,
+        &grok_desired.peers[0],
+        driver_exe,
+        "/opt/bin/agentelegraph",
+        8123,
+        Some("/opt/bin/grok"),
+        false,
+    )
+    .unwrap();
+    assert!(grok_init.iter().any(|a| a
+        == &format!(
+            "GROK_HOME={}",
+            run_dir.join("grok-home-peer-alpha").display()
+        )));
+    assert!(grok_init.iter().any(|a| a == "--name"));
+    assert!(grok_init.iter().any(|a| a == "--yolo"));
+    assert!(!grok_init.iter().any(|a| a == "--continue"));
+
+    let grok_resume = build_peer_command_with_paths(
+        &grok_cfg,
+        &grok_desired.peers[0],
+        driver_exe,
+        "/opt/bin/agentelegraph",
+        8123,
+        Some("/opt/bin/grok"),
+        true,
+    )
+    .unwrap();
+    assert!(grok_resume.iter().any(|a| a
+        == &format!(
+            "GROK_HOME={}",
+            run_dir.join("grok-home-peer-alpha").display()
+        )));
+    assert!(!grok_resume.iter().any(|a| a == "--name"));
+    assert!(grok_resume.iter().any(|a| a == "--continue"));
+    assert!(grok_resume.iter().any(|a| a == "--yolo"));
 }

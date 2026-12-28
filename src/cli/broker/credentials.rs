@@ -438,4 +438,54 @@ mod tests {
             "must never leak ambient secret onto --from <other>"
         );
     }
+
+    #[test]
+    fn resolves_from_grok_state_store_via_ambient_env_launch_name_and_explicit_from() {
+        use agentelegraph::core::env::ENV_GROK_SESSION_ID;
+        use agentelegraph::hooks::state_store::harness_state_dir;
+
+        let dir = TempDir::new().unwrap();
+        let grok_dir = harness_state_dir(dir.path(), Harness::Grok);
+        assert!(grok_dir.ends_with("grok"));
+        save_credential_in_dir(
+            &grok_dir,
+            Harness::Grok,
+            "grok-uuid-42",
+            CredentialUpdate {
+                session_id: Some("grok-worker"),
+                session_secret: Some("sec-grok-42"),
+                mode: Some("listen"),
+                workspace: Some("/repo/grok"),
+                ..CredentialUpdate::default()
+            },
+            1_000,
+        )
+        .unwrap();
+
+        let ctx = CredentialResolutionContext::default().with_harness_dir(Harness::Grok, &grok_dir);
+
+        // 1. Ambient GROK_SESSION_ID resolves both session_id and session_secret.
+        let grok_env = BTreeMap::from([(ENV_GROK_SESSION_ID, "grok-uuid-42")]);
+        let via_ambient = resolve_credentials_with(None, None, &ctx, map_lookup(&grok_env));
+        assert_eq!(via_ambient.session_id.as_deref(), Some("grok-worker"));
+        assert_eq!(via_ambient.session_secret.as_deref(), Some("sec-grok-42"));
+
+        // 2. AGENTELEGRAPH_LAUNCH_NAME scans $XDG_STATE_HOME/agentelegraph/grok/ by session_id.
+        let launch_env = BTreeMap::from([(ENV_LAUNCH_NAME, "grok-worker")]);
+        let via_launch = resolve_credentials_with(None, None, &ctx, map_lookup(&launch_env));
+        assert_eq!(via_launch.session_id.as_deref(), Some("grok-worker"));
+        assert_eq!(via_launch.session_secret.as_deref(), Some("sec-grok-42"));
+
+        // 3. Explicit --from scans $XDG_STATE_HOME/agentelegraph/grok/ without env vars.
+        let empty = BTreeMap::new();
+        let via_flag =
+            resolve_credentials_with(Some("grok-worker"), None, &ctx, map_lookup(&empty));
+        assert_eq!(via_flag.session_id.as_deref(), Some("grok-worker"));
+        assert_eq!(via_flag.session_secret.as_deref(), Some("sec-grok-42"));
+
+        // 4. Explicit --from <other> never leaks ambient GROK_SESSION_ID secret.
+        let other = resolve_credentials_with(Some("other-peer"), None, &ctx, map_lookup(&grok_env));
+        assert_eq!(other.session_id.as_deref(), Some("other-peer"));
+        assert_eq!(other.session_secret, None);
+    }
 }

@@ -654,7 +654,7 @@ pub(crate) fn parse_peers_spec(
             Scenario::Live => {
                 let Some(harness) = Harness::parse(item) else {
                     return Err(DriverError::Usage(format!(
-                        "unsupported live agent '{item}' (expected: agy, claude, codex, opencode)"
+                        "unsupported live agent '{item}' (expected: agy, claude, codex, grok, opencode)"
                     )));
                 };
                 (
