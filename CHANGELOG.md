@@ -3,6 +3,23 @@
 All notable user-facing changes to `agentelegraph` are documented in this file.
 Release headings follow Keep a Changelog conventions compatible with `cargo-dist` and `parse-changelog`.
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **Node identity and federation configuration schema:** Added `node.id` and `federation.*` configuration (`mode`, `peers`, `default_relay`, timeouts, and retry settings) with `url::Url` validation, startup secret resolution via shared `SecretSource`, rejection of inline peer secrets and URL userinfo credentials, and automatic scrubbing of peer `secret_env` variables from spawned `wake_command` children (#266, #269).
+- **Host-scoped `session@node` routing and destination policy:** Added typed `NodeId`, `PeerAddress`, and UUIDv7 `EnvelopeId` parsing with `session@node` routing via direct peers or fallback relays, local-only `to_filter` broadcast guards, and destination-side `policy.grants` evaluation against canonical `from_session@from_node` senders without leaking local `role:<name>` bindings (#267, #271).
+- **SQLite migration `0017` federation outbox and store parity:** Added SQLite migration `0017` introducing `federation_outbox` and `DeliveryState::QueuedForPeer` while dropping the `messages.to_session` foreign key safely, paired with atomic federation storage APIs and full `store_differential` parity between `BrokerState` and `SqliteStore` (#268, #270).
+- **Authenticated federation ingest, pull, and anti-spoofing perimeter:** Added per-peer constant-time bearer authentication on `X-Agentelegraph-Node-Id` for `POST /federation/ingest` (plus `/federation/pull` and `/federation/ack` in relay mode) with origin anti-spoofing guards, fail-closed `policy.grants` enforcement before storage, deduplicated local wakeup via `notify_local_arrival`, and peer-isolated relay custody (#268, #272).
+- **Supervised outbox forwarder and relay custody mode:** Added a `JoinSet`- and `CancellationToken`-supervised `FederationForwarder` with `.no_proxy()` HTTP delivery, bounded response reads, exponential retry backoff, dead-lettering of permanent `4xx` rejections, automatic fallback to configured relays, and startup/periodic `federation.mode: relay` wake-draining (#266, #274).
+- **Partition-aware `queued_for_peer` queries, awareness, and alerts:** Extended `BrokerState`, SQLite queries, thread summaries (`queued_for_peer_count`), CLI `--state` filtering, `caller_awareness` footers, cards, and unread-timeout alerts to surface peer-buffered outbound messages accurately without false local `stale` warnings or premature `ack_deadline_at_ms` leases (#275).
+- **Remote revoke tombstones and reverse delivery/ack sync:** Added guaranteed local cancellation for still-queued sends, best-effort remote `revoke` tombstones (`remote_revoke_queued`) once handed off to a peer or relay, and fail-closed reverse `delivery_receipt` and monotonic `ack` synchronization across hops and replays (#276).
+- **NixOS service module and opt-in `systemd-nspawn` chaos suite:** Added a hardened `nix/modules/nixos.nix` systemd service module with typed `node`, `federation`, and `server` security options in `nix/modules/common-options.nix`, `nix/nspawn/federation-nodes.nix` topologies, an opt-in Linux `legacyPackages.<linux-system>.tests.federation-nspawn` chaos test suite exercising network partitions, relay sleep, `SIGKILL`, `nft` + `tc netem` dedup, and anti-spoofing, and updated `docs/networking.md` (#273, #277).
+
+### Changed
+
+- **Shared `SecretSource`, HTTP task supervision, and FK-independent pruning:** Unified environment and file secret validation behind `SecretSource`, reserved `"federation"` from `server.mcp_path`, generalized HTTP background task supervision to cancel and join workers in reverse startup order, and switched expired-session pruning to explicit same-transaction message deletion independent of `ON DELETE CASCADE` (#266, #268).
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
@@ -130,6 +147,7 @@ Initial public release of `agentelegraph`, a local Streamable HTTP MCP broker in
 - **Programmatic display and layered configuration:** Added zero-echo Markdown blockquote message cards, `agentelegraph preview`, and layered YAML configuration with JSON Schema export and `agentelegraph config` subcommands (#19, #27, #30, #44, #69, #118, #122, #148).
 - **Packaging and test harnesses:** Added Nix flake packages, Home Manager and nix-darwin service modules, local `cargo-dist` GitHub Releases and Homebrew tap packaging (`nhooey/tap/agentelegraph`), a live four-agent ring test (`agentelegraph-live-test`), a declarative Rust `tmux` soak driver (`agentelegraph-mux-e2e`), and upstream Antigravity workaround canaries (`check-agy-workarounds`) (#3, #52, #76, #94, #158, #160).
 
+[0.4.0]: https://github.com/nhooey/agentelegraph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/nhooey/agentelegraph/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/nhooey/agentelegraph/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/nhooey/agentelegraph/compare/v0.2.1...v0.2.2
