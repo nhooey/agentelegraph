@@ -2,15 +2,20 @@
 
 use std::net::IpAddr;
 
+use url::Url;
+
 use crate::core::{
-    BROKER_SYSTEM_SESSION_ID, MAX_ACK_TIMEOUT_SECONDS, SessionId, validate_policy_selector,
+    BROKER_SYSTEM_SESSION_ID, MAX_ACK_TIMEOUT_SECONDS, NodeId, SessionId, validate_policy_selector,
     validate_role_name,
 };
 
 use super::model::{
-    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, MAX_WAKE_COOLDOWN_SECONDS,
-    MAX_WAKE_TIMEOUT_SECONDS, MIN_UNREAD_ALERT_POLL_INTERVAL_MS, MultiplexerPluginConfig,
-    PolicyConfig, ServerConfig, StaticIdentityConfig, StorageBackendConfig,
+    AppConfig, ConfigError, ConfigParseError, ExternalPluginConfig, FederationConfig,
+    FederationMode, MAX_FEDERATION_BACKOFF_MS, MAX_FEDERATION_CONCURRENT_PEERS,
+    MAX_FEDERATION_RELAY_PULL_INTERVAL_SECONDS, MAX_FEDERATION_REQUEST_TIMEOUT_MS,
+    MAX_WAKE_COOLDOWN_SECONDS, MAX_WAKE_TIMEOUT_SECONDS, MIN_UNREAD_ALERT_POLL_INTERVAL_MS,
+    MultiplexerPluginConfig, NodeConfig, PolicyConfig, ServerConfig, StaticIdentityConfig,
+    StorageBackendConfig,
 };
 use super::secret_source::{SecretSource, SecretSourceValidationError};
 
@@ -149,6 +154,7 @@ pub(super) fn validate_config(config: &AppConfig) -> Result<(), ConfigError> {
     }
     validate_plugins_config(config)?;
     validate_policy_config(&config.policy)?;
+    validate_federation_config(&config.node, &config.federation)?;
     Ok(())
 }
 
@@ -678,5 +684,420 @@ fn validate_policy_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
             }
         }
     }
+    Ok(())
+}
+
+/// Typed validation error returned when parsing a federation peer base endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerUrlValidationError {
+    Empty,
+    WhitespaceOrControl {
+        value: String,
+    },
+    Parse {
+        value: String,
+        source: url::ParseError,
+    },
+    InvalidScheme {
+        value: String,
+        scheme: String,
+    },
+    CannotBeABase {
+        value: String,
+    },
+    MissingHost {
+        value: String,
+    },
+    EmbeddedCredentials {
+        redacted: String,
+    },
+    HasQuery {
+        value: String,
+    },
+    HasFragment {
+        value: String,
+    },
+}
+
+impl PeerUrlValidationError {
+    /// Returns a credential-safe display value suitable for diagnostics and error fields.
+    #[must_use]
+    pub(crate) fn safe_value(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::WhitespaceOrControl { value }
+            | Self::Parse { value, .. }
+            | Self::InvalidScheme { value, .. }
+            | Self::CannotBeABase { value }
+            | Self::MissingHost { value }
+            | Self::HasQuery { value }
+            | Self::HasFragment { value } => value.clone(),
+            Self::EmbeddedCredentials { redacted } => redacted.clone(),
+        }
+    }
+
+    /// Returns a concise human-readable explanation of why the peer URL was rejected.
+    #[must_use]
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::Empty => "must not be empty".to_owned(),
+            Self::WhitespaceOrControl { .. } => {
+                "must not contain whitespace or control characters".to_owned()
+            }
+            Self::Parse { source, .. } => format!("must be a valid http:// or https:// URL ({source})"),
+            Self::InvalidScheme { scheme, .. } => {
+                format!("unsupported URL scheme {scheme:?}; must use http or https")
+            }
+            Self::CannotBeABase { .. } => {
+                "must be a hierarchical http:// or https:// base URL".to_owned()
+            }
+            Self::MissingHost { .. } => "must include a non-empty host".to_owned(),
+            Self::EmbeddedCredentials { .. } => {
+                "must not contain embedded username or password credentials (use secret_env or secret_file instead)".to_owned()
+            }
+            Self::HasQuery { .. } => "base peer URL must not include a query string".to_owned(),
+            Self::HasFragment { .. } => "base peer URL must not include a fragment".to_owned(),
+        }
+    }
+
+    /// Returns the underlying [`url::ParseError`] when URL syntax parsing failed.
+    #[must_use]
+    pub(crate) const fn parse_source(&self) -> Option<url::ParseError> {
+        match self {
+            Self::Parse { source, .. } => Some(*source),
+            Self::Empty
+            | Self::WhitespaceOrControl { .. }
+            | Self::InvalidScheme { .. }
+            | Self::CannotBeABase { .. }
+            | Self::MissingHost { .. }
+            | Self::EmbeddedCredentials { .. }
+            | Self::HasQuery { .. }
+            | Self::HasFragment { .. } => None,
+        }
+    }
+}
+
+fn redact_url_userinfo(url: &Url) -> String {
+    let mut redacted = url.clone();
+    let _ = redacted.set_username("redacted");
+    if redacted.password().is_some() {
+        let _ = redacted.set_password(Some("redacted"));
+    }
+    redacted.into()
+}
+
+fn sanitize_raw_url_for_error(raw: &str) -> String {
+    let trimmed_offset = raw.len() - raw.trim_start().len();
+    let trimmed = &raw[trimmed_offset..];
+
+    let authority_rel_start = if let Some(colon_idx) = trimmed.find(':')
+        && !trimmed[..colon_idx].contains(['/', '?', '#', '\\'])
+        && trimmed
+            .as_bytes()
+            .get(colon_idx + 1)
+            .is_some_and(|&b| b == b'/' || b == b'\\')
+    {
+        let after_colon = colon_idx + 1;
+        let slashes = trimmed[after_colon..]
+            .bytes()
+            .take_while(|&b| b == b'/' || b == b'\\')
+            .count();
+        after_colon + slashes
+    } else {
+        0
+    };
+
+    let authority_start = trimmed_offset + authority_rel_start;
+    let rest = &raw[authority_start..];
+    let authority_len = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+
+    let redacted = match authority.rfind('@') {
+        Some(at_idx) => format!(
+            "{}redacted{}",
+            &raw[..authority_start],
+            &raw[authority_start + at_idx..]
+        ),
+        None => raw.to_owned(),
+    };
+    redacted.replace('\0', "\\0")
+}
+
+fn sanitize_parsed_url_for_error(raw: &str, url: &Url) -> String {
+    if !url.cannot_be_a_base() && (!url.username().is_empty() || url.password().is_some()) {
+        return redact_url_userinfo(url);
+    }
+    sanitize_raw_url_for_error(raw)
+}
+
+/// Validates and parses a base `http://` or `https://` federation peer URL.
+///
+/// Rejects empty strings, whitespace/control characters, non-HTTP(S) schemes, non-hierarchical
+/// URLs, missing hosts, embedded userinfo credentials (redacted on all error paths), query
+/// strings, and fragments.
+pub(crate) fn parse_peer_url(raw: &str) -> Result<Url, PeerUrlValidationError> {
+    if raw.trim().is_empty() {
+        return Err(PeerUrlValidationError::Empty);
+    }
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(PeerUrlValidationError::WhitespaceOrControl {
+            value: sanitize_raw_url_for_error(raw),
+        });
+    }
+    let url = Url::parse(raw).map_err(|source| PeerUrlValidationError::Parse {
+        value: sanitize_raw_url_for_error(raw),
+        source,
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(PeerUrlValidationError::InvalidScheme {
+            value: sanitize_parsed_url_for_error(raw, &url),
+            scheme: url.scheme().to_owned(),
+        });
+    }
+    if url.cannot_be_a_base() {
+        return Err(PeerUrlValidationError::CannotBeABase {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    }
+    let Some((_, authority_and_rest)) = raw.split_once("://") else {
+        return Err(PeerUrlValidationError::CannotBeABase {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    };
+    if authority_and_rest.starts_with('/') || authority_and_rest.starts_with('\\') {
+        return Err(PeerUrlValidationError::MissingHost {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(PeerUrlValidationError::MissingHost {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PeerUrlValidationError::EmbeddedCredentials {
+            redacted: redact_url_userinfo(&url),
+        });
+    }
+    if url.query().is_some() {
+        return Err(PeerUrlValidationError::HasQuery {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    }
+    if url.fragment().is_some() {
+        return Err(PeerUrlValidationError::HasFragment {
+            value: sanitize_parsed_url_for_error(raw, &url),
+        });
+    }
+    Ok(url)
+}
+
+/// Shared pure bounds validation for numeric `federation.*` settings, reused by both config
+/// validation and startup federation resolution.
+///
+/// Returns `Err((field_name, value, reason))` on the first invariant violation.
+pub(crate) fn validate_federation_settings(
+    federation: &FederationConfig,
+) -> Result<(), (&'static str, String, String)> {
+    let bounds: [(&'static str, u64, u64); 5] = [
+        (
+            "max_concurrent_peers",
+            u64::try_from(federation.max_concurrent_peers).unwrap_or(u64::MAX),
+            u64::try_from(MAX_FEDERATION_CONCURRENT_PEERS).unwrap_or(u64::MAX),
+        ),
+        (
+            "request_timeout_ms",
+            federation.request_timeout_ms,
+            MAX_FEDERATION_REQUEST_TIMEOUT_MS,
+        ),
+        (
+            "initial_backoff_ms",
+            federation.initial_backoff_ms,
+            MAX_FEDERATION_BACKOFF_MS,
+        ),
+        (
+            "max_backoff_ms",
+            federation.max_backoff_ms,
+            MAX_FEDERATION_BACKOFF_MS,
+        ),
+        (
+            "relay_pull_interval_seconds",
+            federation.relay_pull_interval_seconds,
+            MAX_FEDERATION_RELAY_PULL_INTERVAL_SECONDS,
+        ),
+    ];
+
+    for (field, value, max) in bounds {
+        if value == 0 {
+            return Err((field, "0".to_owned(), "must be >= 1".to_owned()));
+        }
+        if value > max {
+            return Err((field, value.to_string(), format!("must be <= {max}")));
+        }
+    }
+    if federation.max_backoff_ms < federation.initial_backoff_ms {
+        return Err((
+            "max_backoff_ms",
+            federation.max_backoff_ms.to_string(),
+            "must be >= federation.initial_backoff_ms".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared pure validation for a `federation.peers.<id>.via` or `federation.default_relay` alias,
+/// reused by both config validation and startup federation resolution.
+///
+/// Ensures the alias is non-empty, not self-referential, not equal to `local_node`, present in
+/// `federation.peers`, marked `trusted_relay: true`, and directly reachable (`via: None`).
+pub(crate) fn validate_federation_relay_alias(
+    federation: &FederationConfig,
+    local_node: Option<&NodeId>,
+    owner_peer: Option<&str>,
+    relay_alias: &str,
+) -> Result<NodeId, String> {
+    if relay_alias.trim().is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    if owner_peer == Some(relay_alias) {
+        return Err("peer cannot route via itself".to_owned());
+    }
+    if local_node.is_some_and(|local| local.as_str() == relay_alias) {
+        return Err("must not reference local node.id".to_owned());
+    }
+    let Some(target) = federation.peers.get(relay_alias) else {
+        return Err(unknown_alias_reason(
+            "federation.peers",
+            federation.peers.keys(),
+        ));
+    };
+    if !target.trusted_relay {
+        return Err(format!(
+            "referenced peer {relay_alias:?} must have trusted_relay: true"
+        ));
+    }
+    if target.via.is_some() {
+        return Err(format!(
+            "referenced relay peer {relay_alias:?} must be directly reachable (cannot declare `via`)"
+        ));
+    }
+    NodeId::parse(relay_alias).map_err(|err| err.to_string())
+}
+
+fn validate_relay_reference(
+    federation: &FederationConfig,
+    local_node: Option<&NodeId>,
+    owner_peer: Option<&str>,
+    key: String,
+    relay_alias: &str,
+) -> Result<(), ConfigError> {
+    validate_federation_relay_alias(federation, local_node, owner_peer, relay_alias)
+        .map(|_| ())
+        .map_err(|reason| invalid_value(key, relay_alias, reason))
+}
+
+fn validate_federation_config(
+    node: &NodeConfig,
+    federation: &FederationConfig,
+) -> Result<(), ConfigError> {
+    let local_node = match &node.id {
+        Some(raw_id) => Some(
+            NodeId::parse(raw_id)
+                .map_err(|err| invalid_value("node.id", raw_id.clone(), err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    if matches!(
+        federation.mode,
+        FederationMode::Peer | FederationMode::Relay
+    ) && local_node.is_none()
+    {
+        return Err(invalid_value(
+            "node.id",
+            "null",
+            format!(
+                "must be set to a valid node_id when federation.mode is \"{}\"",
+                federation.mode
+            ),
+        ));
+    }
+
+    if let Err((field, value, reason)) = validate_federation_settings(federation) {
+        return Err(invalid_value(format!("federation.{field}"), value, reason));
+    }
+
+    for (raw_peer_id, peer) in &federation.peers {
+        let prefix = format!("federation.peers.{raw_peer_id}");
+        let peer_id = NodeId::parse(raw_peer_id)
+            .map_err(|err| invalid_value(&prefix, raw_peer_id.clone(), err.to_string()))?;
+        if local_node.as_ref() == Some(&peer_id) {
+            return Err(invalid_value(
+                &prefix,
+                raw_peer_id.clone(),
+                "peer node_id must not equal local node.id",
+            ));
+        }
+
+        if let Err(err) = parse_peer_url(&peer.url) {
+            return Err(ConfigError::InvalidValue {
+                key: format!("{prefix}.url"),
+                value: err.safe_value(),
+                reason: err.reason(),
+                source: err.parse_source().map(ConfigParseError::Url),
+            });
+        }
+
+        validate_secret_source(
+            &SecretSourceKeys {
+                parent_key: &prefix,
+                parent_value: raw_peer_id,
+                env_field: "secret_env",
+                file_field: "secret_file",
+                required: true,
+            },
+            peer.secret_env.as_deref(),
+            peer.secret_file.as_deref(),
+        )?;
+
+        if !peer.trusted_relay && !peer.relay_for_nodes.is_empty() {
+            return Err(invalid_value(
+                format!("{prefix}.relay_for_nodes"),
+                peer.relay_for_nodes.join(", "),
+                "relay_for_nodes is only allowed when trusted_relay is true",
+            ));
+        }
+
+        for (idx, origin_node) in peer.relay_for_nodes.iter().enumerate() {
+            if let Err(err) = NodeId::parse(origin_node) {
+                return Err(invalid_value(
+                    format!("{prefix}.relay_for_nodes[{idx}]"),
+                    origin_node.clone(),
+                    err.to_string(),
+                ));
+            }
+        }
+
+        if let Some(via_alias) = &peer.via {
+            validate_relay_reference(
+                federation,
+                local_node.as_ref(),
+                Some(raw_peer_id.as_str()),
+                format!("{prefix}.via"),
+                via_alias,
+            )?;
+        }
+    }
+
+    if let Some(default_relay) = &federation.default_relay {
+        validate_relay_reference(
+            federation,
+            local_node.as_ref(),
+            None,
+            "federation.default_relay".to_owned(),
+            default_relay,
+        )?;
+    }
+
     Ok(())
 }

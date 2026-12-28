@@ -1165,6 +1165,8 @@ fn shipped_schema_allows_sparse_user_configs_and_enforces_bounds_and_secret_excl
         "StoragePluginDomainConfig",
         "MultiplexerPluginDomainConfig",
         "SqliteBackendOptions",
+        "NodeConfig",
+        "FederationConfig",
     ] {
         assert!(
             defs[section].get("required").is_none(),
@@ -1172,13 +1174,17 @@ fn shipped_schema_allows_sparse_user_configs_and_enforces_bounds_and_secret_excl
         );
     }
 
-    // PolicyGrant list items still require both `from` and `to`.
+    // PolicyGrant list items still require both `from` and `to`; FederationPeerConfig requires `url`.
     assert_eq!(
         defs["PolicyGrant"]["required"],
         serde_json::json!(["from", "to"])
     );
+    assert_eq!(
+        defs["FederationPeerConfig"]["required"],
+        serde_json::json!(["url"])
+    );
 
-    // Timeout ceilings enforce maximum: 86400.
+    // Timeout and federation bounds ceilings.
     assert_eq!(
         defs["MessagesConfig"]["properties"]["default_ack_timeout_seconds"]["maximum"],
         serde_json::json!(86400)
@@ -1191,18 +1197,604 @@ fn shipped_schema_allows_sparse_user_configs_and_enforces_bounds_and_secret_excl
         defs["StaticIdentityConfig"]["properties"]["wake_timeout_seconds"]["maximum"],
         serde_json::json!(86400)
     );
+    assert_eq!(
+        defs["FederationConfig"]["properties"]["max_concurrent_peers"]["maximum"],
+        serde_json::json!(MAX_FEDERATION_CONCURRENT_PEERS)
+    );
+    assert_eq!(
+        defs["FederationConfig"]["properties"]["request_timeout_ms"]["maximum"],
+        serde_json::json!(MAX_FEDERATION_REQUEST_TIMEOUT_MS)
+    );
+    assert_eq!(
+        defs["FederationConfig"]["properties"]["initial_backoff_ms"]["maximum"],
+        serde_json::json!(MAX_FEDERATION_BACKOFF_MS)
+    );
+    assert_eq!(
+        defs["FederationConfig"]["properties"]["max_backoff_ms"]["maximum"],
+        serde_json::json!(MAX_FEDERATION_BACKOFF_MS)
+    );
+    assert_eq!(
+        defs["FederationConfig"]["properties"]["relay_pull_interval_seconds"]["maximum"],
+        serde_json::json!(MAX_FEDERATION_RELAY_PULL_INTERVAL_SECONDS)
+    );
 
-    // StaticIdentityConfig enforces oneOf exclusivity between secret_env and secret_file.
-    let one_of = defs["StaticIdentityConfig"]["oneOf"].as_array().unwrap();
-    assert_eq!(one_of.len(), 2);
-    assert_eq!(one_of[0]["required"], serde_json::json!(["secret_env"]));
+    // StaticIdentityConfig and FederationPeerConfig both enforce oneOf exclusivity between secret_env and secret_file.
+    for def_name in ["StaticIdentityConfig", "FederationPeerConfig"] {
+        let one_of = defs[def_name]["oneOf"].as_array().unwrap();
+        assert_eq!(one_of.len(), 2, "{def_name} oneOf length");
+        assert_eq!(one_of[0]["required"], serde_json::json!(["secret_env"]));
+        assert_eq!(
+            one_of[0]["properties"]["secret_file"]["type"],
+            serde_json::json!("null")
+        );
+        assert_eq!(one_of[1]["required"], serde_json::json!(["secret_file"]));
+        assert_eq!(
+            one_of[1]["properties"]["secret_env"]["type"],
+            serde_json::json!("null")
+        );
+    }
+}
+
+#[test]
+fn accepts_valid_node_and_federation_peer_and_relay_configs() {
+    let peer_yaml = r#"
+node:
+  id: laptop-1
+federation:
+  mode: peer
+  default_relay: relay
+  max_concurrent_peers: 4
+  request_timeout_ms: 5000
+  initial_backoff_ms: 250
+  max_backoff_ms: 15000
+  relay_pull_interval_seconds: 15
+  peers:
+    relay:
+      url: "https://relay.tailnet.ts.net:7337"
+      secret_env: RELAY_PEER_SECRET
+      trusted_relay: true
+      relay_for_nodes: [laptop-2, workstation-a]
+    laptop-2:
+      url: "http://[::1]:7338"
+      secret_file: "~/.config/agentelegraph/laptop-2.secret"
+      via: relay
+    workstation-a:
+      url: "https://workstation.example.internal/agentelegraph"
+      secret_env: WORKSTATION_SECRET
+"#;
+    let peer_effective = load_config(
+        Some((Path::new("user.yaml"), peer_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(peer_effective.config.node.id.as_deref(), Some("laptop-1"));
+    assert_eq!(peer_effective.config.federation.mode, FederationMode::Peer);
     assert_eq!(
-        one_of[0]["properties"]["secret_file"]["type"],
-        serde_json::json!("null")
+        peer_effective.config.federation.default_relay.as_deref(),
+        Some("relay")
     );
-    assert_eq!(one_of[1]["required"], serde_json::json!(["secret_file"]));
+    assert_eq!(peer_effective.config.federation.max_concurrent_peers, 4);
+    assert_eq!(peer_effective.config.federation.request_timeout_ms, 5000);
+    assert_eq!(peer_effective.config.federation.initial_backoff_ms, 250);
+    assert_eq!(peer_effective.config.federation.max_backoff_ms, 15_000);
     assert_eq!(
-        one_of[1]["properties"]["secret_env"]["type"],
-        serde_json::json!("null")
+        peer_effective.config.federation.relay_pull_interval_seconds,
+        15
     );
+    assert_eq!(peer_effective.config.federation.peers.len(), 3);
+    assert!(
+        peer_effective
+            .config
+            .federation
+            .peers
+            .get("relay")
+            .unwrap()
+            .trusted_relay
+    );
+    assert_eq!(
+        peer_effective
+            .config
+            .federation
+            .peers
+            .get("laptop-2")
+            .unwrap()
+            .via
+            .as_deref(),
+        Some("relay")
+    );
+
+    // Valid relay-mode configuration.
+    let relay_yaml = r#"
+node:
+  id: relay-01
+federation:
+  mode: relay
+  peers:
+    laptop-1:
+      url: "http://10.99.0.11:7337"
+      secret_file: "/run/secrets/laptop-1"
+    laptop-2:
+      url: "http://10.99.0.12:7337"
+      secret_file: "/run/secrets/laptop-2"
+"#;
+    let relay_effective = load_config(
+        Some((Path::new("user.yaml"), relay_yaml)),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(relay_effective.config.node.id.as_deref(), Some("relay-01"));
+    assert_eq!(
+        relay_effective.config.federation.mode,
+        FederationMode::Relay
+    );
+    assert_eq!(relay_effective.config.federation.peers.len(), 2);
+
+    // Valid node.id with mode: disabled is accepted cleanly.
+    let disabled_with_node = load_config(
+        Some((Path::new("user.yaml"), "node:\n  id: laptop-1\n")),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        disabled_with_node.config.node.id.as_deref(),
+        Some("laptop-1")
+    );
+    assert_eq!(
+        disabled_with_node.config.federation.mode,
+        FederationMode::Disabled
+    );
+
+    // Environment overrides work for node and federation scalar keys.
+    let env = BTreeMap::from([
+        ("AGENTELEGRAPH__NODE__ID".to_owned(), "env-node".to_owned()),
+        (
+            "AGENTELEGRAPH__FEDERATION__MODE".to_owned(),
+            "peer".to_owned(),
+        ),
+        (
+            "AGENTELEGRAPH__FEDERATION__REQUEST_TIMEOUT_MS".to_owned(),
+            "2500".to_owned(),
+        ),
+    ]);
+    let env_effective = load_config(None, &env, &FlagOverrides::default()).unwrap();
+    assert_eq!(env_effective.config.node.id.as_deref(), Some("env-node"));
+    assert_eq!(env_effective.config.federation.mode, FederationMode::Peer);
+    assert_eq!(env_effective.config.federation.request_timeout_ms, 2500);
+}
+
+#[test]
+fn rejects_invalid_node_and_federation_configs() {
+    // 1. Enabling federation without node.id fails for both peer and relay modes.
+    for mode in ["peer", "relay"] {
+        let yaml = format!("federation:\n  mode: {mode}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "node.id"
+            ),
+            "expected node.id error for mode={mode}, got {err:?}"
+        );
+    }
+
+    // 2. Invalid node.id is rejected even when federation.mode == disabled.
+    let too_long = "a".repeat(64);
+    for bad_node in [
+        "",
+        "   ",
+        "Laptop-1",
+        "-leading",
+        "trailing-",
+        "bad@node",
+        "bad_node",
+        "_broker",
+        " laptop-1 ",
+        too_long.as_str(),
+    ] {
+        let yaml = format!("node:\n  id: {bad_node:?}\n");
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "node.id"
+            ),
+            "expected node.id error for {bad_node:?}, got {err:?}"
+        );
+    }
+
+    // 3. Invalid peer keys and self-peer are rejected.
+    for bad_peer in ["Bad-Peer", "_broker", "peer@host", "-bad", ""] {
+        let yaml = format!(
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    {bad_peer:?}:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: PEER_SECRET\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key.starts_with("federation.peers.")
+            ),
+            "expected peer key error for {bad_peer:?}, got {err:?}"
+        );
+    }
+
+    let self_peer = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-1:\n      url: \"http://127.0.0.1:7337\"\n      secret_env: SELF_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        self_peer,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-1"
+    ));
+
+    // 4. Malformed peer URLs (parse failure, bad scheme, missing host, userinfo, query, fragment).
+    let unparseable = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"not-a-url\"\n      secret_env: P_SECRET\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unparseable,
+        ConfigError::InvalidValue {
+            ref key,
+            source: Some(ConfigParseError::Url(_)),
+            ..
+        } if key == "federation.peers.laptop-2.url"
+    ));
+
+    for bad_url in [
+        "",
+        "   ",
+        " http://laptop-2:7337 ",
+        "ftp://laptop-2:7337",
+        "ws://laptop-2:7337",
+        "file:///tmp/broker.sock",
+        "mailto:ops@example.com",
+        "http://",
+        "http://:7337",
+        "http:///no-host",
+        "http:laptop-2:7337",
+        "http://laptop-2:7337?foo=bar",
+        "http://laptop-2:7337#frag",
+    ] {
+        let yaml = format!(
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: {bad_url:?}\n      secret_env: P_SECRET\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2.url"
+            ),
+            "expected url error for {bad_url:?}, got {err:?}"
+        );
+    }
+
+    // Embedded credentials in peer URL must be rejected AND redacted across EVERY error path
+    // (direct embedded credentials, wrong scheme, whitespace/control, invalid port, empty host,
+    // triple-slash, missing `://`, and passwords containing `@`).
+    for cred_url in [
+        "https://alice:hunter2-inline@laptop-2.example:7337",
+        "ftp://alice:hunter2-inline@laptop-2.example:7337",
+        " https://alice:hunter2-inline@laptop-2.example:7337 ",
+        "https://alice:hunter2-inline@laptop-2.example:99999",
+        "https://alice:hunter2-inline@",
+        "http:///alice:hunter2-inline@laptop-2.example:7337",
+        "http:alice:hunter2-inline@laptop-2.example:7337",
+        "https://alice:p@ss-hunter2-inline@laptop-2.example:99999/path",
+        "https://alice:hunter2-inline\0tail@laptop-2.example:7337",
+    ] {
+        let yaml = format!(
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: {cred_url:?}\n      secret_env: P_SECRET\n"
+        );
+        let creds_err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                creds_err,
+                ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2.url"
+            ),
+            "expected url error for {cred_url:?}, got {creds_err:?}"
+        );
+        for text in [creds_err.to_string(), format!("{creds_err:?}")] {
+            assert!(
+                !text.contains("hunter2-inline"),
+                "leaked password for {cred_url:?}: {text}"
+            );
+            assert!(
+                !text.contains("alice:"),
+                "leaked username for {cred_url:?}: {text}"
+            );
+        }
+    }
+
+    // 5. Missing, conflicting, malformed secret sources, and inline plaintext secret fields.
+    let missing_secret = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_secret,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2"
+    ));
+
+    let both_secrets = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: P_SECRET\n      secret_file: /run/secrets/p\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        both_secrets,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2"
+    ));
+
+    for bad_env in ["", "   ", "PEER=BAD", "PEER BAD", "PEER\0BAD"] {
+        let yaml = format!(
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: {bad_env:?}\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref key, .. }
+                if key == "federation.peers.laptop-2.secret_env"
+        ));
+    }
+
+    for bad_file in ["", "   ", "/run/secrets/peer\0.key"] {
+        let yaml = format!(
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_file: {bad_file:?}\n"
+        );
+        let err = load_config(
+            Some((Path::new("user.yaml"), &yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref key, .. }
+                if key == "federation.peers.laptop-2.secret_file"
+        ));
+    }
+
+    for unknown_yaml in [
+        "node:\n  id: laptop-1\n  extra: 1\n",
+        "federation:\n  mode: mesh\n",
+        "federation:\n  unknown_key: true\n",
+        "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret: \"inline-forbidden\"\n",
+    ] {
+        let err = load_config(
+            Some((Path::new("user.yaml"), unknown_yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Loader(cli_plugin_config::ConfigError::Extract(_))
+            ),
+            "expected extract error for {unknown_yaml:?}, got {err:?}"
+        );
+    }
+
+    // 6. Relay allow-list and via / default_relay integrity.
+    let untrusted_relay_list = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: P_SECRET\n      trusted_relay: false\n      relay_for_nodes: [laptop-3]\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        untrusted_relay_list,
+        ConfigError::InvalidValue { ref key, .. }
+            if key == "federation.peers.laptop-2.relay_for_nodes"
+    ));
+
+    let bad_relay_origin = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    relay:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: R_SECRET\n      trusted_relay: true\n      relay_for_nodes: [laptop-2, \"Bad_Node\"]\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        bad_relay_origin,
+        ConfigError::InvalidValue { ref key, .. }
+            if key == "federation.peers.relay.relay_for_nodes[1]"
+    ));
+
+    let unknown_via = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: P_SECRET\n      via: ghost-relay\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unknown_via,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2.via"
+    ));
+
+    let self_via = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    relay:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: R_SECRET\n      trusted_relay: true\n      via: relay\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        self_via,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.relay.via"
+    ));
+
+    let untrusted_via = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    peer-b:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: B_SECRET\n    laptop-2:\n      url: \"http://10.0.0.3:7337\"\n      secret_env: L_SECRET\n      via: peer-b\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        untrusted_via,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.laptop-2.via"
+    ));
+
+    let via_cycle = load_config(
+        Some((
+            Path::new("user.yaml"),
+            "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  peers:\n    relay-a:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: A_SECRET\n      trusted_relay: true\n      via: relay-b\n    relay-b:\n      url: \"http://10.0.0.3:7337\"\n      secret_env: B_SECRET\n      trusted_relay: true\n      via: relay-a\n",
+        )),
+        &BTreeMap::new(),
+        &FlagOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        via_cycle,
+        ConfigError::InvalidValue { ref key, .. } if key == "federation.peers.relay-a.via"
+    ));
+
+    for bad_default_relay_yaml in [
+        "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  default_relay: missing-relay\n",
+        "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  default_relay: laptop-1\n",
+        "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  default_relay: laptop-2\n  peers:\n    laptop-2:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: L_SECRET\n",
+        "node:\n  id: laptop-1\nfederation:\n  mode: peer\n  default_relay: relay-a\n  peers:\n    relay-root:\n      url: \"http://10.0.0.2:7337\"\n      secret_env: R_SECRET\n      trusted_relay: true\n    relay-a:\n      url: \"http://10.0.0.3:7337\"\n      secret_env: A_SECRET\n      trusted_relay: true\n      via: relay-root\n",
+    ] {
+        let err = load_config(
+            Some((Path::new("user.yaml"), bad_default_relay_yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == "federation.default_relay"
+            ),
+            "expected federation.default_relay error for {bad_default_relay_yaml:?}, got {err:?}"
+        );
+    }
+
+    // 7. Zero, inverted, and out-of-range numeric bounds.
+    let bad_bounds: [(&str, &str); 11] = [
+        (
+            "federation:\n  max_concurrent_peers: 0\n",
+            "federation.max_concurrent_peers",
+        ),
+        (
+            "federation:\n  max_concurrent_peers: 257\n",
+            "federation.max_concurrent_peers",
+        ),
+        (
+            "federation:\n  request_timeout_ms: 0\n",
+            "federation.request_timeout_ms",
+        ),
+        (
+            "federation:\n  request_timeout_ms: 300001\n",
+            "federation.request_timeout_ms",
+        ),
+        (
+            "federation:\n  initial_backoff_ms: 0\n",
+            "federation.initial_backoff_ms",
+        ),
+        (
+            "federation:\n  initial_backoff_ms: 3600001\n",
+            "federation.initial_backoff_ms",
+        ),
+        (
+            "federation:\n  max_backoff_ms: 0\n",
+            "federation.max_backoff_ms",
+        ),
+        (
+            "federation:\n  max_backoff_ms: 3600001\n",
+            "federation.max_backoff_ms",
+        ),
+        (
+            "federation:\n  initial_backoff_ms: 5000\n  max_backoff_ms: 1000\n",
+            "federation.max_backoff_ms",
+        ),
+        (
+            "federation:\n  relay_pull_interval_seconds: 0\n",
+            "federation.relay_pull_interval_seconds",
+        ),
+        (
+            "federation:\n  relay_pull_interval_seconds: 86401\n",
+            "federation.relay_pull_interval_seconds",
+        ),
+    ];
+    for (yaml, expected_key) in bad_bounds {
+        let err = load_config(
+            Some((Path::new("user.yaml"), yaml)),
+            &BTreeMap::new(),
+            &FlagOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue { ref key, .. } if key == expected_key
+            ),
+            "expected {expected_key} error for {yaml:?}, got {err:?}"
+        );
+    }
 }

@@ -11,6 +11,7 @@ use crate::core::{DisplayFormat, SessionId};
 use crate::hooks::timing::default_register_timing_dir;
 
 use super::clock::{Clock, SystemClock};
+use super::federation_config::ResolvedFederationConfig;
 use super::identities::ResolvedStaticIdentity;
 use super::wake::{WakeEndpoint, WakeExecutor};
 
@@ -25,6 +26,7 @@ pub struct BrokerOptions {
     pub antigravity_user_markdown_safe: bool,
     pub static_identities: BTreeMap<SessionId, ResolvedStaticIdentity>,
     pub policy: PolicyConfig,
+    pub federation: Option<ResolvedFederationConfig>,
     pub wake_executor: Option<Arc<dyn WakeExecutor>>,
     pub wake_endpoint: Option<WakeEndpoint>,
     pub shutdown_token: Option<CancellationToken>,
@@ -45,6 +47,7 @@ impl BrokerOptions {
             antigravity_user_markdown_safe: true,
             static_identities: BTreeMap::new(),
             policy: PolicyConfig::default(),
+            federation: None,
             wake_executor: None,
             wake_endpoint: None,
             shutdown_token: None,
@@ -107,6 +110,14 @@ impl BrokerOptions {
     #[must_use]
     pub fn with_policy(mut self, policy: PolicyConfig) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Configures startup-resolved multi-machine federation settings (`None` by default keeps
+    /// single-host mode untouched).
+    #[must_use]
+    pub fn with_federation(mut self, federation: ResolvedFederationConfig) -> Self {
+        self.federation = Some(federation);
         self
     }
 

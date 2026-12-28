@@ -6,6 +6,9 @@ properties:
   display:
     description: Message and session list display formatting settings.
     $ref: '#/$defs/DisplayFormat'
+  federation:
+    description: Multi-machine store-and-forward federation settings.
+    $ref: '#/$defs/FederationConfig'
   hooks:
     description: Harness hook behavior settings.
     $ref: '#/$defs/HooksConfig'
@@ -18,6 +21,9 @@ properties:
   messages:
     description: Message delivery, acknowledgment lease, redelivery, and unread-alert settings.
     $ref: '#/$defs/MessagesConfig'
+  node:
+    description: Local node identity settings.
+    $ref: '#/$defs/NodeConfig'
   plugins:
     description: Unified plugin configuration for storage backends and multiplexer integrations.
     $ref: '#/$defs/PluginsConfig'
@@ -121,6 +127,125 @@ $defs:
         type: string
         minLength: 1
     additionalProperties: false
+  FederationConfig:
+    description: Multi-machine store-and-forward federation configuration under `federation`.
+    type: object
+    properties:
+      default_relay:
+        description: Optional default relay peer alias from `federation.peers` used as fallback when a peer has no explicit `via`.
+        type:
+        - string
+        - 'null'
+        default: null
+        maxLength: 63
+        minLength: 1
+      initial_backoff_ms:
+        description: Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).
+        type: integer
+        format: uint64
+        maximum: 3600000
+        minimum: 1
+      max_backoff_ms:
+        description: Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= `initial_backoff_ms`).
+        type: integer
+        format: uint64
+        maximum: 3600000
+        minimum: 1
+      max_concurrent_peers:
+        description: Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).
+        type: integer
+        format: uint
+        maximum: 256
+        minimum: 1
+      mode:
+        description: Store-and-forward federation operating mode (`disabled`, `peer`, or `relay`).
+        $ref: '#/$defs/FederationMode'
+      peers:
+        description: Configured remote peer definitions keyed by remote `node_id`.
+        type: object
+        additionalProperties:
+          $ref: '#/$defs/FederationPeerConfig'
+        default: {}
+      relay_pull_interval_seconds:
+        description: Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).
+        type: integer
+        format: uint64
+        maximum: 86400
+        minimum: 1
+      request_timeout_ms:
+        description: Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).
+        type: integer
+        format: uint64
+        maximum: 300000
+        minimum: 1
+    additionalProperties: false
+  FederationMode:
+    description: Operating mode for store-and-forward peer federation under `federation.mode`.
+    oneOf:
+    - description: Disable federation completely; keep single-host behavior byte-identical.
+      type: string
+      const: disabled
+    - description: Operate as a federated peer node exchanging envelopes with configured peers and optional relays.
+      type: string
+      const: peer
+    - description: Operate as a store-and-forward relay node holding and forwarding envelopes for configured peers.
+      type: string
+      const: relay
+  FederationPeerConfig:
+    description: Remote peer configuration entry under `federation.peers.<node_id>`.
+    type: object
+    properties:
+      relay_for_nodes:
+        description: 'Allow-list of origin `node_id`s this `trusted_relay: true` peer is permitted to forward on behalf of.'
+        type: array
+        items:
+          type: string
+      secret_env:
+        description: Environment variable name holding the per-peer shared bearer secret (mutually exclusive with `secret_file`).
+        type:
+        - string
+        - 'null'
+        minLength: 1
+      secret_file:
+        description: Filesystem path to a file containing the per-peer shared bearer secret (mutually exclusive with `secret_env`).
+        type:
+        - string
+        - 'null'
+      trusted_relay:
+        description: Trusts this peer to relay envelopes originating from nodes listed in `relay_for_nodes`.
+        type: boolean
+        default: false
+      url:
+        description: Base `http://` or `https://` endpoint URL of the remote peer broker (no embedded credentials, query, or fragment).
+        type: string
+        minLength: 1
+      via:
+        description: Optional relay peer alias from `federation.peers` used when direct delivery fails or is bypassed.
+        type:
+        - string
+        - 'null'
+        maxLength: 63
+        minLength: 1
+    additionalProperties: false
+    oneOf:
+    - properties:
+        secret_env:
+          type: string
+          minLength: 1
+        secret_file:
+          type: 'null'
+      required:
+      - secret_env
+    - properties:
+        secret_env:
+          type: 'null'
+        secret_file:
+          type: string
+          minLength: 1
+      required:
+      - secret_file
+    required:
+    - url
   HooksConfig:
     description: Harness hook behavior configuration.
     type: object
@@ -279,6 +404,19 @@ $defs:
       sync_title:
         description: Synchronizes the terminal or multiplexer title with the resolved session name.
         type: boolean
+    additionalProperties: false
+  NodeConfig:
+    description: Local node identity configuration under `node`.
+    type: object
+    properties:
+      id:
+        description: Optional DNS-label-compatible lowercase ASCII identifier for this broker node (`1..=63` `[a-z0-9-]`, starting and ending with `[a-z0-9]`; `null` keeps single-host mode).
+        type:
+        - string
+        - 'null'
+        default: null
+        maxLength: 63
+        minLength: 1
     additionalProperties: false
   PluginsConfig:
     description: Unified plugin configuration across all plugin capability domains.
