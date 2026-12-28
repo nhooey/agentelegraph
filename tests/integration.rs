@@ -7,6 +7,8 @@ mod common;
 mod config_cli;
 #[path = "integration/e2e_broker/mod.rs"]
 mod e2e_broker;
+#[path = "integration/federation.rs"]
+mod federation;
 #[path = "integration/launch_cli.rs"]
 mod launch_cli;
 #[path = "integration/mcp_proxy.rs"]

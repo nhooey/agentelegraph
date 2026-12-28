@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rmcp::service::{Peer, RoleServer};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::{PushChannelRegistry, PushDriver, PushDriverKind};
@@ -107,6 +107,7 @@ pub struct BrokerService {
     pub(super) mcp_tools_listed_count: Arc<AtomicU64>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) wake_dispatcher: WakeDispatcher,
+    pub(super) federation_outbox_notify: Arc<Notify>,
 }
 
 struct BrokerWakeProbe {
@@ -239,6 +240,7 @@ impl BrokerService {
             mcp_tools_listed_count: Arc::new(AtomicU64::new(0)),
             shutdown_token,
             wake_dispatcher,
+            federation_outbox_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -336,6 +338,23 @@ impl BrokerService {
     /// Returns the transport-agnostic [`PushChannelRegistry`] backing live push delivery.
     pub const fn push_channels(&self) -> &PushChannelRegistry {
         &self.channels
+    }
+
+    /// Returns the in-process [`WakeupHub`] coordinating parked waiters and scoped reply waiters.
+    pub const fn wakeup_hub(&self) -> &WakeupHub {
+        &self.hub
+    }
+
+    /// Returns the shared [`Notify`] handle signalled whenever a new entry is written to
+    /// `federation_outbox` (such as relay custody ingests) so outbound forwarders wake promptly.
+    #[must_use]
+    pub fn federation_outbox_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.federation_outbox_notify)
+    }
+
+    /// Signals any waiting federation outbox forwarder that new queued work is ready.
+    pub fn notify_federation_outbox(&self) {
+        self.federation_outbox_notify.notify_one();
     }
 
     /// Evaluates per-identity `wake_command` eligibility for `message` and spawns a supervised

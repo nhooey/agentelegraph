@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRef, FromRequest, Path, RawQuery, Request, State};
+use axum::extract::{Extension, FromRef, FromRequest, Path, RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -32,16 +32,17 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::broker::{BrokerError, BrokerService};
+use crate::broker::{BrokerError, BrokerService, FederationIngestError, FederationIngestOutcome};
 use crate::config::{
     AppConfig, SecretResolveError, SecretSourceValidationError, ServerConfig, resolve_secret_with,
 };
-use crate::core::{DomainError, SessionSecret, TimestampMs};
+use crate::core::{DomainError, NodeId, SessionSecret, TimestampMs};
 use crate::protocol::http::{
     AckMessageParams, ApiErrorResponse, CancelTarget, CancelWaitersRequest, CancelWaitersResponse,
-    HEADER_ADMIN_TOKEN, HEADER_SESSION_ID, HEADER_SESSION_SECRET, HealthResponse,
-    Query as BrokerQuery, RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest,
-    UpdateMessageStatusRequest, WaitForMessageRequest,
+    HEADER_ADMIN_TOKEN, HEADER_FEDERATION_NODE_ID, HEADER_SESSION_ID, HEADER_SESSION_SECRET,
+    HealthResponse, IngestRequest, PullAckRequest, PullRequest, Query as BrokerQuery,
+    RegisterSessionRequest, RevokeMessageRequest, SendMessageRequest, UpdateMessageStatusRequest,
+    WaitForMessageRequest,
 };
 use crate::server::mcp::{BrokerMcpHandler, McpRequestCancelToken, McpSessionCancellations};
 use crate::storage::{StorageError, StoredMcpSession};
@@ -563,6 +564,7 @@ fn build_router_with_shutdown(
             None
         }
     };
+    let federation_broker = broker.clone();
     let app_state = HttpAppState {
         broker,
         admin_token,
@@ -572,7 +574,7 @@ fn build_router_with_shutdown(
         allowed_origins: Arc::new(config.server.allowed_origins.clone()),
     };
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/query", post(query_handler))
         .route("/sessions/register", post(register_session_handler))
@@ -582,7 +584,26 @@ fn build_router_with_shutdown(
         .route("/messages/wait", post(wait_for_message_handler))
         .route("/messages/revoke", post(revoke_message_handler))
         .route("/waiters/cancel", post(cancel_waiters_handler))
-        .with_state(app_state)
+        .with_state(app_state);
+
+    if let Some(federation) = federation_broker.federation() {
+        let mut federation_router =
+            Router::new().route("/federation/ingest", post(federation_ingest_handler));
+        if federation.is_relay() {
+            federation_router = federation_router
+                .route("/federation/pull", post(federation_pull_handler))
+                .route("/federation/pull/ack", post(federation_pull_ack_handler));
+        }
+        let federation_router = federation_router
+            .route_layer(middleware::from_fn_with_state(
+                federation_broker.clone(),
+                federation_peer_auth_middleware,
+            ))
+            .with_state(federation_broker);
+        router = router.merge(federation_router);
+    }
+
+    router
         .nest(&config.server.mcp_path, mcp_router)
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -1655,6 +1676,151 @@ async fn cancel_waiters_handler(
     (StatusCode::OK, Json(CancelWaitersResponse { cancelled })).into_response()
 }
 
+/// Verified remote peer [`NodeId`] injected into request extensions by
+/// [`federation_peer_auth_middleware`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthenticatedPeerNode(NodeId);
+
+fn extract_federation_peer_credentials(headers: &HeaderMap) -> Option<(NodeId, SessionSecret)> {
+    let mut node_headers = headers.get_all(HEADER_FEDERATION_NODE_ID).iter();
+    let raw_node_id = match (node_headers.next(), node_headers.next()) {
+        (Some(val), None) => val.to_str().ok()?.trim(),
+        _ => return None,
+    };
+    let peer_node = NodeId::parse(raw_node_id).ok()?;
+
+    let mut auth_headers = headers.get_all(AUTHORIZATION).iter();
+    let raw_auth = match (auth_headers.next(), auth_headers.next()) {
+        (Some(val), None) => val.to_str().ok()?.trim(),
+        _ => return None,
+    };
+    let (scheme, rest) = raw_auth.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let secret = SessionSecret::parse(rest).ok()?;
+    Some((peer_node, secret))
+}
+
+async fn federation_peer_auth_middleware(
+    State(broker): State<BrokerService>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(federation) = broker.federation() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse::new("federation is disabled on this node")),
+        )
+            .into_response();
+    };
+
+    let Some((peer_node, candidate_secret)) =
+        extract_federation_peer_credentials(request.headers())
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorResponse::new("unauthorized federation peer")),
+        )
+            .into_response();
+    };
+
+    let authorized = federation
+        .peer(&peer_node)
+        .is_some_and(|peer| peer.authenticates_secret(&candidate_secret));
+    if !authorized {
+        tracing::warn!(
+            peer_node = %peer_node,
+            "rejected federation request with unknown peer node or invalid bearer secret"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorResponse::new("unauthorized federation peer")),
+        )
+            .into_response();
+    }
+
+    request
+        .extensions_mut()
+        .insert(AuthenticatedPeerNode(peer_node));
+    next.run(request).await
+}
+
+fn federation_error_status(err: &FederationIngestError) -> StatusCode {
+    match err {
+        FederationIngestError::FederationDisabled
+        | FederationIngestError::RelayModeRequired
+        | FederationIngestError::UnknownTargetSession { .. } => StatusCode::NOT_FOUND,
+        FederationIngestError::UnknownPeerNode => StatusCode::UNAUTHORIZED,
+        FederationIngestError::SpoofedOriginNode { .. }
+        | FederationIngestError::ForbiddenSenderSession { .. }
+        | FederationIngestError::ForbiddenTargetSession { .. }
+        | FederationIngestError::ForbiddenMetadata { .. }
+        | FederationIngestError::PolicyDenied { .. }
+        | FederationIngestError::UnroutableTargetNode { .. } => StatusCode::FORBIDDEN,
+        FederationIngestError::RelaySelfLoop { .. }
+        | FederationIngestError::InvalidPayload { .. } => StatusCode::BAD_REQUEST,
+        FederationIngestError::UnsupportedEnvelopeKind { .. } => StatusCode::NOT_IMPLEMENTED,
+        FederationIngestError::Clock(_) => StatusCode::SERVICE_UNAVAILABLE,
+        FederationIngestError::Storage(StorageError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
+        FederationIngestError::Storage(StorageError::Domain(_)) => StatusCode::BAD_REQUEST,
+        FederationIngestError::Storage(
+            StorageError::Sqlite(_)
+            | StorageError::Serialization(_)
+            | StorageError::Io { .. }
+            | StorageError::SchemaVersionTooNew { .. },
+        ) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn federation_ingest_handler(
+    State(broker): State<BrokerService>,
+    Extension(AuthenticatedPeerNode(peer_node)): Extension<AuthenticatedPeerNode>,
+    JsonBody(request): JsonBody<IngestRequest>,
+) -> Response {
+    match broker
+        .ingest_federation_envelope(&peer_node, request.envelope)
+        .await
+    {
+        Ok(FederationIngestOutcome::Local(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(FederationIngestOutcome::Relayed(resp)) => {
+            (StatusCode::ACCEPTED, Json(resp)).into_response()
+        }
+        Err(err) => {
+            let status = federation_error_status(&err);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn federation_pull_handler(
+    State(broker): State<BrokerService>,
+    Extension(AuthenticatedPeerNode(peer_node)): Extension<AuthenticatedPeerNode>,
+    JsonBody(request): JsonBody<PullRequest>,
+) -> Response {
+    match broker.pull_relay_envelopes(&peer_node, request).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = federation_error_status(&err);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
+async fn federation_pull_ack_handler(
+    State(broker): State<BrokerService>,
+    Extension(AuthenticatedPeerNode(peer_node)): Extension<AuthenticatedPeerNode>,
+    JsonBody(request): JsonBody<PullAckRequest>,
+) -> Response {
+    match broker.ack_relay_envelopes(&peer_node, request).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => {
+            let status = federation_error_status(&err);
+            (status, Json(ApiErrorResponse::new(err.to_string()))).into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2354,5 +2520,117 @@ mod tests {
             .await
             .expect("earlier healthy task must still be cancelled and awaited")
             .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn extract_federation_peer_credentials_parses_valid_headers_and_rejects_malformed() {
+        let mut valid = HeaderMap::new();
+        valid.insert(HEADER_FEDERATION_NODE_ID, "laptop-1".parse().unwrap());
+        valid.insert(AUTHORIZATION, "Bearer peer-secret-123".parse().unwrap());
+        let (node, secret) = extract_federation_peer_credentials(&valid).unwrap();
+        assert_eq!(node, NodeId::parse("laptop-1").unwrap());
+        assert_eq!(secret.as_str(), "peer-secret-123");
+
+        // Case-insensitive Bearer scheme is accepted.
+        let mut lower_bearer = HeaderMap::new();
+        lower_bearer.insert(HEADER_FEDERATION_NODE_ID, "laptop-1".parse().unwrap());
+        lower_bearer.insert(AUTHORIZATION, "bearer  peer-secret-123 ".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&lower_bearer).is_some());
+
+        // Missing node id, missing authorization, non-Bearer scheme, duplicate headers, invalid node id all fail closed.
+        let mut missing_node = HeaderMap::new();
+        missing_node.insert(AUTHORIZATION, "Bearer peer-secret-123".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&missing_node).is_none());
+
+        let mut missing_auth = HeaderMap::new();
+        missing_auth.insert(HEADER_FEDERATION_NODE_ID, "laptop-1".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&missing_auth).is_none());
+
+        let mut basic_auth = HeaderMap::new();
+        basic_auth.insert(HEADER_FEDERATION_NODE_ID, "laptop-1".parse().unwrap());
+        basic_auth.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&basic_auth).is_none());
+
+        let mut dup_node = HeaderMap::new();
+        dup_node.append(HEADER_FEDERATION_NODE_ID, "laptop-1".parse().unwrap());
+        dup_node.append(HEADER_FEDERATION_NODE_ID, "laptop-2".parse().unwrap());
+        dup_node.insert(AUTHORIZATION, "Bearer peer-secret-123".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&dup_node).is_none());
+
+        let mut bad_node = HeaderMap::new();
+        bad_node.insert(HEADER_FEDERATION_NODE_ID, "UPPERCASE".parse().unwrap());
+        bad_node.insert(AUTHORIZATION, "Bearer peer-secret-123".parse().unwrap());
+        assert!(extract_federation_peer_credentials(&bad_node).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn federation_error_status_maps_security_routing_and_storage_variants() {
+        use crate::core::{FederationEnvelopeKind, SessionId};
+
+        assert_eq!(
+            federation_error_status(&FederationIngestError::FederationDisabled),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::RelayModeRequired),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::UnknownPeerNode),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::SpoofedOriginNode {
+                authenticated_peer: NodeId::parse("laptop-1").unwrap(),
+                origin_node: NodeId::parse("laptop-3").unwrap(),
+            }),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::ForbiddenSenderSession {
+                reason: "reserved".to_owned(),
+            }),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::ForbiddenMetadata {
+                reason: "reserved".to_owned(),
+            }),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::PolicyDenied {
+                from_session: SessionId::parse("hank@laptop-1").unwrap(),
+                reason: "no matching grant".to_owned(),
+            }),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::UnroutableTargetNode {
+                target_node: NodeId::parse("laptop-3").unwrap(),
+                reason: "not a relay",
+            }),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::RelaySelfLoop {
+                peer_node: NodeId::parse("laptop-1").unwrap(),
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::UnknownTargetSession {
+                target: SessionId::parse("missing").unwrap(),
+            }),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            federation_error_status(&FederationIngestError::UnsupportedEnvelopeKind {
+                kind: FederationEnvelopeKind::Revoke,
+            }),
+            StatusCode::NOT_IMPLEMENTED
+        );
     }
 }
