@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - embedded-nats-jetstream-leaf-node-federation-engine
   - opt-in-embedded-tsnet-transport-and-tailscale-grants

@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - opt-in-embedded-tsnet-transport-and-tailscale-grants
   - zero-coupling-sinks-replay-and-redaction-verification

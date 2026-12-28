@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - streamable-http-mcp-catalog-and-rest-endpoints
   - zero-coupling-sinks-replay-and-redaction-verification

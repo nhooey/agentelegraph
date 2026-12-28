@@ -1,5 +1,5 @@
 ---
-state: proposed
+state: approved
 needs:
   - native-cli-subcommands-and-fast-harness-hooks
 touches:
