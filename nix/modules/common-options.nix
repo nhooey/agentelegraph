@@ -10,6 +10,7 @@ let
     concatStringsSep
     foldlAttrs
     getExe
+    hasInfix
     hasPrefix
     imap0
     isDerivation
@@ -21,6 +22,7 @@ let
     mkOption
     optional
     optionalAttrs
+    toIntBase10
     types
     unique
     ;
@@ -33,7 +35,97 @@ let
     syncTitle = "sync_title";
   };
 
+  defaultFederationInitialBackoffMs = 500;
+  defaultFederationMaxBackoffMs = 30000;
+  maxFederationConcurrentPeers = 256;
+  maxFederationRequestTimeoutMs = 300000;
+  maxFederationBackoffMs = 3600000;
+  maxFederationRelayPullIntervalSeconds = 86400;
+
   isNonEmptyStr = value: builtins.isString value && builtins.match "[[:space:]]*" value == null;
+
+  hasNoWhitespaceOrControl =
+    value: builtins.isString value && builtins.match "[^[:space:][:cntrl:]]+" value != null;
+
+  isValidEnvVarName =
+    value: builtins.isString value && builtins.match "[^[:space:][:cntrl:]=]+" value != null;
+
+  isValidNodeId =
+    value:
+    builtins.isString value
+    && builtins.stringLength value >= 1
+    && builtins.stringLength value <= 63
+    && builtins.match "[a-z0-9]([a-z0-9-]*[a-z0-9])?" value != null;
+
+  isValidPortStr =
+    portStr:
+    builtins.isString portStr
+    && builtins.match "[0-9]+" portStr != null
+    && builtins.stringLength portStr <= 5
+    && (
+      let
+        port = toIntBase10 portStr;
+      in
+      port >= 1 && port <= 65535
+    );
+
+  isValidPeerUrl =
+    raw:
+    hasNoWhitespaceOrControl raw
+    && (
+      let
+        schemeMatch = builtins.match "(https?)://(.*)" raw;
+        rest = if schemeMatch == null then "" else builtins.elemAt schemeMatch 1;
+        slashMatch = builtins.match "([^/]*)(/.*)?" rest;
+        authority = if slashMatch == null then "" else builtins.elemAt slashMatch 0;
+        hasForbiddenChars = hasInfix "?" rest || hasInfix "#" rest || hasInfix "\\" rest;
+        hasUserinfo = hasInfix "@" authority;
+        ipv6Match = builtins.match "([0-9A-Fa-f:.]+)](:([0-9]+))?" (lib.removePrefix "[" authority);
+        hostPortMatch = builtins.match "([A-Za-z0-9.-]+)(:([0-9]+))?" authority;
+        validIpv6Authority =
+          ipv6Match != null
+          && hasInfix ":" (builtins.elemAt ipv6Match 0)
+          && (
+            let
+              portCapture = builtins.elemAt ipv6Match 2;
+            in
+            portCapture == null || isValidPortStr portCapture
+          );
+        validHostAuthority =
+          !(hasInfix "[" authority)
+          && !(hasInfix "]" authority)
+          && hostPortMatch != null
+          && (
+            let
+              host = builtins.elemAt hostPortMatch 0;
+              portCapture = builtins.elemAt hostPortMatch 2;
+            in
+            builtins.match "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?" host != null
+            && (portCapture == null || isValidPortStr portCapture)
+          );
+      in
+      schemeMatch != null
+      && !hasForbiddenChars
+      && authority != ""
+      && !hasUserinfo
+      && (if hasPrefix "[" authority then validIpv6Authority else validHostAuthority)
+    );
+
+  isValidOrigin =
+    raw:
+    hasNoWhitespaceOrControl raw
+    && (
+      let
+        schemeMatch = builtins.match "(https?)://(.+)" raw;
+        authority = if schemeMatch == null then "" else builtins.elemAt schemeMatch 1;
+      in
+      schemeMatch != null
+      && !(hasInfix "/" authority)
+      && !(hasInfix "?" authority)
+      && !(hasInfix "#" authority)
+    );
+
+  isStorePathStr = value: hasPrefix builtins.storeDir (toString value);
 
   isExternalPlugin = value: builtins.isAttrs value && (value._isExternalPlugin or false);
 
@@ -204,6 +296,45 @@ let
     };
   };
 
+  federationPeerSubmodule = types.submodule {
+    options = {
+      url = mkOption {
+        type = types.str;
+        description = "Base http:// or https:// endpoint URL of the remote peer broker (no embedded credentials, query, or fragment).";
+      };
+
+      secretEnv = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Environment variable name holding the per-peer shared bearer secret (mutually exclusive with secretFile).";
+      };
+
+      secretFile = mkOption {
+        type = types.nullOr (types.either types.path types.str);
+        default = null;
+        description = "Filesystem path to a file containing the per-peer shared bearer secret (mutually exclusive with secretEnv; must not reside in the Nix store).";
+      };
+
+      via = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional relay peer alias from federation.peers used when direct delivery fails or is bypassed.";
+      };
+
+      trustedRelay = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Trusts this peer to relay envelopes originating from nodes listed in relayForNodes.";
+      };
+
+      relayForNodes = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Allow-list of origin node IDs this trustedRelay = true peer is permitted to forward on behalf of.";
+      };
+    };
+  };
+
   serializePluginEntry =
     plugin:
     let
@@ -341,6 +472,75 @@ let
       grants = map renderPolicyGrant policy.grants;
     };
 
+  renderServer =
+    server:
+    optionalAttrs (server.allowedHosts != [ ]) {
+      allowed_hosts = server.allowedHosts;
+    }
+    // optionalAttrs (server.allowedOrigins != [ ]) {
+      allowed_origins = server.allowedOrigins;
+    }
+    // optionalAttrs (server.adminTokenEnv != null) {
+      admin_token_env = server.adminTokenEnv;
+    }
+    // optionalAttrs (server.adminTokenFile != null) {
+      admin_token_file = toString server.adminTokenFile;
+    };
+
+  renderNode =
+    node:
+    optionalAttrs (node.id != null) {
+      inherit (node) id;
+    };
+
+  renderFederationPeer =
+    peer:
+    {
+      inherit (peer) url;
+    }
+    // optionalAttrs (peer.secretEnv != null) {
+      secret_env = peer.secretEnv;
+    }
+    // optionalAttrs (peer.secretFile != null) {
+      secret_file = toString peer.secretFile;
+    }
+    // optionalAttrs (peer.via != null) {
+      inherit (peer) via;
+    }
+    // optionalAttrs peer.trustedRelay {
+      trusted_relay = true;
+    }
+    // optionalAttrs (peer.relayForNodes != [ ]) {
+      relay_for_nodes = peer.relayForNodes;
+    };
+
+  renderFederation =
+    federation:
+    optionalAttrs (federation.mode != null) {
+      inherit (federation) mode;
+    }
+    // optionalAttrs (federation.peers != { }) {
+      peers = mapAttrs (_: renderFederationPeer) federation.peers;
+    }
+    // optionalAttrs (federation.defaultRelay != null) {
+      default_relay = federation.defaultRelay;
+    }
+    // optionalAttrs (federation.maxConcurrentPeers != null) {
+      max_concurrent_peers = federation.maxConcurrentPeers;
+    }
+    // optionalAttrs (federation.requestTimeoutMs != null) {
+      request_timeout_ms = federation.requestTimeoutMs;
+    }
+    // optionalAttrs (federation.initialBackoffMs != null) {
+      initial_backoff_ms = federation.initialBackoffMs;
+    }
+    // optionalAttrs (federation.maxBackoffMs != null) {
+      max_backoff_ms = federation.maxBackoffMs;
+    }
+    // optionalAttrs (federation.relayPullIntervalSeconds != null) {
+      relay_pull_interval_seconds = federation.relayPullIntervalSeconds;
+    };
+
   displayOptionKeyMap = {
     registerPrefix = "register_prefix";
     inboundPrefix = "inbound_prefix";
@@ -428,24 +628,55 @@ let
         }
       ];
 
+  mkSecretSourceAssertions =
+    {
+      optionPath,
+      envField,
+      fileField,
+      envValue,
+      fileValue,
+      required,
+    }:
+    let
+      bothSet = envValue != null && fileValue != null;
+      noneSet = envValue == null && fileValue == null;
+    in
+    optional bothSet {
+      assertion = false;
+      message = "${optionPath} must not set both `${envField}` and `${fileField}`; specify ${
+        if required then "exactly" else "at most"
+      } one.";
+    }
+    ++ optional (required && noneSet) {
+      assertion = false;
+      message = "${optionPath} must set either a non-empty `${envField}` or `${fileField}`.";
+    }
+    ++ optional (envValue != null) {
+      assertion = isValidEnvVarName envValue;
+      message = "${optionPath}.${envField} must be a non-empty environment variable name without whitespace, control characters, or `=`.";
+    }
+    ++ optional (fileValue != null) {
+      assertion = isNonEmptyStr (toString fileValue);
+      message = "${optionPath}.${fileField} must not be empty.";
+    }
+    ++ optional (fileValue != null) {
+      assertion = !(isStorePathStr fileValue);
+      message = "${optionPath}.${fileField} must reference a runtime secret file outside ${builtins.storeDir}.";
+    };
+
   mkIdentityAssertions =
     name: identity:
     let
       optionPath = "services.agentelegraph.sessions.identities.${name}";
-      hasSecretEnv = identity.secretEnv != null && isNonEmptyStr identity.secretEnv;
-      hasSecretFile = identity.secretFile != null && isNonEmptyStr (toString identity.secretFile);
-      bothSet = identity.secretEnv != null && identity.secretFile != null;
     in
-    [
-      {
-        assertion = !bothSet;
-        message = "${optionPath} must not set both `secretEnv` and `secretFile`; specify exactly one.";
-      }
-      {
-        assertion = bothSet || hasSecretEnv || hasSecretFile;
-        message = "${optionPath} must set either a non-empty `secretEnv` or `secretFile`.";
-      }
-    ]
+    mkSecretSourceAssertions {
+      inherit optionPath;
+      envField = "secretEnv";
+      fileField = "secretFile";
+      envValue = identity.secretEnv;
+      fileValue = identity.secretFile;
+      required = true;
+    }
     ++ optional (identity.wakeCooldownSeconds != null) {
       assertion = identity.wakeCooldownSeconds <= 86400;
       message = "${optionPath}.wakeCooldownSeconds must be <= 86400.";
@@ -454,6 +685,180 @@ let
       assertion = identity.wakeTimeoutSeconds <= 86400;
       message = "${optionPath}.wakeTimeoutSeconds must be <= 86400.";
     };
+
+  mkServerAssertions =
+    server:
+    concatLists (
+      imap0 (idx: host: [
+        {
+          assertion = hasNoWhitespaceOrControl host;
+          message = "services.agentelegraph.server.allowedHosts[${toString idx}] must be non-empty and contain no whitespace or control characters.";
+        }
+      ]) (server.allowedHosts or [ ])
+    )
+    ++ concatLists (
+      imap0 (idx: origin: [
+        {
+          assertion = isValidOrigin origin;
+          message = "services.agentelegraph.server.allowedOrigins[${toString idx}] must be an http:// or https:// origin without whitespace, control characters, path, query, or fragment.";
+        }
+      ]) (server.allowedOrigins or [ ])
+    )
+    ++ mkSecretSourceAssertions {
+      optionPath = "services.agentelegraph.server";
+      envField = "adminTokenEnv";
+      fileField = "adminTokenFile";
+      envValue = server.adminTokenEnv or null;
+      fileValue = server.adminTokenFile or null;
+      required = false;
+    };
+
+  mkRelayAliasAssertions =
+    {
+      optionPath,
+      localNodeId,
+      ownerPeer,
+      relayAlias,
+      peers,
+    }:
+    let
+      peerExists = builtins.hasAttr relayAlias peers;
+      targetPeer = if peerExists then peers.${relayAlias} else null;
+    in
+    [
+      {
+        assertion = isNonEmptyStr relayAlias;
+        message = "${optionPath} must not be empty.";
+      }
+      {
+        assertion = isValidNodeId relayAlias;
+        message = "${optionPath} must be a valid DNS-label node ID (1..=63 [a-z0-9-], starting and ending with [a-z0-9]).";
+      }
+      {
+        assertion = ownerPeer == null || relayAlias != ownerPeer;
+        message = "${optionPath} must not reference its own peer (`${toString ownerPeer}`).";
+      }
+      {
+        assertion = localNodeId == null || relayAlias != localNodeId;
+        message = "${optionPath} must not reference local `services.agentelegraph.node.id`.";
+      }
+      {
+        assertion = peerExists;
+        message = "${optionPath} references unknown peer `${relayAlias}` not declared in `services.agentelegraph.federation.peers`.";
+      }
+    ]
+    ++ optional peerExists {
+      assertion = targetPeer.trustedRelay;
+      message = "${optionPath} references peer `${relayAlias}` which must have `trustedRelay = true`.";
+    }
+    ++ optional peerExists {
+      assertion = targetPeer.via == null;
+      message = "${optionPath} references relay peer `${relayAlias}` which must be directly reachable (`via = null`).";
+    };
+
+  mkFederationPeerAssertions =
+    localNodeId: peers: peerId: peer:
+    let
+      optionPath = "services.agentelegraph.federation.peers.${peerId}";
+    in
+    [
+      {
+        assertion = isValidNodeId peerId;
+        message = "${optionPath} key must be a valid DNS-label node ID (1..=63 [a-z0-9-], starting and ending with [a-z0-9]).";
+      }
+      {
+        assertion = localNodeId == null || peerId != localNodeId;
+        message = "${optionPath} key must not equal local `services.agentelegraph.node.id`.";
+      }
+      {
+        assertion = isValidPeerUrl peer.url;
+        message = "${optionPath}.url must be a valid http:// or https:// base URL with a non-empty host and no embedded credentials, query string, or fragment.";
+      }
+      {
+        assertion = peer.trustedRelay || peer.relayForNodes == [ ];
+        message = "${optionPath}.relayForNodes is only allowed when `trustedRelay = true`.";
+      }
+    ]
+    ++ mkSecretSourceAssertions {
+      inherit optionPath;
+      envField = "secretEnv";
+      fileField = "secretFile";
+      envValue = peer.secretEnv;
+      fileValue = peer.secretFile;
+      required = true;
+    }
+    ++ concatLists (
+      imap0 (idx: originNode: [
+        {
+          assertion = isValidNodeId originNode;
+          message = "${optionPath}.relayForNodes[${toString idx}] must be a valid DNS-label node ID.";
+        }
+      ]) peer.relayForNodes
+    )
+    ++ concatLists (
+      optional (peer.via != null) (mkRelayAliasAssertions {
+        optionPath = "${optionPath}.via";
+        inherit localNodeId peers;
+        ownerPeer = peerId;
+        relayAlias = peer.via;
+      })
+    );
+
+  mkNodeAndFederationAssertions =
+    node: federation:
+    let
+      localNodeId = node.id or null;
+      mode = federation.mode or null;
+      peers = federation.peers or { };
+      federationEnabled = mode != null && mode != "disabled";
+      initialBackoffMs = federation.initialBackoffMs or null;
+      maxBackoffMs = federation.maxBackoffMs or null;
+      effectiveInitialBackoffMs =
+        if initialBackoffMs != null then initialBackoffMs else defaultFederationInitialBackoffMs;
+      effectiveMaxBackoffMs =
+        if maxBackoffMs != null then maxBackoffMs else defaultFederationMaxBackoffMs;
+    in
+    optional (localNodeId != null) {
+      assertion = isValidNodeId localNodeId;
+      message = "services.agentelegraph.node.id must be a valid DNS-label node ID (1..=63 [a-z0-9-], starting and ending with [a-z0-9]).";
+    }
+    ++ optional federationEnabled {
+      assertion = localNodeId != null;
+      message = "services.agentelegraph.node.id must be set when `services.agentelegraph.federation.mode` is \"${toString mode}\".";
+    }
+    ++ optional ((federation.maxConcurrentPeers or null) != null) {
+      assertion = federation.maxConcurrentPeers <= maxFederationConcurrentPeers;
+      message = "services.agentelegraph.federation.maxConcurrentPeers must be <= ${toString maxFederationConcurrentPeers}.";
+    }
+    ++ optional ((federation.requestTimeoutMs or null) != null) {
+      assertion = federation.requestTimeoutMs <= maxFederationRequestTimeoutMs;
+      message = "services.agentelegraph.federation.requestTimeoutMs must be <= ${toString maxFederationRequestTimeoutMs}.";
+    }
+    ++ optional (initialBackoffMs != null) {
+      assertion = initialBackoffMs <= maxFederationBackoffMs;
+      message = "services.agentelegraph.federation.initialBackoffMs must be <= ${toString maxFederationBackoffMs}.";
+    }
+    ++ optional (maxBackoffMs != null) {
+      assertion = maxBackoffMs <= maxFederationBackoffMs;
+      message = "services.agentelegraph.federation.maxBackoffMs must be <= ${toString maxFederationBackoffMs}.";
+    }
+    ++ optional (initialBackoffMs != null || maxBackoffMs != null) {
+      assertion = effectiveInitialBackoffMs <= effectiveMaxBackoffMs;
+      message = "services.agentelegraph.federation.maxBackoffMs (${toString effectiveMaxBackoffMs}) must be >= initialBackoffMs (${toString effectiveInitialBackoffMs}).";
+    }
+    ++ optional ((federation.relayPullIntervalSeconds or null) != null) {
+      assertion = federation.relayPullIntervalSeconds <= maxFederationRelayPullIntervalSeconds;
+      message = "services.agentelegraph.federation.relayPullIntervalSeconds must be <= ${toString maxFederationRelayPullIntervalSeconds}.";
+    }
+    ++ concatLists (mapAttrsToList (mkFederationPeerAssertions localNodeId peers) peers)
+    ++ concatLists (
+      optional ((federation.defaultRelay or null) != null) (mkRelayAliasAssertions {
+        optionPath = "services.agentelegraph.federation.defaultRelay";
+        inherit localNodeId peers;
+        ownerPeer = null;
+        relayAlias = federation.defaultRelay;
+      })
+    );
 
   mkMessagesAssertions =
     messages:
@@ -484,17 +889,23 @@ let
   mkSystemConfigAttrs =
     cfg:
     let
+      renderedServer = renderServer (cfg.server or { });
       renderedPlugins = renderPluginAttrset 0 (cfg.plugins or { });
       renderedSessions = renderSessions (cfg.sessions or { });
       renderedMessages = renderMessages (cfg.messages or { });
       renderedPolicy = renderPolicy (cfg.policy or { });
       renderedDisplay = renderDisplay (cfg.display or { });
+      renderedNode = renderNode (cfg.node or { });
+      renderedFederation = renderFederation (cfg.federation or { });
     in
-    optionalAttrs (renderedPlugins != { }) { plugins = renderedPlugins; }
+    optionalAttrs (renderedServer != { }) { server = renderedServer; }
+    // optionalAttrs (renderedPlugins != { }) { plugins = renderedPlugins; }
     // optionalAttrs (renderedSessions != { }) { sessions = renderedSessions; }
     // optionalAttrs (renderedMessages != { }) { messages = renderedMessages; }
     // optionalAttrs (renderedPolicy != { }) { policy = renderedPolicy; }
-    // optionalAttrs (renderedDisplay != { }) { display = renderedDisplay; };
+    // optionalAttrs (renderedDisplay != { }) { display = renderedDisplay; }
+    // optionalAttrs (renderedNode != { }) { node = renderedNode; }
+    // optionalAttrs (renderedFederation != { }) { federation = renderedFederation; };
 
   mkSystemConfigFile =
     cfg:
@@ -517,8 +928,10 @@ let
       collectExternalPlugins [ "services" "agentelegraph" "plugins" ] (cfg.plugins or { })
     )
     ++ concatLists (mapAttrsToList mkIdentityAssertions (cfg.sessions.identities or { }))
+    ++ mkServerAssertions (cfg.server or { })
     ++ mkMessagesAssertions (cfg.messages or { })
-    ++ mkPolicyAssertions (cfg.policy or { });
+    ++ mkPolicyAssertions (cfg.policy or { })
+    ++ mkNodeAndFederationAssertions (cfg.node or { }) (cfg.federation or { });
 
   mkProgramArguments =
     cfg:
@@ -648,6 +1061,114 @@ in
       type = types.nullOr types.str;
       default = null;
       description = "Optional stderr log file path for the launchd agent.";
+    };
+
+    server = mkOption {
+      type = types.submodule {
+        options = {
+          allowedHosts = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Additional allowed HTTP Host header values (hostname or host:port) beyond loopback hosts and server.host.";
+          };
+
+          allowedOrigins = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+            description = "Allowed HTTP Origin header values for browser requests; empty rejects all non-empty Origin headers.";
+          };
+
+          adminTokenEnv = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional environment variable name holding the operator admin token for POST /waiters/cancel with all: true (mutually exclusive with adminTokenFile).";
+          };
+
+          adminTokenFile = mkOption {
+            type = types.nullOr (types.either types.path types.str);
+            default = null;
+            description = "Optional filesystem path to a file containing the operator admin token (mutually exclusive with adminTokenEnv; must not reside in the Nix store).";
+          };
+        };
+      };
+      default = { };
+      description = "Streamable HTTP server security settings serialized into --system-config.";
+    };
+
+    node = mkOption {
+      type = types.submodule {
+        options = {
+          id = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional DNS-label-compatible lowercase ASCII identifier for this broker node (1..=63 [a-z0-9-], starting and ending with [a-z0-9]; null keeps single-host mode).";
+          };
+        };
+      };
+      default = { };
+      description = "Local node identity settings serialized into --system-config.";
+    };
+
+    federation = mkOption {
+      type = types.submodule {
+        options = {
+          mode = mkOption {
+            type = types.nullOr (
+              types.enum [
+                "disabled"
+                "peer"
+                "relay"
+              ]
+            );
+            default = null;
+            description = "Store-and-forward federation operating mode (disabled, peer, or relay).";
+          };
+
+          peers = mkOption {
+            type = types.attrsOf federationPeerSubmodule;
+            default = { };
+            description = "Configured remote peer definitions keyed by remote node ID.";
+          };
+
+          defaultRelay = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Optional default relay peer alias from federation.peers used as fallback when a peer has no explicit via.";
+          };
+
+          maxConcurrentPeers = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            description = "Maximum number of peers forwarded concurrently by the background outbox worker (1..=256).";
+          };
+
+          requestTimeoutMs = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            description = "Per-request HTTP timeout in milliseconds for outbound federation requests (1..=300000).";
+          };
+
+          initialBackoffMs = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            description = "Initial exponential backoff delay in milliseconds after a retryable peer delivery failure (1..=3600000).";
+          };
+
+          maxBackoffMs = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            description = "Maximum exponential backoff delay in milliseconds between retry attempts (1..=3600000; >= initialBackoffMs).";
+          };
+
+          relayPullIntervalSeconds = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            description = "Periodic interval in seconds between outbound relay pull sweeps against configured relays (1..=86400).";
+          };
+        };
+      };
+      default = { };
+      description = "Multi-machine store-and-forward federation settings serialized into --system-config.";
     };
 
     plugins = mkOption {

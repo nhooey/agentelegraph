@@ -46,6 +46,7 @@
       packageForSystem = system: self.packages.${system}.agentelegraph;
       homeManagerModule = import ./nix/modules/home-manager.nix packageForSystem;
       darwinModule = import ./nix/modules/darwin.nix packageForSystem;
+      nixosModule = import ./nix/modules/nixos.nix packageForSystem;
       harnessPermissions = import ./nix/harness-permissions.nix;
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
@@ -85,6 +86,11 @@
         darwinModules = {
           agentelegraph = darwinModule;
           default = darwinModule;
+        };
+
+        nixosModules = {
+          agentelegraph = nixosModule;
+          default = nixosModule;
         };
       };
 
