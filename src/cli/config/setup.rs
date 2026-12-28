@@ -142,7 +142,7 @@ mod tests {
     fn empty_selection_help_message_lists_supported_clients() {
         assert_eq!(
             empty_selection_help_message(),
-            "No clients detected or selected; pass --clients agy,claude,claude-desktop,codex,opencode or --service."
+            "No clients detected or selected; pass --clients agents-window,agy,claude,claude-desktop,codex,opencode or --service."
         );
     }
 
