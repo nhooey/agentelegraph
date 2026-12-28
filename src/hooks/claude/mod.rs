@@ -26,15 +26,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::client::{BrokerClient, DEFAULT_REGISTER_TIMEOUT};
 use crate::core::{Harness, RegisterMode};
-use crate::hooks::{
-    normalize_injectable_conversation_id, resolve_broker_base_url_from_config,
-    sanitize_safe_metadata,
-};
-use crate::launch::{ENV_LAUNCH_MODE, ENV_LAUNCH_NAME, collect_mux_pane_metadata_from_env};
-use crate::protocol::http::{RegisterParams, RegisterResponse};
-use crate::util::xdg::{non_empty_trimmed, read_non_empty_env};
+use crate::hooks::lifecycle::{HookRuntimeEnv, PreRegisterHookRequest, pre_register_hook_session};
+use crate::protocol::http::RegisterResponse;
+use crate::util::xdg::non_empty_trimmed;
 
 pub use post_register::{
     PostRegisterOutcome, evaluate_post_register_outcome, evaluate_post_register_outcome_with_style,
@@ -53,7 +48,6 @@ pub use secrets::{
 };
 
 use pre_register::read_transcript_title;
-use secrets::save_cached_secret;
 
 /// Environment inputs read by Claude Code hooks (injectable for hermetic tests).
 #[derive(Debug, Clone, Default)]
@@ -65,22 +59,39 @@ pub struct ClaudeHookEnv {
     pub mux_metadata: BTreeMap<String, String>,
 }
 
+impl From<HookRuntimeEnv> for ClaudeHookEnv {
+    fn from(env: HookRuntimeEnv) -> Self {
+        Self {
+            launch_mode: env.launch_mode,
+            launch_name: env.launch_name,
+            secrets_dir: env.state_dir,
+            broker_base_url: env.broker_base_url,
+            mux_metadata: env.mux_metadata,
+        }
+    }
+}
+
+impl From<&ClaudeHookEnv> for HookRuntimeEnv {
+    fn from(env: &ClaudeHookEnv) -> Self {
+        Self {
+            launch_mode: env.launch_mode.clone(),
+            launch_name: env.launch_name.clone(),
+            state_dir: env.secrets_dir.clone(),
+            broker_base_url: env.broker_base_url.clone(),
+            mux_metadata: env.mux_metadata.clone(),
+        }
+    }
+}
+
 impl ClaudeHookEnv {
     /// Reads `AGENTELEGRAPH_LAUNCH_*`, safe multiplexer pane metadata, XDG state directory,
     /// and resolved broker base URL from the process environment and configuration.
     pub fn from_env() -> Self {
-        let launch_mode = read_non_empty_env(ENV_LAUNCH_MODE);
-        let launch_name = read_non_empty_env(ENV_LAUNCH_NAME);
-        let secrets_dir = default_secrets_dir();
-        let broker_base_url = resolve_broker_base_url_from_config();
-        let mux_metadata = collect_mux_pane_metadata_from_env();
-        Self {
-            launch_mode,
-            launch_name,
-            secrets_dir,
-            broker_base_url,
-            mux_metadata,
-        }
+        Self::from(HookRuntimeEnv::from_env(Harness::ClaudeCode))
+    }
+
+    pub(super) fn to_runtime_env(&self) -> HookRuntimeEnv {
+        HookRuntimeEnv::from(self)
     }
 
     fn parsed_launch_mode(&self) -> Option<RegisterMode> {
@@ -92,10 +103,7 @@ impl ClaudeHookEnv {
     }
 
     fn normalized_launch_name(&self) -> Option<&str> {
-        self.launch_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        non_empty_trimmed(self.launch_name.as_deref())
     }
 }
 
@@ -130,57 +138,19 @@ pub(super) async fn pre_register_claude_session(
     workspace: &str,
     mode: Option<RegisterMode>,
 ) -> Option<RegisterResponse> {
-    let base_url = non_empty_trimmed(env.broker_base_url.as_deref())?;
-    let cached_secret = env
-        .secrets_dir
-        .as_deref()
-        .zip(claude_session_id.and_then(|s| non_empty_trimmed(Some(s))))
-        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid))
-        .filter(|cached| cached.session_id == session_id)
-        .and_then(|cached| non_empty_trimmed(Some(&cached.session_secret)).map(ToOwned::to_owned));
-
-    let mut raw_metadata = env.mux_metadata.clone();
-    if let Some(clean_path) = non_empty_trimmed(transcript_path) {
-        raw_metadata.insert("transcript_path".to_owned(), clean_path.to_owned());
-    }
-    let metadata = sanitize_safe_metadata(&raw_metadata);
-
-    let client = BrokerClient::from_base_url(base_url, DEFAULT_REGISTER_TIMEOUT).ok()?;
-    let params = RegisterParams {
-        session_id: Some(session_id.to_owned()),
-        vendor: Harness::ClaudeCode
-            .adapter()
-            .canonical_vendor_label()
-            .to_owned(),
-        workspace: workspace.to_owned(),
-        description: None,
-        conversation_id: normalize_injectable_conversation_id(claude_session_id),
-        metadata,
-        supports_claude_channel: None,
-        session_secret: cached_secret,
-        mode,
-        include_recent_messages: None,
-    };
-
-    let resp = client.register_session(&params).await.ok()?;
-    if !resp.is_success() {
-        return None;
-    }
-    let reg = resp.body.ok()?.data;
-
-    if let (Some(secrets_dir), Some(claude_sid)) = (
-        env.secrets_dir.as_deref(),
-        claude_session_id.and_then(|s| non_empty_trimmed(Some(s))),
-    ) {
-        let cached = CachedSessionState {
-            session_id: reg.session.session_id.as_str().to_owned(),
-            session_secret: reg.session_secret.clone(),
-            mode: Some(reg.mode.as_str().to_owned()),
-        };
-        let _ = save_cached_secret(secrets_dir, claude_sid, &cached);
-    }
-
-    Some(reg)
+    let runtime_env = env.to_runtime_env();
+    pre_register_hook_session(
+        Harness::ClaudeCode,
+        &runtime_env,
+        PreRegisterHookRequest {
+            native_session_id: claude_session_id,
+            transcript_path,
+            session_id,
+            workspace,
+            mode,
+        },
+    )
+    .await
 }
 
 /// Formats compact `additionalContext` for a confirmed HTTP pre-registration,
@@ -403,6 +373,7 @@ mod tests {
         use crate::broker::BrokerService;
         use crate::config::{FlagOverrides, load_config};
         use crate::hooks::HookDecision;
+        use crate::protocol::http::RegisterParams;
         use crate::server::build_router;
         use crate::storage::InMemoryStore;
 

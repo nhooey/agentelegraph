@@ -2,15 +2,13 @@
 
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::config::load_shipped_defaults;
-use crate::core::{DisplayFormat, RegisterMode, RenderTarget, format_tool_result_card};
-use crate::hooks::{is_register_tool_name, is_wait_tool_name, unwrap_tool_response_json_matching};
+use crate::core::{DisplayFormat, Harness};
+use crate::hooks::lifecycle::{StandardPostRegisterInput, evaluate_standard_post_register};
 use crate::util::xdg::non_empty_trimmed;
 
 use super::pre_register::read_transcript_title;
-use super::secrets::{CachedSessionState, load_cached_secret, save_cached_secret};
 use super::{ClaudeHookEnv, ClaudePostToolUsePayload};
 
 /// Outcome of evaluating a Claude Code `PostToolUse` payload for `register` or `wait`.
@@ -41,155 +39,30 @@ pub fn evaluate_post_register_outcome_with_style(
     fmt: Option<&DisplayFormat>,
 ) -> Option<PostRegisterOutcome> {
     let payload: ClaudePostToolUsePayload = serde_json::from_str(raw_json).ok()?;
-    if !payload.tool_name.is_empty()
-        && !is_register_tool_name(&payload.tool_name)
-        && !is_wait_tool_name(&payload.tool_name)
-    {
-        return None;
-    }
+    let runtime_env = env.to_runtime_env();
 
-    let envelope = unwrap_tool_response_json_matching(&payload.tool_response, |map| {
-        map.get("session_secret")
-            .and_then(Value::as_str)
-            .and_then(|s| non_empty_trimmed(Some(s)))
-            .is_some()
-    })?;
+    let outcome = evaluate_standard_post_register(
+        Harness::ClaudeCode,
+        &runtime_env,
+        StandardPostRegisterInput {
+            native_session_id: payload.session_id.as_deref(),
+            tool_name: &payload.tool_name,
+            tool_input: &payload.tool_input,
+            tool_response: &payload.tool_response,
+            workspace: None,
+        },
+        fmt,
+        || {
+            let path = non_empty_trimmed(payload.transcript_path.as_deref())?;
+            read_transcript_title(Path::new(path)).ok().flatten()
+        },
+    )?;
 
-    let session_secret = envelope
-        .get("session_secret")
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))?;
-
-    let existing_cached = env
-        .secrets_dir
-        .as_deref()
-        .zip(payload.session_id.as_deref())
-        .and_then(|(secrets_dir, claude_sid)| load_cached_secret(secrets_dir, claude_sid));
-
-    let registered_id =
-        resolve_registered_session_id(&envelope, &payload, env, existing_cached.as_ref())?;
-
-    let mode = [
-        envelope.get("mode").and_then(Value::as_str),
-        payload.tool_input.get("mode").and_then(Value::as_str),
-        env.launch_mode.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|raw| RegisterMode::parse(raw).ok())
-    .map(|m| m.as_str().to_owned())
-    .or_else(|| existing_cached.and_then(|c| c.mode));
-
-    if let (Some(secrets_dir), Some(claude_sid)) =
-        (env.secrets_dir.as_deref(), payload.session_id.as_deref())
-    {
-        let cached = CachedSessionState {
-            session_id: registered_id.clone(),
-            session_secret: session_secret.to_owned(),
-            mode,
-        };
-        let _ = save_cached_secret(secrets_dir, claude_sid, &cached);
-    }
-
-    let is_register =
-        is_register_tool_name(&payload.tool_name) || envelope.get("session").is_some();
-    let echo_rendered = envelope.get("echo_rendered").and_then(Value::as_bool);
-    let mut parts: Vec<String> = Vec::new();
-    if is_register && echo_rendered == Some(false) {
-        let owned_default;
-        let effective_fmt = match fmt {
-            Some(f) => Some(f),
-            None => {
-                owned_default = load_shipped_defaults().ok().map(|e| e.config.display);
-                owned_default.as_ref()
-            }
-        };
-        if let Some(style) = effective_fmt
-            && let Some(card) =
-                format_tool_result_card("register", &envelope, style, RenderTarget::Plain, 0)
-        {
-            parts.push(card);
-        }
-    }
-
-    let unread_count = envelope
-        .get("unread_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if unread_count > 0 {
-        let noun = if unread_count == 1 {
-            "message"
-        } else {
-            "messages"
-        };
-        parts.push(format!(
-            "agentelegraph: {unread_count} unread {noun} waiting for \"{registered_id}\" — call `wait(timeout_seconds: 0)` to drain."
-        ));
-    }
-
-    let hook_output = if parts.is_empty() {
-        None
-    } else {
-        Some(json!({
-            "systemMessage": parts.join("\n")
-        }))
-    };
-
+    let registered_session_id = outcome.registered_session_id.clone();
     Some(PostRegisterOutcome {
-        registered_session_id: registered_id,
-        hook_output,
+        registered_session_id,
+        hook_output: outcome.into_system_message_json(),
     })
-}
-
-fn resolve_registered_session_id(
-    envelope: &Value,
-    payload: &ClaudePostToolUsePayload,
-    env: &ClaudeHookEnv,
-    existing_cached: Option<&CachedSessionState>,
-) -> Option<String> {
-    let from_envelope = envelope
-        .get("session")
-        .and_then(|s| s.get("session_id"))
-        .or_else(|| envelope.get("session_id"))
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)));
-    if let Some(id) = from_envelope {
-        return Some(id.to_owned());
-    }
-
-    if let Some(id) = payload
-        .tool_input
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))
-    {
-        return Some(id.to_owned());
-    }
-
-    if let Some(id) = envelope
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|msgs| msgs.first())
-        .and_then(|msg| msg.get("to_session"))
-        .and_then(Value::as_str)
-        .and_then(|s| non_empty_trimmed(Some(s)))
-    {
-        return Some(id.to_owned());
-    }
-
-    if let Some(path) = payload
-        .transcript_path
-        .as_deref()
-        .and_then(|p| non_empty_trimmed(Some(p)))
-        && let Ok(Some(title)) = read_transcript_title(Path::new(path))
-    {
-        return Some(title);
-    }
-
-    existing_cached
-        .and_then(|c| non_empty_trimmed(Some(c.session_id.as_str())))
-        .or_else(|| non_empty_trimmed(env.launch_name.as_deref()))
-        .map(ToOwned::to_owned)
 }
 
 /// Evaluates a Claude Code `PostToolUse` JSON payload for `register`.
@@ -204,6 +77,7 @@ pub fn evaluate_post_register_with_env(raw_json: &str, env: &ClaudeHookEnv) -> O
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::secrets::load_cached_secret;
     use super::*;
 
     #[test]
